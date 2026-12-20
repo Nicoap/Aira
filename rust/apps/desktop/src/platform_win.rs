@@ -510,6 +510,112 @@ extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: WinHwnd,
+    h_instance: WinHinstance,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *mut std::ffi::c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut std::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+/// Native Windows "Save backup" dialog (old desktop Compose file picker).
+#[cfg(windows)]
+pub fn pick_save_file(default_name: &str, ext: &str, title: &str) -> Option<String> {
+    pick_file_dialog(default_name, ext, title, true)
+}
+
+/// Native Windows "Open backup" dialog.
+#[cfg(windows)]
+pub fn pick_open_file(ext: &str, title: &str) -> Option<String> {
+    pick_file_dialog("", ext, title, false)
+}
+
+#[cfg(windows)]
+fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool) -> Option<String> {
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let mut file: Vec<u16> = vec![0u16; 4096];
+    for (dst, ch) in file.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = ch;
+    }
+    let filter_text = format!("Aira backup (*.{ext})\0*.{ext}\0All files (*.*)\0*.*\0");
+    let filter_wide = wide(&filter_text);
+    let title_wide = wide(title);
+    let ext_wide = wide(ext);
+    let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
+    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = std::ptr::null_mut();
+    ofn.lpstr_filter = filter_wide.as_ptr();
+    ofn.n_filter_index = 1;
+    ofn.lpstr_file = file.as_mut_ptr();
+    ofn.n_max_file = file.len() as u32;
+    ofn.lpstr_title = title_wide.as_ptr();
+    ofn.lpstr_def_ext = ext_wide.as_ptr();
+    ofn.flags = OFN_EXPLORER
+        | OFN_PATHMUSTEXIST
+        | OFN_HIDEREADONLY
+        | OFN_NOCHANGEDIR
+        | if save {
+            OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST
+        };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(String::from_utf16_lossy(&file[..end]))
+}
+
+#[cfg(not(windows))]
+pub fn pick_save_file(_default_name: &str, _ext: &str, _title: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_open_file(_ext: &str, _title: &str) -> Option<String> {
+    None
+}
+
 /// Windows 10/11 native caption colors following the Aira theme (old `WindowsTitleBar.apply`).
 #[cfg(windows)]
 pub fn apply_titlebar_theme(hwnd: Hwnd, dark: bool, caption: u32, text: u32, border: u32) {

@@ -170,7 +170,9 @@ fn main() -> anyhow::Result<()> {
 
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
     let image_queue = Arc::new(ImageQueue::default());
-    let image_proxy = network::proxy_url(&settings.network).ok().flatten();
+    let image_proxy = Arc::new(Mutex::new(
+        network::proxy_url(&settings.network).ok().flatten(),
+    ));
     for n in 0..2 {
         let queue = image_queue.clone();
         let tx = event_tx.clone();
@@ -301,6 +303,7 @@ fn main() -> anyhow::Result<()> {
         image_cache: HashMap::new(),
         requested_images: HashSet::new(),
         image_tx: image_queue,
+        image_proxy,
         event_tx: event_tx.clone(),
         quick: CardList::new(),
         rows: [CardList::new(), CardList::new(), CardList::new(), CardList::new()],
@@ -367,6 +370,7 @@ fn main() -> anyhow::Result<()> {
         island_open: false,
         island_expanded: false,
         pending_update_url: String::new(),
+        pending_restore_path: None,
     }));
 
     install_models(&ui, &state.borrow());
@@ -929,6 +933,8 @@ fn install_callbacks(
                 if ui.get_search_text().is_empty() {
                     ui.set_search_tab("all".into());
                 }
+                ui.set_search_field_active(true);
+                s.pending_search_focus = true;
             }
         });
     }
@@ -2314,6 +2320,7 @@ fn install_callbacks(
                     if ui.get_search_text().is_empty() {
                         ui.set_search_tab("all".into());
                     }
+                    ui.set_search_field_active(true);
                     s.pending_search_focus = true;
                 }
                 "play-pause" => s.toggle_playback(&ui),
@@ -2466,20 +2473,38 @@ impl ImageQueue {
     }
 }
 
-fn image_worker(queue: Arc<ImageQueue>, tx: Sender<UiEvent>, proxy_url: Option<String>) {
+/// Build the blocking HTTP client used for cover art with the currently configured proxy.
+fn build_image_client(proxy_url: Option<&str>) -> Option<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AiraRust/0.1");
     if let Some(url) = proxy_url {
-        if let Ok(proxy) = reqwest::Proxy::all(&url) {
+        if let Ok(proxy) = reqwest::Proxy::all(url) {
             builder = builder.proxy(proxy);
         }
     }
-    let client = builder.build();
-    let Ok(client) = client else { return };
+    builder.build().ok()
+}
+
+fn image_worker(
+    queue: Arc<ImageQueue>,
+    tx: Sender<UiEvent>,
+    proxy_url: Arc<Mutex<Option<String>>>,
+) {
+    let mut current_proxy: Option<String> = None;
+    let mut client: Option<reqwest::blocking::Client> = None;
     loop {
         let job = queue.pop();
+        // Rebuild the client when the proxy settings change at runtime.
+        let wanted = proxy_url.lock().ok().and_then(|g| g.clone());
+        if client.is_none() || wanted != current_proxy {
+            client = build_image_client(wanted.as_deref());
+            current_proxy = wanted;
+        }
+        let Some(client) = client.as_ref() else {
+            continue;
+        };
         let result = (|| -> anyhow::Result<UiEvent> {
             let resp = client
                 .get(&job.url)
@@ -2578,6 +2603,7 @@ struct AppState {
     image_cache: HashMap<String, Image>,
     requested_images: HashSet<String>,
     image_tx: Arc<ImageQueue>,
+    image_proxy: Arc<Mutex<Option<String>>>,
     event_tx: Sender<UiEvent>,
     quick: CardList,
     rows: [CardList; 4],
@@ -2644,6 +2670,7 @@ struct AppState {
     island_open: bool,
     island_expanded: bool,
     pending_update_url: String,
+    pending_restore_path: Option<String>,
     last_window_observed: Option<platform_win::WindowState>,
     window_dirty_since: Option<Instant>,
     last_saved_floating: Option<platform_win::WindowState>,
@@ -3184,12 +3211,40 @@ impl AppState {
                 c.filler = v.contains("filler");
             }
             "backup-downloaded" => self.settings.backup.backup_downloaded = bool_val,
-            "backup" => {
-                let path = app_data_dir().join("aira_backup.json");
-                if value == "save" {
-                    self.backup_to_path(ui, &path.to_string_lossy());
-                } else if value == "restore" {
-                    self.restore_from_path(ui, &path.to_string_lossy());
+            "backup" => match value {
+                "save" => {
+                    if let Some(path) = platform_win::pick_save_file(
+                        "aira_backup.json",
+                        "json",
+                        "Save Aira backup",
+                    ) {
+                        self.backup_to_path(ui, &path);
+                    }
+                }
+                "restore" => {
+                    if let Some(path) =
+                        platform_win::pick_open_file("json", "Restore Aira backup")
+                    {
+                        self.pending_restore_path = Some(path);
+                        ui.set_dlg_kind("confirm".into());
+                        ui.set_dlg_section("restore-confirm".into());
+                        ui.set_dlg_title("Restore Aira backup".into());
+                        ui.set_dlg_message(
+                            "Replace your local library, settings, history and queue with the selected backup?"
+                                .into(),
+                        );
+                        ui.set_dlg_confirm_label("Restore".into());
+                        ui.set_dlg_dismiss_label("Cancel".into());
+                        ui.set_dlg_selected("".into());
+                        ui.set_dlg_visible(true);
+                    }
+                }
+                _ => {}
+            },
+            "restore-confirm" => {
+                ui.set_dlg_visible(false);
+                if let Some(path) = self.pending_restore_path.take() {
+                    self.restore_from_path(ui, &path);
                 }
             }
             "auto-check-updates" => self.settings.updates.auto_check_for_updates = bool_val,
@@ -3446,6 +3501,11 @@ impl AppState {
                 | "proxy-username"
                 | "proxy-password"
         ) {
+            if section.starts_with("proxy-") {
+                if let Ok(mut guard) = self.image_proxy.lock() {
+                    *guard = network::proxy_url(&self.settings.network).ok().flatten();
+                }
+            }
             self.rebuild_catalog();
             self.fetch_genres(ui);
         }
