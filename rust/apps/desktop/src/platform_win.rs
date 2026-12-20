@@ -415,8 +415,18 @@ extern "system" {
 }
 
 #[cfg(windows)]
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateBitmap(width: i32, height: i32, planes: u32, bits_per_pixel: u32, bits: *const std::ffi::c_void) -> WinHandle;
+    fn DeleteObject(object: WinHandle) -> i32;
+}
+
 #[link(name = "user32")]
 extern "system" {
+    fn SetMenuItemBitmaps(menu: WinHmenu, item: u32, flags: u32, unchecked: WinHandle, checked: WinHandle) -> i32;
+
+    fn IsWindowVisible(hwnd: WinHwnd) -> i32;
+
     fn RegisterClassExW(wc: *const WndClassExW) -> u16;
     fn CreateWindowExW(
         ex_style: u32,
@@ -2574,6 +2584,20 @@ pub fn set_native_window_visible(hwnd: Hwnd, visible: bool) {
 #[cfg(not(windows))]
 pub fn set_native_window_visible(_hwnd: Hwnd, _visible: bool) {}
 
+/// Current Win32 visibility (`IsWindowVisible`) for the main window.
+#[cfg(windows)]
+pub fn is_native_window_visible(hwnd: Hwnd) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd as WinHwnd) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_native_window_visible(_hwnd: Hwnd) -> bool {
+    false
+}
+
 /// Load the Aira application icon (old `circle_app_icon.ico`) from embedded ICO bytes, choosing
 /// the 32x32 entry for the notification-area tray.
 #[cfg(windows)]
@@ -2959,8 +2983,10 @@ impl TrayIcon {
             if menu.is_null() {
                 return None;
             }
+            let mut icon_bitmaps: Vec<WinHandle> = Vec::new();
             if !state.window_visible {
                 append_menu_item(menu, TrayMenuAction::OpenApp, &labels.open_app, MF_STRING);
+                attach_tray_icon(menu, TrayMenuAction::OpenApp, state.is_playing, &mut icon_bitmaps);
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             }
             append_menu_item(
@@ -3009,6 +3035,9 @@ impl TrayIcon {
             );
             append_menu_item(menu, TrayMenuAction::Shuffle, &labels.shuffle, MF_STRING);
             append_menu_item(menu, TrayMenuAction::Repeat, &labels.repeat, MF_STRING);
+            for a in [TrayMenuAction::PlayPause, TrayMenuAction::Previous, TrayMenuAction::Next, TrayMenuAction::Like, TrayMenuAction::Shuffle, TrayMenuAction::Repeat] {
+                attach_tray_icon(menu, a, state.is_playing, &mut icon_bitmaps);
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             append_menu_item(
                 menu,
@@ -3022,6 +3051,9 @@ impl TrayIcon {
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             append_menu_item(menu, TrayMenuAction::Quit, &labels.quit, MF_STRING);
+            for a in [TrayMenuAction::ToggleMiniPlayer, TrayMenuAction::Quit] {
+                attach_tray_icon(menu, a, state.is_playing, &mut icon_bitmaps);
+            }
 
             let owner = self.owner as WinHwnd;
             SetForegroundWindow(owner);
@@ -3035,12 +3067,114 @@ impl TrayIcon {
             );
             PostMessageW(owner, WM_NULL, 0, 0);
             DestroyMenu(menu);
+            for bmp in icon_bitmaps {
+                DeleteObject(bmp);
+            }
             if command <= 0 {
                 None
             } else {
                 TrayMenuAction::from_command_id(command as u32)
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn tray_action_bitmap(action: TrayMenuAction, playing: bool) -> WinHandle {
+    // 16x16 monochrome (1 bpp) menu glyph; row-major, two bytes per row.
+    let mut bits = [0u8; 32];
+    let set = |bits: &mut [u8; 32], x: i32, y: i32| {
+        if (0..16).contains(&x) && (0..16).contains(&y) {
+            let idx = (y as usize) * 2 + (x as usize) / 8;
+            bits[idx] |= 0x80 >> ((x as usize) % 8);
+        }
+    };
+    let line = |bits: &mut [u8; 32], x0: i32, y0: i32, x1: i32, y1: i32| {
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut x = x0;
+        let mut y = y0;
+        loop {
+            set(bits, x, y);
+            if x == x1 && y == y1 { break; }
+            let e2 = 2 * err;
+            if e2 >= dy { err += dy; x += sx; }
+            if e2 <= dx { err += dx; y += sy; }
+        }
+    };
+    match action {
+        TrayMenuAction::OpenApp => {
+            for x in 2..14 { set(&mut bits, x, 2); set(&mut bits, x, 13); }
+            for y in 2..14 { set(&mut bits, 2, y); set(&mut bits, 13, y); }
+            for x in 5..11 { set(&mut bits, x, 6); }
+            for y in 8..12 { set(&mut bits, 5, y); set(&mut bits, 10, y); }
+        }
+        TrayMenuAction::Quit => {
+            line(&mut bits, 3, 3, 12, 12);
+            line(&mut bits, 12, 3, 3, 12);
+            line(&mut bits, 4, 3, 13, 12);
+            line(&mut bits, 11, 3, 2, 12);
+        }
+        TrayMenuAction::PlayPause if playing => {
+            for y in 3..13 { for x in [4, 5, 6, 9, 10, 11] { set(&mut bits, x, y); } }
+        }
+        TrayMenuAction::PlayPause => {
+            for y in 3..13 {
+                let w = ((y - 3).min(12 - y) / 2) + 1;
+                for x in 5..(5 + w + 2) { set(&mut bits, x, y); }
+            }
+            line(&mut bits, 5, 3, 11, 8);
+            line(&mut bits, 11, 8, 5, 12);
+        }
+        TrayMenuAction::Previous => {
+            for y in 3..13 { for x in [3, 4, 5] { set(&mut bits, x, y); } }
+            for y in 3..13 { let w = ((y - 3).min(12 - y) / 2) + 1; for x in (12 - w)..13 { set(&mut bits, x, y); } }
+        }
+        TrayMenuAction::Next => {
+            for y in 3..13 { for x in [10, 11, 12] { set(&mut bits, x, y); } }
+            for y in 3..13 { let w = ((y - 3).min(12 - y) / 2) + 1; for x in 3..(3 + w + 2) { set(&mut bits, x, y); } }
+        }
+        TrayMenuAction::Like => {
+            for y in 4..13 {
+                let half = 5 - (y - 4) / 2;
+                for x in (8 - half)..(8 + half + 1) { if y == 12 && (x == 5 || x == 11) { continue; } set(&mut bits, x, y); }
+            }
+            for x in 5..9 { set(&mut bits, x, 3); }
+            for y in 4..6 { set(&mut bits, 4, y); set(&mut bits, 12, y); }
+        }
+        TrayMenuAction::Shuffle => {
+            line(&mut bits, 2, 4, 12, 11);
+            line(&mut bits, 2, 11, 12, 4);
+            line(&mut bits, 10, 3, 13, 4);
+            line(&mut bits, 10, 12, 13, 11);
+        }
+        TrayMenuAction::Repeat => {
+            line(&mut bits, 3, 5, 12, 5);
+            line(&mut bits, 12, 5, 10, 3);
+            line(&mut bits, 12, 5, 10, 7);
+            line(&mut bits, 13, 10, 4, 10);
+            line(&mut bits, 4, 10, 6, 8);
+            line(&mut bits, 4, 10, 6, 12);
+        }
+        TrayMenuAction::ToggleMiniPlayer => {
+            for x in 2..14 { set(&mut bits, x, 4); set(&mut bits, x, 11); }
+            for y in 4..12 { set(&mut bits, 2, y); set(&mut bits, 13, y); }
+            for x in 5..11 { set(&mut bits, x, 8); }
+        }
+    }
+    unsafe { CreateBitmap(16, 16, 1, 1, bits.as_ptr() as *const std::ffi::c_void) }
+}
+
+#[cfg(windows)]
+unsafe fn attach_tray_icon(menu: WinHmenu, action: TrayMenuAction, playing: bool, cleanup: &mut Vec<WinHandle>) {
+    const MF_BYCOMMAND: u32 = 0x0000_0000;
+    let bmp = tray_action_bitmap(action, playing);
+    if !bmp.is_null() {
+        SetMenuItemBitmaps(menu, action.command_id(), MF_BYCOMMAND, bmp, bmp);
+        cleanup.push(bmp);
     }
 }
 

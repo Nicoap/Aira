@@ -3444,7 +3444,6 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: left;
                                         }
                                     }
-                                    IconButton { glyph: "refresh"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.refresh-home(); } }
                                     IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "notifications"); } }
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
@@ -4131,7 +4130,6 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                         vertical-alignment: center;
                                     }
-                                    IconButton { glyph: "refresh"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-background; clicked => { root.refresh-library(); } }
                                 }
                                 ScrollView {
                                     x: 0; y: 56px;

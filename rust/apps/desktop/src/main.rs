@@ -283,6 +283,7 @@ fn main() -> anyhow::Result<()> {
         last_saved_floating: Some(restored_floating),
         pending_search_focus: false,
         last_tray_toggle: Instant::now() - Duration::from_secs(10),
+        last_tray_hide: None,
         scrobble,
         scrobbled_seq: 0,
         discord: None,
@@ -926,8 +927,14 @@ fn install_callbacks(
         ui.on_nav_home(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                let already_home = s.current_page == "home";
                 s.current_page = "home".into();
                 ui.set_active_page("home".into());
+                if already_home {
+                    s.fetch_home(&ui);
+                    s.fetch_genres(&ui);
+                    ui.set_status_text("Refreshing Home...".into());
+                }
             }
         });
     }
@@ -954,10 +961,15 @@ fn install_callbacks(
         ui.on_nav_library(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                let already_library = s.current_page == "library";
                 s.current_page = "library".into();
                 ui.set_active_page("library".into());
                 s.refresh_library(&ui);
                 s.refresh_local_playlists(&ui);
+                if already_library {
+                    s.refresh_statistics(&ui);
+                    ui.set_status_text("Library refreshed".into());
+                }
             }
         });
     }
@@ -2869,6 +2881,7 @@ struct AppState {
     last_saved_floating: Option<platform_win::WindowState>,
     pending_search_focus: bool,
     last_tray_toggle: Instant,
+    last_tray_hide: Option<Instant>,
 }
 
 
@@ -3065,6 +3078,22 @@ fn set_main_window_native_visible(ui: &AppWindow, visible: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_main_window_native_visible(_ui: &AppWindow, _visible: bool) {}
 
+#[cfg(target_os = "windows")]
+fn main_window_native_visible(ui: &AppWindow) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = ui.window().window_handle().window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            return platform_win::is_native_window_visible(win32.hwnd.get());
+        }
+    }
+    ui.window().is_visible()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main_window_native_visible(ui: &AppWindow) -> bool {
+    ui.window().is_visible()
+}
+
 impl AppState {
     fn sync_island(&mut self) {
         let Some(island) = self.island.clone() else {
@@ -3179,6 +3208,7 @@ impl AppState {
     fn hide_main_window(&mut self, ui: &AppWindow) {
         self.persist_queue_state();
         self.save_window_state_now(ui);
+        self.last_tray_hide = Some(Instant::now());
         set_main_window_native_visible(ui, false);
         let _ = ui.hide();
     }
@@ -3191,11 +3221,22 @@ impl AppState {
     }
 
     fn toggle_main_window_from_tray(&mut self, ui: &AppWindow) {
-        if self.last_tray_toggle.elapsed() < Duration::from_millis(450) {
+        let visible = main_window_native_visible(ui);
+        // A single shell click can surface as several notifications (NIN_SELECT followed by a
+        // legacy button-up / double-click). Suppress repeats, and never let a trailing event
+        // from the click that just hid the window immediately re-open it.
+        if self.last_tray_toggle.elapsed() < Duration::from_millis(650) {
             return;
         }
+        if !visible {
+            if let Some(hidden) = self.last_tray_hide {
+                if hidden.elapsed() < Duration::from_millis(1100) {
+                    return;
+                }
+            }
+        }
         self.last_tray_toggle = Instant::now();
-        if ui.window().is_visible() && !ui.window().is_minimized() {
+        if visible && !ui.window().is_minimized() {
             self.hide_main_window(ui);
         } else {
             self.restore_main_window(ui);
@@ -5028,8 +5069,7 @@ impl AppState {
                 use platform_win::TrayNotification;
                 match callback.event {
                     TrayNotification::Select
-                    | TrayNotification::KeySelect
-                    | TrayNotification::DoubleClick => {
+                    | TrayNotification::KeySelect => {
                         // Old tray primaryAction: visible & not minimized -> hide to tray;
                         // hidden or minimized -> show, unminimize and bring to foreground.
                         self.toggle_main_window_from_tray(ui);
