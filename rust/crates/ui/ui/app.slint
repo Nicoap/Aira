@@ -3229,9 +3229,11 @@ export component AppWindow inherits Window {
         width: 100%; height: 100%;
 
         capture-key-pressed(event) => {
+            // Keyboard-layout independent letters: physical K/F map to Cyrillic л/а on RU layout.
             if (!root.show-onboarding && !root.show-login && !root.dlg-visible
                 && event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
-                && (event.text == Key.K || event.text == Key.F)) {
+                && (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л"
+                    || event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А")) {
                 root.shortcut("search");
                 return accept;
             }
@@ -3253,11 +3255,11 @@ export component AppWindow inherits Window {
                 root.shortcut("forward");
                 return accept;
             }
-            if (event.text == Key.N) {
+            if (event.text == "n" || event.text == "N" || event.text == "т" || event.text == "Т") {
                 root.shortcut("next");
                 return accept;
             }
-            if (event.text == Key.P) {
+            if (event.text == "p" || event.text == "P" || event.text == "з" || event.text == "З") {
                 root.shortcut("previous");
                 return accept;
             }
@@ -3269,11 +3271,11 @@ export component AppWindow inherits Window {
                 root.shortcut("volume-down");
                 return accept;
             }
-            if (event.text == Key.M) {
+            if (event.text == "m" || event.text == "M" || event.text == "ь" || event.text == "Ь") {
                 root.shortcut("mute");
                 return accept;
             }
-            if (event.text == Key.L) {
+            if (event.text == "l" || event.text == "L" || event.text == "д" || event.text == "Д") {
                 root.shortcut("like");
                 return accept;
             }

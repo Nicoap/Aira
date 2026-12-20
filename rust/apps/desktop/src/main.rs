@@ -2172,9 +2172,15 @@ fn install_callbacks(
                     };
                     s.settings.equalizer.set_band_db(idx, db);
                 }
-                if s.settings.equalizer.preset_name.is_empty() {
-                    s.settings.equalizer.preset_name = "Custom 1".to_string();
-                }
+                // Editing a curated preset switches to Custom 1; editing Custom 2 keeps
+                // Custom 2. Save the whole edited active state into that slot (old
+                // EqualizerViewModel custom-slot persistence).
+                let slot = if s.settings.equalizer.preset_name == "Custom 2" {
+                    2
+                } else {
+                    1
+                };
+                s.settings.equalizer.save_to_custom_slot(slot);
                 let preset = s.settings.equalizer.preset_name.clone();
                 ui.set_eq_preset(preset.into());
                 let _ = s.settings.save(&s.store);
