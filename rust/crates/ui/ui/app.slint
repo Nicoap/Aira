@@ -2784,6 +2784,13 @@ component PopupMenuItem inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// Search box input: old Ctrl+K/Ctrl+F focuses the field immediately after page switch.
+// A dedicated component keeps the `focus()` call in the same component as the id.
+component SearchInput inherits TextInput {
+    in property <int> focus-tick: 0;
+    changed focus-tick => { self.focus(); }
+}
+
 // ---------------------------------------------------------------------------
 // AppWindow
 // ---------------------------------------------------------------------------
@@ -2791,10 +2798,11 @@ export component AppWindow inherits Window {
     title: "Aira";
     preferred-width: 1280px;
     preferred-height: 780px;
-    min-width: 960px;
-    min-height: 640px;
+    min-width: 1191px;
+    min-height: 779px;
     icon: @image-url("../assets/aira_logo.png");
     background: Theme.background;
+    forward-focus: keys-scope;
 
     // ---- Theme API (host-settable) ----
     in-out property <color> theme-background: #0F0E27;
@@ -2858,6 +2866,7 @@ export component AppWindow inherits Window {
 
     // ---- Existing host API ----
     in-out property <string> search-text;
+    in-out property <int> search-focus-tick: 0;
     in property <string> status-text: "";
     in-out property <bool> toast-running: false;
     changed status-text => { if (root.status-text != "") { root.toast-running = true; } }
@@ -3112,6 +3121,7 @@ export component AppWindow inherits Window {
     callback close-mini-player();
     callback toggle-mini-player();
     callback setting-changed(string, string);
+    callback shortcut(string);
     callback theme-preset-changed(string);
     callback theme-color-clicked(string);
     callback reset-theme();
@@ -3253,6 +3263,8 @@ export component AppWindow inherits Window {
     changed theme-preset => {
         root.theme-preset-apply = "auto-" + root.theme-preset;
     }
+
+
 
     // Apply a full preset palette when requested by the theme dialog / reset.
     changed theme-preset-apply => {
@@ -3539,6 +3551,64 @@ export component AppWindow inherits Window {
     // =======================================================================
     // Main window column: shell (rail + content) + 84 dp mini player bar
     // =======================================================================
+    // Root key handling mirrors old AppShortcuts.kt: Ctrl+K / Ctrl+F opens Search even while
+    // typing (capture phase), other shortcuts ignore modifiers and focused text inputs.
+    keys-scope := FocusScope {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+
+        capture-key-pressed(event) => {
+            if (!root.show-onboarding && !root.show-login && !root.dlg-visible
+                && event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && (event.text == Key.K || event.text == Key.F)) {
+                root.shortcut("search");
+                return accept;
+            }
+            return reject;
+        }
+
+        key-pressed(event) => {
+            if (root.show-onboarding || root.show-login || root.dlg-visible) { return reject; }
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) { return reject; }
+            if (event.text == Key.Space) {
+                root.shortcut("play-pause");
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                root.shortcut("backward");
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.shortcut("forward");
+                return accept;
+            }
+            if (event.text == Key.N) {
+                root.shortcut("next");
+                return accept;
+            }
+            if (event.text == Key.P) {
+                root.shortcut("previous");
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.shortcut("volume-up");
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.shortcut("volume-down");
+                return accept;
+            }
+            if (event.text == Key.M) {
+                root.shortcut("mute");
+                return accept;
+            }
+            if (event.text == Key.L) {
+                root.shortcut("like");
+                return accept;
+            }
+            return reject;
+        }
+
     VerticalLayout {
         x: 0; y: 0;
         width: 100%; height: 100%;
@@ -3928,10 +3998,11 @@ export component AppWindow inherits Window {
                                             x: 16px; y: 14px;
                                             name: "search"; icon-size: 20px; tint: Theme.on-surface-variant;
                                         }
-                                        TextInput {
+                                        SearchInput {
                                             x: 48px; y: 6px;
                                             width: parent.width - 96px;
                                             height: 36px;
+                                            focus-tick: root.search-focus-tick;
                                             text <=> root.search-text;
                                             color: Theme.on-surface;
                                             font-family: "Poppins";
@@ -6995,6 +7066,7 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
     }
 }
 

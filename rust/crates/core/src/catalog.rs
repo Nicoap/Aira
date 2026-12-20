@@ -363,6 +363,14 @@ impl Catalog {
         self.rp.user_auth_logout().await.map_err(|e| anyhow!("{e}"))
     }
 
+    /// Apply a manually pasted YouTube Music cookie header to the live catalog client.
+    pub async fn set_auth_cookie(&self, cookie: &str) -> Result<()> {
+        self.rp
+            .user_auth_set_cookie(cookie)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     pub async fn liked_remote(&self) -> Result<Vec<Track>> {
         let playlist = self
             .rp
@@ -396,6 +404,34 @@ impl Catalog {
     pub async fn history_tracks(&self) -> Result<Vec<Track>> {
         let p = self.rp.query().music_history().await.map_err(|e| anyhow!("{e}"))?;
         Ok(p.items.iter().map(|h| track_from_item(&h.item)).collect())
+    }
+
+    /// Resolve a shared YouTube/YouTube Music video id into a playable track (old
+    /// `loadSharedMediaItem`), using one player metadata request.
+    pub async fn shared_track(&self, video_id: &str) -> Result<Track> {
+        let player = self
+            .rp
+            .query()
+            .player(video_id)
+            .await
+            .map_err(|e| anyhow!("Не удалось получить данные трека: {e}"))?;
+        let d = &player.details;
+        let title = d
+            .name
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| video_id.to_string());
+        let artists = d.channel_name.clone().unwrap_or_default();
+        let duration_secs = if d.duration > 0 { Some(d.duration) } else { None };
+        Ok(Track {
+            id: if d.id.trim().is_empty() { video_id.to_string() } else { d.id.clone() },
+            title,
+            artists,
+            album: None,
+            duration_secs,
+            thumbnail: pick_thumbnail(&d.thumbnail),
+        })
     }
 
     pub async fn resolve_stream(&self, video_id: &str, quality: &str) -> Result<String> {

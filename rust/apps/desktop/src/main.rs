@@ -263,7 +263,18 @@ fn main() -> anyhow::Result<()> {
     let restored_pos_text = format_duration(restored_time as u32);
     let restored_dur_text = format_duration(restored_duration as u32);
 
+    // Same floating rect + maximized flag that the old `Aira/MainWindow` preferences stored:
+    // when maximized only the flag is persisted and the last floating geometry is kept.
+    let restored_window = platform_win::restore_window_state();
+    let restored_floating = platform_win::WindowState {
+        maximized: false,
+        ..restored_window
+    };
     let state = Rc::new(RefCell::new(AppState {
+        last_window_observed: None,
+        window_dirty_since: None,
+        last_saved_floating: Some(restored_floating),
+        pending_search_focus: false,
         scrobble,
         scrobbled_seq: 0,
         discord: None,
@@ -354,6 +365,31 @@ fn main() -> anyhow::Result<()> {
     install_models(&ui, &state.borrow());
     install_callbacks(&ui, &state, &event_tx);
     setup_island(&ui, &state);
+    {
+        // Restore a saved YouTube Music session into the freshly built catalog (manual cookie
+        // or rustypipe's persisted OAuth token).
+        let (catalog, runtime, tx, logged_in, cookie) = {
+            let s = state.borrow();
+            (
+                s.catalog.clone(),
+                s.runtime.clone(),
+                s.event_tx.clone(),
+                s.settings.account.logged_in,
+                s.settings.account.cookie.clone(),
+            )
+        };
+        if logged_in {
+            runtime.spawn(async move {
+                let result = if cookie.trim().is_empty() {
+                    catalog.auth_check_login().await
+                } else {
+                    catalog.set_auth_cookie(cookie.trim()).await
+                }
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::SessionRestore(result));
+            });
+        }
+    }
 
     {
         let mut st = state.borrow_mut();
@@ -399,7 +435,6 @@ fn main() -> anyhow::Result<()> {
         ui.show()?;
     }
     {
-        let restored_window = platform_win::restore_window_state();
         let scale = ui.window().scale_factor().max(1.0);
         let logical = restored_window.physical_to_logical(scale);
         ui.window().set_size(slint::LogicalSize::new(
@@ -429,19 +464,22 @@ fn main() -> anyhow::Result<()> {
     if state.borrow().settings.updates.auto_check_for_updates {
         state.borrow().check_for_updates(&ui, false);
     }
-    slint::run_event_loop()?;
-    state.borrow().persist_queue_state();
     {
-        let size = ui.window().size();
-        let pos = ui.window().position();
-        let state = platform_win::WindowState {
-            x: pos.x,
-            y: pos.y,
-            width: size.width,
-            height: size.height,
-            maximized: ui.window().is_maximized(),
-        };
-        let _ = platform_win::save_window_state(&state);
+        // Old DesktopApp: closing the main window hides it to the tray and keeps playback,
+        // the Dynamic Island and timers alive. Without a tray there is nothing to restore from,
+        // so closing quits. `--silent` starts hidden, hence the loop must survive a hidden window.
+        let close_state = state.clone();
+        let close_ui = ui.as_weak();
+        ui.window().on_close_requested(move || match close_ui.upgrade() {
+            Some(ui) => close_state.borrow_mut().on_close_requested(&ui),
+            None => slint::CloseRequestResponse::HideWindow,
+        });
+    }
+    slint::run_event_loop_until_quit()?;
+    {
+        let mut st = state.borrow_mut();
+        st.persist_queue_state();
+        st.save_window_state_now(&ui);
     }
     drop(timer);
     Ok(())
@@ -452,16 +490,6 @@ fn main() -> anyhow::Result<()> {
 fn apply_dark_titlebar(ui: &AppWindow, settings: &AppSettings) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            attr: u32,
-            value: *const core::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
-
     let handle = ui.window().window_handle();
     let Ok(handle) = handle.window_handle() else {
         return;
@@ -470,32 +498,17 @@ fn apply_dark_titlebar(ui: &AppWindow, settings: &AppSettings) {
         return;
     };
     let hwnd = win32.hwnd.get() as isize;
-    let dark: i32 = 1;
-    unsafe {
-        // Windows 10 20H1+ / Windows 11.
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            20, // DWMWA_USE_IMMERSIVE_DARK_MODE
-            (&dark as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        // Windows 11: caption, text and border colors (COLORREF = 0x00BBGGRR).
-        let theme = theme_from_settings(settings);
-        fn colorref(c: Rgba) -> u32 {
-            ((c.b as u32) << 16) | ((c.g as u32) << 8) | (c.r as u32)
-        }
-        let caption: u32 = colorref(theme.colors.surface);
-        let text: u32 = colorref(theme.colors.on_surface);
-        let border: u32 = colorref(theme.colors.background);
-        for (attr, color) in [(35u32, caption), (36u32, text), (34u32, border)] {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                attr,
-                (&color as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
+    let theme = theme_from_settings(settings);
+    fn colorref(c: Rgba) -> u32 {
+        ((c.b as u32) << 16) | ((c.g as u32) << 8) | (c.r as u32)
     }
+    platform_win::apply_titlebar_theme(
+        hwnd,
+        theme.dark,
+        colorref(theme.colors.surface),
+        colorref(theme.colors.on_surface),
+        colorref(theme.colors.background),
+    );
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -641,6 +654,7 @@ fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     };
     ui.set_mini_player_background(slint_color(mini_bg));
     ui.set_mini_player_accent(slint_color(mini_accent));
+    apply_dark_titlebar(ui, settings);
 }
 
 fn language_code_from_label(label: &str) -> String {
@@ -2201,6 +2215,49 @@ fn install_callbacks(
             }
         });
     }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_shortcut(move |action| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            match action.as_str() {
+                "search" => {
+                    s.current_page = "search".into();
+                    ui.set_active_page("search".into());
+                    s.refresh_search_history(&ui);
+                    if ui.get_search_text().is_empty() {
+                        ui.set_search_tab("all".into());
+                    }
+                    s.pending_search_focus = true;
+                }
+                "play-pause" => s.toggle_playback(&ui),
+                "backward" => s.seek_relative(&ui, -5.0),
+                "forward" => s.seek_relative(&ui, 5.0),
+                "next" => {
+                    let _ = s.step_track(&ui, 1);
+                }
+                "previous" => {
+                    let _ = s.step_track(&ui, -1);
+                }
+                "volume-up" => s.adjust_volume(&ui, 0.05),
+                "volume-down" => s.adjust_volume(&ui, -0.05),
+                "mute" => {
+                    // Old AppShortcuts M: volume>0 -> remember & set 0, else restore remembered
+                    // (at least 10%); it changes the volume rather than a separate mute flag.
+                    if s.volume > 0.0 {
+                        s.saved_volume = s.volume;
+                        s.set_volume_level(&ui, 0.0);
+                    } else {
+                        let v = s.saved_volume.max(0.1);
+                        s.set_volume_level(&ui, v);
+                    }
+                }
+                "like" => s.toggle_like_current(&ui),
+                _ => {}
+            }
+        });
+    }
     let _ = weak;
 }
 
@@ -2233,6 +2290,7 @@ enum UiEvent {
         raw: String,
         doc: LyricsDocument,
     },
+    SharedTrack(Result<Track, String>),
     Radio {
         seq: u64,
         result: Result<Vec<Track>, String>,
@@ -2262,6 +2320,11 @@ enum UiEvent {
     LastFmLogin(Result<String, String>),
     LoginCode { user_code: String, url: String },
     LoginDone(Result<(), String>),
+    ManualLogin {
+        cookie: Option<String>,
+        result: Result<(), String>,
+    },
+    SessionRestore(Result<(), String>),
     UpdateCheck(Result<UpdateInfo, String>),
 }
 
@@ -2494,6 +2557,10 @@ struct AppState {
     island_open: bool,
     island_expanded: bool,
     pending_update_url: String,
+    last_window_observed: Option<platform_win::WindowState>,
+    window_dirty_since: Option<Instant>,
+    last_saved_floating: Option<platform_win::WindowState>,
+    pending_search_focus: bool,
 }
 
 
@@ -2651,6 +2718,32 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     state.borrow_mut().sync_island();
 }
 
+/// Main window position/size in Slint's physical units (`Window::size()` / `position()`).
+fn current_window_state(ui: &AppWindow) -> platform_win::WindowState {
+    let size = ui.window().size();
+    let pos = ui.window().position();
+    platform_win::WindowState {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized: ui.window().is_maximized(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn focus_main_window(ui: &AppWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = ui.window().window_handle().window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            platform_win::restore_and_focus_window(win32.hwnd.get());
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn focus_main_window(_ui: &AppWindow) {}
+
 impl AppState {
     fn sync_island(&mut self) {
         let Some(island) = self.island.clone() else {
@@ -2703,6 +2796,83 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         island.set_cover(cover);
+    }
+
+    /// Persist the main window flags exactly like old `persistMainWindowPrefs`: a maximized
+    /// window only stores `maximized=true` and keeps the previous floating rect, a minimized
+    /// window never overwrites the saved coordinates.
+    fn record_window_state(&mut self, current: &platform_win::WindowState, minimized: bool) {
+        let state = if current.maximized {
+            let mut s = self.last_saved_floating.unwrap_or(*current);
+            s.maximized = true;
+            s
+        } else if minimized {
+            let mut s = self.last_saved_floating.unwrap_or(*current);
+            s.maximized = false;
+            s
+        } else {
+            let s = platform_win::WindowState {
+                maximized: false,
+                ..*current
+            };
+            self.last_saved_floating = Some(s);
+            s
+        };
+        let _ = platform_win::save_window_state(&state);
+    }
+
+    fn save_window_state_now(&mut self, ui: &AppWindow) {
+        let minimized = ui.window().is_minimized();
+        let current = current_window_state(ui);
+        self.record_window_state(&current, minimized);
+    }
+
+    /// Old DesktopApp debounced running-window preference persistence: 600 ms after the last
+    /// size/position/maximized change.
+    fn maybe_autosave_window_state(&mut self, ui: &AppWindow) {
+        if !ui.window().is_visible() || ui.window().is_minimized() {
+            return;
+        }
+        let current = current_window_state(ui);
+        if self.last_window_observed != Some(current) {
+            self.last_window_observed = Some(current);
+            self.window_dirty_since = Some(Instant::now());
+        }
+        if let Some(since) = self.window_dirty_since {
+            if since.elapsed() >= Duration::from_millis(600) {
+                self.window_dirty_since = None;
+                self.record_window_state(&current, false);
+            }
+        }
+    }
+
+    fn on_close_requested(&mut self, ui: &AppWindow) -> slint::CloseRequestResponse {
+        self.persist_queue_state();
+        self.save_window_state_now(ui);
+        if self.tray.is_none() {
+            let _ = slint::quit_event_loop();
+        }
+        slint::CloseRequestResponse::HideWindow
+    }
+
+    fn hide_main_window(&mut self, ui: &AppWindow) {
+        self.persist_queue_state();
+        self.save_window_state_now(ui);
+        let _ = ui.hide();
+    }
+
+    fn restore_main_window(&mut self, ui: &AppWindow) {
+        let _ = ui.show();
+        ui.window().set_minimized(false);
+        focus_main_window(ui);
+    }
+
+    fn toggle_main_window_from_tray(&mut self, ui: &AppWindow) {
+        if ui.window().is_visible() && !ui.window().is_minimized() {
+            self.hide_main_window(ui);
+        } else {
+            self.restore_main_window(ui);
+        }
     }
 
     fn toggle_island(&mut self, _ui: &AppWindow) {
@@ -3147,11 +3317,26 @@ impl AppState {
                 open_external_url(value);
             }
             "login-token" => {
-                if !value.trim().is_empty() {
-                    self.settings.account.logged_in = true;
-                    self.settings.account.cookie = value.to_string();
-                    ui.set_show_login(false);
-                    ui.set_status_text("Вход выполнен".into());
+                let token = value.trim().to_string();
+                if token.is_empty() {
+                    ui.set_login_status("Paste a valid cookie header".into());
+                } else {
+                    // Old validateAndSaveYouTubeCookie: validate/apply the cookie through the
+                    // network client first; only a successful session becomes logged in.
+                    ui.set_login_busy(true);
+                    ui.set_login_status("".into());
+                    let catalog = self.catalog.clone();
+                    let tx = self.event_tx.clone();
+                    self.runtime.spawn(async move {
+                        let result = catalog
+                            .set_auth_cookie(&token)
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(UiEvent::ManualLogin {
+                            cookie: Some(token),
+                            result,
+                        });
+                    });
                 }
             }
             "login" if value == "manual" => {
@@ -3669,6 +3854,22 @@ impl AppState {
         }
     }
 
+    /// A failed resolve/load must never leave the previous stream audible under the new track's
+    /// UI (round-2 runtime P0-3). Stop and drop the player and reflect the stopped state.
+    fn fail_playback(&mut self, ui: &AppWindow, message: &str) {
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.player = None;
+        self.loaded_at = None;
+        self.stream_retry_count = 0;
+        self.ended = false;
+        self.last_is_playing = false;
+        ui.set_is_playing(false);
+        ui.set_is_loading(false);
+        ui.set_status_text(message.into());
+    }
+
     fn handle_event(&mut self, ui: &AppWindow, event: UiEvent) {
         match event {
             UiEvent::Home(result) => {
@@ -3757,14 +3958,43 @@ impl AppState {
                 match result {
                     Ok(()) => {
                         self.settings.account.logged_in = true;
+                        self.settings.account.cookie.clear();
                         let _ = self.settings.save(&self.store);
                         ui.set_login_status("Signed in successfully".into());
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
+                        self.refresh_library(ui);
                     }
                     Err(e) => {
                         ui.set_login_status(format!("Sign-in failed: {e}").into());
+                        ui.set_status_text(format!("Ошибка входа: {e}").into());
                     }
+                }
+            }
+            UiEvent::ManualLogin { cookie, result } => {
+                ui.set_login_busy(false);
+                match result {
+                    Ok(()) => {
+                        if let Some(cookie) = cookie {
+                            self.settings.account.cookie = cookie;
+                        }
+                        self.settings.account.logged_in = true;
+                        let _ = self.settings.save(&self.store);
+                        ui.set_login_status("Signed in successfully".into());
+                        ui.set_show_login(false);
+                        ui.set_status_text("Вход выполнен".into());
+                        self.refresh_library(ui);
+                    }
+                    Err(e) => {
+                        let msg = format!("Sign-in failed: {e}");
+                        ui.set_login_status(msg.clone().into());
+                        ui.set_status_text(format!("Ошибка входа: {e}").into());
+                    }
+                }
+            }
+            UiEvent::SessionRestore(result) => {
+                if let Err(e) = result {
+                    eprintln!("[auth] saved session could not be applied: {e}");
                 }
             }
             UiEvent::GenrePage { seq, result } => {
@@ -3821,6 +4051,14 @@ impl AppState {
             UiEvent::LyricsCache { track_id, provider, raw, doc } => {
                 let _ = save_cached(&self.store, &track_id, provider, &raw, &doc);
             }
+            UiEvent::SharedTrack(result) => match result {
+                Ok(track) => {
+                    self.play_track(ui, track.clone(), vec![track], 0);
+                }
+                Err(e) => {
+                    ui.set_status_text(format!("Не удалось открыть ссылку: {e}").into());
+                }
+            },
             UiEvent::Lyrics { seq, result, meta, doc } => {
                 if seq != self.lyrics_seq {
                     return;
@@ -3889,7 +4127,10 @@ impl AppState {
                                     self.player = Some(p);
                                 }
                                 Err(e) => {
-                                    ui.set_status_text("Ошибка: libmpv не найден".into());
+                                    self.fail_playback(
+                                        ui,
+                                        "Ошибка: libmpv не найден",
+                                    );
                                     eprintln!("[player] {e:#}");
                                     return;
                                 }
@@ -3897,7 +4138,9 @@ impl AppState {
                         }
                         let Some(player) = &self.player else { return };
                         if let Err(e) = player.load(&url) {
-                            ui.set_status_text("Ошибка воспроизведения".into());
+                            let _ = player.stop();
+                            self.player = None;
+                            self.fail_playback(ui, "Ошибка воспроизведения");
                             eprintln!("[player] {e:#}");
                             return;
                         }
@@ -3921,7 +4164,11 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        ui.set_status_text("Не удалось получить поток".into());
+                        if let Some(player) = &self.player {
+                            let _ = player.stop();
+                        }
+                        self.player = None;
+                        self.fail_playback(ui, "Не удалось получить поток");
                         eprintln!("[stream] {e}");
                     }
                 }
@@ -4140,6 +4387,12 @@ impl AppState {
                 .unwrap_or(false);
         ui.set_detail_is_playing(detail_playing);
         let now = Instant::now();
+        self.maybe_autosave_window_state(ui);
+        if self.pending_search_focus {
+            self.pending_search_focus = false;
+            let tick = ui.get_search_focus_tick().wrapping_add(1);
+            ui.set_search_focus_tick(tick);
+        }
         if let Some(deadline) = self.sleep_deadline {
             if now >= deadline {
                 if let Some(player) = &self.player {
@@ -4267,18 +4520,20 @@ impl AppState {
                     TrayNotification::Select
                     | TrayNotification::KeySelect
                     | TrayNotification::DoubleClick => {
-                        let _ = ui.show();
+                        // Old tray primaryAction: visible & not minimized -> hide to tray;
+                        // hidden or minimized -> show, unminimize and bring to foreground.
+                        self.toggle_main_window_from_tray(ui);
                     }
                     TrayNotification::ContextMenu => {
                         let state = platform_win::TrayMenuState {
-                            window_visible: true,
+                            window_visible: ui.window().is_visible(),
                             is_playing: self.last_is_playing,
                             previous_enabled: self.queue_index.map(|i| i > 0).unwrap_or(false),
                             next_enabled: self
                                 .queue_index
                                 .map(|i| i + 1 < self.queue.len())
                                 .unwrap_or(false),
-                            mini_player_open: false,
+                            mini_player_open: self.island_open,
                             liked: self
                                 .current_track
                                 .as_ref()
@@ -4312,7 +4567,7 @@ impl AppState {
         use platform_win::TrayMenuAction;
         match action {
             TrayMenuAction::OpenApp => {
-                let _ = ui.show();
+                self.restore_main_window(ui);
             }
             TrayMenuAction::PlayPause => self.toggle_playback(ui),
             TrayMenuAction::Previous => {
@@ -4328,6 +4583,8 @@ impl AppState {
                 self.toggle_island(ui);
             }
             TrayMenuAction::Quit => {
+                self.persist_queue_state();
+                self.save_window_state_now(ui);
                 let _ = slint::quit_event_loop();
             }
         }
@@ -4419,7 +4676,13 @@ impl AppState {
         if (v - self.volume).abs() < 0.002 {
             return;
         }
+        self.set_volume_level(ui, v);
+    }
+
+    fn set_volume_level(&mut self, ui: &AppWindow, v: f32) {
+        let v = v.clamp(0.0, 1.0);
         self.volume = v;
+        self.saved_volume = v;
         ui.set_volume(v);
         if let Some(player) = &self.player {
             let _ = player.set_volume(v as f64 * 100.0);
@@ -4466,7 +4729,7 @@ impl AppState {
     }
 
     fn handle_forwarded_payload(&mut self, ui: &AppWindow, payload: &str) {
-        let _ = ui.show();
+        self.restore_main_window(ui);
         if payload.trim().is_empty() {
             return;
         }
@@ -4478,38 +4741,66 @@ impl AppState {
 
     fn handle_deep_link(&mut self, ui: &AppWindow, link: platform_win::DeepLink) {
         use platform_win::DeepLinkRoute;
-        let _ = ui.show();
+        self.restore_main_window(ui);
         match link.route {
-            DeepLinkRoute::Restore | DeepLinkRoute::Unknown { .. } => {}
+            DeepLinkRoute::Restore => {}
             DeepLinkRoute::Open { url } | DeepLinkRoute::External { url } => {
-                if url.starts_with("aira://") || url.starts_with("wavora://") {
+                // Old open-app/https://aira.app/app/... links forwarded the inner URL to the same
+                // router; only follow it when it resolves to a real in-app route (never recurse
+                // into another External).
+                if url.starts_with("aira://")
+                    || url.starts_with("wavora://")
+                    || url.starts_with("http://")
+                    || url.starts_with("https://")
+                {
                     if let Ok(inner) = platform_win::parse_deep_link(&url) {
-                        self.handle_deep_link(ui, inner);
+                        if !matches!(inner.route, DeepLinkRoute::External { .. }) {
+                            self.handle_deep_link(ui, inner);
+                        }
                     }
                 }
             }
-            DeepLinkRoute::Notification { .. } => {
-            }
+            DeepLinkRoute::Notification { .. } => {}
             DeepLinkRoute::Search { query } => {
                 ui.set_active_page("search".into());
                 ui.set_search_text(query.clone().into());
                 self.run_search(ui, &query);
             }
             DeepLinkRoute::Album { id } => self.open_detail(ui, CardKind::Album, id),
-            DeepLinkRoute::Playlist { id } => self.open_detail(ui, CardKind::Playlist, id),
-            DeepLinkRoute::Artist { id } | DeepLinkRoute::Channel { id } => {
-                self.open_detail(ui, CardKind::Artist, id)
+            DeepLinkRoute::Playlist { id } => {
+                // Old App.kt: OLAK5uy_* is an album browse id, playlists are VL-prefixed.
+                if id.starts_with("OLAK5uy_") {
+                    self.open_detail(ui, CardKind::Album, id);
+                } else if id.starts_with("VL") {
+                    self.open_detail(ui, CardKind::Playlist, id);
+                } else {
+                    self.open_detail(ui, CardKind::Playlist, format!("VL{id}"));
+                }
+            }
+            DeepLinkRoute::Artist { id } => self.open_detail(ui, CardKind::Artist, id),
+            DeepLinkRoute::Channel { id } => {
+                if id.starts_with("UC") {
+                    self.open_detail(ui, CardKind::Artist, id);
+                } else {
+                    ui.set_status_text("Эта ссылка не поддерживается".into());
+                }
             }
             DeepLinkRoute::Track { id } | DeepLinkRoute::Watch { video_id: id } => {
-                let track = Track {
-                    id: id.clone(),
-                    title: id.clone(),
-                    artists: String::new(),
-                    album: None,
-                    duration_secs: None,
-                    thumbnail: None,
-                };
-                self.play_track(ui, track.clone(), vec![track], 0);
+                // Old loadSharedMediaItem: fetch full metadata by video id and play it as a
+                // single shared track queue instead of synthesizing title = id.
+                let catalog = self.catalog.clone();
+                let tx = self.event_tx.clone();
+                let video_id = id.clone();
+                self.runtime.spawn(async move {
+                    let result = catalog
+                        .shared_track(&video_id)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(UiEvent::SharedTrack(result));
+                });
+            }
+            DeepLinkRoute::Unknown { .. } => {
+                ui.set_status_text("Эта ссылка не поддерживается".into());
             }
         }
     }
@@ -4939,22 +5230,170 @@ impl AppState {
     fn restore_from_path(&mut self, ui: &AppWindow, path: &str) {
         match restore_backup(&mut self.store, Path::new(path)) {
             Ok(summary) => {
+                // Old desktop restore replaced the DataStore + DB and restarted the app.
+                // This client applies the restored state in-process, so every persisted setting
+                // and the restored queue must be re-applied to the live UI/catalog/playback.
                 self.settings = AppSettings::load(&self.store);
-                if let Some(queue) = summary.queue {
-                    self.queue = queue.queue;
-                    self.queue_index = queue.index;
-                    self.current_time = queue.position_secs;
-                    self.shuffle_on = queue.shuffle;
-                    self.repeat_mode = queue.repeat_mode;
-                    ui.set_shuffle_on(self.shuffle_on);
-                    ui.set_repeat_mode(self.repeat_mode.clone().into());
-                    self.refresh_queue();
+                if let Some(player) = &self.player {
+                    let _ = player.stop();
                 }
+                self.player = None;
+                self.loaded_at = None;
+                self.ended = false;
+                self.last_is_playing = false;
+                self.muted = false;
+                self.volume = self.settings.playback.player_volume.clamp(0.0, 1.0);
+                self.audio_quality = self.settings.playback.audio_quality.as_str().to_string();
+                self.repeat_mode = self.settings.playback.repeat_mode.as_str().to_string();
+                self.shuffle_on = self.settings.playback.shuffle;
+
                 apply_theme_to_ui(ui, &self.settings);
                 sync_settings_to_ui(ui, &self.settings);
+                apply_dark_titlebar(ui, &self.settings);
+                let _ = platform_win::sync_autostart(
+                    self.settings.desktop.launch_at_startup,
+                    self.settings.desktop.silent_startup,
+                );
+                let _ = platform_win::register_aira_protocol();
+                self.rebuild_catalog();
+                self.refresh_search_history(ui);
                 self.refresh_library(ui);
                 self.refresh_local_playlists(ui);
-                ui.set_status_text("Данные восстановлены".into());
+                self.refresh_statistics(ui);
+                self.fetch_home(ui);
+                self.fetch_genres(ui);
+
+                ui.set_is_playing(false);
+                ui.set_is_loading(false);
+                ui.set_lyrics_loading(false);
+                ui.set_lyrics_text("".into());
+                ui.set_lyrics_meta("".into());
+                ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
+                ui.set_lyrics_active(-1);
+                self.lyrics_lines.clear();
+                self.lyrics_active = -1;
+                self.lyrics_seq += 1;
+                self.skip_segments.clear();
+                self.skip_tracker.reset();
+
+                if let Some(queue) = summary.queue {
+                    self.queue = queue.queue;
+                    self.queue_index = queue
+                        .index
+                        .filter(|&i| i < self.queue.len())
+                        .or_else(|| if self.queue.is_empty() { None } else { Some(0) });
+                    if let Some(i) = self.queue_index {
+                        self.rebuild_shuffle_order(i);
+                    } else {
+                        self.shuffle_order.clear();
+                        self.shuffle_cursor = 0;
+                    }
+                    self.shuffle_on = queue.shuffle;
+                    self.repeat_mode = queue.repeat_mode;
+                    self.settings.playback.shuffle = queue.shuffle;
+                    self.settings.playback.repeat_mode =
+                        SettingsRepeatMode::from_str_lossy(&self.repeat_mode);
+                    let _ = self.settings.save(&self.store);
+                    ui.set_shuffle_on(self.shuffle_on);
+                    ui.set_repeat_mode(self.repeat_mode.clone().into());
+                    self.current_track =
+                        self.queue_index.and_then(|i| self.queue.get(i).cloned());
+                    let dur = self
+                        .current_track
+                        .as_ref()
+                        .and_then(|t| t.duration_secs)
+                        .unwrap_or(0) as f64;
+                    self.duration = dur;
+                    self.current_time = if dur > 0.5 {
+                        queue.position_secs.clamp(0.0, dur)
+                    } else {
+                        0.0
+                    };
+                    self.position_frac = if dur > 0.5 {
+                        (self.current_time / dur).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let pos_text = format_duration(self.current_time.max(0.0) as u32);
+                    let dur_text = format_duration(dur as u32);
+                    self.last_position_text = pos_text.clone();
+                    self.last_duration_text = dur_text.clone();
+                    ui.set_position(self.position_frac);
+                    ui.set_position_text(pos_text.into());
+                    ui.set_duration_text(dur_text.into());
+                    if let Some(track) = self.current_track.clone() {
+                        ui.set_now_title(track.title.clone().into());
+                        ui.set_now_track_id(format!("track:{}", track.id).into());
+                        ui.set_now_subtitle(track.subtitle().into());
+                        let now_desc = match track.album.as_deref() {
+                            Some(album) if !album.trim().is_empty() => {
+                                format!("{} • {}", track.artists, album)
+                            }
+                            _ => track.artists.clone(),
+                        };
+                        ui.set_now_description(now_desc.into());
+                        ui.set_liked(self.store.is_liked(&track.id));
+                        self.request_now_images(ui);
+                    } else {
+                        ui.set_now_title("Select a track".into());
+                        ui.set_now_track_id("".into());
+                        ui.set_now_subtitle("Aira".into());
+                        ui.set_now_description("".into());
+                        ui.set_liked(false);
+                        ui.set_now_cover(Image::default());
+                        ui.set_now_backdrop(Image::default());
+                    }
+                    self.persist_queue_state();
+                } else {
+                    self.queue.clear();
+                    self.queue_index = None;
+                    self.current_track = None;
+                    self.current_time = 0.0;
+                    self.duration = 0.0;
+                    self.position_frac = 0.0;
+                    self.shuffle_order.clear();
+                    self.shuffle_cursor = 0;
+                    let _ = self.store.set_setting("saved_playback_queue_json", "");
+                    ui.set_position(0.0);
+                    ui.set_position_text("0:00".into());
+                    ui.set_duration_text("0:00".into());
+                    ui.set_now_title("Select a track".into());
+                    ui.set_now_track_id("".into());
+                    ui.set_now_subtitle("Aira".into());
+                    ui.set_now_description("".into());
+                    ui.set_liked(false);
+                    ui.set_now_cover(Image::default());
+                    ui.set_now_backdrop(Image::default());
+                }
+                self.refresh_queue();
+                self.sync_island();
+                self.discord_key.clear();
+                self.discord_last_attempt = None;
+                if let Some(manager) = self.scrobble.clone() {
+                    let sc = &self.settings.scrobbling;
+                    let restored = ScrobbleSettings {
+                        lastfm_enabled: sc.last_fm.enabled,
+                        lastfm_username: sc.last_fm.username.clone(),
+                        lastfm_session_key: sc.last_fm.session_key.clone(),
+                        listenbrainz_enabled: sc.listen_brainz.enabled,
+                        listenbrainz_token: sc.listen_brainz.token.clone(),
+                    };
+                    self.runtime.spawn(async move {
+                        manager.lock().await.set_settings(restored);
+                    });
+                }
+                let extra: Vec<&String> = summary
+                    .warnings
+                    .iter()
+                    .filter(|w| !w.contains("queue snapshot"))
+                    .collect();
+                if extra.is_empty() {
+                    ui.set_status_text("Данные восстановлены".into());
+                } else {
+                    ui.set_status_text(
+                        format!("Данные восстановлены (предупреждений: {})", extra.len()).into(),
+                    );
+                }
             }
             Err(e) => {
                 ui.set_status_text(format!("Ошибка восстановления: {e:#}").into());

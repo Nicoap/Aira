@@ -470,6 +470,9 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: WinHmenu) -> i32;
     fn SetForegroundWindow(hwnd: WinHwnd) -> i32;
+    fn ShowWindow(hwnd: WinHwnd, cmd: i32) -> i32;
+    fn IsIconic(hwnd: WinHwnd) -> i32;
+    fn BringWindowToTop(hwnd: WinHwnd) -> i32;
     fn PostMessageW(hwnd: WinHwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn MonitorFromRect(rect: *const Rect, flags: u32) -> WinHandle;
@@ -490,8 +493,33 @@ extern "system" {
 #[link(name = "dwmapi")]
 extern "system" {
     #[link_name = "DwmSetWindowAttribute"]
-    fn dwm_set_window_attribute(hwnd: WinHwnd, attr: u32, value: *const std::ffi::c_void, size: u32) -> i32;
+    fn dwm_set_window_attribute(
+        hwnd: WinHwnd,
+        attr: u32,
+        value: *const std::ffi::c_void,
+        size: u32,
+    ) -> i32;
 }
+
+/// Windows 10/11 native caption colors following the Aira theme (old `WindowsTitleBar.apply`).
+#[cfg(windows)]
+pub fn apply_titlebar_theme(hwnd: Hwnd, dark: bool, caption: u32, text: u32, border: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    let handle = hwnd as WinHwnd;
+    let dark_value: i32 = if dark { 1 } else { 0 };
+    let size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        let _ = dwm_set_window_attribute(handle, 20, (&dark_value as *const i32).cast(), size);
+        for (attr, value) in [(35u32, caption), (36u32, text), (34u32, border)] {
+            let _ = dwm_set_window_attribute(handle, attr, (&value as *const u32).cast(), size);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_titlebar_theme(_hwnd: Hwnd, _dark: bool, _caption: u32, _text: u32, _border: u32) {}
 
 #[cfg(windows)]
 #[link(name = "shell32")]
@@ -2097,7 +2125,15 @@ pub fn configure_island_window(title: &str, x: i32, y: i32, width: i32, height: 
             std::mem::size_of::<u32>() as u32,
         );
         let topmost = (-1isize) as WinHwnd;
-        SetWindowPos(hwnd, topmost, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(
+            hwnd,
+            topmost,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
     true
 }
@@ -2320,6 +2356,28 @@ pub fn current_module_handle() -> Result<Hinstance, PlatformError> {
         Ok(handle as Hinstance)
     }
 }
+
+/// Restore a main window from minimized/hidden state and bring it to the foreground, matching
+/// old DesktopApp's restoreWindow + focus effect (`deiconify`, `toFront`, `requestFocus`).
+#[cfg(windows)]
+pub fn restore_and_focus_window(hwnd: Hwnd) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = hwnd as WinHwnd;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, 9); // SW_RESTORE
+        } else {
+            ShowWindow(hwnd, 5); // SW_SHOW
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_and_focus_window(_hwnd: Hwnd) {}
 
 #[cfg(windows)]
 pub fn load_default_app_icon() -> Result<Hicon, PlatformError> {
