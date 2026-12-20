@@ -282,6 +282,7 @@ fn main() -> anyhow::Result<()> {
         window_dirty_since: None,
         last_saved_floating: Some(restored_floating),
         pending_search_focus: false,
+        last_tray_toggle: Instant::now() - Duration::from_secs(10),
         scrobble,
         scrobbled_seq: 0,
         discord: None,
@@ -2241,6 +2242,31 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_refresh_home(move || {
+            if let Some(ui) = w.upgrade() {
+                let s = st.borrow();
+                s.fetch_home(&ui);
+                s.fetch_genres(&ui);
+                ui.set_status_text("Refreshing Home...".into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_refresh_library(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.refresh_library(&ui);
+                s.refresh_local_playlists(&ui);
+                s.refresh_statistics(&ui);
+                ui.set_status_text("Library refreshed".into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_retry_home(move || {
             if let Some(ui) = w.upgrade() {
                 st.borrow().fetch_home(&ui);
@@ -2842,6 +2868,7 @@ struct AppState {
     window_dirty_since: Option<Instant>,
     last_saved_floating: Option<platform_win::WindowState>,
     pending_search_focus: bool,
+    last_tray_toggle: Instant,
 }
 
 
@@ -3025,6 +3052,19 @@ fn focus_main_window(ui: &AppWindow) {
 #[cfg(not(target_os = "windows"))]
 fn focus_main_window(_ui: &AppWindow) {}
 
+#[cfg(target_os = "windows")]
+fn set_main_window_native_visible(ui: &AppWindow, visible: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = ui.window().window_handle().window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            platform_win::set_native_window_visible(win32.hwnd.get(), visible);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_main_window_native_visible(_ui: &AppWindow, _visible: bool) {}
+
 impl AppState {
     fn sync_island(&mut self) {
         let Some(island) = self.island.clone() else {
@@ -3139,16 +3179,22 @@ impl AppState {
     fn hide_main_window(&mut self, ui: &AppWindow) {
         self.persist_queue_state();
         self.save_window_state_now(ui);
+        set_main_window_native_visible(ui, false);
         let _ = ui.hide();
     }
 
     fn restore_main_window(&mut self, ui: &AppWindow) {
         let _ = ui.show();
+        set_main_window_native_visible(ui, true);
         ui.window().set_minimized(false);
         focus_main_window(ui);
     }
 
     fn toggle_main_window_from_tray(&mut self, ui: &AppWindow) {
+        if self.last_tray_toggle.elapsed() < Duration::from_millis(450) {
+            return;
+        }
+        self.last_tray_toggle = Instant::now();
         if ui.window().is_visible() && !ui.window().is_minimized() {
             self.hide_main_window(ui);
         } else {

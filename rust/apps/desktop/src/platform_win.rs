@@ -2555,6 +2555,25 @@ pub fn restore_and_focus_window(hwnd: Hwnd) {
 #[cfg(not(windows))]
 pub fn restore_and_focus_window(_hwnd: Hwnd) {}
 
+/// Force the main window out of / back into the taskbar and screen (used by tray left-click
+/// and close-to-tray so hiding is immediate even if the UI toolkit's visibility flag lags).
+#[cfg(windows)]
+pub fn set_native_window_visible(hwnd: Hwnd, visible: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        if visible {
+            ShowWindow(hwnd as WinHwnd, 5); // SW_SHOW
+        } else {
+            ShowWindow(hwnd as WinHwnd, 0); // SW_HIDE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_native_window_visible(_hwnd: Hwnd, _visible: bool) {}
+
 /// Load the Aira application icon (old `circle_app_icon.ico`) from embedded ICO bytes, choosing
 /// the 32x32 entry for the notification-area tray.
 #[cfg(windows)]

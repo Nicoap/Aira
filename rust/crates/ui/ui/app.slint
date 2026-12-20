@@ -229,6 +229,13 @@ component Icon inherits Rectangle {
         stroke: root.tint;
         stroke-width: 2px;
     }
+    if root.name == "refresh" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 20 12 A 8 8 0 1 1 17.66 6.34 M 20 4 L 20 9.5 L 14.5 9.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
     if root.name == "close" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 6 6 L 18 18 M 18 6 L 6 18";
@@ -3103,6 +3110,8 @@ export component AppWindow inherits Window {
     callback dlg-check-toggle(string);
     callback home-chips-save();
     callback retry-home();
+    callback refresh-home();
+    callback refresh-library();
     callback eq-value-changed(string, float);
     callback theme-color-set(string, string);
 
@@ -3435,6 +3444,7 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: left;
                                         }
                                     }
+                                    IconButton { glyph: "refresh"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.refresh-home(); } }
                                     IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "notifications"); } }
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
@@ -4121,6 +4131,7 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                         vertical-alignment: center;
                                     }
+                                    IconButton { glyph: "refresh"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-background; clicked => { root.refresh-library(); } }
                                 }
                                 ScrollView {
                                     x: 0; y: 56px;
