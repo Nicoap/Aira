@@ -447,6 +447,15 @@ extern "system" {
     fn RegisterHotKey(hwnd: WinHwnd, id: i32, modifiers: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hwnd: WinHwnd, id: i32) -> i32;
     fn LoadIconW(instance: WinHinstance, name: *const u16) -> WinHicon;
+    fn CreateIconFromResourceEx(
+        bits: *const u8,
+        size: u32,
+        is_icon: i32,
+        version: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> WinHicon;
     fn LoadImageW(
         instance: WinHinstance,
         name: *const u16,
@@ -2378,6 +2387,79 @@ pub fn restore_and_focus_window(hwnd: Hwnd) {
 
 #[cfg(not(windows))]
 pub fn restore_and_focus_window(_hwnd: Hwnd) {}
+
+/// Load the Aira application icon (old `circle_app_icon.ico`) from embedded ICO bytes, choosing
+/// the 32x32 entry for the notification-area tray.
+#[cfg(windows)]
+pub fn load_app_icon(ico: &[u8]) -> Result<Hicon, PlatformError> {
+    if ico.len() < 6
+        || u16::from_le_bytes([ico[0], ico[1]]) != 0
+        || u16::from_le_bytes([ico[2], ico[3]]) != 1
+    {
+        return Err(PlatformError::new("load_app_icon(header)", 0));
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let table_end = 6usize.saturating_add(count.saturating_mul(16));
+    if count == 0 || table_end > ico.len() {
+        return Err(PlatformError::new("load_app_icon(table)", 0));
+    }
+    let mut chosen: Option<(usize, usize, usize, i32, i32)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let width = if ico[off] == 0 {
+            256
+        } else {
+            ico[off] as usize
+        };
+        let height = if ico[off + 1] == 0 {
+            256
+        } else {
+            ico[off + 1] as usize
+        };
+        let bytes =
+            u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]]) as usize;
+        let image_off =
+            u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
+                as usize;
+        if image_off
+            .checked_add(bytes)
+            .map(|end| end <= ico.len())
+            .unwrap_or(false)
+        {
+            let entry = (image_off, bytes, width, width as i32, height as i32);
+            if chosen.is_none() || (width == 32 && height == 32) {
+                chosen = Some(entry);
+                if width == 32 && height == 32 {
+                    break;
+                }
+            }
+        }
+    }
+    let Some((offset, length, _w, cx, cy)) = chosen else {
+        return Err(PlatformError::new("load_app_icon(entries)", 0));
+    };
+    let handle = unsafe {
+        CreateIconFromResourceEx(
+            ico[offset..offset + length].as_ptr(),
+            length as u32,
+            1,
+            0x0003_0000,
+            cx,
+            cy,
+            0,
+        )
+    };
+    if handle.is_null() {
+        Err(PlatformError::last_error("CreateIconFromResourceEx"))
+    } else {
+        Ok(handle as Hicon)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn load_app_icon(_ico: &[u8]) -> Result<Hicon, PlatformError> {
+    Err(PlatformError::unsupported("load_app_icon"))
+}
 
 #[cfg(windows)]
 pub fn load_default_app_icon() -> Result<Hicon, PlatformError> {

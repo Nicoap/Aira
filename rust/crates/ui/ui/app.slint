@@ -711,74 +711,6 @@ component MediaCard inherits Rectangle {
     }
 }
 
-component QuickPick inherits Rectangle {
-    in property <CardItem> item;
-    callback clicked();
-
-    height: 60px;
-    border-radius: 0px;
-    background: ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
-    animate background { duration: 140ms; easing: ease-out; }
-
-    HorizontalLayout {
-        x: 0; y: 0; width: 100%; height: 100%;
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 16px;
-        alignment: stretch;
-        cross-axis-alignment: center;
-
-        Rectangle {
-            width: 44px; height: 44px;
-            border-radius: 10px;
-            clip: true;
-            background: Theme.surface-container-highest;
-            Icon {
-                name: "note"; icon-size: 18px; tint: Theme.primary.with-alpha(0.35);
-                x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
-            }
-            Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
-        }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            vertical-stretch: 1;
-            alignment: center; cross-axis-alignment: start;
-            spacing: 1px;
-            Text {
-                text: root.item.title;
-                color: Theme.on-surface;
-                font-family: "Poppins";
-                font-size: 13px;
-                font-weight: 700;
-                overflow: elide;
-                wrap: no-wrap;
-                horizontal-alignment: left;
-            }
-            Text {
-                text: root.item.subtitle;
-                color: Theme.on-surface-variant;
-                font-family: "Poppins";
-                font-size: 11px;
-                font-weight: 500;
-                overflow: elide;
-                wrap: no-wrap;
-                horizontal-alignment: left;
-            }
-        }
-        Rectangle {
-            width: 24px; height: 100%;
-            background: transparent;
-            Icon {
-                name: "play"; icon-size: 16px; tint: ta.has-hover ? Theme.primary : Theme.on-surface-variant;
-                x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
-            }
-        }
-    }
-    ta := TouchArea {
-        clicked => { root.clicked(); }
-    }
-}
-
 // Full-width song row (old SongFullWidthItems): leading thumb or index,
 // title 13 bold, subtitle 11, hover play glyph, heart/more hints.
 component TrackRow inherits Rectangle {
@@ -2863,6 +2795,8 @@ export component AppWindow inherits Window {
     in-out property <bool> mini-theme-enabled: false;
     in-out property <color> mini-player-background: #06050F;
     in-out property <color> mini-player-accent: #FDC5E2;
+    in-out property <string> mini-player-background-hex: "#06050F";
+    in-out property <string> mini-player-accent-hex: "#FDC5E2";
 
     // ---- Existing host API ----
     in-out property <string> search-text;
@@ -2941,6 +2875,8 @@ export component AppWindow inherits Window {
     in property <[CardItem]> search-items;
     in property <[CardItem]> liked-items;
     in property <[CardItem]> recent-items;
+    in property <[CardItem]> followed-artists;
+    in property <[CardItem]> library-downloaded;
     in property <[CardItem]> queue-items;
 
     // ---- Additional UI state (host-settable) ----
@@ -3074,6 +3010,8 @@ export component AppWindow inherits Window {
     callback play-liked(int);
     callback play-stats-track(int);
     callback play-recent(int);
+    callback play-downloaded-track(int);
+    callback open-library-artist(int);
     callback play-queue(int);
     callback queue-like(int);
     callback queue-remove(int);
@@ -3123,7 +3061,6 @@ export component AppWindow inherits Window {
     callback setting-changed(string, string);
     callback shortcut(string);
     callback theme-preset-changed(string);
-    callback theme-color-clicked(string);
     callback reset-theme();
     callback onboarding-finished(string);
     callback login-close();
@@ -3258,272 +3195,6 @@ export component AppWindow inherits Window {
 
     changed detail-title => {
         root.detail-desc-expanded = false;
-    }
-
-    changed theme-preset => {
-        root.theme-preset-apply = "auto-" + root.theme-preset;
-    }
-
-
-
-    // Apply a full preset palette when requested by the theme dialog / reset.
-    changed theme-preset-apply => {
-        if (root.theme-preset == "graphite") {
-            root.theme-background = #0F0E27;
-            root.theme-surface = #06050F;
-            root.theme-surface-variant = #2C2B33;
-            root.theme-surface-bright = #1E1D26;
-            root.theme-surface-dim = #0F0E27;
-            root.theme-surface-container-lowest = #0F0E27;
-            root.theme-surface-container-low = #0D0C16;
-            root.theme-surface-container = #14131D;
-            root.theme-surface-container-high = #1B1A23;
-            root.theme-surface-container-highest = #25242D;
-            root.theme-surface-tint = #FDC5E2;
-            root.theme-primary = #FDC5E2;
-            root.theme-on-primary = #1B1B1F;
-            root.theme-primary-container = #483A54;
-            root.theme-on-primary-container = #FFFFFF;
-            root.theme-secondary = #FDC5E2;
-            root.theme-on-secondary = #1B1B1F;
-            root.theme-secondary-container = #3A2F49;
-            root.theme-on-secondary-container = #FFFFFF;
-            root.theme-tertiary = #FDC5E2;
-            root.theme-on-tertiary = #1B1B1F;
-            root.theme-tertiary-container = #3A2F49;
-            root.theme-on-tertiary-container = #FFFFFF;
-            root.theme-text = #F2F2F2;
-            root.theme-on-background = #F2F2F2;
-            root.theme-on-surface = #F2F2F2;
-            root.theme-on-surface-variant = #F2F2F2B8;
-            root.theme-outline = #FFFFFF8C;
-            root.theme-outline-variant = #FFFFFF4D;
-            root.theme-error = #FFB4AB;
-            root.theme-on-error = #690005;
-            root.theme-error-container = #93000A;
-            root.theme-on-error-container = #FFDAD6;
-            root.theme-inverse-surface = #27262F;
-            root.theme-inverse-on-surface = #F2F2F2;
-            root.theme-inverse-primary = #FDC5E2;
-            root.theme-palette-ground = #0F0E27;
-            root.theme-palette-surface1 = #06050F;
-            root.theme-palette-surface2 = #1E1D26;
-            root.theme-palette-hairline = #333247;
-            root.theme-palette-ink = #F2F2F2;
-            root.theme-palette-muted = #B2B2B9;
-            root.theme-accent-gradient-start = #FDC5E2;
-            root.theme-accent-gradient-end = #FBCCE5;
-            root.theme-primary-hex = "#FDC5E2";
-            root.theme-background-hex = "#0F0E27";
-            root.theme-surface-hex = "#06050F";
-            root.theme-text-hex = "#F2F2F2";
-            root.theme-secondary-hex = "#B2B2B9";
-            root.theme-dark = true;
-        } else if (root.theme-preset == "midnight") {
-            root.theme-background = #0A1020;
-            root.theme-surface = #121A2E;
-            root.theme-surface-variant = #343C4E;
-            root.theme-surface-bright = #272F42;
-            root.theme-surface-dim = #0A1020;
-            root.theme-surface-container-lowest = #0A1020;
-            root.theme-surface-container-low = #182034;
-            root.theme-surface-container = #1F273A;
-            root.theme-surface-container-high = #252D40;
-            root.theme-surface-container-highest = #2E3648;
-            root.theme-surface-tint = #4C8DFF;
-            root.theme-primary = #4C8DFF;
-            root.theme-on-primary = #1B1B1F;
-            root.theme-primary-container = #1A2E56;
-            root.theme-on-primary-container = #FFFFFF;
-            root.theme-secondary = #4C8DFF;
-            root.theme-on-secondary = #1B1B1F;
-            root.theme-secondary-container = #162748;
-            root.theme-on-secondary-container = #FFFFFF;
-            root.theme-tertiary = #4C8DFF;
-            root.theme-on-tertiary = #1B1B1F;
-            root.theme-tertiary-container = #162748;
-            root.theme-on-tertiary-container = #FFFFFF;
-            root.theme-text = #E8EEF9;
-            root.theme-on-background = #E8EEF9;
-            root.theme-on-surface = #E8EEF9;
-            root.theme-on-surface-variant = #E8EEF9B8;
-            root.theme-outline = #FFFFFF8C;
-            root.theme-outline-variant = #FFFFFF4D;
-            root.theme-error = #FFB4AB;
-            root.theme-on-error = #690005;
-            root.theme-error-container = #93000A;
-            root.theme-on-error-container = #FFDAD6;
-            root.theme-inverse-surface = #30384A;
-            root.theme-inverse-on-surface = #E8EEF9;
-            root.theme-inverse-primary = #4C8DFF;
-            root.theme-palette-ground = #0A1020;
-            root.theme-palette-surface1 = #121A2E;
-            root.theme-palette-surface2 = #272F42;
-            root.theme-palette-hairline = #2E3443;
-            root.theme-palette-ink = #E8EEF9;
-            root.theme-palette-muted = #AAB0BC;
-            root.theme-accent-gradient-start = #4C8DFF;
-            root.theme-accent-gradient-end = #659DFE;
-            root.theme-primary-hex = "#4C8DFF";
-            root.theme-background-hex = "#0A1020";
-            root.theme-surface-hex = "#121A2E";
-            root.theme-text-hex = "#E8EEF9";
-            root.theme-secondary-hex = "#AAB0BC";
-            root.theme-dark = true;
-        } else if (root.theme-preset == "nord") {
-            root.theme-background = #2E3440;
-            root.theme-surface = #3B4252;
-            root.theme-surface-variant = #575E6C;
-            root.theme-surface-bright = #4D5362;
-            root.theme-surface-dim = #2E3440;
-            root.theme-surface-container-lowest = #2E3440;
-            root.theme-surface-container-low = #404757;
-            root.theme-surface-container = #464C5C;
-            root.theme-surface-container-high = #4B5261;
-            root.theme-surface-container-highest = #525867;
-            root.theme-surface-tint = #88C0D0;
-            root.theme-primary = #88C0D0;
-            root.theme-on-primary = #1B1B1F;
-            root.theme-primary-container = #445663;
-            root.theme-on-primary-container = #FFFFFF;
-            root.theme-secondary = #88C0D0;
-            root.theme-on-secondary = #1B1B1F;
-            root.theme-secondary-container = #3E4D5A;
-            root.theme-on-secondary-container = #FFFFFF;
-            root.theme-tertiary = #88C0D0;
-            root.theme-on-tertiary = #1B1B1F;
-            root.theme-tertiary-container = #3E4D5A;
-            root.theme-on-tertiary-container = #FFFFFF;
-            root.theme-text = #ECEFF4;
-            root.theme-on-background = #ECEFF4;
-            root.theme-on-surface = #ECEFF4;
-            root.theme-on-surface-variant = #ECEFF4B8;
-            root.theme-outline = #FFFFFF8C;
-            root.theme-outline-variant = #FFFFFF4D;
-            root.theme-error = #FFB4AB;
-            root.theme-on-error = #690005;
-            root.theme-error-container = #93000A;
-            root.theme-on-error-container = #FFDAD6;
-            root.theme-inverse-surface = #545A69;
-            root.theme-inverse-on-surface = #ECEFF4;
-            root.theme-inverse-primary = #88C0D0;
-            root.theme-palette-ground = #2E3440;
-            root.theme-palette-surface1 = #3B4252;
-            root.theme-palette-surface2 = #4D5362;
-            root.theme-palette-hairline = #4C525D;
-            root.theme-palette-ink = #ECEFF4;
-            root.theme-palette-muted = #B7BBC2;
-            root.theme-accent-gradient-start = #88C0D0;
-            root.theme-accent-gradient-end = #98C8D6;
-            root.theme-primary-hex = "#88C0D0";
-            root.theme-background-hex = "#2E3440";
-            root.theme-surface-hex = "#3B4252";
-            root.theme-text-hex = "#ECEFF4";
-            root.theme-secondary-hex = "#B7BBC2";
-            root.theme-dark = true;
-        } else if (root.theme-preset == "sepia") {
-            root.theme-background = #F4ECD8;
-            root.theme-surface = #EBE0C7;
-            root.theme-surface-variant = #CFC4AF;
-            root.theme-surface-bright = #D9CEB8;
-            root.theme-surface-dim = #F4ECD8;
-            root.theme-surface-container-lowest = #F4ECD8;
-            root.theme-surface-container-low = #E6DBC2;
-            root.theme-surface-container = #E0D5BE;
-            root.theme-surface-container-high = #DBD0B9;
-            root.theme-surface-container-highest = #D4C9B3;
-            root.theme-surface-tint = #B5651D;
-            root.theme-primary = #B5651D;
-            root.theme-on-primary = #FFFFFF;
-            root.theme-primary-container = #EAD6BA;
-            root.theme-on-primary-container = #1B1B1F;
-            root.theme-secondary = #B5651D;
-            root.theme-on-secondary = #FFFFFF;
-            root.theme-secondary-container = #ECDCC2;
-            root.theme-on-secondary-container = #1B1B1F;
-            root.theme-tertiary = #B5651D;
-            root.theme-on-tertiary = #FFFFFF;
-            root.theme-tertiary-container = #ECDCC2;
-            root.theme-on-tertiary-container = #1B1B1F;
-            root.theme-text = #3B2F2F;
-            root.theme-on-background = #3B2F2F;
-            root.theme-on-surface = #3B2F2F;
-            root.theme-on-surface-variant = #3B2F2FB8;
-            root.theme-outline = #1B1B1F8C;
-            root.theme-outline-variant = #1B1B1F4D;
-            root.theme-error = #BA1A1A;
-            root.theme-on-error = #FFFFFF;
-            root.theme-error-container = #FFDAD6;
-            root.theme-on-error-container = #410002;
-            root.theme-inverse-surface = #D2C7B2;
-            root.theme-inverse-on-surface = #3B2F2F;
-            root.theme-inverse-primary = #B5651D;
-            root.theme-palette-ground = #F4ECD8;
-            root.theme-palette-surface1 = #EBE0C7;
-            root.theme-palette-surface2 = #D9CEB8;
-            root.theme-palette-hairline = #D6CEBD;
-            root.theme-palette-ink = #3B2F2F;
-            root.theme-palette-muted = #6F645E;
-            root.theme-accent-gradient-start = #B5651D;
-            root.theme-accent-gradient-end = #A15C20;
-            root.theme-primary-hex = "#B5651D";
-            root.theme-background-hex = "#F4ECD8";
-            root.theme-surface-hex = "#EBE0C7";
-            root.theme-text-hex = "#3B2F2F";
-            root.theme-secondary-hex = "#6F645E";
-            root.theme-dark = false;
-        } else if (root.theme-preset == "paper") {
-            root.theme-background = #FAFAF7;
-            root.theme-surface = #F1F1EC;
-            root.theme-surface-variant = #CFCFCB;
-            root.theme-surface-bright = #DCDCD8;
-            root.theme-surface-dim = #FAFAF7;
-            root.theme-surface-container-lowest = #FAFAF7;
-            root.theme-surface-container-low = #EBEBE6;
-            root.theme-surface-container = #E4E4E0;
-            root.theme-surface-container-high = #DEDEDA;
-            root.theme-surface-container-highest = #D6D6D1;
-            root.theme-surface-tint = #2D6A4F;
-            root.theme-primary = #2D6A4F;
-            root.theme-on-primary = #FFFFFF;
-            root.theme-primary-container = #D9E3DC;
-            root.theme-on-primary-container = #1B1B1F;
-            root.theme-secondary = #2D6A4F;
-            root.theme-on-secondary = #FFFFFF;
-            root.theme-secondary-container = #E1E9E3;
-            root.theme-on-secondary-container = #1B1B1F;
-            root.theme-tertiary = #2D6A4F;
-            root.theme-on-tertiary = #FFFFFF;
-            root.theme-tertiary-container = #E1E9E3;
-            root.theme-on-tertiary-container = #1B1B1F;
-            root.theme-text = #1F1F1F;
-            root.theme-on-background = #1F1F1F;
-            root.theme-on-surface = #1F1F1F;
-            root.theme-on-surface-variant = #1F1F1FB8;
-            root.theme-outline = #1B1B1F8C;
-            root.theme-outline-variant = #1B1B1F4D;
-            root.theme-error = #BA1A1A;
-            root.theme-on-error = #FFFFFF;
-            root.theme-error-container = #FFDAD6;
-            root.theme-on-error-container = #410002;
-            root.theme-inverse-surface = #D4D4CF;
-            root.theme-inverse-on-surface = #1F1F1F;
-            root.theme-inverse-primary = #2D6A4F;
-            root.theme-palette-ground = #FAFAF7;
-            root.theme-palette-surface1 = #F1F1EC;
-            root.theme-palette-surface2 = #DCDCD8;
-            root.theme-palette-hairline = #D7D7D4;
-            root.theme-palette-ink = #1F1F1F;
-            root.theme-palette-muted = #5C5C5B;
-            root.theme-accent-gradient-start = #2D6A4F;
-            root.theme-accent-gradient-end = #2B5E47;
-            root.theme-primary-hex = "#2D6A4F";
-            root.theme-background-hex = "#FAFAF7";
-            root.theme-surface-hex = "#F1F1EC";
-            root.theme-text-hex = "#1F1F1F";
-            root.theme-secondary-hex = "#5C5C5B";
-            root.theme-dark = false;
-        }
     }
 
     in-out property <float> page-enter: 1.0;
@@ -3842,37 +3513,11 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Quick picks (4-row two-column grid in the old app)
-                                    if root.quick-items.length > 0 : VerticalLayout {
-                                        spacing: 4px;
-                                        Text {
-                                            text: "Let's start with a radio";
-                                            color: Theme.on-surface-variant;
-                                            font-family: "Poppins";
-                                            font-size: 11px;
-                                            font-weight: 500;
-                                            horizontal-alignment: left;
-                                        }
-                                        Text {
-                                            text: "Quick picks";
-                                            color: Theme.on-background;
-                                            font-family: "Poppins";
-                                            font-size: 20px;
-                                            font-weight: 700;
-                                            horizontal-alignment: left;
-                                        }
-                                        quick-grid := Rectangle {
-                                            width: 100%;
-                                            height: Math.ceil(root.quick-items.length / 2) * 68px - 8px;
-                                            background: transparent;
-                                            for item[idx] in root.quick-items : QuickPick {
-                                                x: Math.mod(idx, 2) * ((parent.width + 8px) / 2);
-                                                y: Math.floor(idx / 2) * 68px;
-                                                width: (parent.width - 8px) / 2;
-                                                item: item;
-                                                clicked => { root.play-quick(idx); }
-                                            }
-                                        }
+                                    // First home shelf (old "Listen again" / HomeShelf horizontal carousel).
+                                    if root.quick-items.length > 0 : CardRow {
+                                        heading: "Listen again";
+                                        items: root.quick-items;
+                                        card-clicked(idx) => { root.play-quick(idx); }
                                     }
 
                                     if root.row1-items.length > 0 : CardRow {
@@ -4442,11 +4087,11 @@ export component AppWindow inherits Window {
                                         x: 15px; y: 4px;
                                         spacing: 4px;
                                         alignment: start;
-                                        FilterChip { label: "Your library"; selected: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "recent"; clicked => { root.library-tab = "your"; } }
+                                        FilterChip { label: "Your library"; selected: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed"; clicked => { root.library-tab = "your"; } }
                                         FilterChip { label: "Mixes for you"; selected: root.library-tab == "mixes"; clicked => { root.library-tab = "mixes"; } }
-                                        FilterChip { label: "Your playlists"; selected: root.library-tab == "local"; clicked => { root.library-tab = "local"; } }
+                                        FilterChip { label: "Your local playlists"; selected: root.library-tab == "local"; clicked => { root.library-tab = "local"; } }
                                         FilterChip { label: "Favorite playlists"; selected: root.library-tab == "favorite"; clicked => { root.library-tab = "favorite"; } }
-                                        FilterChip { label: "Downloaded playlists"; selected: root.library-tab == "downloaded"; clicked => { root.library-tab = "downloaded"; } }
+                                        FilterChip { label: "Downloaded"; selected: root.library-tab == "downloaded"; clicked => { root.library-tab = "downloaded"; } }
                                     }
                                 }
                             }
@@ -4481,12 +4126,12 @@ export component AppWindow inherits Window {
                                             TilingCard {
                                                 x: (parent.width + 10px) / 2; y: 0; width: (parent.width - 10px) / 2; height: 78px;
                                                 label: "Followed"; glyph: "person"; meta: "Artists you follow";
-                                                clicked => { root.library-tab = "mixes"; }
+                                                clicked => { root.library-tab = "followed"; }
                                             }
                                             TilingCard {
                                                 x: 0; y: 88px; width: (parent.width - 10px) / 2; height: 78px;
                                                 label: "Most Played"; glyph: "insights"; meta: "Your top tracks";
-                                                clicked => { root.library-tab = "recent"; }
+                                                clicked => { root.library-tab = "most"; }
                                             }
                                             TilingCard {
                                                 x: (parent.width + 10px) / 2; y: 88px; width: (parent.width - 10px) / 2; height: 78px;
@@ -4584,6 +4229,64 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
+                                    // ---- Followed artists dynamic view ----
+                                    if root.library-tab == "followed" : VerticalLayout {
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                            TextButton { label: "Back"; small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: "Followed artists";
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                        }
+                                        if root.followed-artists.length > 0 : CardGrid {
+                                            items: root.followed-artists;
+                                            card-clicked(idx) => { root.open-library-artist(idx); }
+                                        }
+                                        if root.followed-artists.length == 0 : Text {
+                                            text: "Artists you follow will appear here";
+                                            color: Theme.on-surface-variant;
+                                            font-family: "Poppins";
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                    }
+
+                                    // ---- Most played tracks dynamic view ----
+                                    if root.library-tab == "most" : VerticalLayout {
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                            TextButton { label: "Back"; small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: "Most played";
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                        }
+                                        if root.stats-tracks.length > 0 : CardGrid {
+                                            items: root.stats-tracks;
+                                            card-clicked(idx) => { root.play-stats-track(idx); }
+                                        }
+                                        if root.stats-tracks.length == 0 : Text {
+                                            text: "Play some songs to build your top tracks";
+                                            color: Theme.on-surface-variant;
+                                            font-family: "Poppins";
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                    }
+
                                     // ---- Mixes for you ----
                                     if root.library-tab == "mixes" : VerticalLayout {
                                         spacing: 10px;
@@ -4650,8 +4353,12 @@ export component AppWindow inherits Window {
 
                                     if root.library-tab == "downloaded" : VerticalLayout {
                                         spacing: 8px;
-                                        Text { text: "Downloaded playlists"; color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
-                                        Text { text: "No playlists downloaded"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                        Text { text: "Downloaded songs"; color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
+                                        if root.library-downloaded.length > 0 : CardGrid {
+                                            items: root.library-downloaded;
+                                            card-clicked(idx) => { root.play-downloaded-track(idx); }
+                                        }
+                                        if root.library-downloaded.length == 0 : Text { text: "No downloaded songs"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                     }
                                 }
                             }
@@ -5001,10 +4708,10 @@ export component AppWindow inherits Window {
                                         title: "Mini player background color (HEX)";
                                         show-swatch: true;
                                         swatch: root.mini-player-background;
-                                        swatch-text: "Custom color";
+                                        swatch-text: root.mini-player-background-hex;
                                         clicked => {
     root.dlg-kind = "color"; root.dlg-section = "mini-background"; root.dlg-title = "Mini player background color";
-    root.dlg-message = ""; root.dlg-input = "#06050F"; root.dlg-confirm-label = "Done"; root.dlg-dismiss-label = "Cancel";
+    root.dlg-message = ""; root.dlg-input = root.mini-player-background-hex; root.dlg-confirm-label = "Done"; root.dlg-dismiss-label = "Cancel";
     root.dlg-visible = true;
 }
                                     }
@@ -5012,10 +4719,10 @@ export component AppWindow inherits Window {
                                         title: "Mini player accent color (HEX)";
                                         show-swatch: true;
                                         swatch: root.mini-player-accent;
-                                        swatch-text: "Custom color";
+                                        swatch-text: root.mini-player-accent-hex;
                                         clicked => {
     root.dlg-kind = "color"; root.dlg-section = "mini-accent"; root.dlg-title = "Mini player accent color";
-    root.dlg-message = ""; root.dlg-input = "#FDC5E2"; root.dlg-confirm-label = "Done"; root.dlg-dismiss-label = "Cancel";
+    root.dlg-message = ""; root.dlg-input = root.mini-player-accent-hex; root.dlg-confirm-label = "Done"; root.dlg-dismiss-label = "Cancel";
     root.dlg-visible = true;
 }
                                     }

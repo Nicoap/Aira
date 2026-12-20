@@ -192,14 +192,19 @@ fn main() -> anyhow::Result<()> {
             None
         }
     };
+    const APP_ICON_ICO: &[u8] =
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../composeApp/icon/circle_app_icon.ico"));
     let tray = platform_window.as_ref().and_then(|w| {
-        let icon = platform_win::load_default_app_icon().ok()?;
+        let (icon, owns_icon) = match platform_win::load_app_icon(APP_ICON_ICO) {
+            Ok(icon) => (icon, true),
+            Err(_) => (platform_win::load_default_app_icon().ok()?, false),
+        };
         platform_win::TrayIcon::with_icon(
             w.hwnd(),
             platform_win::TRAY_DEFAULT_ICON_ID,
             "Aira",
             icon,
-            false,
+            owns_icon,
         )
         .ok()
     });
@@ -281,8 +286,8 @@ fn main() -> anyhow::Result<()> {
         discord_key: String::new(),
         discord_last_attempt: None,
         tray,
-        platform_window,
-        hotkeys,
+        _platform_window: platform_window,
+        _hotkeys: hotkeys,
         muted: false,
         catalog,
         store,
@@ -309,6 +314,8 @@ fn main() -> anyhow::Result<()> {
         genre_seq: 0,
         liked: CardList::new(),
         recent: CardList::new(),
+        followed_artists: CardList::new(),
+        downloaded_tracks: CardList::new(),
         queue_list: CardList::new(),
         local_playlists: CardList::new(),
         detail_tracks: CardList::new(),
@@ -654,6 +661,8 @@ fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     };
     ui.set_mini_player_background(slint_color(mini_bg));
     ui.set_mini_player_accent(slint_color(mini_accent));
+    ui.set_mini_player_background_hex(mini_bg.hex().into());
+    ui.set_mini_player_accent_hex(mini_accent.hex().into());
     apply_dark_titlebar(ui, settings);
 }
 
@@ -877,6 +886,8 @@ fn install_models(ui: &AppWindow, st: &AppState) {
     ui.set_search_playlists(ModelRc::from(st.search_playlists.model.clone()));
     ui.set_liked_items(ModelRc::from(st.liked.model.clone()));
     ui.set_recent_items(ModelRc::from(st.recent.model.clone()));
+    ui.set_followed_artists(ModelRc::from(st.followed_artists.model.clone()));
+    ui.set_library_downloaded(ModelRc::from(st.downloaded_tracks.model.clone()));
     ui.set_queue_items(ModelRc::from(st.queue_list.model.clone()));
     ui.set_local_playlists(ModelRc::from(st.local_playlists.model.clone()));
     ui.set_detail_tracks(ModelRc::from(st.detail_tracks.model.clone()));
@@ -1212,6 +1223,31 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_play_downloaded_track(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().activate_list(
+                    &ui,
+                    ListRef::DownloadedTracks,
+                    idx.max(0) as usize,
+                );
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_library_artist(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some(card) = s.followed_artists.entries.get(idx.max(0) as usize).cloned() {
+                    s.open_detail(&ui, CardKind::Artist, card.id);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_queue(move |idx| {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
@@ -1471,7 +1507,7 @@ fn install_callbacks(
         let w = weak.clone();
         let st = state.clone();
         ui.on_detail_start_radio(move || {
-            if let Some(ui) = w.upgrade() {
+            if w.upgrade().is_some() {
                 let mut s = st.borrow_mut();
                 let Some(track) = s.detail_first_track().or_else(|| s.current_track.clone()) else {
                     return;
@@ -1664,7 +1700,7 @@ fn install_callbacks(
         let w = weak.clone();
         let st = state.clone();
         ui.on_start_radio(move || {
-            if let Some(ui) = w.upgrade() {
+            if w.upgrade().is_some() {
                 let mut s = st.borrow_mut();
                 s.radio_seq += 1;
                 let seq = s.radio_seq;
@@ -1899,17 +1935,50 @@ fn install_callbacks(
                         };
                         let _ = s.settings.save(&s.store);
                         apply_theme_to_ui(&ui, &s.settings);
+                        sync_settings_to_ui(&ui, &s.settings);
+                    }
+                } else {
+                    // Old applyCustomTheme: restore last custom palette packed as
+                    // background|surface|text|primary|secondary.
+                    let parts: Vec<String> = s
+                        .settings
+                        .appearance
+                        .custom_palette
+                        .split('|')
+                        .map(|p| p.trim().to_string())
+                        .collect();
+                    let parsed = if parts.len() == 5 {
+                        let bg = aira_core::theme::parse_hex(&parts[0]);
+                        let surface = aira_core::theme::parse_hex(&parts[1]);
+                        let text = aira_core::theme::parse_hex(&parts[2]);
+                        let primary = aira_core::theme::parse_hex(&parts[3]);
+                        let secondary = if parts[4].eq_ignore_ascii_case("auto") {
+                            Some("auto".to_string())
+                        } else {
+                            aira_core::theme::parse_hex(&parts[4]).map(|c| c.hex())
+                        };
+                        match (bg, surface, text, primary, secondary) {
+                            (Some(bg), Some(surface), Some(text), Some(primary), Some(secondary)) => {
+                                Some((bg.hex(), surface.hex(), text.hex(), primary.hex(), secondary))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((bg, surface, text, primary, secondary)) = parsed {
+                        s.settings.appearance.background_color = bg;
+                        s.settings.appearance.surface_color = surface;
+                        s.settings.appearance.text_color = text;
+                        s.settings.appearance.primary_color = primary;
+                        s.settings.appearance.secondary_text_color = secondary;
+                        let _ = s.settings.save(&s.store);
+                        apply_theme_to_ui(&ui, &s.settings);
+                        sync_settings_to_ui(&ui, &s.settings);
+                    } else {
+                        ui.set_status_text("Своя палитра ещё не сохранена".into());
                     }
                 }
-            }
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_theme_color_clicked(move |field| {
-            if let Some(ui) = w.upgrade() {
-                let _ = st.borrow();
             }
         });
     }
@@ -1972,6 +2041,22 @@ fn install_callbacks(
                     _ => {}
                 }
                 if changed {
+                    // Old rememberCustomTheme: every manual edit of one of the five main theme
+                    // colors repacks the current palette so selecting "Custom" restores it.
+                    if matches!(
+                        f,
+                        "primary" | "background" | "surface" | "text" | "secondary-text"
+                    ) {
+                        let a = &s.settings.appearance;
+                        s.settings.appearance.custom_palette = format!(
+                            "{}|{}|{}|{}|{}",
+                            a.background_color,
+                            a.surface_color,
+                            a.text_color,
+                            a.primary_color,
+                            a.secondary_text_color
+                        );
+                    }
                     let _ = s.settings.save(&s.store);
                     apply_theme_to_ui(&ui, &s.settings);
                     sync_settings_to_ui(&ui, &s.settings);
@@ -2478,8 +2563,8 @@ struct AppState {
     discord_key: String,
     discord_last_attempt: Option<Instant>,
     tray: Option<platform_win::TrayIcon>,
-    platform_window: Option<platform_win::MessageWindow>,
-    hotkeys: Option<platform_win::HotkeyManager>,
+    _platform_window: Option<platform_win::MessageWindow>,
+    _hotkeys: Option<platform_win::HotkeyManager>,
     muted: bool,
     catalog: Arc<Catalog>,
     store: Store,
@@ -2506,6 +2591,8 @@ struct AppState {
     genre_seq: u64,
     liked: CardList,
     recent: CardList,
+    followed_artists: CardList,
+    downloaded_tracks: CardList,
     queue_list: CardList,
     local_playlists: CardList,
     detail_tracks: CardList,
@@ -3595,6 +3682,8 @@ impl AppState {
             ListRef::SearchPlaylists => &mut self.search_playlists,
             ListRef::Liked => &mut self.liked,
             ListRef::Recent => &mut self.recent,
+            ListRef::FollowedArtists => &mut self.followed_artists,
+            ListRef::DownloadedTracks => &mut self.downloaded_tracks,
             ListRef::Queue => &mut self.queue_list,
             ListRef::LocalPlaylists => &mut self.local_playlists,
             ListRef::DetailTracks => &mut self.detail_tracks,
@@ -3612,11 +3701,37 @@ impl AppState {
         self.set_card_list(which, &cards, size);
     }
 
-    fn refresh_library(&mut self, _ui: &AppWindow) {
+    fn refresh_library(&mut self, ui: &AppWindow) {
         let liked = self.store.liked_tracks(100).unwrap_or_default();
         let recent = self.store.recent_tracks(100).unwrap_or_default();
         self.set_track_list(ListRef::Liked, &liked, ROW_COVER_SIZE);
         self.set_track_list(ListRef::Recent, &recent, ROW_COVER_SIZE);
+        let downloaded: Vec<Track> = self
+            .store
+            .downloaded_tracks(100)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| record.track)
+            .collect();
+        self.set_track_list(ListRef::DownloadedTracks, &downloaded, ROW_COVER_SIZE);
+        let followed: Vec<Card> = self
+            .store
+            .followed_artists(100)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|artist| Card {
+                key: format!("artist:{}", artist.id),
+                kind: CardKind::Artist,
+                id: artist.id,
+                title: artist.name,
+                subtitle: "Artist".into(),
+                thumbnail: artist.thumbnail,
+                round: true,
+                track: None,
+            })
+            .collect();
+        self.set_card_list(ListRef::FollowedArtists, &followed, COVER_SIZE);
+        self.refresh_statistics(ui);
     }
 
     fn refresh_local_playlists(&mut self, _ui: &AppWindow) {
@@ -3828,6 +3943,8 @@ impl AppState {
             ListRef::SearchPlaylists => self.search_playlists.entries.clone(),
             ListRef::Liked => self.liked.entries.clone(),
             ListRef::Recent => self.recent.entries.clone(),
+            ListRef::FollowedArtists => self.followed_artists.entries.clone(),
+            ListRef::DownloadedTracks => self.downloaded_tracks.entries.clone(),
             ListRef::Queue => self.queue_list.entries.clone(),
             ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
             ListRef::DetailTracks => self.detail_tracks.entries.clone(),
@@ -3907,11 +4024,6 @@ impl AppState {
                 ui.set_is_loading(false);
                 match result {
                     Ok(res) => {
-                        let total = res.tracks.len()
-                            + res.videos.len()
-                            + res.albums.len()
-                            + res.artists.len()
-                            + res.playlists.len();
                         self.set_card_list(ListRef::Search, &res.tracks, ROW_COVER_SIZE);
                         self.set_card_list(ListRef::SearchVideos, &res.videos, ROW_COVER_SIZE);
                         self.set_card_list(ListRef::SearchAlbums, &res.albums, COVER_SIZE);
@@ -5401,7 +5513,7 @@ impl AppState {
         }
     }
 
-    fn try_endless_radio(&mut self, ui: &AppWindow) -> bool {
+    fn try_endless_radio(&mut self, _ui: &AppWindow) -> bool {
         if !self.settings.playback.endless_queue {
             return false;
         }
@@ -5631,6 +5743,8 @@ enum ListRef {
     SearchPlaylists,
     Liked,
     Recent,
+    FollowedArtists,
+    DownloadedTracks,
     Queue,
     LocalPlaylists,
     DetailTracks,
