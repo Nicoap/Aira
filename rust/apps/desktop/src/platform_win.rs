@@ -606,6 +606,67 @@ fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool) -> O
     Some(String::from_utf16_lossy(&file[..end]))
 }
 
+/// Native Windows folder chooser (used by the "Download folder" preference).
+#[cfg(windows)]
+pub fn pick_folder(title: &str) -> Option<String> {
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: WinHwnd,
+        pidl_root: *const std::ffi::c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *const std::ffi::c_void,
+        l_param: isize,
+        i_image: i32,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *mut std::ffi::c_void;
+        fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, path: *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+    const BIF_EDITBOX: u32 = 0x0000_0010;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+
+    let title_wide = wide(title);
+    let mut display = vec![0u16; 260];
+    let mut bi = BrowseInfoW {
+        hwnd_owner: std::ptr::null_mut(),
+        pidl_root: std::ptr::null(),
+        psz_display_name: display.as_mut_ptr(),
+        lpsz_title: title_wide.as_ptr(),
+        ul_flags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+        lpfn: std::ptr::null(),
+        l_param: 0,
+        i_image: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 4096];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl) };
+    if ok == 0 {
+        return None;
+    }
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&path[..end]))
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder(_title: &str) -> Option<String> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn pick_save_file(_default_name: &str, _ext: &str, _title: &str) -> Option<String> {
     None

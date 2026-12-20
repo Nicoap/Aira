@@ -12,7 +12,10 @@ pub mod sponsorblock;
 pub mod store;
 pub mod theme;
 
-pub use backup::{create_backup, create_backup_with_queue, restore_backup, BackupSummary, RestoreSummary};
+pub use backup::{
+    create_backup, create_backup_with_queue, create_backup_with_queue_and_downloads,
+    restore_backup, BackupSummary, RestoreSummary,
+};
 pub use catalog::Catalog;
 pub use discovery::{generate_genre_mix, generate_local_mix, listening_analytics, ListeningAnalytics};
 pub use discord::{DiscordActivity, DiscordRpc, DiscordRpcSettings};

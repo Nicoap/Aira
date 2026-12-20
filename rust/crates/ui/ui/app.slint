@@ -4833,6 +4833,13 @@ export component AppWindow inherits Window {
     root.dlg-visible = true;
 }
                                     }
+                                    SettingRow {
+                                        title: "Choose download folder";
+                                        subtitle: "Browse for a folder on this PC";
+                                        glyph: "folder";
+                                        small-subtitle: true;
+                                        clicked => { root.setting-changed("download-folder", "pick"); }
+                                    }
                                     if root.download-folder != "" : SettingRow {
                                         title: "Reset download folder";
                                         subtitle: "Reset download folder to default";

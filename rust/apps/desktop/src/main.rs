@@ -32,7 +32,7 @@ use aira_core::settings::{
 };
 use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
 use aira_core::{
-    app_data_dir, create_backup_with_queue, download_to_file, generate_local_mix, restore_backup,
+    app_data_dir, create_backup_with_queue_and_downloads, download_to_file, generate_local_mix, restore_backup,
     AppSettings, Card, CardKind, Catalog, HomeFeed, Store, Track,
 };
 use aira_player::MpvPlayer;
@@ -3107,6 +3107,9 @@ impl AppState {
                     self.settings.downloads.download_folder =
                         app_data_dir().join("downloads").to_string_lossy().into_owned();
                 } else if value == "pick" {
+                    if let Some(folder) = platform_win::pick_folder("Select download folder") {
+                        self.settings.downloads.download_folder = folder;
+                    }
                 } else {
                     self.settings.downloads.download_folder = value.to_string();
                 }
@@ -4799,7 +4802,14 @@ impl AppState {
             }
             HotkeyAction::Like => self.toggle_like_current(ui),
             HotkeyAction::Search => {
+                self.current_page = "search".into();
                 ui.set_active_page("search".into());
+                self.refresh_search_history(ui);
+                if ui.get_search_text().is_empty() {
+                    ui.set_search_tab("all".into());
+                }
+                ui.set_search_field_active(true);
+                self.pending_search_focus = true;
             }
             HotkeyAction::Fullscreen => {
                 let fs = ui.window().is_fullscreen();
@@ -5393,7 +5403,12 @@ impl AppState {
                 repeat_mode: self.repeat_mode.clone(),
             })
         };
-        match create_backup_with_queue(&self.store, Path::new(path), queue.as_ref()) {
+        match create_backup_with_queue_and_downloads(
+            &self.store,
+            Path::new(path),
+            queue.as_ref(),
+            self.settings.backup.backup_downloaded,
+        ) {
             Ok(summary) => {
                 ui.set_status_text(
                     format!("Резервная копия сохранена ({} байт)", summary.bytes).into(),

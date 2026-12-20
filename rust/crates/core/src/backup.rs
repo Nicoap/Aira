@@ -249,6 +249,16 @@ pub fn collect_backup_data_with_queue(
     store: &Store,
     queue: Option<&PlaybackQueueState>,
 ) -> Result<BackupData> {
+    collect_backup_data_with_queue_and_downloads(store, queue, true)
+}
+
+/// Like [`collect_backup_data_with_queue`], optionally omitting downloaded-track
+/// records (the `backup.backup_downloaded` preference).
+pub fn collect_backup_data_with_queue_and_downloads(
+    store: &Store,
+    queue: Option<&PlaybackQueueState>,
+    include_downloads: bool,
+) -> Result<BackupData> {
     let settings = match store.get_setting(crate::settings::SETTINGS_JSON_KEY) {
         None => None,
         Some(raw) => Some(
@@ -282,9 +292,13 @@ pub fn collect_backup_data_with_queue(
     let followed_artists = store
         .followed_artists(ALL_ROWS)
         .context("failed to read followed artists for backup")?;
-    let downloads = store
-        .downloaded_tracks(ALL_ROWS)
-        .context("failed to read downloads for backup")?;
+    let downloads = if include_downloads {
+        store
+            .downloaded_tracks(ALL_ROWS)
+            .context("failed to read downloads for backup")?
+    } else {
+        Vec::new()
+    };
     let search_history = store
         .search_history(ALL_ROWS)
         .context("failed to read search history for backup")?;
@@ -331,7 +345,20 @@ pub fn create_backup_with_queue(
     path: &Path,
     queue: Option<&PlaybackQueueState>,
 ) -> Result<BackupSummary> {
-    let data = collect_backup_data_with_queue(store, queue)?;
+    create_backup_with_queue_and_downloads(store, path, queue, true)
+}
+
+/// Like [`create_backup_with_queue`], optionally omitting downloaded-track records
+/// (the `backup.backup_downloaded` preference). When `include_downloads` is false the
+/// archive restores an empty downloads list, matching the old client where unchecking
+/// "Backup downloaded data" excluded downloaded songs from the backup.
+pub fn create_backup_with_queue_and_downloads(
+    store: &Store,
+    path: &Path,
+    queue: Option<&PlaybackQueueState>,
+    include_downloads: bool,
+) -> Result<BackupSummary> {
+    let data = collect_backup_data_with_queue_and_downloads(store, queue, include_downloads)?;
     write_backup_data(&data, path)
 }
 
@@ -1468,5 +1495,30 @@ mod tests {
             3
         );
         drop(store);
+    }
+
+    #[test]
+    fn backup_downloaded_preference_controls_download_records() {
+        let dir = TestDir::new("backup-downloaded-pref");
+        let source = Store::open(&dir.join("source.db")).unwrap();
+        seed_store(&source);
+        assert_eq!(source.downloaded_tracks(100).unwrap().len(), 2);
+
+        let without = dir.path.join("without.json");
+        let summary = create_backup_with_queue_and_downloads(&source, &without, None, false)
+            .unwrap();
+        assert_eq!(summary.counts.downloads, 0);
+
+        let mut target = Store::open(&dir.join("target.db")).unwrap();
+        seed_store(&target);
+        let restored = restore_backup(&mut target, &without).unwrap();
+        assert_eq!(restored.restored.downloads, 0);
+        assert!(target.downloaded_tracks(100).unwrap().is_empty());
+
+        let with = dir.path.join("with.json");
+        let summary = create_backup_with_queue_and_downloads(&source, &with, None, true).unwrap();
+        assert_eq!(summary.counts.downloads, 2);
+        let restored = restore_backup(&mut target, &with).unwrap();
+        assert_eq!(restored.restored.downloads, 2);
     }
 }
