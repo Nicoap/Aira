@@ -1,0 +1,824 @@
+use anyhow::{anyhow, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::models::{
+    DownloadRecord, FollowedArtist, LocalPlaylistSummary, TopAlbum, TopArtist, Track,
+};
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Не удалось создать каталог {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("Не удалось открыть базу {}", path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -4000;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS liked (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                liked_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS recent (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                played_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS local_playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+                playlist_id INTEGER NOT NULL,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                position INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, video_id),
+                FOREIGN KEY (playlist_id) REFERENCES local_playlists(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS search_history (
+                query TEXT PRIMARY KEY,
+                searched_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS followed_artists (
+                artist_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                thumbnail TEXT,
+                followed_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                played_at INTEGER NOT NULL,
+                played_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS downloads (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                file_path TEXT NOT NULL,
+                quality TEXT NOT NULL,
+                downloaded_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                track_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                body TEXT NOT NULL,
+                synced TEXT,
+                footer TEXT,
+                fetched_at INTEGER NOT NULL,
+                PRIMARY KEY (track_id, provider)
+            );
+            CREATE INDEX IF NOT EXISTS idx_play_history_played_at
+                ON play_history(played_at);
+            CREATE INDEX IF NOT EXISTS idx_play_history_video_id
+                ON play_history(video_id);
+            ",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn is_liked(&self, video_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM liked WHERE video_id = ?1",
+                params![video_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn set_liked(&self, track: &Track, liked: bool) -> Result<()> {
+        if liked {
+            self.conn.execute(
+                "INSERT INTO liked (video_id, title, artists, album, duration_secs, thumbnail, liked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                    title = excluded.title,
+                    artists = excluded.artists,
+                    album = excluded.album,
+                    duration_secs = excluded.duration_secs,
+                    thumbnail = excluded.thumbnail,
+                    liked_at = excluded.liked_at",
+                params![
+                    track.id,
+                    track.title,
+                    track.artists,
+                    track.album,
+                    track.duration_secs,
+                    track.thumbnail,
+                    now()
+                ],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM liked WHERE video_id = ?1", params![track.id])?;
+        }
+        Ok(())
+    }
+
+    pub fn liked_tracks(&self, limit: i64) -> Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail
+             FROM liked ORDER BY liked_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], row_to_track)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_recent(&self, track: &Track) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO recent (video_id, title, artists, album, duration_secs, thumbnail, played_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artists = excluded.artists,
+                album = excluded.album,
+                duration_secs = excluded.duration_secs,
+                thumbnail = excluded.thumbnail,
+                played_at = excluded.played_at",
+            params![
+                track.id,
+                track.title,
+                track.artists,
+                track.album,
+                track.duration_secs,
+                track.thumbnail,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_tracks(&self, limit: i64) -> Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail
+             FROM recent ORDER BY played_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], row_to_track)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_recent(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM recent", [])?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(anyhow!("Название плейлиста пустое"));
+        }
+        self.conn.execute(
+            "INSERT INTO local_playlists (name, created_at) VALUES (?1, ?2)",
+            params![name, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(anyhow!("Название плейлиста пустое"));
+        }
+        let n = self.conn.execute(
+            "UPDATE local_playlists SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        if n == 0 {
+            return Err(anyhow!("Плейлист не найден"));
+        }
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
+        self.conn
+            .execute("DELETE FROM local_playlists WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn local_playlists(&self) -> Result<Vec<LocalPlaylistSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, COUNT(t.video_id),
+                    (SELECT t2.thumbnail FROM local_playlist_tracks t2
+                     WHERE t2.playlist_id = p.id AND t2.thumbnail IS NOT NULL AND t2.thumbnail != ''
+                     ORDER BY t2.position ASC, t2.added_at ASC LIMIT 1)
+             FROM local_playlists p
+             LEFT JOIN local_playlist_tracks t ON t.playlist_id = p.id
+             GROUP BY p.id
+             ORDER BY p.created_at DESC, p.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LocalPlaylistSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                track_count: row.get(2)?,
+                thumbnail: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn local_playlist_tracks(&self, id: i64) -> Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail
+             FROM local_playlist_tracks
+             WHERE playlist_id = ?1
+             ORDER BY position ASC, added_at ASC",
+        )?;
+        let rows = stmt.query_map(params![id], row_to_track)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: i64, track: &Track) -> Result<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT position FROM local_playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2",
+                params![playlist_id, track.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Ok(false);
+        }
+        let position: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO local_playlist_tracks
+                (playlist_id, video_id, title, artists, album, duration_secs, thumbnail, position, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                playlist_id,
+                track.id,
+                track.title,
+                track.artists,
+                track.album,
+                track.duration_secs,
+                track.thumbnail,
+                position,
+                now()
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn remove_track_from_playlist(&self, playlist_id: i64, video_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2",
+            params![playlist_id, video_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn playlist_track_count(&self, playlist_id: i64) -> Result<i64> {
+        let count = self.conn.query_row(
+            "SELECT COUNT(*) FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn add_search_history(&self, query: &str) -> Result<()> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO search_history (query, searched_at) VALUES (?1, ?2)
+             ON CONFLICT(query) DO UPDATE SET searched_at = excluded.searched_at",
+            params![query, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_history(&self, limit: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT query FROM search_history ORDER BY searched_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_search_history(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM search_history", [])?;
+        Ok(())
+    }
+
+    pub fn set_followed_artist(&self, artist: &FollowedArtist, followed: bool) -> Result<()> {
+        if followed {
+            self.conn.execute(
+                "INSERT INTO followed_artists (artist_id, name, thumbnail, followed_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(artist_id) DO UPDATE SET
+                    name = excluded.name,
+                    thumbnail = excluded.thumbnail,
+                    followed_at = excluded.followed_at",
+                params![artist.id, artist.name, artist.thumbnail, now()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM followed_artists WHERE artist_id = ?1",
+                params![artist.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn is_followed_artist(&self, artist_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM followed_artists WHERE artist_id = ?1",
+                params![artist_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn followed_artists(&self, limit: i64) -> Result<Vec<FollowedArtist>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artist_id, name, thumbnail FROM followed_artists
+             ORDER BY followed_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(FollowedArtist {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                thumbnail: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_play(&self, track: &Track, played_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO play_history
+                (video_id, title, artists, album, duration_secs, thumbnail, played_at, played_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                track.id,
+                track.title,
+                track.artists,
+                track.album,
+                track.duration_secs,
+                track.thumbnail,
+                now(),
+                played_ms.max(0)
+            ],
+        )?;
+        self.add_recent(track)?;
+        Ok(())
+    }
+
+    pub fn top_tracks(&self, limit: i64, days: Option<i64>) -> Result<Vec<(Track, i64)>> {
+        let mut out = Vec::new();
+        if let Some(days) = days {
+            let since = now() - days * 86_400;
+            let mut stmt = self.conn.prepare(
+                "SELECT video_id, title, artists, album, duration_secs, thumbnail, COUNT(*) AS plays
+                 FROM play_history WHERE played_at >= ?1
+                 GROUP BY video_id ORDER BY plays DESC, MAX(played_at) DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since, limit], |r| {
+                Ok((row_to_track(r)?, r.get::<_, i64>(6)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT video_id, title, artists, album, duration_secs, thumbnail, COUNT(*) AS plays
+                 FROM play_history GROUP BY video_id
+                 ORDER BY plays DESC, MAX(played_at) DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |r| {
+                Ok((row_to_track(r)?, r.get::<_, i64>(6)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn top_artists(&self, limit: i64, days: Option<i64>) -> Result<Vec<TopArtist>> {
+        let mut out = Vec::new();
+        if let Some(days) = days {
+            let since = now() - days * 86_400;
+            let mut stmt = self.conn.prepare(
+                "SELECT artists, COUNT(*) AS plays FROM play_history
+                 WHERE played_at >= ?1 GROUP BY artists
+                 ORDER BY plays DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since, limit], |r| {
+                Ok(TopArtist {
+                    name: r.get(0)?,
+                    plays: r.get(1)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT artists, COUNT(*) AS plays FROM play_history
+                 GROUP BY artists ORDER BY plays DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |r| {
+                Ok(TopArtist {
+                    name: r.get(0)?,
+                    plays: r.get(1)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn top_albums(&self, limit: i64, days: Option<i64>) -> Result<Vec<TopAlbum>> {
+        let mut out = Vec::new();
+        if let Some(days) = days {
+            let since = now() - days * 86_400;
+            let mut stmt = self.conn.prepare(
+                "SELECT COALESCE(album, ''), artists, COUNT(*) AS plays,
+                        (SELECT thumbnail FROM play_history p2
+                         WHERE COALESCE(p2.album, '') = COALESCE(play_history.album, '')
+                         AND p2.thumbnail IS NOT NULL LIMIT 1)
+                 FROM play_history WHERE played_at >= ?1 AND album IS NOT NULL AND album != ''
+                 GROUP BY album, artists ORDER BY plays DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since, limit], |r| {
+                Ok(TopAlbum {
+                    title: r.get(0)?,
+                    artists: r.get(1)?,
+                    plays: r.get(2)?,
+                    thumbnail: r.get(3)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT COALESCE(album, ''), artists, COUNT(*) AS plays,
+                        (SELECT thumbnail FROM play_history p2
+                         WHERE COALESCE(p2.album, '') = COALESCE(play_history.album, '')
+                         AND p2.thumbnail IS NOT NULL LIMIT 1)
+                 FROM play_history WHERE album IS NOT NULL AND album != ''
+                 GROUP BY album, artists ORDER BY plays DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |r| {
+                Ok(TopAlbum {
+                    title: r.get(0)?,
+                    artists: r.get(1)?,
+                    plays: r.get(2)?,
+                    thumbnail: r.get(3)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_play_history(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM play_history", [])?;
+        self.conn.execute("DELETE FROM recent", [])?;
+        Ok(())
+    }
+
+    pub fn save_download(&self, record: &DownloadRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO downloads
+                (video_id, title, artists, album, duration_secs, thumbnail, file_path, quality, downloaded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artists = excluded.artists,
+                album = excluded.album,
+                duration_secs = excluded.duration_secs,
+                thumbnail = excluded.thumbnail,
+                file_path = excluded.file_path,
+                quality = excluded.quality,
+                downloaded_at = excluded.downloaded_at",
+            params![
+                record.track.id,
+                record.track.title,
+                record.track.artists,
+                record.track.album,
+                record.track.duration_secs,
+                record.track.thumbnail,
+                record.file_path,
+                record.quality,
+                record.downloaded_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_download(&self, video_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM downloads WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_downloaded(&self, video_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM downloads WHERE video_id = ?1",
+                params![video_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn download_record(&self, video_id: &str) -> Result<Option<DownloadRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT video_id, title, artists, album, duration_secs, thumbnail,
+                        file_path, quality, downloaded_at
+                 FROM downloads WHERE video_id = ?1",
+                params![video_id],
+                |r| {
+                    Ok(DownloadRecord {
+                        track: Track {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            artists: r.get(2)?,
+                            album: r.get(3)?,
+                            duration_secs: r.get(4)?,
+                            thumbnail: r.get(5)?,
+                        },
+                        file_path: r.get(6)?,
+                        quality: r.get(7)?,
+                        downloaded_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn downloaded_tracks(&self, limit: i64) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail,
+                    file_path, quality, downloaded_at
+             FROM downloads ORDER BY downloaded_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(DownloadRecord {
+                track: Track {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    artists: r.get(2)?,
+                    album: r.get(3)?,
+                    duration_secs: r.get(4)?,
+                    thumbnail: r.get(5)?,
+                },
+                file_path: r.get(6)?,
+                quality: r.get(7)?,
+                downloaded_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn cache_lyrics(
+        &self,
+        track_id: &str,
+        provider: &str,
+        body: &str,
+        synced: Option<&str>,
+        footer: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO lyrics_cache (track_id, provider, body, synced, footer, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_id, provider) DO UPDATE SET
+                body = excluded.body,
+                synced = excluded.synced,
+                footer = excluded.footer,
+                fetched_at = excluded.fetched_at",
+            params![track_id, provider, body, synced, footer, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn cached_lyrics(
+        &self,
+        track_id: &str,
+        provider: &str,
+    ) -> Result<Option<(String, Option<String>, String)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT body, synced, footer FROM lyrics_cache
+                 WHERE track_id = ?1 AND provider = ?2",
+                params![track_id, provider],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn clear_lyrics_cache(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM lyrics_cache", [])?;
+        Ok(())
+    }
+
+    pub fn reorder_playlist(&self, playlist_id: i64, video_ids: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (pos, video_id) in video_ids.iter().enumerate() {
+            self.conn.execute(
+                "UPDATE local_playlist_tracks SET position = ?1
+                 WHERE playlist_id = ?2 AND video_id = ?3",
+                params![pos as i64, playlist_id, video_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_downloads(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM downloads", [])?;
+        Ok(())
+    }
+
+    pub fn play_history_entries(&self, limit: i64) -> Result<Vec<(Track, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail, played_at, played_ms
+             FROM play_history ORDER BY played_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok((row_to_track(r)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_play_history_entry(&self, track: &Track, played_at: i64, played_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO play_history
+                (video_id, title, artists, album, duration_secs, thumbnail, played_at, played_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                track.id,
+                track.title,
+                track.artists,
+                track.album,
+                track.duration_secs,
+                track.thumbnail,
+                played_at,
+                played_ms.max(0)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn setting_keys(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT key FROM settings ORDER BY key")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+}
+
+fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
+    Ok(Track {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        artists: r.get(2)?,
+        album: r.get(3)?,
+        duration_secs: r.get(4)?,
+        thumbnail: r.get(5)?,
+    })
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,5351 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod platform_win;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use aira_core::catalog::card_from_track;
+use aira_core::discord::{
+    DiscordActivity, DiscordRpc, DiscordRpcSettings, DEFAULT_APPLICATION_ID,
+};
+use aira_core::scrobble::{
+    is_scrobble_eligible, LastFmClient, ListenBrainzClient, ScrobbleManager, ScrobbleSettings,
+    ScrobbleTrack,
+};
+use aira_core::models::{
+    DetailPage, DownloadRecord, GenreItem, GenrePage, LocalPlaylistSummary, LyricsData,
+    PlaybackQueueState, SearchResults,
+};
+use aira_core::lyrics::{
+    load_cached, parse_for_provider, save_cached, LyricsDocument, LyricsProviderId, LyricsService,
+};
+use aira_core::network;
+use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
+use aira_core::settings::{
+    AudioQuality, LyricsProvider, ProxyType, RepeatMode as SettingsRepeatMode, VideoQuality,
+};
+use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
+use aira_core::{
+    app_data_dir, create_backup_with_queue, download_to_file, generate_local_mix, restore_backup,
+    AppSettings, Card, CardKind, Catalog, HomeFeed, Store, Track,
+};
+use aira_player::MpvPlayer;
+use aira_ui::{AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
+};
+
+const COVER_SIZE: u32 = 180;
+const ROW_COVER_SIZE: u32 = 96;
+const NOW_COVER_SIZE: u32 = 360;
+const DETAIL_COVER_SIZE: u32 = 320;
+const BACKDROP_SIZE: u32 = 64;
+
+fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+fn main() -> anyhow::Result<()> {
+    let dir = app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let startup_args: Vec<String> = std::env::args().skip(1).collect();
+    let startup_silent = platform_win::has_silent_flag(&startup_args);
+    let startup_link = platform_win::parse_deep_link_from_args(&startup_args).and_then(|r| r.ok());
+
+    #[cfg(windows)]
+    let _instance_guard = match platform_win::SingleInstanceGuard::acquire_default() {
+        Ok(guard) if !guard.is_first_instance() => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let payload = platform_win::find_deep_link_arg(&args).unwrap_or("");
+            let _ = platform_win::forward_to_existing_instance(payload);
+            return Ok(());
+        }
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("[platform] single instance guard: {e}");
+            None
+        }
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .thread_name("aira-async")
+        .build()?;
+
+    let store = Store::open(&dir.join("music.db"))?;
+    let mut settings = AppSettings::load(&store);
+    // Migrate values written by early Rust builds before the typed settings store existed.
+    if store.get_setting(AppSettings::STORE_KEY).is_none() {
+        if let Some(v) = store
+            .get_setting("volume")
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            settings.playback.player_volume = v.clamp(0.0, 1.0);
+        }
+        if let Some(q) = store.get_setting("audio_quality") {
+            settings.playback.audio_quality = match q.as_str() {
+                "high" => AudioQuality::High,
+                "low" => AudioQuality::Low,
+                _ => AudioQuality::Medium,
+            };
+        }
+        if let Some(r) = store.get_setting("repeat_mode") {
+            settings.playback.repeat_mode = SettingsRepeatMode::from_str_lossy(&r);
+        }
+        if let Some(sh) = store.get_setting("shuffle") {
+            settings.playback.shuffle = sh == "1";
+        }
+        let _ = settings.save(&store);
+    }
+    // Old AppViewModel: reset the counter when the app version changes, then
+    // openApp() increments it. First launch after install/update is 1 -> onboarding.
+    let current_app_version = "1.0.5";
+    let had_saved_settings = store.get_setting(AppSettings::STORE_KEY).is_some();
+    if settings.general.app_version != current_app_version {
+        if had_saved_settings && settings.general.app_version.is_empty() {
+            // Existing early Rust install: adopt the current version without replaying onboarding.
+        } else {
+            settings.general.open_app_time = 0;
+        }
+        settings.general.app_version = current_app_version.to_string();
+    }
+    settings.general.open_app_time = settings.general.open_app_time.saturating_add(1);
+    let _ = settings.save(&store);
+    let normalized_language = language_code_from_label(&settings.content.language);
+    if normalized_language != settings.content.language {
+        settings.content.language = normalized_language;
+        let _ = settings.save(&store);
+    }
+    let _ = platform_win::register_aira_protocol();
+    let _ = platform_win::sync_autostart(
+        settings.desktop.launch_at_startup,
+        settings.desktop.silent_startup,
+    );
+
+    let client_builder = network::client_builder(&settings.network).unwrap_or_else(|e| {
+        eprintln!("[network] proxy configuration ignored: {e:#}");
+        reqwest::Client::builder()
+    });
+    let mut catalog = Catalog::new_with_client_builder_locale(
+        &dir.join("rustypipe"),
+        client_builder,
+        &settings.content.language,
+        &settings.content.location,
+    )?;
+    catalog.set_content_preferences(
+        settings.content.chart_key.clone(),
+        settings.content.home_limit,
+    );
+    let catalog = Arc::new(catalog);
+    let volume = settings.playback.player_volume.clamp(0.0, 1.0);
+    let audio_quality = settings.playback.audio_quality.as_str().to_string();
+    let repeat_mode = settings.playback.repeat_mode.as_str().to_string();
+    let shuffle_on = settings.playback.shuffle;
+
+    let ui = AppWindow::new()?;
+    apply_theme_to_ui(&ui, &settings);
+    sync_settings_to_ui(&ui, &settings);
+    ui.set_show_onboarding(settings.general.open_app_time == 1);
+    ui.set_volume(volume);
+    ui.set_audio_quality(
+        match settings.playback.audio_quality {
+            AudioQuality::High => "high",
+            AudioQuality::Medium => "standard",
+            AudioQuality::Low => "low",
+        }
+        .into(),
+    );
+    ui.set_repeat_mode(repeat_mode.clone().into());
+    ui.set_shuffle_on(shuffle_on);
+    ui.set_active_page("home".into());
+    ui.set_is_loading(true);
+
+    let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
+    let image_queue = Arc::new(ImageQueue::default());
+    let image_proxy = network::proxy_url(&settings.network).ok().flatten();
+    for n in 0..2 {
+        let queue = image_queue.clone();
+        let tx = event_tx.clone();
+        let proxy = image_proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("aira-image-{n}"))
+            .spawn(move || image_worker(queue, tx, proxy));
+    }
+
+    let platform_window = match platform_win::MessageWindow::new({
+        let tx = event_tx.clone();
+        move |event| {
+            let _ = tx.send(UiEvent::Platform(event));
+        }
+    }) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("[platform] message window: {e}");
+            None
+        }
+    };
+    let tray = platform_window.as_ref().and_then(|w| {
+        let icon = platform_win::load_default_app_icon().ok()?;
+        platform_win::TrayIcon::with_icon(
+            w.hwnd(),
+            platform_win::TRAY_DEFAULT_ICON_ID,
+            "Aira",
+            icon,
+            false,
+        )
+        .ok()
+    });
+    let hotkeys = platform_window.as_ref().map(|w| {
+        let mut manager = platform_win::HotkeyManager::new(w.hwnd());
+        let _ = manager.register_defaults();
+        let _ = manager.register(&platform_win::HotkeyBinding::new(
+            platform_win::HotkeyAction::Fullscreen,
+            platform_win::HotkeyModifiers::NO_REPEAT,
+            platform_win::vk::F11,
+        ));
+        manager
+    });
+
+    let scrobble = match (
+        LastFmClient::with_network_config(
+            std::env::var("LASTFM_API_KEY").unwrap_or_default(),
+            std::env::var("LASTFM_API_SECRET").unwrap_or_default(),
+            &settings.network,
+        ),
+        ListenBrainzClient::with_network(&settings.network),
+    ) {
+        (Ok(lastfm), Ok(listenbrainz)) => {
+            let mut manager = ScrobbleManager::new(lastfm, listenbrainz);
+            let sc = &settings.scrobbling;
+            manager.set_settings(ScrobbleSettings {
+                lastfm_enabled: sc.last_fm.enabled,
+                lastfm_username: sc.last_fm.username.clone(),
+                lastfm_session_key: sc.last_fm.session_key.clone(),
+                listenbrainz_enabled: sc.listen_brainz.enabled,
+                listenbrainz_token: sc.listen_brainz.token.clone(),
+            });
+            Some(Arc::new(tokio::sync::Mutex::new(manager)))
+        }
+        _ => None,
+    };
+
+    let saved_queue: Option<PlaybackQueueState> = if settings.playback.save_recent_song_and_queue {
+        store
+            .get_setting("saved_playback_queue_json")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    } else {
+        None
+    };
+    let restored_track = saved_queue
+        .as_ref()
+        .and_then(|q| q.index.and_then(|i| q.queue.get(i).cloned()));
+    let restored_duration = restored_track
+        .as_ref()
+        .and_then(|t| t.duration_secs)
+        .unwrap_or(0) as f64;
+    let restored_time = saved_queue
+        .as_ref()
+        .map(|q| q.position_secs.max(0.0))
+        .unwrap_or(0.0);
+    let restored_frac = if restored_duration > 0.5 {
+        (restored_time / restored_duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let restored_pos_text = format_duration(restored_time as u32);
+    let restored_dur_text = format_duration(restored_duration as u32);
+
+    let state = Rc::new(RefCell::new(AppState {
+        scrobble,
+        scrobbled_seq: 0,
+        discord: None,
+        discord_key: String::new(),
+        discord_last_attempt: None,
+        tray,
+        platform_window,
+        hotkeys,
+        muted: false,
+        catalog,
+        store,
+        settings,
+        runtime: runtime.handle().clone(),
+        player: None,
+        current_track: restored_track.clone(),
+        queue: saved_queue.as_ref().map(|q| q.queue.clone()).unwrap_or_default(),
+        queue_index: saved_queue.as_ref().and_then(|q| q.index),
+        play_seq: 0,
+        image_cache: HashMap::new(),
+        requested_images: HashSet::new(),
+        image_tx: image_queue,
+        event_tx: event_tx.clone(),
+        quick: CardList::new(),
+        rows: [CardList::new(), CardList::new(), CardList::new(), CardList::new()],
+        search: CardList::new(),
+        search_videos: CardList::new(),
+        search_suggestions: CardList::new(),
+        search_albums: CardList::new(),
+        search_artists: CardList::new(),
+        search_playlists: CardList::new(),
+        suggest_seq: 0,
+        genre_seq: 0,
+        liked: CardList::new(),
+        recent: CardList::new(),
+        queue_list: CardList::new(),
+        local_playlists: CardList::new(),
+        detail_tracks: CardList::new(),
+        detail_cards: [CardList::new(), CardList::new(), CardList::new()],
+        stats_artists: CardList::new(),
+        stats_albums: CardList::new(),
+        stats_tracks: CardList::new(),
+        stats_range_days: 30,
+        volume,
+        audio_quality,
+        repeat_mode,
+        shuffle_on,
+        shuffle_order: Vec::new(),
+        shuffle_cursor: 0,
+        duration: restored_duration,
+        current_time: restored_time,
+        position_frac: restored_frac,
+        seek_hold_until: Instant::now(),
+        loaded_at: None,
+        ended: false,
+        now_cover_key: None,
+        now_backdrop_key: None,
+        detail_cover_key: None,
+        last_position_text: restored_pos_text.clone(),
+        last_duration_text: restored_dur_text.clone(),
+        last_is_playing: false,
+        current_page: "home".to_string(),
+        back_page: "home".to_string(),
+        page_stack: Vec::new(),
+        detail_seq: 0,
+        detail_local_id: None,
+        lyrics_seq: 0,
+        lyrics_lines: Vec::new(),
+        lyrics_active: -1,
+        radio_seq: 0,
+        sponsor_seq: 0,
+        skip_segments: Vec::new(),
+        skip_tracker: SkipTracker::new(),
+        downloading: HashSet::new(),
+        sleep_deadline: None,
+        sleep_end_of_track: false,
+        saved_volume: volume,
+        last_queue_save: Instant::now(),
+        lastfm_password: String::new(),
+        stream_retry_count: 0,
+        all_genres: Vec::new(),
+        home_chip_pending: Vec::new(),
+        island: None,
+        island_open: false,
+        island_expanded: false,
+        pending_update_url: String::new(),
+    }));
+
+    install_models(&ui, &state.borrow());
+    install_callbacks(&ui, &state, &event_tx);
+    setup_island(&ui, &state);
+
+    {
+        let mut st = state.borrow_mut();
+        if let Some(track) = restored_track.clone() {
+            ui.set_now_title(track.title.clone().into());
+            ui.set_now_track_id(format!("track:{}", track.id).into());
+            ui.set_now_track_id(format!("track:{}", track.id).into());
+            ui.set_now_subtitle(track.subtitle().into());
+            ui.set_position(restored_frac);
+            ui.set_position_text(restored_pos_text.clone().into());
+            ui.set_duration_text(restored_dur_text.clone().into());
+            ui.set_liked(st.store.is_liked(&track.id));
+            st.request_now_images(&ui);
+        }
+        st.refresh_library(&ui);
+        st.refresh_local_playlists(&ui);
+        st.refresh_queue();
+        st.fetch_home(&ui);
+        st.fetch_genres(&ui);
+    }
+
+    let timer = slint::Timer::default();
+    {
+        let state_timer = state.clone();
+        let ui_weak = ui.as_weak();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(100),
+            move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let mut st = state_timer.borrow_mut();
+                    while let Ok(event) = event_rx.try_recv() {
+                        st.handle_event(&ui, event);
+                    }
+                    st.poll_player(&ui);
+                    st.tick_integrations(&ui);
+                }
+            },
+        );
+    }
+
+    if !startup_silent {
+        ui.show()?;
+    }
+    {
+        let restored_window = platform_win::restore_window_state();
+        let scale = ui.window().scale_factor().max(1.0);
+        let logical = restored_window.physical_to_logical(scale);
+        ui.window().set_size(slint::LogicalSize::new(
+            logical.width as f32,
+            logical.height as f32,
+        ));
+        if restored_window.has_saved_position() {
+            ui.window().set_position(slint::WindowPosition::Physical(
+                slint::PhysicalPosition::new(restored_window.x, restored_window.y),
+            ));
+        } else {
+            ui.window().set_position(slint::WindowPosition::Physical(
+                slint::PhysicalPosition::new(40, 40),
+            ));
+        }
+        if restored_window.maximized {
+            ui.window().set_maximized(true);
+        }
+    }
+    {
+        let st = state.borrow();
+        apply_dark_titlebar(&ui, &st.settings);
+    }
+    if let Some(link) = startup_link {
+        state.borrow_mut().handle_deep_link(&ui, link);
+    }
+    if state.borrow().settings.updates.auto_check_for_updates {
+        state.borrow().check_for_updates(&ui, false);
+    }
+    slint::run_event_loop()?;
+    state.borrow().persist_queue_state();
+    {
+        let size = ui.window().size();
+        let pos = ui.window().position();
+        let state = platform_win::WindowState {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: ui.window().is_maximized(),
+        };
+        let _ = platform_win::save_window_state(&state);
+    }
+    drop(timer);
+    Ok(())
+}
+
+/// Windows draws the non-client caption: ask DWM for a dark caption matching the Aira theme.
+#[cfg(target_os = "windows")]
+fn apply_dark_titlebar(ui: &AppWindow, settings: &AppSettings) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let handle = ui.window().window_handle();
+    let Ok(handle) = handle.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as isize;
+    let dark: i32 = 1;
+    unsafe {
+        // Windows 10 20H1+ / Windows 11.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+            (&dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        // Windows 11: caption, text and border colors (COLORREF = 0x00BBGGRR).
+        let theme = theme_from_settings(settings);
+        fn colorref(c: Rgba) -> u32 {
+            ((c.b as u32) << 16) | ((c.g as u32) << 8) | (c.r as u32)
+        }
+        let caption: u32 = colorref(theme.colors.surface);
+        let text: u32 = colorref(theme.colors.on_surface);
+        let border: u32 = colorref(theme.colors.background);
+        for (attr, color) in [(35u32, caption), (36u32, text), (34u32, border)] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_dark_titlebar(_ui: &AppWindow, _settings: &AppSettings) {}
+
+fn theme_from_settings(settings: &AppSettings) -> Theme {
+    Theme::derive(&ThemeInput {
+        mode: settings.appearance.theme_mode,
+        primary: settings.appearance.primary_color.clone(),
+        background: settings.appearance.background_color.clone(),
+        surface: settings.appearance.surface_color.clone(),
+        text: settings.appearance.text_color.clone(),
+        secondary_text: settings.appearance.secondary_text_color.clone(),
+    })
+}
+
+fn slint_color(c: Rgba) -> slint::Color {
+    slint::Color::from_argb_u8(c.a, c.r, c.g, c.b)
+}
+
+/// Extract a representative saturated accent from cover pixels for the old CoverGlow.
+fn accent_from_pixels(pixels: &[u8]) -> Option<Rgba> {
+    let mut sr = 0.0f64;
+    let mut sg = 0.0f64;
+    let mut sb = 0.0f64;
+    let mut sw = 0.0f64;
+    for (i, px) in pixels.chunks_exact(4).enumerate() {
+        if i % 24 != 0 || px[3] < 128 {
+            continue;
+        }
+        let r = px[0] as f64;
+        let g = px[1] as f64;
+        let b = px[2] as f64;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        if max < 40.0 {
+            continue;
+        }
+        let sat = (max - min) / max;
+        if sat < 0.16 {
+            continue;
+        }
+        let w = sat * (0.35 + max / 255.0);
+        sr += r * w;
+        sg += g * w;
+        sb += b * w;
+        sw += w;
+    }
+    if sw <= 0.0 {
+        return None;
+    }
+    let mut r = (sr / sw).clamp(0.0, 255.0);
+    let mut g = (sg / sw).clamp(0.0, 255.0);
+    let mut b = (sb / sw).clamp(0.0, 255.0);
+    // Lift dark covers a little so the glow remains visible on the dark theme.
+    let max = r.max(g).max(b);
+    if max > 0.0 && max < 150.0 {
+        let k = 150.0 / max;
+        r = (r * k).min(255.0);
+        g = (g * k).min(255.0);
+        b = (b * k).min(255.0);
+    }
+    Some(Rgba::new(r as u8, g as u8, b as u8))
+}
+
+fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    let theme = theme_from_settings(settings);
+    let c = &theme.colors;
+    let p = &theme.palette;
+    ui.set_theme_background(slint_color(c.background));
+    ui.set_theme_surface(slint_color(c.surface));
+    ui.set_theme_surface_variant(slint_color(c.surface_variant));
+    ui.set_theme_surface_bright(slint_color(c.surface_bright));
+    ui.set_theme_surface_dim(slint_color(c.surface_dim));
+    ui.set_theme_surface_container_lowest(slint_color(c.surface_container_lowest));
+    ui.set_theme_surface_container_low(slint_color(c.surface_container_low));
+    ui.set_theme_surface_container(slint_color(c.surface_container));
+    ui.set_theme_surface_container_high(slint_color(c.surface_container_high));
+    ui.set_theme_surface_container_highest(slint_color(c.surface_container_highest));
+    ui.set_theme_surface_tint(slint_color(c.surface_tint));
+    ui.set_theme_primary(slint_color(c.primary));
+    ui.set_theme_on_primary(slint_color(c.on_primary));
+    ui.set_theme_primary_container(slint_color(c.primary_container));
+    ui.set_theme_on_primary_container(slint_color(c.on_primary_container));
+    ui.set_theme_secondary(slint_color(c.secondary));
+    ui.set_theme_on_secondary(slint_color(c.on_secondary));
+    ui.set_theme_secondary_container(slint_color(c.secondary_container));
+    ui.set_theme_on_secondary_container(slint_color(c.on_secondary_container));
+    ui.set_theme_tertiary(slint_color(c.tertiary));
+    ui.set_theme_on_tertiary(slint_color(c.on_tertiary));
+    ui.set_theme_tertiary_container(slint_color(c.tertiary_container));
+    ui.set_theme_on_tertiary_container(slint_color(c.on_tertiary_container));
+    ui.set_theme_text(slint_color(c.on_surface));
+    ui.set_theme_on_background(slint_color(c.on_background));
+    ui.set_theme_on_surface(slint_color(c.on_surface));
+    ui.set_theme_on_surface_variant(slint_color(c.on_surface_variant));
+    ui.set_theme_outline(slint_color(c.outline));
+    ui.set_theme_outline_variant(slint_color(c.outline_variant));
+    ui.set_theme_error(slint_color(c.error));
+    ui.set_theme_on_error(slint_color(c.on_error));
+    ui.set_theme_error_container(slint_color(c.error_container));
+    ui.set_theme_on_error_container(slint_color(c.on_error_container));
+    ui.set_theme_inverse_surface(slint_color(c.inverse_surface));
+    ui.set_theme_inverse_on_surface(slint_color(c.inverse_on_surface));
+    ui.set_theme_inverse_primary(slint_color(c.inverse_primary));
+    ui.set_theme_palette_ground(slint_color(p.ground));
+    ui.set_theme_palette_surface1(slint_color(p.surface1));
+    ui.set_theme_palette_surface2(slint_color(p.surface2));
+    ui.set_theme_palette_hairline(slint_color(p.hairline));
+    ui.set_theme_palette_ink(slint_color(p.ink));
+    ui.set_theme_palette_muted(slint_color(p.muted));
+    let (g1, g2) = theme.accent_brush();
+    ui.set_theme_accent_gradient_start(slint_color(g1));
+    ui.set_theme_accent_gradient_end(slint_color(g2));
+    ui.set_theme_dark(theme.dark);
+    let preset = find_theme_preset(
+        &settings.appearance.background_color,
+        &settings.appearance.surface_color,
+        &settings.appearance.text_color,
+        &settings.appearance.primary_color,
+    )
+    .map(|p| p.id)
+    .unwrap_or("custom");
+    ui.set_theme_preset(preset.into());
+    ui.set_theme_primary_hex(c.primary.hex().into());
+    ui.set_theme_background_hex(c.background.hex().into());
+    ui.set_theme_surface_hex(c.surface.hex().into());
+    ui.set_theme_text_hex(c.on_surface.hex().into());
+    ui.set_theme_secondary_hex(c.on_surface_variant.hex().into());
+    ui.set_theme_secondary_raw(settings.appearance.secondary_text_color.clone().into());
+
+    let mini = &settings.desktop.mini_player;
+    ui.set_mini_theme_enabled(mini.theme_enabled);
+    let mini_bg = if mini.theme_enabled {
+        aira_core::theme::parse_hex(&mini.background_color).unwrap_or(c.surface)
+    } else {
+        c.surface
+    };
+    let mini_accent = if mini.theme_enabled {
+        aira_core::theme::parse_hex(&mini.accent_color).unwrap_or(c.primary)
+    } else {
+        c.primary
+    };
+    ui.set_mini_player_background(slint_color(mini_bg));
+    ui.set_mini_player_accent(slint_color(mini_accent));
+}
+
+fn language_code_from_label(label: &str) -> String {
+    let l = label.trim();
+    let lower = l.to_lowercase();
+    let code = match l {
+        "English" => "en-US",
+        "Az\u{0259}rbaycan" => "az-AZ",
+        "\u{7e41}\u{9ad4}\u{4e2d}\u{6587}" => "zh-Hant-TW",
+        "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064a}\u{0629}" => "ar-SA",
+        "Tiếng Việt" | "Tieng Viet" => "vi-VN",
+        "Italiano" => "it-IT",
+        "Deutsch" => "de-DE",
+        "Русский" => "ru-RU",
+        "Türkçe" | "Turkce" => "tr-TR",
+        "Suomi" => "fi-FI",
+        "Polski" => "pl-PL",
+        "Português" | "Portugues" => "pt-PT",
+        "Français" | "Francais" => "fr-FR",
+        "Español" | "Espanol" => "es-ES",
+        "Bahasa Indonesia" => "id-ID",
+        "Українська" => "uk-UA",
+        "עברית" => "iw-IL",
+        "Azərbaycanca" => "az-AZ",
+        "हिन्दी" => "hi-IN",
+        "ไทย" => "th-TH",
+        "Nederlands" => "nl-NL",
+        "한국어" => "ko-KR",
+        "Català" => "ca-ES",
+        "فارسی" => "fa-AF",
+        "Български" => "bg-BG",
+        "日本語" => "ja-JP",
+        "Svenska" => "sv-SE",
+        "Čeština" | "Cestina" => "cs-CZ",
+        "Magyar" => "hu-HU",
+        "Română" | "Romana" => "ro-RO",
+        "Ελληνικά" => "el-GR",
+        "العربية (Saudi Arabia)" => "ar-SA",
+        "中文 (Traditional Chinese)" => "zh-Hant-TW",
+        "中文 (Simplified Chinese)" | "中文" => "zh-CN",
+        other if other.contains('-') => return other.to_string(),
+        _ => {
+            if lower.contains("simplified") {
+                "zh-CN"
+            } else if lower.contains("traditional") {
+                "zh-Hant-TW"
+            } else if lower.contains("arabic") || l.contains("العربية") {
+                "ar-SA"
+            } else {
+                "en-US"
+            }
+        }
+    };
+    code.to_string()
+}
+
+fn language_label_from_code(code: &str) -> &'static str {
+    match code {
+        "en-US" => "English",
+        "vi-VN" => "Tiếng Việt",
+        "it-IT" => "Italiano",
+        "de-DE" => "Deutsch",
+        "ru-RU" => "Русский",
+        "tr-TR" => "Türkçe",
+        "fi-FI" => "Suomi",
+        "pl-PL" => "Polski",
+        "pt-PT" => "Português",
+        "fr-FR" => "Français",
+        "es-ES" => "Español",
+        "id-ID" => "Bahasa Indonesia",
+        "ar-SA" => "العربية (Saudi Arabia)",
+        "ja-JP" => "日本語",
+        "zh-CN" => "中文 (Simplified Chinese)",
+        "zh-Hant-TW" | "zh-TW" => "中文 (Traditional Chinese)",
+        "uk-UA" => "Українська",
+        "iw-IL" => "עברית",
+        "az-AZ" => "Azərbaycanca",
+        "hi-IN" => "हिन्दी",
+        "th-TH" => "ไทย",
+        "nl-NL" => "Nederlands",
+        "ko-KR" => "한국어",
+        "ca-ES" => "Català",
+        "fa-AF" => "فارسی",
+        "bg-BG" => "Български",
+        _ => "English",
+    }
+}
+
+fn eq_to_unit(db: f32) -> f32 {
+    ((db + 20.0) / 40.0).clamp(0.0, 1.0)
+}
+
+fn audio_quality_label(q: AudioQuality) -> &'static str {
+    q.legacy_label()
+}
+
+fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    ui.set_app_language(language_label_from_code(&settings.content.language).into());
+    ui.set_content_country(settings.content.location.clone().into());
+    ui.set_audio_quality(match settings.playback.audio_quality {
+        AudioQuality::High => "high",
+        AudioQuality::Medium => "standard",
+        AudioQuality::Low => "low",
+    }
+    .into());
+    ui.set_download_quality(audio_quality_label(settings.downloads.audio_quality).into());
+    ui.set_video_quality(settings.playback.video_quality.as_str().into());
+    ui.set_video_download_quality(settings.downloads.video_quality.as_str().into());
+    ui.set_autoplay_video(settings.playback.watch_video_instead_of_playing_audio);
+    ui.set_download_video(settings.downloads.download_video_enabled);
+    ui.set_download_folder(settings.downloads.download_folder.clone().into());
+    ui.set_send_listening_data(settings.privacy.send_back_to_google);
+    ui.set_explicit_enabled(settings.content.explicit_content_enabled);
+    ui.set_keep_playlist_offline(settings.content.keep_youtube_playlist_offline);
+    ui.set_local_tracking(settings.privacy.local_tracking_enabled);
+    ui.set_proxy_enabled(settings.network.using_proxy);
+    ui.set_proxy_type(match settings.network.proxy_type {
+        ProxyType::Http => "HTTP",
+        ProxyType::Socks => "SOCKS",
+    }
+    .into());
+    ui.set_proxy_host(settings.network.proxy_host.clone().into());
+    ui.set_proxy_port(settings.network.proxy_port.to_string().into());
+    ui.set_proxy_username_value(settings.network.proxy_username.clone().into());
+    ui.set_save_playback_state(settings.playback.save_state_of_playback);
+    ui.set_save_last_played(settings.playback.save_recent_song_and_queue);
+    ui.set_endless_queue(settings.playback.endless_queue);
+    ui.set_direct_stream(settings.network.direct_stream_enabled);
+    ui.set_launch_at_startup(settings.desktop.launch_at_startup);
+    ui.set_silent_startup(settings.desktop.silent_startup);
+    ui.set_preload_count(settings.playback.media_preload_count.to_string().into());
+    ui.set_crossfade_enabled(settings.playback.crossfade_enabled);
+    ui.set_crossfade_duration(
+        if settings.playback.crossfade_duration_ms == 0 {
+            "Auto".to_string()
+        } else {
+            format!("{}s", settings.playback.crossfade_duration_ms / 1000)
+        }
+        .into(),
+    );
+    ui.set_lyrics_provider(match settings.lyrics.provider {
+        LyricsProvider::Lrclib => "LRCLIB",
+        LyricsProvider::BetterLyrics => "BetterLyrics",
+        LyricsProvider::YouTube => "YouTube transcript",
+    }
+    .into());
+    ui.set_subtitle_language(settings.lyrics.youtube_subtitle_language.clone().into());
+    ui.set_discord_enabled(settings.discord.rich_presence_enabled);
+    ui.set_discord_button_1_label(settings.discord.button_one_label.clone().into());
+    ui.set_discord_button_1_url(settings.discord.button_one_url.clone().into());
+    ui.set_discord_button_2_label(settings.discord.button_two_label.clone().into());
+    ui.set_discord_button_2_url(settings.discord.button_two_url.clone().into());
+    ui.set_discord_small_image_url(settings.discord.small_image_url.clone().into());
+    ui.set_sponsorblock_enabled(settings.sponsor_block.enabled);
+    ui.set_sponsorblock_categories(settings.sponsorblock_enabled_categories().join(", ").into());
+    let cats = &settings.sponsor_block.categories;
+    ui.set_cat_sponsor(cats.sponsor);
+    ui.set_cat_selfpromo(cats.selfpromo);
+    ui.set_cat_interaction(cats.interaction);
+    ui.set_cat_intro(cats.intro);
+    ui.set_cat_outro(cats.outro);
+    ui.set_cat_preview(cats.preview);
+    ui.set_cat_music_offtopic(cats.music_offtopic);
+    ui.set_cat_poi_highlight(cats.poi_highlight);
+    ui.set_cat_filler(cats.filler);
+    ui.set_backup_downloaded(settings.backup.backup_downloaded);
+    ui.set_auto_check_updates(settings.updates.auto_check_for_updates);
+    let eq = &settings.equalizer;
+    ui.set_eq_enabled(eq.enabled);
+    ui.set_eq_preset(if eq.preset_name.is_empty() {
+        "Flat".to_string()
+    } else {
+        eq.preset_name.clone()
+    }
+    .into());
+    ui.set_eq_preamp(eq_to_unit(eq.preamp));
+    ui.set_eq_band1(eq_to_unit(eq.band_amps[0]));
+    ui.set_eq_band2(eq_to_unit(eq.band_amps[1]));
+    ui.set_eq_band3(eq_to_unit(eq.band_amps[2]));
+    ui.set_eq_band4(eq_to_unit(eq.band_amps[3]));
+    ui.set_eq_band5(eq_to_unit(eq.band_amps[4]));
+    ui.set_eq_band6(eq_to_unit(eq.band_amps[5]));
+    ui.set_eq_band7(eq_to_unit(eq.band_amps[6]));
+    ui.set_eq_band8(eq_to_unit(eq.band_amps[7]));
+    ui.set_eq_band9(eq_to_unit(eq.band_amps[8]));
+    ui.set_eq_band10(eq_to_unit(eq.band_amps[9]));
+    ui.set_app_fullscreen(false);
+    ui.set_listenbrainz_enabled(settings.scrobbling.listen_brainz.enabled);
+    ui.set_listenbrainz_token(settings.scrobbling.listen_brainz.token.clone().into());
+    ui.set_lastfm_enabled(settings.scrobbling.last_fm.enabled);
+    ui.set_lastfm_connected(!settings.scrobbling.last_fm.session_key.is_empty());
+    ui.set_lastfm_username(settings.scrobbling.last_fm.username.clone().into());
+    ui.set_show_login(false);
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+    }
+}
+
+fn install_models(ui: &AppWindow, st: &AppState) {
+    ui.set_quick_items(ModelRc::from(st.quick.model.clone()));
+    ui.set_row1_items(ModelRc::from(st.rows[0].model.clone()));
+    ui.set_row2_items(ModelRc::from(st.rows[1].model.clone()));
+    ui.set_row3_items(ModelRc::from(st.rows[2].model.clone()));
+    ui.set_row4_items(ModelRc::from(st.rows[3].model.clone()));
+    ui.set_search_items(ModelRc::from(st.search.model.clone()));
+    ui.set_search_videos(ModelRc::from(st.search_videos.model.clone()));
+    ui.set_search_suggestion_cards(ModelRc::from(st.search_suggestions.model.clone()));
+    ui.set_search_albums(ModelRc::from(st.search_albums.model.clone()));
+    ui.set_search_artists(ModelRc::from(st.search_artists.model.clone()));
+    ui.set_search_playlists(ModelRc::from(st.search_playlists.model.clone()));
+    ui.set_liked_items(ModelRc::from(st.liked.model.clone()));
+    ui.set_recent_items(ModelRc::from(st.recent.model.clone()));
+    ui.set_queue_items(ModelRc::from(st.queue_list.model.clone()));
+    ui.set_local_playlists(ModelRc::from(st.local_playlists.model.clone()));
+    ui.set_detail_tracks(ModelRc::from(st.detail_tracks.model.clone()));
+    ui.set_detail_cards_a(ModelRc::from(st.detail_cards[0].model.clone()));
+    ui.set_detail_cards_b(ModelRc::from(st.detail_cards[1].model.clone()));
+    ui.set_detail_cards_c(ModelRc::from(st.detail_cards[2].model.clone()));
+    ui.set_stats_artists(ModelRc::from(st.stats_artists.model.clone()));
+    ui.set_stats_albums(ModelRc::from(st.stats_albums.model.clone()));
+    ui.set_stats_tracks(ModelRc::from(st.stats_tracks.model.clone()));
+}
+
+fn install_callbacks(
+    ui: &AppWindow,
+    state: &Rc<RefCell<AppState>>,
+    _event_tx: &Sender<UiEvent>,
+) {
+    let weak = ui.as_weak();
+
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_home(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.current_page = "home".into();
+                ui.set_active_page("home".into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_search(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.current_page = "search".into();
+                ui.set_active_page("search".into());
+                s.refresh_search_history(&ui);
+                if ui.get_search_text().is_empty() {
+                    ui.set_search_tab("all".into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_library(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.current_page = "library".into();
+                ui.set_active_page("library".into());
+                s.refresh_library(&ui);
+                s.refresh_local_playlists(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_settings(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.current_page = "settings".into();
+                ui.set_active_page("settings".into());
+                ui.set_audio_quality(
+                    match s.settings.playback.audio_quality {
+                        AudioQuality::High => "high",
+                        AudioQuality::Medium => "standard",
+                        AudioQuality::Low => "low",
+                    }
+                    .into(),
+                );
+                ui.set_repeat_mode(s.repeat_mode.clone().into());
+                ui.set_shuffle_on(s.shuffle_on);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_back(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let target = s.page_stack.pop().unwrap_or_else(|| s.back_page.clone());
+                if target == "detail" {
+                    s.current_page = "detail".into();
+                    ui.set_active_page("detail".into());
+                    return;
+                }
+                s.current_page = target.clone();
+                ui.set_active_page(target.into());
+                if s.current_page == "library" {
+                    s.refresh_library(&ui);
+                    s.refresh_local_playlists(&ui);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_search(move |query| {
+            let q = query.trim().to_string();
+            if q.is_empty() {
+                return;
+            }
+            let Some(ui) = w.upgrade() else { return };
+            ui.set_active_page("search".into());
+            ui.set_search_text(q.clone().into());
+            ui.set_search_tab("all".into());
+            ui.set_search_field_active(false);
+            ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
+            ui.set_is_loading(true);
+            let mut s = st.borrow_mut();
+            s.current_page = "search".into();
+            s.suggest_seq += 1;
+            let _ = s.store.add_search_history(&q);
+            s.refresh_search_history(&ui);
+            s.set_card_list(ListRef::SearchSuggestions, &[], 80);
+            let catalog = s.catalog.clone();
+            let tx = s.event_tx.clone();
+            let rt = s.runtime.clone();
+            rt.spawn(async move {
+                let result = catalog.search_all(&q).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::Search(result));
+            });
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_search_query_edited(move |query| {
+            let Some(ui) = w.upgrade() else { return };
+            let q = query.trim().to_string();
+            let mut s = st.borrow_mut();
+            s.suggest_seq += 1;
+            let seq = s.suggest_seq;
+            if q.is_empty() {
+                s.set_card_list(ListRef::SearchSuggestions, &[], 80);
+                ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
+                return;
+            }
+            let catalog = s.catalog.clone();
+            let tx = s.event_tx.clone();
+            s.runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                let result = catalog
+                    .suggestions(&q)
+                    .await
+                    .map(|s| (s.terms, s.cards))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::Suggestions { seq, result });
+            });
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_search_suggest(move |query| {
+            let q = query.trim().to_string();
+            if q.is_empty() {
+                return;
+            }
+            if let Some(ui) = w.upgrade() {
+                ui.set_search_text(q.clone().into());
+                ui.set_search_field_active(false);
+                let mut s = st.borrow_mut();
+                s.run_search(&ui, &q);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_clear_search_history(move || {
+            if let Some(ui) = w.upgrade() {
+                let s = st.borrow();
+                let _ = s.store.clear_search_history();
+                s.refresh_search_history(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_home_genre_selected(move |id| {
+            let Some(ui) = w.upgrade() else { return };
+            let id = id.to_string();
+            let mut s = st.borrow_mut();
+            if id.is_empty() {
+                if s.current_page != "home" {
+                    s.page_stack.clear();
+                    s.current_page = "home".into();
+                    s.back_page = "home".into();
+                    ui.set_active_page("home".into());
+                }
+                if s.quick.entries.is_empty() && s.rows[0].entries.is_empty() {
+                    s.fetch_home(&ui);
+                }
+                return;
+            }
+            s.genre_seq += 1;
+            let seq = s.genre_seq;
+            let catalog = s.catalog.clone();
+            let tx = s.event_tx.clone();
+            ui.set_is_loading(true);
+            s.runtime.spawn(async move {
+                let result = catalog.genre_page(&id).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::GenrePage { seq, result });
+            });
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_search_video(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::SearchVideos, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_set_search_tab(move |tab| {
+            if let Some(ui) = w.upgrade() {
+                ui.set_search_tab(tab);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_quick(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::Quick, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_row(move |row, idx| {
+            if let Some(ui) = w.upgrade() {
+                if (1..=4).contains(&row) {
+                    st.borrow_mut().activate_list(
+                        &ui,
+                        ListRef::Row(row as usize - 1),
+                        idx.max(0) as usize,
+                    );
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_search(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::Search, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_search_album(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some(card) = s.search_albums.entries.get(idx.max(0) as usize).cloned() {
+                    s.open_detail(&ui, card.kind, card.id);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_search_artist(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some(card) = s.search_artists.entries.get(idx.max(0) as usize).cloned() {
+                    s.open_detail(&ui, card.kind, card.id);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_search_playlist(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some(card) = s.search_playlists.entries.get(idx.max(0) as usize).cloned() {
+                    s.open_detail(&ui, card.kind, card.id);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_liked(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::Liked, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_stats_track(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::StatsTracks, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_recent(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::Recent, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_queue(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let i = idx.max(0) as usize;
+                if let Some(track) = s.queue.get(i).cloned() {
+                    let queue = s.queue.clone();
+                    s.play_track(&ui, track, queue, i);
+                }
+            }
+        });
+    }
+
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_queue_like(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let idx = idx.max(0) as usize;
+                let Some(track) = s.queue.get(idx).cloned() else { return };
+                let liked = !s.store.is_liked(&track.id);
+                let _ = s.store.set_liked(&track, liked);
+                if s.current_track.as_ref().map(|t| t.id == track.id).unwrap_or(false) {
+                    ui.set_liked(liked);
+                }
+                s.refresh_queue();
+                s.refresh_library(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_queue_remove(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let idx = idx.max(0) as usize;
+                if idx >= s.queue.len() {
+                    return;
+                }
+                s.queue.remove(idx);
+                let mut stop_now = false;
+                match s.queue_index {
+                    Some(cur) if idx < cur => s.queue_index = Some(cur - 1),
+                    Some(cur) if idx == cur => {
+                        if s.queue.is_empty() {
+                            s.queue_index = None;
+                            stop_now = true;
+                        } else {
+                            let next = idx.min(s.queue.len() - 1);
+                            s.queue_index = Some(next);
+                            let track = s.queue[next].clone();
+                            let queue = s.queue.clone();
+                            s.play_track(&ui, track, queue, next);
+                        }
+                    }
+                    _ => {}
+                }
+                if stop_now {
+                    if let Some(player) = &s.player {
+                        let _ = player.stop();
+                    }
+                    s.player = None;
+                    s.current_track = None;
+                    s.ended = true;
+                    s.last_is_playing = false;
+                    ui.set_now_visible(false);
+                    ui.set_is_playing(false);
+                    ui.set_now_title("Select a track".into());
+                    ui.set_now_track_id("".into());
+                    ui.set_now_subtitle("Aira".into());
+                }
+                if s.shuffle_on {
+                    let cur = s.queue_index.unwrap_or(0);
+                    s.rebuild_shuffle_order(cur);
+                }
+                s.refresh_queue();
+                s.persist_queue_state();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_queue_move(move |from, to| {
+            if let Some(_ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let len = s.queue.len();
+                if len < 2 {
+                    return;
+                }
+                let from = from.max(0) as usize;
+                let to = to.max(0) as usize;
+                if from >= len || to >= len || from == to {
+                    return;
+                }
+                let track = s.queue.remove(from);
+                s.queue.insert(to, track);
+                if let Some(cur) = s.queue_index {
+                    s.queue_index = Some(if cur == from {
+                        to
+                    } else if from < cur && to >= cur {
+                        cur - 1
+                    } else if from > cur && to <= cur {
+                        cur + 1
+                    } else {
+                        cur
+                    });
+                }
+                if s.shuffle_on {
+                    let cur = s.queue_index.unwrap_or(0);
+                    s.rebuild_shuffle_order(cur);
+                }
+                s.refresh_queue();
+                s.persist_queue_state();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_queue_dedupe(move || {
+            if let Some(_ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if s.queue.len() < 2 {
+                    return;
+                }
+                let current_id = s
+                    .queue_index
+                    .and_then(|i| s.queue.get(i))
+                    .map(|t| t.id.clone());
+                let mut seen = HashSet::new();
+                let mut deduped = Vec::with_capacity(s.queue.len());
+                for track in s.queue.drain(..) {
+                    if seen.insert(track.id.clone()) {
+                        deduped.push(track);
+                    }
+                }
+                let new_index = current_id.and_then(|id| deduped.iter().position(|t| t.id == id));
+                s.queue = deduped;
+                if new_index.is_some() {
+                    s.queue_index = new_index;
+                } else if s.queue.is_empty() {
+                    s.queue_index = None;
+                } else if let Some(cur) = s.queue_index {
+                    s.queue_index = Some(cur.min(s.queue.len() - 1));
+                }
+                if s.shuffle_on {
+                    let cur = s.queue_index.unwrap_or(0);
+                    s.rebuild_shuffle_order(cur);
+                }
+                s.refresh_queue();
+                s.persist_queue_state();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_detail_card(move |section, idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let sec = section.max(0) as usize;
+                if sec < 3 {
+                    if let Some(card) = s.detail_cards[sec].entries.get(idx.max(0) as usize).cloned() {
+                        s.open_detail(&ui, card.kind, card.id);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_detail_track(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let entries = s.detail_tracks.entries.clone();
+                let tracks: Vec<Track> = entries.iter().filter_map(|c| c.track.clone()).collect();
+                let i = idx.max(0) as usize;
+                if let Some(card) = entries.get(i) {
+                    if let Some(track) = card.track.clone() {
+                        let start = tracks
+                            .iter()
+                            .position(|t| t.id == track.id)
+                            .unwrap_or(i);
+                        s.play_track(&ui, track, tracks, start);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_detail_all(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let tracks: Vec<Track> = s
+                    .detail_tracks
+                    .entries
+                    .iter()
+                    .filter_map(|c| c.track.clone())
+                    .collect();
+                if let Some(first) = tracks.first().cloned() {
+                    s.play_track(&ui, first, tracks, 0);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_detail_download(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let tracks = s.detail_tracks_vec();
+                if tracks.is_empty() {
+                    if let Some(track) = s.current_track.clone() {
+                        s.download_track(&ui, track);
+                    }
+                } else {
+                    for track in tracks {
+                        s.download_track(&ui, track);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_detail_toggle_like(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let tracks = s.detail_tracks_vec();
+                if tracks.is_empty() {
+                    s.toggle_like_current(&ui);
+                } else {
+                    let any_liked = tracks.iter().any(|t| s.store.is_liked(&t.id));
+                    let target = !any_liked;
+                    for track in &tracks {
+                        let _ = s.store.set_liked(track, target);
+                    }
+                    if let Some(cur) = &s.current_track {
+                        if tracks.iter().any(|t| t.id == cur.id) {
+                            ui.set_liked(target);
+                        }
+                    }
+                    s.refresh_library(&ui);
+                    s.refresh_detail_liked(&ui);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_detail_start_radio(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.detail_first_track().or_else(|| s.current_track.clone()) else {
+                    return;
+                };
+                s.radio_seq += 1;
+                let seq = s.radio_seq;
+                let catalog = s.catalog.clone();
+                let tx = s.event_tx.clone();
+                let rt = s.runtime.clone();
+                rt.spawn(async move {
+                    let result = catalog.radio_tracks(&track.id).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(UiEvent::Radio { seq, result });
+                });
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_detail_toggle_shuffle(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let mut tracks = s.detail_tracks_vec();
+                if tracks.is_empty() {
+                    s.toggle_shuffle_state(&ui);
+                } else {
+                    let cur = s.queue_index.unwrap_or(0);
+                    s.shuffle_on = !s.shuffle_on;
+                    s.settings.playback.shuffle = s.shuffle_on;
+                    let _ = s.settings.save(&s.store);
+                    ui.set_shuffle_on(s.shuffle_on);
+                    if s.shuffle_on {
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(1);
+                        let mut state = seed | 1;
+                        for i in (1..tracks.len()).rev() {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            let j = (state as usize) % (i + 1);
+                            tracks.swap(i, j);
+                        }
+                        let _ = cur;
+                    }
+                    if let Some(first) = tracks.first().cloned() {
+                        s.play_track(&ui, first, tracks, 0);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_local_playlist(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some(card) = s.local_playlists.entries.get(idx.max(0) as usize).cloned() {
+                    if let Ok(id) = card.id.parse::<i64>() {
+                        s.open_local_detail(&ui, id);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_create_playlist(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let n = s.store.local_playlists().map(|v| v.len() + 1).unwrap_or(1);
+                let name = format!("Плейлист {n}");
+                if let Ok(id) = s.store.create_playlist(&name) {
+                    s.refresh_local_playlists(&ui);
+                    s.open_local_detail(&ui, id);
+                } else {
+                    ui.set_status_text("Не удалось создать плейлист".into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_playlist_picker(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.refresh_local_playlists(&ui);
+                ui.set_show_playlist_picker(true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_close_playlist_picker(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_playlist_picker(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_add_current_to_playlist(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let card = s.local_playlists.entries.get(idx.max(0) as usize).cloned();
+                let track = s.current_track.clone();
+                if let (Some(card), Some(track)) = (card, track) {
+                    if let Ok(id) = card.id.parse::<i64>() {
+                        if s.store.add_track_to_playlist(id, &track).is_ok() {
+                            s.refresh_local_playlists(&ui);
+                            if s.detail_local_id == Some(id) {
+                                s.apply_local_detail(&ui, id);
+                            }
+                        }
+                    }
+                } else {
+                }
+                ui.set_show_playlist_picker(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_add_current_to_detail(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let (Some(id), Some(track)) = (s.detail_local_id, s.current_track.clone()) {
+                    if s.store.add_track_to_playlist(id, &track).is_ok() {
+                        s.apply_local_detail(&ui, id);
+                        s.refresh_local_playlists(&ui);
+                    }
+                } else {
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_now_playing(move || {
+            if let Some(ui) = w.upgrade() {
+                if st.borrow().current_track.is_none() {
+                    return;
+                }
+                ui.set_now_visible(true);
+                st.borrow_mut().request_now_images(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_close_now_playing(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_now_visible(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_open_queue_tab(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_np_tab("queue".into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_lyrics(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_np_tab("lyrics".into());
+                let mut s = st.borrow_mut();
+                let Some(track) = s.current_track.clone() else {
+                    ui.set_lyrics_loading(false);
+                    ui.set_lyrics_text("".into());
+                    ui.set_lyrics_meta("".into());
+                    return;
+                };
+                s.request_lyrics(&ui, track);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_start_radio(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.radio_seq += 1;
+                let seq = s.radio_seq;
+                let Some(track) = s.current_track.clone() else {
+                    return;
+                };
+                let catalog = s.catalog.clone();
+                let tx = s.event_tx.clone();
+                let rt = s.runtime.clone();
+                rt.spawn(async move {
+                    let result = catalog.radio_tracks(&track.id).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(UiEvent::Radio { seq, result });
+                });
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_toggle_play(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().toggle_play_pause(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_prev_track(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().step_track(&ui, -1);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_next_track(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().step_track(&ui, 1);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_toggle_shuffle(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.shuffle_on = !s.shuffle_on;
+                if s.shuffle_on {
+                    let cur = s.queue_index.unwrap_or(0);
+                    s.rebuild_shuffle_order(cur);
+                } else {
+                    s.shuffle_order.clear();
+                    s.shuffle_cursor = 0;
+                }
+                s.settings.playback.shuffle = s.shuffle_on;
+                let _ = s.store.set_setting("shuffle", if s.shuffle_on { "1" } else { "0" });
+                let _ = s.settings.save(&s.store);
+                ui.set_shuffle_on(s.shuffle_on);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_cycle_repeat(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let next = match s.repeat_mode.as_str() {
+                    "off" => "all",
+                    "all" => "one",
+                    _ => "off",
+                };
+                s.repeat_mode = next.to_string();
+                s.settings.playback.repeat_mode = match next {
+                    "all" => SettingsRepeatMode::All,
+                    "one" => SettingsRepeatMode::One,
+                    _ => SettingsRepeatMode::Off,
+                };
+                let _ = s.store.set_setting("repeat_mode", next);
+                let _ = s.settings.save(&s.store);
+                ui.set_repeat_mode(next.into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_set_quality(move |q| {
+            if let Some(ui) = w.upgrade() {
+                let aq = match q.as_str() {
+                    "high" => AudioQuality::High,
+                    "low" => AudioQuality::Low,
+                    "medium" => AudioQuality::Medium,
+                    _ => AudioQuality::Medium,
+                };
+                let value = aq.as_str();
+                let ui_value = match aq {
+                    AudioQuality::High => "high",
+                    AudioQuality::Medium => "standard",
+                    AudioQuality::Low => "low",
+                };
+                let mut s = st.borrow_mut();
+                s.audio_quality = value.to_string();
+                s.settings.playback.audio_quality = aq;
+                let _ = s.store.set_setting("audio_quality", value);
+                let _ = s.settings.save(&s.store);
+                ui.set_audio_quality(ui_value.into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_clear_recent(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let _ = s.store.clear_recent();
+                s.refresh_library(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_seek(move |value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let v = value.clamp(0.0, 1.0);
+            if (v - s.position_frac).abs() < 0.003 {
+                return;
+            }
+            let dur = s.duration;
+            if dur > 0.5 {
+                if let Some(player) = &s.player {
+                    let target = (v as f64) * dur;
+                    let _ = player.seek_absolute(target);
+                    s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
+                    s.position_frac = v;
+                    s.current_time = target;
+                    ui.set_position(v);
+                    let text = format_duration(target as u32);
+                    s.last_position_text = text.clone();
+                    ui.set_position_text(text.into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_set_volume(move |value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let v = value.clamp(0.0, 1.0);
+            if (v - s.volume).abs() < 0.002 {
+                return;
+            }
+            s.volume = v;
+            s.saved_volume = v;
+            if s.muted {
+                s.muted = false;
+                if let Some(player) = &s.player {
+                    let _ = player.set_mute(false);
+                }
+            }
+            ui.set_volume(v);
+            if let Some(player) = &s.player {
+                let _ = player.set_volume(v as f64 * 100.0);
+            }
+            let _ = s.store.set_setting("volume", &format!("{v:.4}"));
+            s.settings.playback.player_volume = v;
+            let _ = s.settings.save(&s.store);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_toggle_like(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let Some(track) = s.current_track.clone() else { return };
+            let liked = !s.store.is_liked(&track.id);
+            if s.store.set_liked(&track, liked).is_ok() {
+                ui.set_liked(liked);
+                s.refresh_library(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_statistics(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                ui.set_active_page("statistics".into());
+                s.refresh_library(&ui);
+                s.refresh_statistics(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_setting_changed(move |section, value| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.handle_setting_changed(&ui, &section, &value);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_theme_preset_changed(move |preset| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let p = preset.as_str();
+                if p != "custom" {
+                    if let Some(found) = WAVORA_THEME_PRESETS.iter().find(|t| t.id == p) {
+                        s.settings.appearance.background_color = found.background.to_string();
+                        s.settings.appearance.surface_color = found.surface.to_string();
+                        s.settings.appearance.text_color = found.text.to_string();
+                        s.settings.appearance.primary_color = found.primary.to_string();
+                        s.settings.appearance.secondary_text_color = "auto".to_string();
+                        s.settings.appearance.theme_mode = if p == "sepia" || p == "paper" {
+                            aira_core::settings::ThemeMode::Light
+                        } else {
+                            aira_core::settings::ThemeMode::Dark
+                        };
+                        let _ = s.settings.save(&s.store);
+                        apply_theme_to_ui(&ui, &s.settings);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_theme_color_clicked(move |field| {
+            if let Some(ui) = w.upgrade() {
+                let _ = st.borrow();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_reset_theme(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.settings.reset_theme_to_defaults();
+                let _ = s.settings.save(&s.store);
+                apply_theme_to_ui(&ui, &s.settings);
+                sync_settings_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_theme_color_set(move |field, value| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let f = field.as_str();
+                let v = value.trim();
+                let mut changed = false;
+                match f {
+                    "primary" | "background" | "surface" | "text" => {
+                        if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                            let hex = parsed.hex();
+                            match f {
+                                "primary" => s.settings.appearance.primary_color = hex,
+                                "background" => s.settings.appearance.background_color = hex,
+                                "surface" => s.settings.appearance.surface_color = hex,
+                                _ => s.settings.appearance.text_color = hex,
+                            }
+                            changed = true;
+                        }
+                    }
+                    "secondary-text" => {
+                        if v.eq_ignore_ascii_case("auto") {
+                            s.settings.appearance.secondary_text_color = "auto".to_string();
+                            changed = true;
+                        } else if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                            s.settings.appearance.secondary_text_color = parsed.hex();
+                            changed = true;
+                        }
+                    }
+                    "mini-background" => {
+                        if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                            s.settings.desktop.mini_player.background_color = parsed.hex();
+                            changed = true;
+                        }
+                    }
+                    "mini-accent" => {
+                        if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                            s.settings.desktop.mini_player.accent_color = parsed.hex();
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if changed {
+                    let _ = s.settings.save(&s.store);
+                    apply_theme_to_ui(&ui, &s.settings);
+                    sync_settings_to_ui(&ui, &s.settings);
+                } else {
+                    ui.set_status_text("Неверный формат цвета. Используйте #RRGGBB".into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_onboarding_finished(move |language| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if !language.trim().is_empty() {
+                    s.settings.content.language = language_code_from_label(&language);
+                }
+                let _ = s.settings.save(&s.store);
+                ui.set_show_onboarding(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_login_close(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_login(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_retry_home(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow().fetch_home(&ui);
+                st.borrow().fetch_genres(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_close_mini_player(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some(player) = &s.player {
+                    let _ = player.stop();
+                }
+                s.player = None;
+                s.current_track = None;
+                s.queue.clear();
+                s.queue_index = None;
+                s.shuffle_order.clear();
+                s.shuffle_cursor = 0;
+                s.current_time = 0.0;
+                s.duration = 0.0;
+                s.ended = true;
+                ui.set_now_visible(false);
+                ui.set_is_playing(false);
+                ui.set_liked(false);
+                ui.set_position(0.0);
+                ui.set_position_text("0:00".into());
+                ui.set_duration_text("0:00".into());
+                ui.set_now_title("Select a track".into());
+                ui.set_now_track_id("".into());
+                ui.set_now_subtitle("Aira".into());
+                s.discord_key.clear();
+                s.refresh_queue();
+                s.persist_queue_state();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_toggle_mini_player(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().toggle_island(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_eq_value_changed(move |field, value| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let db = value.clamp(0.0, 1.0) * 40.0 - 20.0;
+                let name = field.as_str();
+                if name == "preamp" {
+                    s.settings.equalizer.set_preamp_db(db);
+                } else {
+                    let idx = match name {
+                        "band1" => 0,
+                        "band2" => 1,
+                        "band3" => 2,
+                        "band4" => 3,
+                        "band5" => 4,
+                        "band6" => 5,
+                        "band7" => 6,
+                        "band8" => 7,
+                        "band9" => 8,
+                        "band10" => 9,
+                        _ => 0,
+                    };
+                    s.settings.equalizer.set_band_db(idx, db);
+                }
+                if s.settings.equalizer.preset_name.is_empty() {
+                    s.settings.equalizer.preset_name = "Custom 1".to_string();
+                }
+                let preset = s.settings.equalizer.preset_name.clone();
+                ui.set_eq_preset(preset.into());
+                let _ = s.settings.save(&s.store);
+                s.apply_playback_processing();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_open_now_playing_menu(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_now_menu(true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_open_now_playing_menu(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_now_menu(true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_lyrics_seek(move |ms| {
+            if ms <= 0 {
+                return;
+            }
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let target = ms as f64 / 1000.0;
+                if let Some(player) = &s.player {
+                    let _ = player.seek_absolute(target);
+                    s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
+                    s.current_time = target;
+                    let frac = if s.duration > 0.5 {
+                        (target / s.duration).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    s.position_frac = frac;
+                    ui.set_position(frac);
+                    ui.set_position_text(format_duration(target as u32).into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_login_start_oauth(move || {
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_login_kind() == "discord" {
+                ui.set_login_manual(true);
+                return;
+            }
+            let (catalog, runtime, tx) = {
+                let s = st.borrow();
+                (s.catalog.clone(), s.runtime.clone(), s.event_tx.clone())
+            };
+            ui.set_login_busy(true);
+            ui.set_login_oauth_code("".into());
+            ui.set_login_status("".into());
+            runtime.spawn(async move {
+                match catalog.auth_get_code().await {
+                    Ok(code) => {
+                        let _ = tx.send(UiEvent::LoginCode {
+                            user_code: code.user_code.clone(),
+                            url: code.verification_url.clone(),
+                        });
+                        let result = catalog
+                            .auth_wait_login(&code)
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(UiEvent::LoginDone(result));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::LoginDone(Err(format!("{e:#}"))));
+                    }
+                }
+            });
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_login_open_url(move || {
+            if let Some(ui) = w.upgrade() {
+                let url = ui.get_login_oauth_url();
+                let url = if url.trim().is_empty() { "https://www.google.com/device".to_string() } else { url.to_string() };
+                open_external_url(&url);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_dlg_check_toggle(move |value| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let v = value.to_string();
+                if let Some(pos) = s.home_chip_pending.iter().position(|x| x == &v) {
+                    s.home_chip_pending.remove(pos);
+                } else {
+                    s.home_chip_pending.push(v);
+                }
+                let pending = s.home_chip_pending.clone();
+                let opts: Vec<CheckOption> = s.all_genres.iter().map(|g| CheckOption {
+                    label: g.name.clone().into(),
+                    value: g.name.clone().into(),
+                    checked: pending.iter().any(|x| x == &g.name),
+                }).collect();
+                ui.set_dlg_check_options(model_rc(opts));
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_home_chips_save(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.settings.content.home_genre_chip_titles = s.home_chip_pending.clone();
+                let _ = s.settings.save(&s.store);
+                ui.set_dlg_visible(false);
+                let items = s.all_genres.clone();
+                s.apply_genres(&ui, &items);
+            }
+        });
+    }
+    let _ = weak;
+}
+
+#[derive(Debug)]
+enum UiEvent {
+    Home(Result<HomeFeed, String>),
+    Search(Result<SearchResults, String>),
+    Suggestions {
+        seq: u64,
+        result: Result<(Vec<String>, Vec<Card>), String>,
+    },
+    Genres(Result<Vec<GenreItem>, String>),
+    GenrePage {
+        seq: u64,
+        result: Result<GenrePage, String>,
+    },
+    Detail {
+        seq: u64,
+        result: Result<DetailPage, String>,
+    },
+    Lyrics {
+        seq: u64,
+        result: Result<LyricsData, String>,
+        meta: String,
+        doc: Option<LyricsDocument>,
+    },
+    LyricsCache {
+        track_id: String,
+        provider: LyricsProviderId,
+        raw: String,
+        doc: LyricsDocument,
+    },
+    Radio {
+        seq: u64,
+        result: Result<Vec<Track>, String>,
+    },
+    StreamResolved {
+        seq: u64,
+        track: Track,
+        result: Result<String, String>,
+    },
+    Image {
+        key: String,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
+    SkipSegments {
+        seq: u64,
+        result: Result<Vec<SkipSegment>, String>,
+    },
+    Platform(platform_win::WindowEvent),
+    DownloadDone {
+        track: Track,
+        file_path: String,
+        quality: String,
+        result: Result<u64, String>,
+    },
+    LastFmLogin(Result<String, String>),
+    LoginCode { user_code: String, url: String },
+    LoginDone(Result<(), String>),
+    UpdateCheck(Result<UpdateInfo, String>),
+}
+
+#[derive(Clone, Debug)]
+struct UpdateInfo {
+    version: String,
+    notes: String,
+    url: String,
+}
+
+const APP_VERSION: &str = "1.0.5";
+
+fn version_newer(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect()
+    };
+    parse(latest) > parse(current)
+}
+
+
+struct ImageJob {
+    key: String,
+    url: String,
+    size: u32,
+    blur: bool,
+}
+
+#[derive(Default)]
+struct ImageQueue {
+    inner: Mutex<VecDeque<ImageJob>>,
+    cv: Condvar,
+}
+
+impl ImageQueue {
+    fn push(&self, job: ImageJob) {
+        if let Ok(mut q) = self.inner.lock() {
+            q.push_back(job);
+            self.cv.notify_one();
+        }
+    }
+
+    fn pop(&self) -> ImageJob {
+        let mut q = self.inner.lock().unwrap();
+        loop {
+            if let Some(job) = q.pop_front() {
+                return job;
+            }
+            q = self.cv.wait(q).unwrap();
+        }
+    }
+}
+
+fn image_worker(queue: Arc<ImageQueue>, tx: Sender<UiEvent>, proxy_url: Option<String>) {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(8))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AiraRust/0.1");
+    if let Some(url) = proxy_url {
+        if let Ok(proxy) = reqwest::Proxy::all(&url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    let client = builder.build();
+    let Ok(client) = client else { return };
+    loop {
+        let job = queue.pop();
+        let result = (|| -> anyhow::Result<UiEvent> {
+            let resp = client
+                .get(&job.url)
+                .send()?
+                .error_for_status()?;
+            let bytes = resp.bytes()?;
+            let img = image::load_from_memory(&bytes)?;
+            let rgba = if job.blur {
+                let small = img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle);
+                image::imageops::blur(&small, 3.0)
+            } else {
+                img.resize_to_fill(job.size, job.size, image::imageops::FilterType::Triangle)
+                    .to_rgba8()
+            };
+            let (width, height) = rgba.dimensions();
+            Ok(UiEvent::Image {
+                key: job.key,
+                width,
+                height,
+                pixels: rgba.into_raw(),
+            })
+        })();
+        if let Ok(event) = result {
+            if tx.send(event).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct CardList {
+    model: Rc<VecModel<CardItem>>,
+    entries: Vec<Card>,
+    keys: Vec<Option<String>>,
+    covers: Vec<Image>,
+}
+
+impl CardList {
+    fn new() -> Self {
+        Self {
+            model: Rc::new(VecModel::from(Vec::<CardItem>::new())),
+            entries: Vec::new(),
+            keys: Vec::new(),
+            covers: Vec::new(),
+        }
+    }
+
+    fn set_cards(&mut self, cards: Vec<Card>, items: Vec<CardItem>, keys: Vec<Option<String>>) {
+        self.covers = vec![Image::default(); items.len()];
+        self.entries = cards;
+        self.keys = keys;
+        self.model.set_vec(items);
+    }
+
+    fn apply_image(&mut self, key: &str, image: &Image) -> bool {
+        let mut changed = false;
+        for i in 0..self.keys.len() {
+            if self.keys[i].as_deref() == Some(key) {
+                self.covers[i] = image.clone();
+                if let Some(card) = self.entries.get(i) {
+                    let item = CardItem {
+                        id: card.key.clone().into(),
+                        title: card.title.clone().into(),
+                        subtitle: card.subtitle.clone().into(),
+                        cover: image.clone(),
+                        is_round: card.round,
+                    };
+                    self.model.set_row_data(i, item);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+struct AppState {
+    scrobble: Option<Arc<tokio::sync::Mutex<ScrobbleManager>>>,
+    scrobbled_seq: u64,
+    discord: Option<DiscordRpc>,
+    discord_key: String,
+    discord_last_attempt: Option<Instant>,
+    tray: Option<platform_win::TrayIcon>,
+    platform_window: Option<platform_win::MessageWindow>,
+    hotkeys: Option<platform_win::HotkeyManager>,
+    muted: bool,
+    catalog: Arc<Catalog>,
+    store: Store,
+    settings: AppSettings,
+    runtime: tokio::runtime::Handle,
+    player: Option<MpvPlayer>,
+    current_track: Option<Track>,
+    queue: Vec<Track>,
+    queue_index: Option<usize>,
+    play_seq: u64,
+    image_cache: HashMap<String, Image>,
+    requested_images: HashSet<String>,
+    image_tx: Arc<ImageQueue>,
+    event_tx: Sender<UiEvent>,
+    quick: CardList,
+    rows: [CardList; 4],
+    search: CardList,
+    search_videos: CardList,
+    search_suggestions: CardList,
+    search_albums: CardList,
+    search_artists: CardList,
+    search_playlists: CardList,
+    suggest_seq: u64,
+    genre_seq: u64,
+    liked: CardList,
+    recent: CardList,
+    queue_list: CardList,
+    local_playlists: CardList,
+    detail_tracks: CardList,
+    detail_cards: [CardList; 3],
+    stats_artists: CardList,
+    stats_albums: CardList,
+    stats_tracks: CardList,
+    stats_range_days: u32,
+    volume: f32,
+    audio_quality: String,
+    repeat_mode: String,
+    shuffle_on: bool,
+    shuffle_order: Vec<usize>,
+    shuffle_cursor: usize,
+    duration: f64,
+    current_time: f64,
+    position_frac: f32,
+    seek_hold_until: Instant,
+    loaded_at: Option<Instant>,
+    ended: bool,
+    now_cover_key: Option<String>,
+    now_backdrop_key: Option<String>,
+    detail_cover_key: Option<String>,
+    last_position_text: String,
+    last_duration_text: String,
+    last_is_playing: bool,
+    current_page: String,
+    back_page: String,
+    page_stack: Vec<String>,
+    detail_seq: u64,
+    detail_local_id: Option<i64>,
+    lyrics_seq: u64,
+    lyrics_lines: Vec<(u64, u64, String)>,
+    lyrics_active: i32,
+    radio_seq: u64,
+    sponsor_seq: u64,
+    skip_segments: Vec<SkipSegment>,
+    skip_tracker: SkipTracker,
+    downloading: HashSet<String>,
+    sleep_deadline: Option<Instant>,
+    sleep_end_of_track: bool,
+    saved_volume: f32,
+    last_queue_save: Instant,
+    lastfm_password: String,
+    stream_retry_count: u32,
+    all_genres: Vec<GenreItem>,
+    home_chip_pending: Vec<String>,
+    island: Option<Rc<IslandWindow>>,
+    island_open: bool,
+    island_expanded: bool,
+    pending_update_url: String,
+}
+
+
+fn reposition_island(island: &IslandWindow, expanded: bool) {
+    let (lw, lh) = if expanded { (424.0f32, 178.0f32) } else { (264.0f32, 36.0f32) };
+    island.window().set_size(slint::LogicalSize::new(lw, lh));
+    let scale = island.window().scale_factor().max(1.0);
+    let pw = (lw * scale).round() as i32;
+    let ph = (lh * scale).round() as i32;
+    let screen_w = platform_win::primary_monitor_width().max(pw);
+    let x = (screen_w - pw) / 2;
+    island
+        .window()
+        .set_position(slint::WindowPosition::Physical(slint::PhysicalPosition::new(x, 0)));
+    platform_win::configure_island_window("Aira - Mini Player", x, 0, pw, ph);
+}
+
+fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let island = match IslandWindow::new() {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[island] failed to create window: {e}");
+            return;
+        }
+    };
+    let hover = state
+        .borrow()
+        .store
+        .get_setting("island_expand_on_hover")
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    island.set_hover_mode(hover);
+    {
+        let st = state.clone();
+        island.on_expand_changed(move |expanded| {
+            let mut s = st.borrow_mut();
+            s.island_expanded = expanded;
+            if let Some(isl) = s.island.clone() {
+                reposition_island(&isl, expanded);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        island.on_close_island(move || {
+            let mut s = st.borrow_mut();
+            if let Some(isl) = s.island.clone() {
+                let _ = isl.hide();
+                isl.set_expanded(false);
+            }
+            s.island_open = false;
+            s.island_expanded = false;
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        island.on_toggle_play(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().toggle_playback(&ui);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        island.on_prev_track(move || {
+            if let Some(ui) = w.upgrade() {
+                let _ = st.borrow_mut().step_track(&ui, -1);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        island.on_next_track(move || {
+            if let Some(ui) = w.upgrade() {
+                let _ = st.borrow_mut().step_track(&ui, 1);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        island.on_toggle_like(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().toggle_like_current(&ui);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        island.on_seek(move |value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let v = value.clamp(0.0, 1.0);
+            if (v - s.position_frac).abs() < 0.003 {
+                return;
+            }
+            let dur = s.duration;
+            if dur > 0.5 {
+                if let Some(player) = &s.player {
+                    let target = (v as f64) * dur;
+                    let _ = player.seek_absolute(target);
+                    s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
+                    s.position_frac = v;
+                    s.current_time = target;
+                    ui.set_position(v);
+                    let text = format_duration(target as u32);
+                    s.last_position_text = text.clone();
+                    ui.set_position_text(text.into());
+                }
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        island.on_set_volume(move |value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let v = value.clamp(0.0, 1.0);
+            if (v - s.volume).abs() < 0.002 {
+                return;
+            }
+            s.volume = v;
+            s.saved_volume = v;
+            if s.muted {
+                s.muted = false;
+                if let Some(player) = &s.player {
+                    let _ = player.set_mute(false);
+                }
+            }
+            ui.set_volume(v);
+            if let Some(player) = &s.player {
+                let _ = player.set_volume(v as f64 * 100.0);
+            }
+            let _ = s.store.set_setting("volume", &format!("{v:.4}"));
+            s.settings.playback.player_volume = v;
+            let _ = s.settings.save(&s.store);
+        });
+    }
+    {
+        let st = state.clone();
+        island.on_mode_changed(move |hover_mode| {
+            let s = st.borrow();
+            let _ = s.store.set_setting(
+                "island_expand_on_hover",
+                if hover_mode { "true" } else { "false" },
+            );
+        });
+    }
+    state.borrow_mut().island = Some(Rc::new(island));
+    state.borrow_mut().sync_island();
+}
+
+impl AppState {
+    fn sync_island(&mut self) {
+        let Some(island) = self.island.clone() else {
+            return;
+        };
+        let theme = theme_from_settings(&self.settings);
+        let mini = &self.settings.desktop.mini_player;
+        let bg = if mini.theme_enabled {
+            aira_core::theme::parse_hex(&mini.background_color).unwrap_or(theme.colors.surface)
+        } else {
+            theme.colors.surface
+        };
+        let accent = if mini.theme_enabled {
+            aira_core::theme::parse_hex(&mini.accent_color).unwrap_or(theme.colors.primary)
+        } else {
+            theme.colors.primary
+        };
+        let lum = (0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32) / 255.0;
+        let text = if lum > 0.5 {
+            Rgba::new(0, 0, 0)
+        } else {
+            Rgba::new(255, 255, 255)
+        };
+        let secondary = text.with_alpha(158);
+        island.set_bg_color(slint_color(bg));
+        island.set_accent_color(slint_color(accent));
+        island.set_text_color(slint_color(text));
+        island.set_secondary_color(slint_color(secondary));
+        let has_track = self.current_track.is_some();
+        island.set_has_track(has_track);
+        if let Some(track) = &self.current_track {
+            island.set_track_title(track.title.clone().into());
+            island.set_track_subtitle(track.artists.clone().into());
+            island.set_liked(self.store.is_liked(&track.id));
+        } else {
+            island.set_track_title("Aira".into());
+            island.set_track_subtitle("".into());
+            island.set_liked(false);
+        }
+        island.set_is_playing(self.last_is_playing);
+        island.set_loading(false);
+        island.set_position(self.position_frac);
+        island.set_position_text(self.last_position_text.clone().into());
+        island.set_duration_text(self.last_duration_text.clone().into());
+        island.set_volume(self.volume);
+        let cover = self
+            .now_cover_key
+            .as_ref()
+            .and_then(|k| self.image_cache.get(k))
+            .cloned()
+            .unwrap_or_default();
+        island.set_cover(cover);
+    }
+
+    fn toggle_island(&mut self, _ui: &AppWindow) {
+        let Some(island) = self.island.clone() else {
+            return;
+        };
+        if self.island_open {
+            let _ = island.hide();
+            island.set_expanded(false);
+            self.island_open = false;
+            self.island_expanded = false;
+        } else {
+            self.island_open = true;
+            self.island_expanded = false;
+            island.set_expanded(false);
+            self.sync_island();
+            let _ = island.show();
+            reposition_island(&island, false);
+        }
+    }
+
+    fn handle_setting_changed(&mut self, ui: &AppWindow, section: &str, value: &str) {
+        let bool_val = matches!(value, "true" | "1" | "yes" | "on");
+        match section {
+            "home" if value == "edit-chips" => {
+                if self.all_genres.is_empty() {
+                    self.fetch_genres(ui);
+                }
+                let titles: Vec<String> = self
+                    .settings
+                    .content
+                    .home_genre_chip_titles
+                    .iter()
+                    .flat_map(|v| v.split('|'))
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if titles.is_empty() {
+                    self.home_chip_pending = self.all_genres.iter().map(|g| g.name.clone()).collect();
+                } else {
+                    self.home_chip_pending = titles;
+                }
+                let pending = self.home_chip_pending.clone();
+                let opts: Vec<CheckOption> = self.all_genres.iter().map(|g| CheckOption {
+                    label: g.name.clone().into(),
+                    value: g.name.clone().into(),
+                    checked: pending.iter().any(|x| x == &g.name),
+                }).collect();
+                ui.set_dlg_check_options(model_rc(opts));
+                ui.set_dlg_kind("chips".into());
+                ui.set_dlg_section("home-chips".into());
+                ui.set_dlg_title("Choose genre chips".into());
+                ui.set_dlg_message("Pick the moods and genres shown as chips on Home".into());
+                ui.set_dlg_confirm_label("Save".into());
+                ui.set_dlg_dismiss_label("Cancel".into());
+                ui.set_dlg_visible(true);
+                return;
+            }
+            "language" => {
+                let code = language_code_from_label(value);
+                self.settings.content.language = code;
+                ui.set_app_language(value.to_string().into());
+            }
+            "content-country" => {
+                self.settings.content.location = value.to_string();
+            }
+            "quality" | "download-quality" => {
+                let lower = value.to_ascii_lowercase();
+                let aq = if lower.contains("low") {
+                    AudioQuality::Low
+                } else if lower.contains("medium") || lower.contains("standard") {
+                    AudioQuality::Medium
+                } else {
+                    AudioQuality::High
+                };
+                if section == "quality" {
+                    self.settings.playback.audio_quality = aq;
+                    self.audio_quality = aq.as_str().to_string();
+                    ui.set_audio_quality(
+                        match aq {
+                            AudioQuality::High => "high",
+                            AudioQuality::Medium => "standard",
+                            AudioQuality::Low => "low",
+                        }
+                        .into(),
+                    );
+                } else {
+                    self.settings.downloads.audio_quality = aq;
+                    ui.set_download_quality(audio_quality_label(aq).into());
+                }
+            }
+            "autoplay-video" => {
+                self.settings.playback.watch_video_instead_of_playing_audio = bool_val
+            }
+            "video-quality" | "video-download-quality" => {
+                let vq = match value.to_ascii_lowercase().as_str() {
+                    "1080p" => VideoQuality::P1080,
+                    "360p" => VideoQuality::P360,
+                    _ => VideoQuality::P720,
+                };
+                if section == "video-quality" {
+                    self.settings.playback.video_quality = vq;
+                    ui.set_video_quality(vq.as_str().into());
+                } else {
+                    self.settings.downloads.video_quality = vq;
+                    ui.set_video_download_quality(vq.as_str().into());
+                }
+            }
+            "download-video" => self.settings.downloads.download_video_enabled = bool_val,
+            "download-folder" => {
+                if value == "reset" {
+                    self.settings.downloads.download_folder =
+                        app_data_dir().join("downloads").to_string_lossy().into_owned();
+                } else if value == "pick" {
+                } else {
+                    self.settings.downloads.download_folder = value.to_string();
+                }
+                ui.set_download_folder(self.settings.downloads.download_folder.clone().into());
+            }
+            "send-listening-data" => self.settings.privacy.send_back_to_google = bool_val,
+            "explicit-enabled" => self.settings.content.explicit_content_enabled = bool_val,
+            "keep-playlist-offline" => {
+                self.settings.content.keep_youtube_playlist_offline = bool_val
+            }
+            "local-tracking" => self.settings.privacy.local_tracking_enabled = bool_val,
+            "proxy-enabled" => self.settings.network.using_proxy = bool_val,
+            "proxy-type" => {
+                self.settings.network.proxy_type = if value.eq_ignore_ascii_case("socks") {
+                    ProxyType::Socks
+                } else {
+                    ProxyType::Http
+                };
+            }
+            "proxy-host" if value != "edit" => self.settings.network.proxy_host = value.to_string(),
+            "proxy-port" if value != "edit" => {
+                if let Ok(port) = value.parse::<u16>() {
+                    self.settings.network.proxy_port = port;
+                }
+            }
+            "proxy-username" if value != "edit" => {
+                self.settings.network.proxy_username = value.to_string();
+            }
+            "proxy-password" if value != "edit" => {
+                if !value.is_empty() {
+                    self.settings.network.proxy_password = value.to_string();
+                }
+            }
+            "save-playback-state" => self.settings.playback.save_state_of_playback = bool_val,
+            "save-last-played" => self.settings.playback.save_recent_song_and_queue = bool_val,
+            "endless-queue" => self.settings.playback.endless_queue = bool_val,
+            "direct-stream" => self.settings.network.direct_stream_enabled = bool_val,
+            "launch-at-startup" => {
+                self.settings.desktop.launch_at_startup = bool_val;
+                let _ = platform_win::sync_autostart(
+                    self.settings.desktop.launch_at_startup,
+                    self.settings.desktop.silent_startup,
+                );
+            }
+            "silent-startup" => {
+                self.settings.desktop.silent_startup = bool_val;
+                let _ = platform_win::sync_autostart(
+                    self.settings.desktop.launch_at_startup,
+                    self.settings.desktop.silent_startup,
+                );
+            }
+            "preload-count" => {
+                if let Ok(v) = value.parse::<u8>() {
+                    self.settings.playback.media_preload_count = v.min(5);
+                }
+            }
+            "crossfade-enabled" => self.settings.playback.crossfade_enabled = bool_val,
+            "crossfade-duration" => {
+                let ms = if value.eq_ignore_ascii_case("auto") {
+                    0
+                } else {
+                    value.trim_end_matches('s').parse::<u32>().unwrap_or(0) * 1000
+                };
+                self.settings.playback.crossfade_duration_ms = ms;
+            }
+            "lyrics-provider" => {
+                self.settings.lyrics.provider = match value.to_ascii_lowercase().as_str() {
+                    "betterlyrics" | "better_lyrics" => LyricsProvider::BetterLyrics,
+                    "youtube" | "youtube transcript" => LyricsProvider::YouTube,
+                    _ => LyricsProvider::Lrclib,
+                };
+            }
+            "subtitle-language" => {
+                self.settings.lyrics.youtube_subtitle_language = value.to_string();
+            }
+            "discord-enabled" => {
+                self.settings.discord.rich_presence_enabled = bool_val;
+                self.discord_key.clear();
+                self.discord_last_attempt = None;
+            }
+            "discord-button-1-label" if value != "edit" => {
+                self.settings.discord.button_one_label = value.to_string();
+            }
+            "discord-button-1-url" if value != "edit" => {
+                self.settings.discord.button_one_url = value.to_string();
+            }
+            "discord-button-2-label" if value != "edit" => {
+                self.settings.discord.button_two_label = value.to_string();
+            }
+            "discord-button-2-url" if value != "edit" => {
+                self.settings.discord.button_two_url = value.to_string();
+            }
+            "discord-small-image" if value != "edit" => {
+                self.settings.discord.small_image_url = value.to_string();
+            }
+            "sponsorblock-enabled" => self.settings.sponsor_block.enabled = bool_val,
+            "sponsorblock-categories" => {
+                let v = value.to_ascii_lowercase();
+                let c = &mut self.settings.sponsor_block.categories;
+                c.sponsor = v.contains("sponsor");
+                c.selfpromo = v.contains("self");
+                c.interaction = v.contains("interaction");
+                c.intro = v.contains("intro");
+                c.outro = v.contains("outro");
+                c.preview = v.contains("preview");
+                c.music_offtopic = v.contains("music");
+                c.poi_highlight = v.contains("highlight");
+                c.filler = v.contains("filler");
+            }
+            "backup-downloaded" => self.settings.backup.backup_downloaded = bool_val,
+            "backup" => {
+                let path = app_data_dir().join("aira_backup.json");
+                if value == "save" {
+                    self.backup_to_path(ui, &path.to_string_lossy());
+                } else if value == "restore" {
+                    self.restore_from_path(ui, &path.to_string_lossy());
+                }
+            }
+            "auto-check-updates" => self.settings.updates.auto_check_for_updates = bool_val,
+            "update" if value == "check" => {
+                self.check_for_updates(ui, true);
+            }
+            "update-download" if value == "open" => {
+                let url = if self.pending_update_url.is_empty() {
+                    "https://github.com/Nicoap/Aira/releases/latest".to_string()
+                } else {
+                    self.pending_update_url.clone()
+                };
+                open_external_url(&url);
+            }
+            "author" | "github" | "issues" | "support" | "libraries" => {
+                let url = match section {
+                    "author" | "github" => "https://github.com/Nicoap/Aira",
+                    "issues" => "https://github.com/Nicoap/Aira/issues",
+                    "support" => "https://boosty.to/nicoap",
+                    _ => "https://github.com/Nicoap/Aira",
+                };
+                open_external_url(url);
+            }
+            "home" => match value {
+                "local-mix" => {
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(1);
+                    let mix = generate_local_mix(&self.store, seed, 25);
+                    if let Some(first) = mix.first().cloned() {
+                        self.play_track(ui, first, mix, 0);
+                    } else {
+                        ui.set_status_text("Недостаточно истории для локального микса".into());
+                    }
+                }
+                "recent" => {
+                    ui.set_active_page("library".into());
+                    ui.set_library_tab("recent".into());
+                    self.refresh_library(ui);
+                }
+                "notifications" => {
+                }
+                _ => {}
+            },
+            "detail-download" => {
+                if let Some(track) = self.current_track.clone() {
+                    self.download_track(ui, track);
+                }
+            }
+            "mini-theme-enabled" => {
+                self.settings.desktop.mini_player.theme_enabled = bool_val;
+                apply_theme_to_ui(ui, &self.settings);
+            }
+            "stats-range" => {
+                if let Ok(days) = value.parse::<u32>() {
+                    self.stats_range_days = days.clamp(7, 365);
+                    let label = match self.stats_range_days {
+                        7 => "Last 7 days",
+                        90 => "Last 90 days",
+                        365 => "This year",
+                        _ => "Last 30 days",
+                    };
+                    ui.set_stats_range_label(label.into());
+                    self.refresh_statistics(ui);
+                }
+            }
+            "sleep-timer" => {
+                let minutes = if value.eq_ignore_ascii_case("off") {
+                    0
+                } else {
+                    value
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                };
+                self.set_sleep_timer(ui, minutes);
+            }
+            "eq-enabled" => {
+                self.settings.equalizer.enabled = bool_val;
+                self.apply_playback_processing();
+            }
+            "eq-reset" => {
+                self.settings.equalizer.reset_to_default();
+                let eq = &self.settings.equalizer;
+                ui.set_eq_preset(if eq.preset_name.is_empty() { "Flat".to_string() } else { eq.preset_name.clone() }.into());
+                ui.set_eq_preamp(eq_to_unit(eq.preamp));
+                ui.set_eq_band1(eq_to_unit(eq.band_amps[0]));
+                ui.set_eq_band2(eq_to_unit(eq.band_amps[1]));
+                ui.set_eq_band3(eq_to_unit(eq.band_amps[2]));
+                ui.set_eq_band4(eq_to_unit(eq.band_amps[3]));
+                ui.set_eq_band5(eq_to_unit(eq.band_amps[4]));
+                ui.set_eq_band6(eq_to_unit(eq.band_amps[5]));
+                ui.set_eq_band7(eq_to_unit(eq.band_amps[6]));
+                ui.set_eq_band8(eq_to_unit(eq.band_amps[7]));
+                ui.set_eq_band9(eq_to_unit(eq.band_amps[8]));
+                ui.set_eq_band10(eq_to_unit(eq.band_amps[9]));
+                self.apply_playback_processing();
+            }
+            "eq-preset" => {
+                match value {
+                    "Custom 1" => {
+                        self.settings.equalizer.load_custom_slot(1);
+                    }
+                    "Custom 2" => {
+                        self.settings.equalizer.load_custom_slot(2);
+                    }
+                    "Bass" => {
+                        self.settings.equalizer.apply_preset("Bass Boost");
+                    }
+                    "Flat" => {
+                        self.settings.equalizer.apply_preset("Flat");
+                    }
+                    other => {
+                        if !self.settings.equalizer.apply_preset(other) {
+                            self.settings.equalizer.apply_preset("Flat");
+                        }
+                    }
+                }
+                let eq = &self.settings.equalizer;
+                ui.set_eq_preset(if eq.preset_name.is_empty() {
+                    "Flat".to_string()
+                } else {
+                    eq.preset_name.clone()
+                }
+                .into());
+                ui.set_eq_preamp(eq_to_unit(eq.preamp));
+                ui.set_eq_band1(eq_to_unit(eq.band_amps[0]));
+                ui.set_eq_band2(eq_to_unit(eq.band_amps[1]));
+                ui.set_eq_band3(eq_to_unit(eq.band_amps[2]));
+                ui.set_eq_band4(eq_to_unit(eq.band_amps[3]));
+                ui.set_eq_band5(eq_to_unit(eq.band_amps[4]));
+                ui.set_eq_band6(eq_to_unit(eq.band_amps[5]));
+                ui.set_eq_band7(eq_to_unit(eq.band_amps[6]));
+                ui.set_eq_band8(eq_to_unit(eq.band_amps[7]));
+                ui.set_eq_band9(eq_to_unit(eq.band_amps[8]));
+                ui.set_eq_band10(eq_to_unit(eq.band_amps[9]));
+                self.apply_playback_processing();
+            }
+            "listenbrainz-enabled" => {
+                self.settings.scrobbling.listen_brainz.enabled = bool_val;
+            }
+            "listenbrainz-token" if value != "edit" => {
+                self.settings.scrobbling.listen_brainz.token = value.to_string();
+            }
+            "listenbrainz" if value == "connect" => {
+                self.settings.scrobbling.listen_brainz.enabled = true;
+                let token = self.settings.scrobbling.listen_brainz.token.clone();
+                if let Some(manager) = self.scrobble.clone() {
+                    let tok = token.clone();
+                    self.runtime.spawn(async move {
+                        let mut guard = manager.lock().await;
+                        guard.set_listenbrainz_token(tok);
+                        guard.set_listenbrainz_enabled(true);
+                    });
+                }
+            }
+            "lastfm-username" if value != "edit" => {
+                self.settings.scrobbling.last_fm.username = value.to_string();
+            }
+            "lastfm-password" if value != "edit" => {
+                self.lastfm_password = value.to_string();
+            }
+            "lastfm-enabled" => {
+                self.settings.scrobbling.last_fm.enabled = bool_val;
+                if let Some(manager) = self.scrobble.clone() {
+                    let enabled = bool_val;
+                    self.runtime.spawn(async move {
+                        let mut guard = manager.lock().await;
+                        guard.set_lastfm_enabled(enabled);
+                    });
+                }
+            }
+            "lastfm" if value == "disconnect" => {
+                self.settings.scrobbling.last_fm.session_key.clear();
+                self.settings.scrobbling.last_fm.enabled = false;
+                self.lastfm_password.clear();
+                if let Some(manager) = self.scrobble.clone() {
+                    self.runtime.spawn(async move {
+                        let mut guard = manager.lock().await;
+                        guard.clear_lastfm_session();
+                    });
+                }
+            }
+            "lastfm" if value == "connect" => {
+                let username = ui.get_lastfm_username().to_string();
+                let password = ui.get_lastfm_password().to_string();
+                self.settings.scrobbling.last_fm.username = username.clone();
+                self.lastfm_password = password.clone();
+                if let Some(manager) = self.scrobble.clone() {
+                    let tx = self.event_tx.clone();
+                    let user = username.trim().to_string();
+                    let pass = password;
+                    self.runtime.spawn(async move {
+                        let result = {
+                            let guard = manager.lock().await;
+                            guard
+                                .lastfm()
+                                .get_mobile_session(&user, &pass)
+                                .await
+                                .map_err(|e| e.to_string())
+                        };
+                        let _ = tx.send(UiEvent::LastFmLogin(result));
+                    });
+                } else {
+                    ui.set_status_text("Для Last.fm укажите LASTFM_API_KEY/SECRET".into());
+                }
+            }
+            "open-url" => {
+                open_external_url(value);
+            }
+            "login-token" => {
+                if !value.trim().is_empty() {
+                    self.settings.account.logged_in = true;
+                    self.settings.account.cookie = value.to_string();
+                    ui.set_show_login(false);
+                    ui.set_status_text("Вход выполнен".into());
+                }
+            }
+            "login" if value == "manual" => {
+                ui.set_show_login(true);
+            }
+            _ => {}
+        }
+        let _ = self.settings.save(&self.store);
+        if !matches!(section, "login" | "login-token") {
+            sync_settings_to_ui(ui, &self.settings);
+        }
+        if matches!(
+            section,
+            "language"
+                | "content-country"
+                | "proxy-enabled"
+                | "proxy-type"
+                | "proxy-host"
+                | "proxy-port"
+                | "proxy-username"
+                | "proxy-password"
+        ) {
+            self.rebuild_catalog();
+            self.fetch_genres(ui);
+        }
+    }
+
+    fn apply_genres(&mut self, ui: &AppWindow, items: &[GenreItem]) {
+        let mut chips: Vec<GenreChip> = Vec::with_capacity(items.len() + 1);
+        chips.push(GenreChip {
+            id: "".into(),
+            name: "All".into(),
+        });
+        let mut moods: Vec<GenreChip> = Vec::new();
+        let mut genres: Vec<GenreChip> = Vec::new();
+        let visible = &self.settings.content.home_genre_chip_titles;
+        let visible_names: Vec<String> = visible
+            .iter()
+            .flat_map(|v| v.split('|'))
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for g in items {
+            let chip = GenreChip {
+                id: g.id.clone().into(),
+                name: g.name.clone().into(),
+            };
+            let show_chip = visible_names.is_empty()
+                || visible_names.iter().any(|n| n == &g.name.to_lowercase());
+            if show_chip {
+                chips.push(chip.clone());
+                if g.is_mood {
+                    moods.push(chip);
+                } else {
+                    genres.push(chip);
+                }
+            }
+        }
+        ui.set_home_chips(model_rc(chips));
+        ui.set_home_moods(model_rc(moods));
+        ui.set_home_genres(model_rc(genres));
+    }
+
+    fn rebuild_catalog(&mut self) {
+        let Ok(builder) = network::client_builder(&self.settings.network) else {
+            return;
+        };
+        let dir = app_data_dir().join("rustypipe");
+        if let Ok(mut catalog) = Catalog::new_with_client_builder_locale(
+            &dir,
+            builder,
+            &self.settings.content.language,
+            &self.settings.content.location,
+        ) {
+            catalog.set_content_preferences(
+                self.settings.content.chart_key.clone(),
+                self.settings.content.home_limit,
+            );
+            self.catalog = Arc::new(catalog);
+        }
+    }
+
+    fn apply_lyrics_document(&mut self, ui: &AppWindow, doc: &LyricsDocument, meta: &str) {
+        let rich = doc.sync_type == "RICH_SYNCED";
+        self.lyrics_lines = doc
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let text = clean_lyric_words(&line.words, rich);
+                if text.is_empty() {
+                    None
+                } else {
+                    Some((line.start_ms, line.end_ms, text))
+                }
+            })
+            .collect();
+        let items: Vec<LyricLineItem> = self
+            .lyrics_lines
+            .iter()
+            .map(|(start, _, text)| LyricLineItem {
+                time_ms: (*start).min(i32::MAX as u64) as i32,
+                text: text.clone().into(),
+            })
+            .collect();
+        ui.set_lyrics_lines(model_rc(items));
+        ui.set_lyrics_meta(meta.into());
+        self.lyrics_active = -1;
+        ui.set_lyrics_active(-1);
+    }
+
+    fn request_lyrics(&mut self, ui: &AppWindow, track: Track) {
+        self.lyrics_seq += 1;
+        let seq = self.lyrics_seq;
+        ui.set_lyrics_loading(true);
+        ui.set_lyrics_text("".into());
+        ui.set_lyrics_meta("".into());
+        ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
+        ui.set_lyrics_active(-1);
+        self.lyrics_lines.clear();
+        self.lyrics_active = -1;
+        let provider = match self.settings.lyrics.provider {
+            LyricsProvider::Lrclib => LyricsProviderId::Lrclib,
+            LyricsProvider::BetterLyrics => LyricsProviderId::BetterLyrics,
+            LyricsProvider::YouTube => LyricsProviderId::Youtube,
+        };
+        if let Ok(Some(doc)) = load_cached(&self.store, &track.id, provider) {
+            ui.set_lyrics_loading(false);
+            ui.set_lyrics_text(document_text(&doc).into());
+            let meta = lyrics_meta(&doc, provider);
+            self.apply_lyrics_document(ui, &doc, &meta);
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let rt = self.runtime.clone();
+        let subtitle_lang = self.settings.lyrics.youtube_subtitle_language.clone();
+        rt.spawn(async move {
+            let fetched = fetch_lyrics_document(&catalog, &track, provider, &subtitle_lang).await;
+            match fetched {
+                Ok((doc, raw)) => {
+                    let meta = lyrics_meta(&doc, provider);
+                    let _ = tx.send(UiEvent::LyricsCache {
+                        track_id: track.id.clone(),
+                        provider,
+                        raw,
+                        doc: doc.clone(),
+                    });
+                    let result = Ok(LyricsData {
+                        body: document_text(&doc),
+                        footer: String::new(),
+                    });
+                    let _ = tx.send(UiEvent::Lyrics {
+                        seq,
+                        result,
+                        meta,
+                        doc: Some(doc.clone()),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Lyrics {
+                        seq,
+                        result: Err(format!("{e:#}")),
+                        meta: String::new(),
+                        doc: None,
+                    });
+                }
+            }
+        });
+    }
+
+    fn fetch_home(&self, ui: &AppWindow) {
+        ui.set_is_loading(true);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog.home().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Home(result));
+        });
+    }
+
+    fn fetch_genres(&self, _ui: &AppWindow) {
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog.genres().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Genres(result));
+        });
+    }
+
+    fn refresh_search_history(&self, ui: &AppWindow) {
+        let hist = self.store.search_history(30).unwrap_or_default();
+        let items: Vec<slint::SharedString> = hist.into_iter().map(Into::into).collect();
+        ui.set_search_history(model_rc(items));
+    }
+
+    fn cover_for(
+        cache: &mut HashMap<String, Image>,
+        requested: &mut HashSet<String>,
+        queue: &Arc<ImageQueue>,
+        url: Option<&str>,
+        size: u32,
+        blur: bool,
+    ) -> (Image, Option<String>) {
+        let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+            return (Image::default(), None);
+        };
+        let key = format!("{size}:{blur}:{url}");
+        if let Some(img) = cache.get(&key) {
+            return (img.clone(), Some(key));
+        }
+        if requested.insert(key.clone()) {
+            queue.push(ImageJob {
+                key: key.clone(),
+                url: sized_url(url, size),
+                size,
+                blur,
+            });
+        }
+        (Image::default(), Some(key))
+    }
+
+    fn build_cards(&mut self, cards: &[Card], size: u32) -> (Vec<CardItem>, Vec<Option<String>>) {
+        let mut items = Vec::with_capacity(cards.len());
+        let mut keys = Vec::with_capacity(cards.len());
+        for card in cards {
+            let (cover, key) = Self::cover_for(
+                &mut self.image_cache,
+                &mut self.requested_images,
+                &self.image_tx,
+                card.thumbnail.as_deref(),
+                size,
+                false,
+            );
+            keys.push(key);
+            items.push(CardItem {
+                id: card.key.clone().into(),
+                title: card.title.clone().into(),
+                subtitle: card.subtitle.clone().into(),
+                cover,
+                is_round: card.round,
+            });
+        }
+        (items, keys)
+    }
+
+    fn set_card_list(&mut self, which: ListRef, cards: &[Card], size: u32) {
+        let (items, keys) = self.build_cards(cards, size);
+        let target = match which {
+            ListRef::Quick => &mut self.quick,
+            ListRef::Row(i) if i < 4 => &mut self.rows[i],
+            ListRef::Search => &mut self.search,
+            ListRef::SearchVideos => &mut self.search_videos,
+            ListRef::SearchSuggestions => &mut self.search_suggestions,
+            ListRef::SearchAlbums => &mut self.search_albums,
+            ListRef::SearchArtists => &mut self.search_artists,
+            ListRef::SearchPlaylists => &mut self.search_playlists,
+            ListRef::Liked => &mut self.liked,
+            ListRef::Recent => &mut self.recent,
+            ListRef::Queue => &mut self.queue_list,
+            ListRef::LocalPlaylists => &mut self.local_playlists,
+            ListRef::DetailTracks => &mut self.detail_tracks,
+            ListRef::DetailCards(i) if i < 3 => &mut self.detail_cards[i],
+            ListRef::StatsArtists => &mut self.stats_artists,
+            ListRef::StatsAlbums => &mut self.stats_albums,
+            ListRef::StatsTracks => &mut self.stats_tracks,
+            _ => return,
+        };
+        target.set_cards(cards.to_vec(), items, keys);
+    }
+
+    fn set_track_list(&mut self, which: ListRef, tracks: &[Track], size: u32) {
+        let cards: Vec<Card> = tracks.iter().cloned().map(card_from_track).collect();
+        self.set_card_list(which, &cards, size);
+    }
+
+    fn refresh_library(&mut self, _ui: &AppWindow) {
+        let liked = self.store.liked_tracks(100).unwrap_or_default();
+        let recent = self.store.recent_tracks(100).unwrap_or_default();
+        self.set_track_list(ListRef::Liked, &liked, ROW_COVER_SIZE);
+        self.set_track_list(ListRef::Recent, &recent, ROW_COVER_SIZE);
+    }
+
+    fn refresh_local_playlists(&mut self, _ui: &AppWindow) {
+        let lists: Vec<LocalPlaylistSummary> = self.store.local_playlists().unwrap_or_default();
+        let cards: Vec<Card> = lists
+            .iter()
+            .map(|p| Card {
+                key: format!("local:{}", p.id),
+                kind: CardKind::Playlist,
+                id: p.id.to_string(),
+                title: p.name.clone(),
+                subtitle: format!("Плейлист • {}", tracks_word(p.track_count as usize)),
+            thumbnail: p.thumbnail.clone(),
+                round: false,
+                track: None,
+            })
+            .collect();
+        self.set_card_list(ListRef::LocalPlaylists, &cards, ROW_COVER_SIZE);
+    }
+
+    fn refresh_queue(&mut self) {
+        let queue = self.queue.clone();
+        self.set_track_list(ListRef::Queue, &queue, ROW_COVER_SIZE);
+    }
+
+    fn request_now_images(&mut self, ui: &AppWindow) {
+        let url = self.current_track.as_ref().and_then(|t| t.thumbnail.clone());
+        let (cover, cover_key) = Self::cover_for(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            url.as_deref(),
+            NOW_COVER_SIZE,
+            false,
+        );
+        let (backdrop, backdrop_key) = Self::cover_for(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            url.as_deref(),
+            BACKDROP_SIZE,
+            true,
+        );
+        ui.set_now_cover(cover);
+        ui.set_now_backdrop(backdrop);
+        self.now_cover_key = cover_key;
+        self.now_backdrop_key = backdrop_key;
+        if self.now_cover_key.is_none() {
+            ui.set_now_glow_color(slint_color(theme_from_settings(&self.settings).colors.primary));
+        }
+    }
+
+    fn clear_detail_sections(&mut self, ui: &AppWindow) {
+        for i in 0..3 {
+            self.set_card_list(ListRef::DetailCards(i), &[], COVER_SIZE);
+            match i {
+                0 => ui.set_detail_title_a("".into()),
+                1 => ui.set_detail_title_b("".into()),
+                _ => ui.set_detail_title_c("".into()),
+            }
+        }
+    }
+
+    fn refresh_detail_liked(&self, ui: &AppWindow) {
+        let tracks: Vec<&Track> = self
+            .detail_tracks
+            .entries
+            .iter()
+            .filter_map(|c| c.track.as_ref())
+            .collect();
+        let liked = !tracks.is_empty() && tracks.iter().all(|t| self.store.is_liked(&t.id));
+        ui.set_detail_liked(liked);
+    }
+
+    fn apply_detail_page(&mut self, ui: &AppWindow, page: DetailPage) {
+        let DetailPage {
+            kind,
+            id: _,
+            title,
+            subtitle,
+            description,
+            cover,
+            tracks,
+            sections,
+        } = page;
+        self.detail_local_id = None;
+            self.detail_cover_key = None;
+        ui.set_detail_kind(kind.as_str().into());
+        ui.set_detail_title(title.into());
+        ui.set_detail_subtitle(subtitle.into());
+        ui.set_detail_description(description.into());
+        let (cover_img, key) = Self::cover_for(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            cover.as_deref(),
+            DETAIL_COVER_SIZE,
+            false,
+        );
+        self.detail_cover_key = key;
+        ui.set_detail_cover(cover_img);
+        self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
+        for i in 0..3 {
+            let section = sections.get(i);
+            let title = section.map(|s| s.title.clone()).unwrap_or_default();
+            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
+            match i {
+                0 => ui.set_detail_title_a(title.into()),
+                1 => ui.set_detail_title_b(title.into()),
+                _ => ui.set_detail_title_c(title.into()),
+            }
+            self.set_card_list(ListRef::DetailCards(i), &cards, COVER_SIZE);
+        }
+        self.refresh_detail_liked(ui);
+    }
+
+    fn open_detail(&mut self, ui: &AppWindow, kind: CardKind, id: String) {
+        if kind == CardKind::Track {
+            return;
+        }
+        self.detail_seq += 1;
+        let seq = self.detail_seq;
+        if self.current_page != "detail" {
+            self.back_page = self.current_page.clone();
+        }
+        self.page_stack.push(self.current_page.clone());
+        self.current_page = "detail".into();
+        self.detail_local_id = None;
+            self.detail_cover_key = None;
+        ui.set_active_page("detail".into());
+        ui.set_is_loading(true);
+        ui.set_detail_kind(kind.as_str().into());
+        ui.set_detail_title("Загрузка…".into());
+        ui.set_detail_subtitle("".into());
+        ui.set_detail_description("".into());
+        ui.set_detail_cover(Image::default());
+        self.set_track_list(ListRef::DetailTracks, &[], ROW_COVER_SIZE);
+        ui.set_detail_liked(false);
+        self.clear_detail_sections(ui);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let rt = self.runtime.clone();
+        rt.spawn(async move {
+            let result = match kind {
+                CardKind::Album => catalog.album_details(&id).await,
+                CardKind::Playlist => catalog.playlist_details(&id).await,
+                CardKind::Artist => catalog.artist_details(&id).await,
+                CardKind::Track => Err(anyhow::anyhow!("Неподдерживаемый тип")),
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Detail { seq, result });
+        });
+    }
+
+    fn apply_local_detail(&mut self, ui: &AppWindow, id: i64) -> bool {
+        let Some(summary) = self
+            .store
+            .local_playlists()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.id == id)
+        else {
+            return false;
+        };
+        let tracks = self.store.local_playlist_tracks(id).unwrap_or_default();
+        let cover = tracks.first().and_then(|t| t.thumbnail.clone());
+        self.detail_local_id = Some(id);
+        ui.set_detail_kind("local".into());
+        ui.set_detail_title(summary.name.into());
+        ui.set_detail_subtitle(format!("Плейлист • {}", tracks_word(tracks.len())).into());
+        ui.set_detail_description("Локальный плейлист. Добавляйте треки кнопкой «+».".into());
+        let (cover_img, key) = Self::cover_for(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            cover.as_deref(),
+            DETAIL_COVER_SIZE,
+            false,
+        );
+        self.detail_cover_key = key;
+        ui.set_detail_cover(cover_img);
+        self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
+        self.clear_detail_sections(ui);
+        self.refresh_detail_liked(ui);
+        true
+    }
+
+    fn open_local_detail(&mut self, ui: &AppWindow, id: i64) -> bool {
+        if self.current_page != "detail" {
+            self.back_page = self.current_page.clone();
+        }
+        self.page_stack.push(self.current_page.clone());
+        self.current_page = "detail".into();
+        self.detail_seq += 1;
+        ui.set_active_page("detail".into());
+        ui.set_is_loading(false);
+        self.apply_local_detail(ui, id)
+    }
+
+    fn activate_list(&mut self, ui: &AppWindow, list: ListRef, index: usize) {
+        let entries: Vec<Card> = match list {
+            ListRef::Quick => self.quick.entries.clone(),
+            ListRef::Row(i) if i < 4 => self.rows[i].entries.clone(),
+            ListRef::Search => self.search.entries.clone(),
+            ListRef::SearchVideos => self.search_videos.entries.clone(),
+            ListRef::SearchSuggestions => self.search_suggestions.entries.clone(),
+            ListRef::SearchAlbums => self.search_albums.entries.clone(),
+            ListRef::SearchArtists => self.search_artists.entries.clone(),
+            ListRef::SearchPlaylists => self.search_playlists.entries.clone(),
+            ListRef::Liked => self.liked.entries.clone(),
+            ListRef::Recent => self.recent.entries.clone(),
+            ListRef::Queue => self.queue_list.entries.clone(),
+            ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
+            ListRef::DetailTracks => self.detail_tracks.entries.clone(),
+            ListRef::DetailCards(i) if i < 3 => self.detail_cards[i].entries.clone(),
+            ListRef::StatsArtists => self.stats_artists.entries.clone(),
+            ListRef::StatsAlbums => self.stats_albums.entries.clone(),
+            ListRef::StatsTracks => self.stats_tracks.entries.clone(),
+            _ => return,
+        };
+        let Some(clicked) = entries.get(index).cloned() else {
+            return;
+        };
+        if clicked.kind == CardKind::Track {
+            let Some(track) = clicked.track.clone() else {
+                return;
+            };
+            let tracks: Vec<Track> = entries.iter().filter_map(|c| c.track.clone()).collect();
+            let start = tracks.iter().position(|t| t.id == track.id).unwrap_or(index);
+            if !tracks.is_empty() {
+                self.play_track(ui, track, tracks, start);
+            }
+        } else {
+            self.open_detail(ui, clicked.kind, clicked.id);
+        }
+    }
+
+    fn handle_event(&mut self, ui: &AppWindow, event: UiEvent) {
+        match event {
+            UiEvent::Home(result) => {
+                ui.set_is_loading(false);
+                match result {
+                    Ok(feed) => {
+                        self.set_card_list(ListRef::Quick, &feed.quick_picks, ROW_COVER_SIZE);
+                        let titles = [
+                            "row1_title",
+                            "row2_title",
+                            "row3_title",
+                            "row4_title",
+                        ];
+                        let rows = feed.sections;
+                        for i in 0..4 {
+                            let section = rows.get(i).cloned();
+                            let title = section.as_ref().map(|s| s.title.clone()).unwrap_or_default();
+                            let cards = section.map(|s| s.cards).unwrap_or_default();
+                            self.set_card_list(ListRef::Row(i), &cards, COVER_SIZE);
+                            match i {
+                                0 => ui.set_row1_title(title.into()),
+                                1 => ui.set_row2_title(title.into()),
+                                2 => ui.set_row3_title(title.into()),
+                                _ => ui.set_row4_title(title.into()),
+                            }
+                        }
+                        let _ = titles;
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("Ошибка загрузки: {e}").into());
+                    }
+                }
+            }
+            UiEvent::Search(result) => {
+                ui.set_is_loading(false);
+                match result {
+                    Ok(res) => {
+                        let total = res.tracks.len()
+                            + res.videos.len()
+                            + res.albums.len()
+                            + res.artists.len()
+                            + res.playlists.len();
+                        self.set_card_list(ListRef::Search, &res.tracks, ROW_COVER_SIZE);
+                        self.set_card_list(ListRef::SearchVideos, &res.videos, ROW_COVER_SIZE);
+                        self.set_card_list(ListRef::SearchAlbums, &res.albums, COVER_SIZE);
+                        self.set_card_list(ListRef::SearchArtists, &res.artists, COVER_SIZE);
+                        self.set_card_list(ListRef::SearchPlaylists, &res.playlists, COVER_SIZE);
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("Search error: {e}").into());
+                    }
+                }
+                self.refresh_search_history(ui);
+            }
+            UiEvent::Suggestions { seq, result } => {
+                if seq != self.suggest_seq {
+                    return;
+                }
+                match result {
+                    Ok((terms, cards)) => {
+                        self.set_card_list(ListRef::SearchSuggestions, &cards, 80);
+                        let terms: Vec<slint::SharedString> =
+                            terms.into_iter().map(Into::into).collect();
+                        ui.set_search_suggestion_terms(model_rc(terms));
+                    }
+                    Err(_) => {
+                        self.set_card_list(ListRef::SearchSuggestions, &[], 80);
+                        ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
+                    }
+                }
+            }
+            UiEvent::Genres(result) => {
+                if let Ok(items) = result {
+                    self.all_genres = items.clone();
+                    self.apply_genres(ui, &items);
+                }
+            }
+            UiEvent::LoginCode { user_code, url } => {
+                ui.set_login_oauth_code(user_code.into());
+                ui.set_login_oauth_url(url.into());
+                ui.set_login_busy(false);
+                ui.set_login_status("".into());
+            }
+            UiEvent::LoginDone(result) => {
+                ui.set_login_busy(false);
+                match result {
+                    Ok(()) => {
+                        self.settings.account.logged_in = true;
+                        let _ = self.settings.save(&self.store);
+                        ui.set_login_status("Signed in successfully".into());
+                        ui.set_show_login(false);
+                        ui.set_status_text("Вход выполнен".into());
+                    }
+                    Err(e) => {
+                        ui.set_login_status(format!("Sign-in failed: {e}").into());
+                    }
+                }
+            }
+            UiEvent::GenrePage { seq, result } => {
+                if seq != self.genre_seq {
+                    return;
+                }
+                ui.set_is_loading(false);
+                match result {
+                    Ok(page) => {
+                        self.page_stack.clear();
+                        self.back_page = "home".into();
+                        self.current_page = "detail".into();
+                        ui.set_active_page("detail".into());
+                        ui.set_detail_kind("genre".into());
+                        ui.set_detail_title(page.title.clone().into());
+                        ui.set_detail_subtitle("".into());
+                        ui.set_detail_description("".into());
+                        ui.set_detail_cover(Image::default());
+                        self.detail_cover_key = None;
+                        self.set_card_list(ListRef::DetailTracks, &[], ROW_COVER_SIZE);
+                        for i in 0..3 {
+                            let sec = page.sections.get(i);
+                            let title = sec.map(|s| s.title.clone()).unwrap_or_default();
+                            let cards = sec.map(|s| s.cards.clone()).unwrap_or_default();
+                            self.set_card_list(ListRef::DetailCards(i), &cards, COVER_SIZE);
+                            match i {
+                                0 => ui.set_detail_title_a(title.into()),
+                                1 => ui.set_detail_title_b(title.into()),
+                                _ => ui.set_detail_title_c(title.into()),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("Genre error: {e}").into());
+                    }
+                }
+            }
+            UiEvent::Detail { seq, result } => {
+                if seq != self.detail_seq {
+                    return;
+                }
+                ui.set_is_loading(false);
+                match result {
+                    Ok(page) => {
+                        self.apply_detail_page(ui, page);
+                    }
+                    Err(e) => {
+                        ui.set_detail_title("Не удалось открыть".into());
+                        ui.set_detail_description(e.into());
+                        ui.set_status_text("Ошибка загрузки".into());
+                    }
+                }
+            }
+            UiEvent::LyricsCache { track_id, provider, raw, doc } => {
+                let _ = save_cached(&self.store, &track_id, provider, &raw, &doc);
+            }
+            UiEvent::Lyrics { seq, result, meta, doc } => {
+                if seq != self.lyrics_seq {
+                    return;
+                }
+                ui.set_lyrics_loading(false);
+                if let Some(d) = doc {
+                    self.apply_lyrics_document(ui, &d, &meta);
+                } else {
+                    ui.set_lyrics_meta(meta.into());
+                    ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
+                    ui.set_lyrics_active(-1);
+                    self.lyrics_lines.clear();
+                    self.lyrics_active = -1;
+                }
+                match result {
+                    Ok(lyrics) => {
+                        let mut text = lyrics.body.trim().to_string();
+                        if !lyrics.footer.trim().is_empty() {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(lyrics.footer.trim());
+                        }
+                        if text.is_empty() {
+                        }
+                        ui.set_lyrics_text(text.into());
+                    }
+                    Err(_) => {
+                        ui.set_lyrics_text("".into());
+                    }
+                }
+            }
+            UiEvent::Radio { seq, result } => {
+                if seq != self.radio_seq {
+                    return;
+                }
+                match result {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        if let Some(first) = tracks.first().cloned() {
+                            self.play_track(ui, first, tracks, 0);
+                            ui.set_np_tab("queue".into());
+                        }
+                    }
+                    Ok(_) => {
+                        ui.set_status_text("Радио не найдено".into());
+                    }
+                    Err(_) => {
+                        ui.set_status_text("Не удалось запустить радио".into());
+                    }
+                }
+            }
+            UiEvent::StreamResolved { seq, track, result } => {
+                if seq != self.play_seq {
+                    return;
+                }
+                ui.set_is_loading(false);
+                match result {
+                    Ok(url) => {
+                        if self.player.is_none() {
+                            match MpvPlayer::new() {
+                                Ok(p) => {
+                                    let _ = p.set_volume(self.volume as f64 * 100.0);
+                                    let eq = &self.settings.equalizer;
+                                    let _ = p.set_equalizer(eq.enabled, eq.preamp, &eq.band_amps);
+                                    let _ = p.set_rate(self.settings.playback.playback_speed as f64);
+                                    self.player = Some(p);
+                                }
+                                Err(e) => {
+                                    ui.set_status_text("Ошибка: libmpv не найден".into());
+                                    eprintln!("[player] {e:#}");
+                                    return;
+                                }
+                            }
+                        }
+                        let Some(player) = &self.player else { return };
+                        if let Err(e) = player.load(&url) {
+                            ui.set_status_text("Ошибка воспроизведения".into());
+                            eprintln!("[player] {e:#}");
+                            return;
+                        }
+                        let _ = player.set_paused(false);
+                        if self.settings.privacy.local_tracking_enabled {
+                            let _ = self.store.record_play(&track, 0);
+                        } else {
+                            let _ = self.store.add_recent(&track);
+                        }
+                        self.refresh_library(ui);
+                        self.loaded_at = Some(Instant::now());
+                        self.ended = false;
+                        ui.set_is_playing(true);
+                        self.discord_key.clear();
+                        if let Some(manager) = self.scrobble.clone() {
+                            let scrobble_track = ScrobbleTrack::from_track(&track);
+                            self.runtime.spawn(async move {
+                                let mut guard = manager.lock().await;
+                                let _ = guard.update_now_playing(&scrobble_track).await;
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text("Не удалось получить поток".into());
+                        eprintln!("[stream] {e}");
+                    }
+                }
+            }
+            UiEvent::Image {
+                key,
+                width,
+                height,
+                pixels,
+            } => {
+                if self.now_cover_key.as_deref() == Some(key.as_str())
+                    || self.now_backdrop_key.as_deref() == Some(key.as_str())
+                {
+                    if let Some(glow) = accent_from_pixels(&pixels) {
+                        ui.set_now_glow_color(slint_color(glow));
+                    }
+                }
+                let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+                let image = Image::from_rgba8(buffer);
+                self.image_cache.insert(key.clone(), image.clone());
+                if self.image_cache.len() > 400 {
+                    self.image_cache.clear();
+                    self.requested_images.clear();
+                }
+                self.quick.apply_image(&key, &image);
+                for row in &mut self.rows {
+                    row.apply_image(&key, &image);
+                }
+                self.search.apply_image(&key, &image);
+                self.search_videos.apply_image(&key, &image);
+                self.search_suggestions.apply_image(&key, &image);
+                self.search_albums.apply_image(&key, &image);
+                self.search_artists.apply_image(&key, &image);
+                self.search_playlists.apply_image(&key, &image);
+                self.liked.apply_image(&key, &image);
+                self.recent.apply_image(&key, &image);
+                self.queue_list.apply_image(&key, &image);
+                self.local_playlists.apply_image(&key, &image);
+                self.detail_tracks.apply_image(&key, &image);
+                for cards in &mut self.detail_cards {
+                    cards.apply_image(&key, &image);
+                }
+                self.stats_artists.apply_image(&key, &image);
+                self.stats_albums.apply_image(&key, &image);
+                self.stats_tracks.apply_image(&key, &image);
+                if self.detail_cover_key.as_deref() == Some(key.as_str()) {
+                    ui.set_detail_cover(image.clone());
+                }
+                if self.now_cover_key.as_deref() == Some(key.as_str()) {
+                    ui.set_now_cover(image.clone());
+                }
+                if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
+                    ui.set_now_backdrop(image);
+                }
+            }
+            UiEvent::SkipSegments { seq, result } => {
+                if seq == self.sponsor_seq {
+                    match result {
+                        Ok(segments) => self.skip_segments = segments,
+                        Err(e) => {
+                            eprintln!("[sponsorblock] {e}");
+                            self.skip_segments.clear();
+                        }
+                    }
+                }
+            }
+            UiEvent::DownloadDone {
+                track,
+                file_path,
+                quality,
+                result,
+            } => {
+                self.downloading.remove(&track.id);
+                match result {
+                    Ok(bytes) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let record = DownloadRecord {
+                            track: track.clone(),
+                            file_path,
+                            quality,
+                            downloaded_at: now,
+                        };
+                        if let Err(e) = self.store.save_download(&record) {
+                            ui.set_status_text(format!("Ошибка сохранения загрузки: {e:#}").into());
+                        } else {
+                            ui.set_status_text(
+                                format!("Скачано: {} ({} байт)", track.title, bytes).into(),
+                            );
+                        }
+                        self.refresh_library(ui);
+                        if let Some(id) = self.detail_local_id {
+                            self.apply_local_detail(ui, id);
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("Ошибка загрузки: {e}").into());
+                        eprintln!("[download] {}: {e}", track.id);
+                    }
+                }
+            }
+            UiEvent::LastFmLogin(result) => {
+                match result {
+                    Ok(session) => {
+                        let username = self.settings.scrobbling.last_fm.username.clone();
+                        self.settings.scrobbling.last_fm.session_key = session.clone();
+                        self.settings.scrobbling.last_fm.enabled = true;
+                        let _ = self.settings.save(&self.store);
+                        sync_settings_to_ui(ui, &self.settings);
+                        if let Some(manager) = self.scrobble.clone() {
+                            let user = username.clone();
+                            let key = session.clone();
+                            self.runtime.spawn(async move {
+                                let mut guard = manager.lock().await;
+                                guard.set_lastfm_session(user, key);
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("Ошибка Last.fm: {e}").into());
+                    }
+                }
+            }
+            UiEvent::UpdateCheck(result) => match result {
+                Ok(info) => {
+                    if version_newer(&info.version, APP_VERSION) {
+                        self.pending_update_url = info.url.clone();
+                        ui.set_update_status(format!("Update available: v{}", info.version).into());
+                        let notes: String = if info.notes.trim().is_empty() {
+                            "A new version is available.".to_string()
+                        } else {
+                            info.notes.chars().take(1400).collect()
+                        };
+                        ui.set_dlg_kind("confirm".into());
+                        ui.set_dlg_section("update-download".into());
+                        ui.set_dlg_title("Update available".into());
+                        ui.set_dlg_message(format!("Aira {} is available.\n\n{}", info.version, notes).into());
+                        ui.set_dlg_confirm_label("Download".into());
+                        ui.set_dlg_dismiss_label("Later".into());
+                        ui.set_dlg_visible(true);
+                    } else {
+                        ui.set_update_status("You're up to date".into());
+                    }
+                }
+                Err(e) => {
+                    ui.set_update_status("Check failed".into());
+                    ui.set_status_text(format!("Update check failed: {e}").into());
+                }
+            },
+            UiEvent::Platform(event) => self.handle_platform_event(ui, event),
+        }
+    }
+
+    fn check_for_updates(&self, ui: &AppWindow, manual: bool) {
+        if manual {
+        }
+        ui.set_update_status("Checking\u{2026}".into());
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let client = reqwest::Client::builder()
+                    .user_agent("AiraRust/1.0.5")
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let resp = client
+                    .get("https://api.github.com/repos/Nicoap/Aira/releases/latest")
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status()));
+                }
+                let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                let version = v
+                    .get("tag_name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('v')
+                    .to_string();
+                if version.is_empty() {
+                    return Err("no version in release".to_string());
+                }
+                let notes = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let url = v
+                    .get("html_url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("https://github.com/Nicoap/Aira/releases/latest")
+                    .to_string();
+                Ok(UpdateInfo { version, notes, url })
+            }
+            .await;
+            let _ = tx.send(UiEvent::UpdateCheck(result));
+        });
+    }
+
+    fn tick_integrations(&mut self, ui: &AppWindow) {
+        if self.island.is_some() {
+            self.sync_island();
+        }
+        let detail_playing = self.last_is_playing
+            && self
+                .current_track
+                .as_ref()
+                .map(|cur| {
+                    self.detail_tracks.entries.iter().any(|c| {
+                        c.track
+                            .as_ref()
+                            .map(|t| t.id == cur.id)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+        ui.set_detail_is_playing(detail_playing);
+        let now = Instant::now();
+        if let Some(deadline) = self.sleep_deadline {
+            if now >= deadline {
+                if let Some(player) = &self.player {
+                    let _ = player.set_paused(true);
+                }
+                self.sleep_deadline = None;
+                self.sleep_end_of_track = false;
+                ui.set_is_playing(false);
+                ui.set_status_text("Таймер сна: воспроизведение приостановлено".into());
+            }
+        }
+        if self.last_is_playing
+            && now.duration_since(self.last_queue_save) >= Duration::from_secs(10)
+        {
+            self.last_queue_save = now;
+            self.persist_queue_state();
+        }
+        let should_attempt = self
+            .discord_last_attempt
+            .map(|t| now.duration_since(t) >= Duration::from_secs(15))
+            .unwrap_or(true);
+        if should_attempt {
+            self.discord_last_attempt = Some(now);
+            self.update_discord_presence(ui, !self.last_is_playing);
+        }
+
+        if self.last_is_playing
+            && self.scrobbled_seq != self.play_seq
+            && self.duration >= 30.0
+            && self.current_track.is_some()
+        {
+            let duration = self.duration.round() as u64;
+            let listened = self.current_time.max(0.0).round() as u64;
+            if is_scrobble_eligible(duration, listened) {
+                self.scrobbled_seq = self.play_seq;
+                if let (Some(manager), Some(track)) = (self.scrobble.clone(), self.current_track.clone()) {
+                    let scrobble_track = ScrobbleTrack::from_track(&track);
+                    let now_epoch = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    self.runtime.spawn(async move {
+                        let mut guard = manager.lock().await;
+                        let _ = guard
+                            .maybe_scrobble_at(&scrobble_track, duration, listened, now_epoch)
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+
+    fn update_discord_presence(&mut self, ui: &AppWindow, paused: bool) {
+        if !self.settings.discord.rich_presence_enabled {
+            if self.discord.is_some() || !self.discord_key.is_empty() {
+                if let Some(mut rpc) = self.discord.take() {
+                    let _ = rpc.clear_activity();
+                    rpc.close();
+                }
+                self.discord_key.clear();
+            }
+            return;
+        }
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        let key = format!(
+            "{}|{}|{}|{}",
+            track.id,
+            paused,
+            self.duration.round() as i64,
+            self.settings.discord.rich_presence_enabled
+        );
+        if self.discord_key == key && self.discord.is_some() {
+            return;
+        }
+        if self.discord.is_none() {
+            match DiscordRpc::connect(DEFAULT_APPLICATION_ID) {
+                Ok(rpc) => self.discord = Some(rpc),
+                Err(_) => return,
+            }
+        }
+        let d = &self.settings.discord;
+        let rpc_settings = DiscordRpcSettings {
+            button_one_label: d.button_one_label.clone(),
+            button_one_url: d.button_one_url.clone(),
+            button_one_enabled: d.button_one_enabled,
+            button_two_label: d.button_two_label.clone(),
+            button_two_url: d.button_two_url.clone(),
+            button_two_enabled: d.button_two_enabled,
+            small_image_url: d.small_image_url.clone(),
+            paused_small_image_url: d.paused_small_image_url.clone(),
+            language: self.settings.content.language.clone(),
+        };
+        let mut builder = DiscordActivity::builder()
+            .title(track.title.clone())
+            .artist(track.artists.clone())
+            .large_image_opt(track.thumbnail.clone())
+            .large_text(track.album.clone().unwrap_or_else(|| track.title.clone()))
+            .playback(
+                (self.current_time * 1000.0).max(0.0) as i64,
+                (self.duration * 1000.0).max(0.0) as i64,
+                self.settings.playback.playback_speed,
+            )
+            .paused(paused);
+        if let Some(album) = track.album.clone() {
+            builder = builder.album(album);
+        }
+        let activity = builder.settings(&rpc_settings, &track.id).build();
+        if let Some(rpc) = &mut self.discord {
+            if rpc.set_activity(&activity).is_ok() {
+                self.discord_key = key;
+            }
+        } else {
+            let _ = ui;
+        }
+    }
+
+    fn handle_platform_event(&mut self, ui: &AppWindow, event: platform_win::WindowEvent) {
+        match event {
+            platform_win::WindowEvent::Hotkey(action) => self.handle_hotkey(ui, action),
+            platform_win::WindowEvent::Tray(callback) => {
+                use platform_win::TrayNotification;
+                match callback.event {
+                    TrayNotification::Select
+                    | TrayNotification::KeySelect
+                    | TrayNotification::DoubleClick => {
+                        let _ = ui.show();
+                    }
+                    TrayNotification::ContextMenu => {
+                        let state = platform_win::TrayMenuState {
+                            window_visible: true,
+                            is_playing: self.last_is_playing,
+                            previous_enabled: self.queue_index.map(|i| i > 0).unwrap_or(false),
+                            next_enabled: self
+                                .queue_index
+                                .map(|i| i + 1 < self.queue.len())
+                                .unwrap_or(false),
+                            mini_player_open: false,
+                            liked: self
+                                .current_track
+                                .as_ref()
+                                .map(|t| self.store.is_liked(&t.id))
+                                .unwrap_or(false),
+                        };
+                        let labels = platform_win::TrayMenuLabels::default();
+                        let action = self.tray.as_ref().and_then(|tray| {
+                            let (x, y) = if callback.x != 0 || callback.y != 0 {
+                                (callback.x, callback.y)
+                            } else {
+                                platform_win::cursor_position().unwrap_or((0, 0))
+                            };
+                            tray.show_menu(x, y, &state, &labels)
+                        });
+                        if let Some(action) = action {
+                            self.handle_tray_action(ui, action);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            platform_win::WindowEvent::CopyData(payload) => {
+                self.handle_forwarded_payload(ui, &payload)
+            }
+            platform_win::WindowEvent::Destroyed => {}
+        }
+    }
+
+    fn handle_tray_action(&mut self, ui: &AppWindow, action: platform_win::TrayMenuAction) {
+        use platform_win::TrayMenuAction;
+        match action {
+            TrayMenuAction::OpenApp => {
+                let _ = ui.show();
+            }
+            TrayMenuAction::PlayPause => self.toggle_playback(ui),
+            TrayMenuAction::Previous => {
+                let _ = self.step_track(ui, -1);
+            }
+            TrayMenuAction::Next => {
+                let _ = self.step_track(ui, 1);
+            }
+            TrayMenuAction::Like => self.toggle_like_current(ui),
+            TrayMenuAction::Shuffle => self.toggle_shuffle_state(ui),
+            TrayMenuAction::Repeat => self.cycle_repeat_state(ui),
+            TrayMenuAction::ToggleMiniPlayer => {
+                self.toggle_island(ui);
+            }
+            TrayMenuAction::Quit => {
+                let _ = slint::quit_event_loop();
+            }
+        }
+    }
+
+    fn handle_hotkey(&mut self, ui: &AppWindow, action: platform_win::HotkeyAction) {
+        use platform_win::HotkeyAction;
+        match action {
+            HotkeyAction::PlayPause => self.toggle_playback(ui),
+            HotkeyAction::Next => {
+                let _ = self.step_track(ui, 1);
+            }
+            HotkeyAction::Previous => {
+                let _ = self.step_track(ui, -1);
+            }
+            HotkeyAction::VolumeUp => self.adjust_volume(ui, 0.05),
+            HotkeyAction::VolumeDown => self.adjust_volume(ui, -0.05),
+            HotkeyAction::Mute => {
+                self.muted = !self.muted;
+                if self.muted {
+                    self.saved_volume = self.volume;
+                    if let Some(player) = &self.player {
+                        let _ = player.set_mute(true);
+                    }
+                } else {
+                    let v = self.saved_volume.clamp(0.0, 1.0);
+                    self.volume = v;
+                    ui.set_volume(v);
+                    if let Some(player) = &self.player {
+                        let _ = player.set_mute(false);
+                        let _ = player.set_volume(v as f64 * 100.0);
+                    }
+                }
+            }
+            HotkeyAction::Like => self.toggle_like_current(ui),
+            HotkeyAction::Search => {
+                ui.set_active_page("search".into());
+            }
+            HotkeyAction::Fullscreen => {
+                let fs = ui.window().is_fullscreen();
+                ui.window().set_fullscreen(!fs);
+                ui.set_app_fullscreen(!fs);
+            }
+            HotkeyAction::SeekBackward => self.seek_relative(ui, -5.0),
+            HotkeyAction::SeekForward => self.seek_relative(ui, 5.0),
+            HotkeyAction::Shuffle => self.toggle_shuffle_state(ui),
+            HotkeyAction::Repeat => self.cycle_repeat_state(ui),
+        }
+    }
+
+    fn toggle_playback(&mut self, ui: &AppWindow) {
+        self.toggle_play_pause(ui);
+    }
+
+    fn toggle_play_pause(&mut self, ui: &AppWindow) {
+        if let Some(player) = &self.player {
+            let ps = player.state();
+            // `core-idle` is also true while mpv is paused, so a paused player
+            // must still be toggled instead of being recreated.
+            if !ps.eof && (!ps.idle || ps.paused) {
+                let _ = player.toggle_pause();
+                return;
+            }
+            self.player = None;
+        }
+        if let Some(track) = self.current_track.clone() {
+            let queue = if self.queue.is_empty() { vec![track.clone()] } else { self.queue.clone() };
+            let idx = self.queue_index.unwrap_or(0).min(queue.len().saturating_sub(1));
+            self.play_track(ui, track, queue, idx);
+        } else if let Some(track) = self.queue.first().cloned() {
+            let queue = self.queue.clone();
+            self.play_track(ui, track, queue, 0);
+        }
+    }
+
+    fn toggle_like_current(&mut self, ui: &AppWindow) {
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        let liked = !self.store.is_liked(&track.id);
+        if self.store.set_liked(&track, liked).is_ok() {
+            ui.set_liked(liked);
+            self.refresh_library(ui);
+        }
+    }
+
+    fn adjust_volume(&mut self, ui: &AppWindow, delta: f32) {
+        let v = (self.volume + delta).clamp(0.0, 1.0);
+        if (v - self.volume).abs() < 0.002 {
+            return;
+        }
+        self.volume = v;
+        ui.set_volume(v);
+        if let Some(player) = &self.player {
+            let _ = player.set_volume(v as f64 * 100.0);
+        }
+        self.settings.playback.player_volume = v;
+        let _ = self.settings.save(&self.store);
+    }
+
+    fn toggle_shuffle_state(&mut self, ui: &AppWindow) {
+        self.shuffle_on = !self.shuffle_on;
+        self.settings.playback.shuffle = self.shuffle_on;
+        let _ = self.settings.save(&self.store);
+        ui.set_shuffle_on(self.shuffle_on);
+    }
+
+    fn cycle_repeat_state(&mut self, ui: &AppWindow) {
+        let next = match self.repeat_mode.as_str() {
+            "off" => SettingsRepeatMode::All,
+            "all" => SettingsRepeatMode::One,
+            _ => SettingsRepeatMode::Off,
+        };
+        self.repeat_mode = next.as_str().to_string();
+        self.settings.playback.repeat_mode = next;
+        let _ = self.settings.save(&self.store);
+        ui.set_repeat_mode(self.repeat_mode.clone().into());
+    }
+
+    fn seek_relative(&mut self, ui: &AppWindow, delta: f64) {
+        if self.duration <= 0.5 {
+            return;
+        }
+        let target = (self.current_time + delta).clamp(0.0, self.duration);
+        if let Some(player) = &self.player {
+            let _ = player.seek_absolute(target);
+        }
+        self.seek_hold_until = Instant::now() + Duration::from_millis(1200);
+        self.current_time = target;
+        let frac = (target / self.duration).clamp(0.0, 1.0) as f32;
+        self.position_frac = frac;
+        ui.set_position(frac);
+        let text = format_duration(target as u32);
+        self.last_position_text = text.clone();
+        ui.set_position_text(text.into());
+    }
+
+    fn handle_forwarded_payload(&mut self, ui: &AppWindow, payload: &str) {
+        let _ = ui.show();
+        if payload.trim().is_empty() {
+            return;
+        }
+        let Ok(link) = platform_win::parse_deep_link(payload) else {
+            return;
+        };
+        self.handle_deep_link(ui, link);
+    }
+
+    fn handle_deep_link(&mut self, ui: &AppWindow, link: platform_win::DeepLink) {
+        use platform_win::DeepLinkRoute;
+        let _ = ui.show();
+        match link.route {
+            DeepLinkRoute::Restore | DeepLinkRoute::Unknown { .. } => {}
+            DeepLinkRoute::Open { url } | DeepLinkRoute::External { url } => {
+                if url.starts_with("aira://") || url.starts_with("wavora://") {
+                    if let Ok(inner) = platform_win::parse_deep_link(&url) {
+                        self.handle_deep_link(ui, inner);
+                    }
+                }
+            }
+            DeepLinkRoute::Notification { .. } => {
+            }
+            DeepLinkRoute::Search { query } => {
+                ui.set_active_page("search".into());
+                ui.set_search_text(query.clone().into());
+                self.run_search(ui, &query);
+            }
+            DeepLinkRoute::Album { id } => self.open_detail(ui, CardKind::Album, id),
+            DeepLinkRoute::Playlist { id } => self.open_detail(ui, CardKind::Playlist, id),
+            DeepLinkRoute::Artist { id } | DeepLinkRoute::Channel { id } => {
+                self.open_detail(ui, CardKind::Artist, id)
+            }
+            DeepLinkRoute::Track { id } | DeepLinkRoute::Watch { video_id: id } => {
+                let track = Track {
+                    id: id.clone(),
+                    title: id.clone(),
+                    artists: String::new(),
+                    album: None,
+                    duration_secs: None,
+                    thumbnail: None,
+                };
+                self.play_track(ui, track.clone(), vec![track], 0);
+            }
+        }
+    }
+
+    fn run_search(&mut self, ui: &AppWindow, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        let _ = self.store.add_search_history(q);
+        self.refresh_search_history(ui);
+        self.suggest_seq += 1;
+        self.set_card_list(ListRef::SearchSuggestions, &[], 80);
+        ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
+        ui.set_is_loading(true);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let query_owned = q.to_string();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .search_all(&query_owned)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Search(result));
+        });
+    }
+
+    fn rebuild_shuffle_order(&mut self, current: usize) {
+        let len = self.queue.len();
+        self.shuffle_order = (0..len).collect();
+        self.shuffle_cursor = 0;
+        if len == 0 {
+            return;
+        }
+        if let Some(pos) = self.shuffle_order.iter().position(|&i| i == current) {
+            self.shuffle_order.swap(0, pos);
+        }
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            | 1;
+        for i in (1..len).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = 1 + ((seed >> 33) as usize % i);
+            self.shuffle_order.swap(i, j);
+        }
+    }
+
+    fn detail_tracks_vec(&self) -> Vec<Track> {
+        self.detail_tracks
+            .entries
+            .iter()
+            .filter_map(|c| c.track.clone())
+            .collect()
+    }
+
+    fn detail_first_track(&self) -> Option<Track> {
+        self.detail_tracks_vec().into_iter().next()
+    }
+
+    fn play_track(&mut self, ui: &AppWindow, track: Track, queue: Vec<Track>, index: usize) {
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.stream_retry_count = 0;
+        let queue_changed = self.queue.len() != queue.len()
+            || self.queue.iter().zip(&queue).any(|(a, b)| a.id != b.id);
+        self.queue = queue;
+        self.queue_index = Some(index);
+        if self.shuffle_on {
+            if queue_changed || self.shuffle_order.len() != self.queue.len() {
+                self.rebuild_shuffle_order(index);
+            } else if let Some(pos) = self.shuffle_order.iter().position(|&i| i == index) {
+                self.shuffle_cursor = pos;
+            }
+        } else {
+            self.shuffle_order.clear();
+            self.shuffle_cursor = 0;
+        }
+        self.current_track = Some(track.clone());
+        self.play_seq += 1;
+        let seq = self.play_seq;
+        ui.set_now_title(track.title.clone().into());
+        ui.set_now_subtitle(track.subtitle().into());
+        let now_desc = match track.album.as_deref() {
+            Some(album) if !album.trim().is_empty() => format!("{} • {}", track.artists, album),
+            _ => track.artists.clone(),
+        };
+        ui.set_now_description(now_desc.into());
+        let liked = self.store.is_liked(&track.id);
+        ui.set_liked(liked);
+        ui.set_is_loading(true);
+        ui.set_is_playing(false);
+        ui.set_position(0.0);
+        ui.set_position_text("0:00".into());
+        let dur_secs = track.duration_secs.unwrap_or(0);
+        let dur_text = format_duration(dur_secs);
+        ui.set_duration_text(dur_text.clone().into());
+        self.position_frac = 0.0;
+        self.current_time = 0.0;
+        self.duration = dur_secs as f64;
+        self.loaded_at = None;
+        self.ended = false;
+        self.last_position_text = "0:00".into();
+        self.last_duration_text = dur_text;
+        self.lyrics_seq += 1;
+        self.skip_segments.clear();
+        self.skip_tracker.reset();
+        self.sponsor_seq += 1;
+        ui.set_lyrics_loading(false);
+        ui.set_lyrics_text("".into());
+        ui.set_lyrics_meta("".into());
+        if ui.get_np_tab() == "lyrics" {
+            self.request_lyrics(ui, track.clone());
+        }
+        self.request_now_images(ui);
+        self.refresh_queue();
+        self.persist_queue_state();
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let quality = self.audio_quality.clone();
+        let track_id = track.id.clone();
+        if self.settings.sponsor_block.enabled {
+            let categories: Vec<String> = self
+                .settings
+                .sponsorblock_enabled_categories()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if !categories.is_empty() {
+                let sponsor_seq = self.sponsor_seq;
+                let sb_tx = self.event_tx.clone();
+                let sb_id = track_id.clone();
+                let network_settings = self.settings.network.clone();
+                self.runtime.spawn(async move {
+                    let result = async {
+                        let builder = network::client_builder(&network_settings)?;
+                        let client = builder.build()?;
+                        fetch_skip_segments(&client, &sb_id, &categories).await
+                    }
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = sb_tx.send(UiEvent::SkipSegments {
+                        seq: sponsor_seq,
+                        result,
+                    });
+                });
+            }
+        }
+        if let Some(record) = self
+            .store
+            .download_record(&track.id)
+            .ok()
+            .flatten()
+            .filter(|r| Path::new(&r.file_path).exists())
+        {
+            let _ = self.event_tx.send(UiEvent::StreamResolved {
+                seq,
+                track,
+                result: Ok(record.file_path),
+            });
+            return;
+        }
+        self.runtime.spawn(async move {
+            let result = catalog
+                .resolve_stream(&track_id, &quality)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::StreamResolved { seq, track, result });
+        });
+    }
+
+    fn refresh_statistics(&mut self, ui: &AppWindow) {
+        let days = self.stats_range_days.max(1);
+        let analytics = aira_core::listening_analytics(&self.store, days, 10);
+        let entries = self.store.play_history_entries(5000).unwrap_or_default();
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let cutoff = now_epoch - days as i64 * 86_400;
+        let mut songs = 0i64;
+        let mut total_ms = 0i64;
+        let mut artists_set: HashSet<String> = HashSet::new();
+        let mut per_track: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut day_counts: Vec<i64> = vec![0; days as usize];
+        for (track, played_at, played_ms) in &entries {
+            if *played_at < cutoff {
+                continue;
+            }
+            songs += 1;
+            let ms = if *played_ms > 0 {
+                *played_ms
+            } else {
+                track.duration_secs.unwrap_or(0) as i64 * 1000
+            };
+            total_ms += ms;
+            if !track.artists.trim().is_empty() {
+                artists_set.insert(track.artists.clone());
+            }
+            let e = per_track.entry(track.id.clone()).or_insert((0, 0));
+            e.0 += ms;
+            e.1 += 1;
+            let days_ago = ((now_epoch - *played_at).max(0) / 86_400) as i64;
+            if days_ago >= 0 && (days_ago as usize) < day_counts.len() {
+                let idx = days as usize - 1 - days_ago as usize;
+                day_counts[idx] += 1;
+            }
+        }
+        let max_plays = day_counts.iter().copied().max().unwrap_or(0).max(1);
+        let levels: Vec<i32> = day_counts
+            .iter()
+            .map(|c| {
+                if *c == 0 {
+                    0
+                } else {
+                    let r = *c as f32 / max_plays as f32;
+                    if r <= 0.25 {
+                        1
+                    } else if r <= 0.5 {
+                        2
+                    } else if r <= 0.75 {
+                        3
+                    } else {
+                        4
+                    }
+                }
+            })
+            .collect();
+        ui.set_stats_heatmap(ModelRc::from(Rc::new(VecModel::from(levels))));
+        ui.set_stats_heatmap_summary(format!("{} plays", songs).into());
+        ui.set_stats_songs_played(songs.to_string().into());
+        ui.set_stats_artists_count(artists_set.len().to_string().into());
+        ui.set_stats_total_time(format!("{} seconds", total_ms / 1000).into());
+
+        if let Some((track, _plays)) = analytics.top_tracks.first() {
+            let secs = per_track
+                .get(&track.id)
+                .map(|(ms, _)| *ms / 1000)
+                .unwrap_or(track.duration_secs.unwrap_or(0) as i64);
+            ui.set_stats_top_title(track.title.clone().into());
+            ui.set_stats_top_artist(track.artists.clone().into());
+            ui.set_stats_top_time(format!("{} seconds", secs).into());
+        } else {
+            ui.set_stats_top_title("No data for analytics yet".into());
+            ui.set_stats_top_artist("".into());
+            ui.set_stats_top_time("0 seconds".into());
+        }
+
+        let artist_cards: Vec<Card> = analytics
+            .top_artists
+            .iter()
+            .take(5)
+            .map(|a| Card {
+                key: format!("stats-artist:{}", a.name),
+                kind: CardKind::Artist,
+                id: a.name.clone(),
+                title: a.name.clone(),
+                subtitle: format!("{} plays", a.plays),
+                thumbnail: None,
+                round: true,
+                track: None,
+            })
+            .collect();
+        self.set_card_list(ListRef::StatsArtists, &artist_cards, COVER_SIZE);
+
+        let album_cards: Vec<Card> = analytics
+            .top_albums
+            .iter()
+            .take(5)
+            .map(|a| Card {
+                key: format!("stats-album:{}", a.title),
+                kind: CardKind::Album,
+                id: a.title.clone(),
+                title: a.title.clone(),
+                subtitle: a.artists.clone(),
+                thumbnail: a.thumbnail.clone(),
+                round: false,
+                track: None,
+            })
+            .collect();
+        self.set_card_list(ListRef::StatsAlbums, &album_cards, COVER_SIZE);
+
+        let track_cards: Vec<Card> = analytics
+            .top_tracks
+            .iter()
+            .take(10)
+            .map(|(track, plays)| {
+                let secs = per_track
+                    .get(&track.id)
+                    .map(|(ms, _)| *ms / 1000)
+                    .unwrap_or(track.duration_secs.unwrap_or(0) as i64);
+                Card {
+                    key: format!("stats-track:{}", track.id),
+                    kind: CardKind::Track,
+                    id: track.id.clone(),
+                    title: track.title.clone(),
+                    subtitle: format!("{} · {} sec · {} plays", track.artists, secs, plays),
+                    thumbnail: track.thumbnail.clone(),
+                    round: false,
+                    track: Some(track.clone()),
+                }
+            })
+            .collect();
+        self.set_card_list(ListRef::StatsTracks, &track_cards, DETAIL_COVER_SIZE);
+    }
+
+    fn persist_queue_state(&self) {
+        if !self.settings.playback.save_recent_song_and_queue || self.queue.is_empty() {
+            return;
+        }
+        let state = PlaybackQueueState {
+            queue: self.queue.clone(),
+            index: self.queue_index,
+            position_secs: self.current_time,
+            shuffle: self.shuffle_on,
+            repeat_mode: self.repeat_mode.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&state) {
+            let _ = self.store.set_setting("saved_playback_queue_json", &json);
+        }
+    }
+
+    fn apply_playback_processing(&self) {
+        if let Some(player) = &self.player {
+            let eq = &self.settings.equalizer;
+            let _ = player.set_equalizer(eq.enabled, eq.preamp, &eq.band_amps);
+            let _ = player.set_rate(self.settings.playback.playback_speed as f64);
+            let _ = player.set_volume(self.volume as f64 * 100.0);
+            let _ = player.set_mute(self.muted);
+        }
+    }
+
+    fn set_sleep_timer(&mut self, ui: &AppWindow, minutes: u32) {
+        if minutes == 0 {
+            self.sleep_deadline = None;
+            self.sleep_end_of_track = false;
+            ui.set_status_text("Таймер сна отключён".into());
+            return;
+        }
+        self.sleep_deadline = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
+        self.sleep_end_of_track = false;
+        ui.set_status_text(format!("Таймер сна: {minutes} мин").into());
+    }
+
+    fn download_track(&mut self, ui: &AppWindow, track: Track) {
+        if self.downloading.contains(&track.id) {
+            ui.set_status_text("Эта песня уже скачивается".into());
+            return;
+        }
+        if self.store.is_downloaded(&track.id) {
+            ui.set_status_text("Песня уже скачана".into());
+            return;
+        }
+        let folder = {
+            let configured = self.settings.downloads.download_folder.trim();
+            if configured.is_empty() {
+                app_data_dir().join("downloads")
+            } else {
+                PathBuf::from(configured)
+            }
+        };
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            ui.set_status_text(format!("Не удалось создать папку загрузок: {e}").into());
+            return;
+        }
+        let safe_id: String = track
+            .id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dest = folder.join(format!("{safe_id}.webm"));
+        self.downloading.insert(track.id.clone());
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let quality = self.settings.downloads.audio_quality.as_str().to_string();
+        let network_settings = self.settings.network.clone();
+        let track_for_task = track.clone();
+        let dest_for_task = dest.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let url = catalog
+                    .resolve_stream(&track_for_task.id, &quality)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let builder = network::client_builder(&network_settings).map_err(|e| format!("{e:#}"))?;
+                let client = builder.build().map_err(|e| format!("{e:#}"))?;
+                download_to_file(&client, &url, &dest_for_task, |_| {})
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+            .await;
+            let _ = tx.send(UiEvent::DownloadDone {
+                track: track_for_task,
+                file_path: dest_for_task.to_string_lossy().into_owned(),
+                quality,
+                result,
+            });
+        });
+    }
+
+    fn backup_to_path(&mut self, ui: &AppWindow, path: &str) {
+        let queue = if self.queue.is_empty() {
+            None
+        } else {
+            Some(PlaybackQueueState {
+                queue: self.queue.clone(),
+                index: self.queue_index,
+                position_secs: self.current_time,
+                shuffle: self.shuffle_on,
+                repeat_mode: self.repeat_mode.clone(),
+            })
+        };
+        match create_backup_with_queue(&self.store, Path::new(path), queue.as_ref()) {
+            Ok(summary) => {
+                ui.set_status_text(
+                    format!("Резервная копия сохранена ({} байт)", summary.bytes).into(),
+                );
+            }
+            Err(e) => {
+                ui.set_status_text(format!("Ошибка резервной копии: {e:#}").into());
+            }
+        }
+    }
+
+    fn restore_from_path(&mut self, ui: &AppWindow, path: &str) {
+        match restore_backup(&mut self.store, Path::new(path)) {
+            Ok(summary) => {
+                self.settings = AppSettings::load(&self.store);
+                if let Some(queue) = summary.queue {
+                    self.queue = queue.queue;
+                    self.queue_index = queue.index;
+                    self.current_time = queue.position_secs;
+                    self.shuffle_on = queue.shuffle;
+                    self.repeat_mode = queue.repeat_mode;
+                    ui.set_shuffle_on(self.shuffle_on);
+                    ui.set_repeat_mode(self.repeat_mode.clone().into());
+                    self.refresh_queue();
+                }
+                apply_theme_to_ui(ui, &self.settings);
+                sync_settings_to_ui(ui, &self.settings);
+                self.refresh_library(ui);
+                self.refresh_local_playlists(ui);
+                ui.set_status_text("Данные восстановлены".into());
+            }
+            Err(e) => {
+                ui.set_status_text(format!("Ошибка восстановления: {e:#}").into());
+            }
+        }
+    }
+
+    fn try_endless_radio(&mut self, ui: &AppWindow) -> bool {
+        if !self.settings.playback.endless_queue {
+            return false;
+        }
+        let Some(track) = self.current_track.clone() else {
+            return false;
+        };
+        self.radio_seq += 1;
+        let seq = self.radio_seq;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .radio_tracks(&track.id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Radio { seq, result });
+        });
+        true
+    }
+
+    fn stop_queue_end(&mut self, ui: &AppWindow) {
+        self.ended = true;
+        self.last_is_playing = false;
+        ui.set_is_playing(false);
+    }
+
+    fn step_track(&mut self, ui: &AppWindow, delta: i32) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        let len = self.queue.len();
+        let cur = self.queue_index.unwrap_or(0).min(len - 1);
+        let next = if delta > 0 {
+            if self.shuffle_on && self.shuffle_order.len() == len {
+                if self.shuffle_cursor + 1 < len {
+                    self.shuffle_cursor += 1;
+                    self.shuffle_order[self.shuffle_cursor]
+                } else if self.repeat_mode == "all" {
+                    self.shuffle_cursor = 0;
+                    self.shuffle_order[0]
+                } else {
+                    if self.try_endless_radio(ui) {
+                        return true;
+                    }
+                    self.stop_queue_end(ui);
+                    return false;
+                }
+            } else if cur + 1 < len {
+                cur + 1
+            } else if self.repeat_mode == "all" {
+                0
+            } else {
+                if self.try_endless_radio(ui) {
+                    return true;
+                }
+                self.stop_queue_end(ui);
+                return false;
+            }
+        } else if self.shuffle_on && self.shuffle_order.len() == len {
+            if self.shuffle_cursor > 0 {
+                self.shuffle_cursor -= 1;
+                self.shuffle_order[self.shuffle_cursor]
+            } else if self.repeat_mode == "all" {
+                self.shuffle_cursor = len - 1;
+                self.shuffle_order[len - 1]
+            } else {
+                0
+            }
+        } else if cur > 0 {
+            cur - 1
+        } else {
+            0
+        };
+        let track = self.queue[next].clone();
+        let queue = self.queue.clone();
+        self.play_track(ui, track, queue, next);
+        true
+    }
+
+    fn poll_player(&mut self, ui: &AppWindow) {
+        let Some(player) = &self.player else {
+            if self.last_is_playing {
+                self.last_is_playing = false;
+                ui.set_is_playing(false);
+            }
+            return;
+        };
+        let ps = player.state();
+        if std::env::var_os("AIRA_PLAYER_DEBUG").is_some() {
+            eprintln!(
+                "[player] time={:.2} dur={:.2} paused={} idle={} eof={} vol={:.1}",
+                ps.time, ps.duration, ps.paused, ps.idle, ps.eof, ps.volume
+            );
+        }
+        if ps.duration > 0.5 {
+            self.duration = ps.duration;
+        }
+        let playing = !ps.paused && !ps.idle && !ps.eof;
+        if playing != self.last_is_playing {
+            self.last_is_playing = playing;
+            ui.set_is_playing(playing);
+        }
+        if playing {
+            self.ended = false;
+        }
+        let time = ps.time.max(0.0);
+        self.current_time = time;
+        if !self.lyrics_lines.is_empty() {
+            let ms = (time.max(0.0) * 1000.0) as u64;
+            let mut active = -1i32;
+            for (i, (start, _, _)) in self.lyrics_lines.iter().enumerate() {
+                if *start > 0 && *start <= ms {
+                    active = i as i32;
+                }
+            }
+            if active != self.lyrics_active {
+                self.lyrics_active = active;
+                ui.set_lyrics_active(active);
+            }
+        }
+        let dur = self.duration;
+        let frac = if dur > 0.5 {
+            (time / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if Instant::now() >= self.seek_hold_until {
+            if (frac - self.position_frac).abs() >= 0.0005 {
+                self.position_frac = frac;
+                ui.set_position(frac);
+            }
+        }
+        let pos_text = format_duration(time as u32);
+        if pos_text != self.last_position_text {
+            self.last_position_text = pos_text.clone();
+            ui.set_position_text(pos_text.into());
+        }
+        let dur_text = format_duration(dur as u32);
+        if dur_text != self.last_duration_text {
+            self.last_duration_text = dur_text.clone();
+            ui.set_duration_text(dur_text.into());
+        }
+
+        if playing
+            && dur > 0.5
+            && self.settings.sponsor_block.enabled
+            && !self.skip_segments.is_empty()
+        {
+            let categories = self.settings.sponsorblock_enabled_categories();
+            if let Some(action) = self.skip_tracker.active_segment(
+                time,
+                dur,
+                &self.skip_segments,
+                &categories,
+            ) {
+                match action {
+                    SkipAction::Seek(target) => {
+                        if let Some(player) = &self.player {
+                            let _ = player.seek_absolute(target);
+                        }
+                        self.seek_hold_until = Instant::now() + Duration::from_millis(1200);
+                        self.current_time = target;
+                        self.position_frac = (target / dur).clamp(0.0, 1.0) as f32;
+                        ui.set_position(self.position_frac);
+                    }
+                    SkipAction::NextTrack => {
+                        self.step_track(ui, 1);
+                    }
+                }
+                return;
+            }
+        }
+
+        let load_elapsed = self
+            .loaded_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        if !self.ended && load_elapsed > 8.0 && ps.idle && time <= 0.5 && !ps.paused {
+            if self.stream_retry_count < 2 {
+                self.stream_retry_count += 1;
+                let retry = self.stream_retry_count;
+                if let (Some(track), Some(idx)) = (self.current_track.clone(), self.queue_index) {
+                    let queue = self.queue.clone();
+                    self.play_track(ui, track, queue, idx);
+                    self.stream_retry_count = retry;
+                }
+                return;
+            }
+            self.ended = true;
+            self.player = None;
+            ui.set_is_playing(false);
+            ui.set_status_text("Failed to play track".into());
+            return;
+        }
+
+        let loaded_long_enough = load_elapsed >= 1.5;
+        // `core-idle` is true when playback is merely paused; only treat idle
+        // as end-of-track when the player is not paused.
+        if !self.ended
+            && loaded_long_enough
+            && (ps.eof || (ps.idle && !ps.paused && time > 0.5))
+        {
+            self.ended = true;
+            if self.repeat_mode == "one" {
+                if let (Some(track), Some(idx)) = (self.current_track.clone(), self.queue_index) {
+                    let queue = self.queue.clone();
+                    self.play_track(ui, track, queue, idx);
+                }
+            } else if !self.queue.is_empty() {
+                let _ = self.step_track(ui, 1);
+            } else if !self.try_endless_radio(ui) {
+                self.stop_queue_end(ui);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ListRef {
+    Quick,
+    Row(usize),
+    Search,
+    SearchVideos,
+    SearchSuggestions,
+    SearchAlbums,
+    SearchArtists,
+    SearchPlaylists,
+    Liked,
+    Recent,
+    Queue,
+    LocalPlaylists,
+    DetailTracks,
+    DetailCards(usize),
+    StatsArtists,
+    StatsAlbums,
+    StatsTracks,
+}
+
+
+fn document_text(doc: &LyricsDocument) -> String {
+    doc.lines
+        .iter()
+        .map(|line| {
+            if doc.sync_type == "RICH_SYNCED" {
+                let mut out = String::new();
+                let mut in_tag = false;
+                for ch in line.words.chars() {
+                    if ch == '<' {
+                        in_tag = true;
+                    } else if ch == '>' {
+                        in_tag = false;
+                    } else if !in_tag {
+                        out.push(ch);
+                    }
+                }
+                out.trim().to_string()
+            } else {
+                line.words.trim().to_string()
+            }
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clean_lyric_words(words: &str, rich: bool) -> String {
+    if !rich {
+        return words.trim().to_string();
+    }
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in words.chars() {
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn lyrics_meta(doc: &LyricsDocument, provider: LyricsProviderId) -> String {
+    let sync = match doc.sync_type.as_str() {
+        "LINE_SYNCED" => "Synced",
+        "RICH_SYNCED" => "Rich synced",
+        "UNSYNCED" => "Unsynced",
+        _ => "Lyrics",
+    };
+    let prov = match provider {
+        LyricsProviderId::Lrclib => "LRCLIB",
+        LyricsProviderId::BetterLyrics => "BetterLyrics",
+        LyricsProviderId::Youtube => "YouTube",
+    };
+    format!("{sync} · {prov}")
+}
+
+async fn fetch_lyrics_document(
+    catalog: &Catalog,
+    track: &Track,
+    preferred: LyricsProviderId,
+    subtitle_lang: &str,
+) -> anyhow::Result<(LyricsDocument, String)> {
+    let service = LyricsService::new()?;
+    let mut order = vec![preferred];
+    for alt in [
+        LyricsProviderId::Lrclib,
+        LyricsProviderId::BetterLyrics,
+        LyricsProviderId::Youtube,
+    ] {
+        if !order.contains(&alt) {
+            order.push(alt);
+        }
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for provider in order {
+        match provider {
+            LyricsProviderId::Youtube => {
+                let attempt = match catalog.caption_url(&track.id, subtitle_lang).await {
+                    Ok(Some(url)) => service.fetch_youtube_captions_from_url(&url).await,
+                    Ok(None) => Err(anyhow::anyhow!("YouTube captions are not available")),
+                    Err(e) => Err(e),
+                };
+                match attempt {
+                    Ok(doc) if !doc.is_empty() => {
+                        let raw = serde_json::to_string(&doc).unwrap_or_default();
+                        return Ok((doc, raw));
+                    }
+                    Ok(_) => {}
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            _ => match service.fetch_raw(track, provider).await {
+                Ok(Some(raw)) => {
+                    let doc = parse_for_provider(&raw, provider);
+                    if !doc.is_empty() {
+                        return Ok((doc, raw));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => last_err = Some(e),
+            },
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Текст песни не найден")))
+}
+
+fn tracks_word(n: usize) -> String {
+    let n_mod100 = n % 100;
+    let n_mod10 = n % 10;
+    let word = if (11..=14).contains(&n_mod100) {
+        "треков"
+    } else {
+        match n_mod10 {
+            1 => "трек",
+            2..=4 => "трека",
+            _ => "треков",
+        }
+    };
+    format!("{n} {word}")
+}
+
+fn format_duration(secs: u32) -> String {
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m}:{s:02}")
+}
+
+fn sized_url(url: &str, size: u32) -> String {
+    if url.contains("googleusercontent.com") || url.contains("ggpht.com") {
+        let (base, query) = match url.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (url, None),
+        };
+        let base = base.split('=').next().unwrap_or(base);
+        let mut out = format!("{base}=w{size}-h{size}-l90-rj");
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(q);
+        }
+        out
+    } else {
+        url.to_string()
+    }
+}

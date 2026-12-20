@@ -1,0 +1,778 @@
+use std::time::Duration;
+use std::path::Path;
+
+use anyhow::{anyhow, Result};
+use rustypipe::client::RustyPipe;
+use rustypipe::model::richtext::ToPlaintext;
+use rustypipe::model::{
+    AlbumItem, AlbumType, ArtistItem, AudioFormat, MusicItem, MusicPlaylistItem, Thumbnail,
+    TrackItem,
+};
+use rustypipe::param::{Country, Language, StreamFilter};
+
+pub use rustypipe::client::OauthDeviceCode;
+use crate::models::{
+    Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LyricsData, SearchResults, SearchSuggestion, Track,
+};
+
+pub struct Catalog {
+    rp: RustyPipe,
+    _language: Language,
+    country: Country,
+    chart_key: String,
+    home_limit: u32,
+}
+
+impl Catalog {
+    pub fn new(storage_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(storage_dir)?;
+        let language = Language::Ru;
+        let country = Country::Ru;
+        let rp = RustyPipe::builder()
+            .storage_dir(storage_dir)
+            .lang(language)
+            .no_botguard()
+            .no_reporter()
+            .build()
+            .map_err(|e| anyhow!("Не удалось инициализировать YouTube Music клиент: {e}"))?;
+        Ok(Self {
+            rp,
+            _language: language,
+            country,
+            chart_key: "ZZ".to_string(),
+            home_limit: 5,
+        })
+    }
+
+    pub fn new_with_client_builder(storage_dir: &Path, client_builder: reqwest::ClientBuilder) -> Result<Self> {
+        Self::new_with_client_builder_locale(storage_dir, client_builder, "ru", "RU")
+    }
+
+    /// Build the catalog with explicit content language and country codes (e.g. "en-US", "US").
+    pub fn new_with_client_builder_locale(
+        storage_dir: &Path,
+        client_builder: reqwest::ClientBuilder,
+        language_code: &str,
+        country_code: &str,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(storage_dir)?;
+        let language = language_code.parse::<Language>().unwrap_or(Language::Ru);
+        let country = country_code.parse::<Country>().unwrap_or(Country::Ru);
+        let rp = RustyPipe::builder()
+            .storage_dir(storage_dir)
+            .lang(language)
+            .no_botguard()
+            .no_reporter()
+            .build_with_client(client_builder)
+            .map_err(|e| anyhow!("Не удалось инициализировать YouTube Music клиент: {e}"))?;
+        Ok(Self {
+            rp,
+            _language: language,
+            country,
+            chart_key: "ZZ".to_string(),
+            home_limit: 5,
+        })
+    }
+
+    /// Applies persisted `content.chart_key` / `content.home_limit` preferences.
+    pub fn with_content_preferences(mut self, chart_key: impl Into<String>, home_limit: u32) -> Self {
+        self.set_content_preferences(chart_key, home_limit);
+        self
+    }
+
+    pub fn set_content_preferences(&mut self, chart_key: impl Into<String>, home_limit: u32) {
+        let chart_key = chart_key.into();
+        self.chart_key = if chart_key.trim().is_empty() {
+            "ZZ".to_string()
+        } else {
+            chart_key.trim().to_ascii_uppercase()
+        };
+        self.home_limit = normalize_home_limit(home_limit);
+    }
+
+    pub fn chart_key(&self) -> &str {
+        &self.chart_key
+    }
+
+    pub fn home_limit(&self) -> u32 {
+        self.home_limit
+    }
+
+    pub async fn caption_url(&self, video_id: &str, preferred_lang: &str) -> Result<Option<String>> {
+        let player = self
+            .rp
+            .query()
+            .player(video_id)
+            .await
+            .map_err(|e| anyhow!("Не удалось получить субтитры: {e}"))?;
+        let lang = preferred_lang.trim().to_lowercase();
+        let matches_lang = |candidate: &str| {
+            if lang.is_empty() {
+                return false;
+            }
+            let c = candidate.to_lowercase();
+            c == lang || c.starts_with(&format!("{lang}-")) || c.starts_with(&format!("{lang}_"))
+        };
+        let selected = player
+            .subtitles
+            .iter()
+            .find(|s| matches_lang(&s.lang) && !s.auto_generated)
+            .or_else(|| player.subtitles.iter().find(|s| matches_lang(&s.lang)))
+            .or_else(|| player.subtitles.iter().find(|s| !s.auto_generated))
+            .or_else(|| player.subtitles.first());
+        Ok(selected.map(|s| s.url.clone()))
+    }
+
+    pub async fn home(&self) -> Result<HomeFeed> {
+        self.home_with_preferences(&self.chart_key, self.home_limit).await
+    }
+
+    /// Loads the home feed using explicit `chart_key` (`"ZZ"` = Global) and
+    /// section `home_limit` values without mutating the catalog.
+    pub async fn home_with_preferences(&self, chart_key: &str, home_limit: u32) -> Result<HomeFeed> {
+        let rp = &self.rp;
+        let chart_country = chart_country_for_key(chart_key, self.country);
+        let charts_fut = async {
+            match rp.query().music_charts(Some(chart_country)).await {
+                Ok(c) => Ok(c),
+                Err(_) => rp.query().music_charts(None).await,
+            }
+        };
+        let q_albums = self.rp.query();
+        let q_videos = self.rp.query();
+        let (charts_res, albums_res, videos_res) = tokio::join!(
+            charts_fut,
+            q_albums.music_new_albums(),
+            q_videos.music_new_videos()
+        );
+
+        let mut errors: Vec<String> = Vec::new();
+        let charts = match charts_res {
+            Ok(c) => Some(c),
+            Err(e) => {
+                errors.push(format!("Чарты: {e}"));
+                None
+            }
+        };
+        let albums = match albums_res {
+            Ok(a) => Some(a),
+            Err(e) => {
+                errors.push(format!("Новые релизы: {e}"));
+                None
+            }
+        };
+        let videos = match videos_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errors.push(format!("Новые клипы: {e}"));
+                None
+            }
+        };
+
+        let mut quick_picks: Vec<Card> = Vec::new();
+        let mut sections: Vec<HomeSection> = Vec::new();
+
+        if let Some(charts) = &charts {
+            let picks = if charts.trending_tracks.is_empty() {
+                &charts.top_tracks
+            } else {
+                &charts.trending_tracks
+            };
+            quick_picks = picks.iter().take(8).map(|t| card_from_track(track_from_item(t))).collect();
+
+            if !charts.top_tracks.is_empty() {
+                sections.push(HomeSection {
+                    title: "Top tracks".into(),
+                    cards: charts.top_tracks.iter().take(18).map(track_card).collect(),
+                });
+            }
+            if !charts.artists.is_empty() {
+                sections.push(HomeSection {
+                    title: "Popular artists".into(),
+                    cards: charts.artists.iter().take(16).map(artist_card).collect(),
+                });
+            }
+            if !charts.playlists.is_empty() {
+                sections.push(HomeSection {
+                    title: "Top playlists".into(),
+                    cards: charts.playlists.iter().take(16).map(playlist_card).collect(),
+                });
+            }
+        }
+
+        if let Some(albums) = &albums {
+            if !albums.is_empty() {
+                sections.push(HomeSection {
+                    title: "New releases".into(),
+                    cards: albums.iter().take(18).map(album_card).collect(),
+                });
+            }
+        }
+
+        if let Some(videos) = &videos {
+            if !videos.is_empty() {
+                if quick_picks.is_empty() {
+                    quick_picks = videos.iter().take(8).map(track_card).collect();
+                }
+                sections.push(HomeSection {
+            title: "New videos".into(),
+                    cards: videos.iter().take(18).map(track_card).collect(),
+                });
+            }
+        }
+
+        if sections.is_empty() {
+            return Err(anyhow!("Не удалось загрузить главную страницу: {}", errors.join("; ")));
+        }
+        sections.truncate(normalize_home_limit(home_limit) as usize);
+
+        Ok(HomeFeed { quick_picks, sections })
+    }
+
+    pub async fn search(&self, query: &str) -> Result<Vec<Card>> {
+        let res = self.rp.query().music_search_tracks(query).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(res.items.items.iter().take(24).map(track_card).collect())
+    }
+
+    pub async fn search_all(&self, query: &str) -> Result<SearchResults> {
+        let q_tracks = self.rp.query();
+        let q_albums = self.rp.query();
+        let q_artists = self.rp.query();
+        let q_playlists = self.rp.query();
+        let q_videos = self.rp.query();
+        let (tracks_res, albums_res, artists_res, playlists_res, videos_res) = tokio::join!(
+            q_tracks.music_search_tracks(query),
+            q_albums.music_search_albums(query),
+            q_artists.music_search_artists(query),
+            q_playlists.music_search_playlists(query, false),
+            q_videos.music_search_videos(query),
+        );
+        let mut errors = Vec::new();
+        let mut succeeded = 0usize;
+        let mut out = SearchResults::default();
+
+        match tracks_res {
+            Ok(r) => {
+                succeeded += 1;
+                out.tracks = r.items.items.iter().take(24).map(track_card).collect();
+            }
+            Err(e) => errors.push(format!("Треки: {e}")),
+        }
+        match albums_res {
+            Ok(r) => {
+                succeeded += 1;
+                out.albums = r.items.items.iter().take(24).map(album_card).collect();
+            }
+            Err(e) => errors.push(format!("Альбомы: {e}")),
+        }
+        match artists_res {
+            Ok(r) => {
+                succeeded += 1;
+                out.artists = r.items.items.iter().take(24).map(artist_card).collect();
+            }
+            Err(e) => errors.push(format!("Исполнители: {e}")),
+        }
+        match playlists_res {
+            Ok(r) => {
+                succeeded += 1;
+                out.playlists = r.items.items.iter().take(24).map(playlist_card).collect();
+            }
+            Err(e) => errors.push(format!("Плейлисты: {e}")),
+        }
+        match videos_res {
+            Ok(r) => {
+                succeeded += 1;
+                out.videos = r.items.items.iter().take(24).map(track_card).collect();
+            }
+            Err(e) => errors.push(format!("Видео: {e}")),
+        }
+
+        if succeeded == 0 && !errors.is_empty() {
+            return Err(anyhow!("Поиск не удался: {}", errors.join("; ")));
+        }
+        Ok(out)
+    }
+
+
+
+    pub async fn suggestions(&self, query: &str) -> Result<SearchSuggestion> {
+        let res = self
+            .rp
+            .query()
+            .music_search_suggestion(query)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(SearchSuggestion {
+            terms: res.terms,
+            cards: res.items.iter().filter_map(music_item_card).collect(),
+        })
+    }
+
+    pub async fn genres(&self) -> Result<Vec<GenreItem>> {
+        let items = self.rp.query().music_genres().await.map_err(|e| anyhow!("{e}"))?;
+        Ok(items
+            .into_iter()
+            .map(|g| GenreItem {
+                id: g.id,
+                name: g.name,
+                is_mood: g.is_mood,
+                color: g.color,
+            })
+            .collect())
+    }
+
+    pub async fn genre_page(&self, genre_id: &str) -> Result<GenrePage> {
+        let genre = self
+            .rp
+            .query()
+            .music_genre(genre_id)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(GenrePage {
+            id: genre.id,
+            title: genre.name,
+            sections: genre
+                .sections
+                .iter()
+                .map(|s| GenreSection {
+                    title: s.name.clone(),
+                    subgenre_id: s.subgenre_id.clone(),
+                    cards: s.playlists.iter().map(playlist_card).collect(),
+                })
+                .collect(),
+        })
+    }
+
+    pub async fn auth_get_code(&self) -> Result<OauthDeviceCode> {
+        self.rp.user_auth_get_code().await.map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn auth_login(&self, code: &OauthDeviceCode) -> Result<bool> {
+        self.rp.user_auth_login(code).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn auth_wait_login(&self, code: &OauthDeviceCode) -> Result<()> {
+        self.rp.user_auth_wait_for_login(code).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn auth_check_login(&self) -> Result<()> {
+        self.rp.user_auth_check_login().await.map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn auth_logout(&self) -> Result<()> {
+        self.rp.user_auth_logout().await.map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn liked_remote(&self) -> Result<Vec<Track>> {
+        let playlist = self
+            .rp
+            .query()
+            .music_liked_tracks()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(playlist.tracks.items.iter().map(track_from_item).collect())
+    }
+
+    pub async fn saved_tracks(&self) -> Result<Vec<Track>> {
+        let p = self.rp.query().music_saved_tracks().await.map_err(|e| anyhow!("{e}"))?;
+        Ok(p.items.iter().map(track_from_item).collect())
+    }
+
+    pub async fn saved_albums(&self) -> Result<Vec<Card>> {
+        let p = self.rp.query().music_saved_albums().await.map_err(|e| anyhow!("{e}"))?;
+        Ok(p.items.iter().map(album_card).collect())
+    }
+
+    pub async fn saved_artists(&self) -> Result<Vec<Card>> {
+        let p = self.rp.query().music_saved_artists().await.map_err(|e| anyhow!("{e}"))?;
+        Ok(p.items.iter().map(artist_card).collect())
+    }
+
+    pub async fn saved_playlists(&self) -> Result<Vec<Card>> {
+        let p = self.rp.query().music_saved_playlists().await.map_err(|e| anyhow!("{e}"))?;
+        Ok(p.items.iter().map(playlist_card).collect())
+    }
+
+    pub async fn history_tracks(&self) -> Result<Vec<Track>> {
+        let p = self.rp.query().music_history().await.map_err(|e| anyhow!("{e}"))?;
+        Ok(p.items.iter().map(|h| track_from_item(&h.item)).collect())
+    }
+
+    pub async fn resolve_stream(&self, video_id: &str, quality: &str) -> Result<String> {
+        let preferred = if quality == "high" {
+            StreamFilter::new().audio_max_bitrate(320_000)
+        } else if quality == "low" {
+            StreamFilter::new().audio_max_bitrate(128_000).audio_formats(vec![AudioFormat::M4a])
+        } else {
+            StreamFilter::new().audio_max_bitrate(192_000).audio_formats(vec![AudioFormat::M4a])
+        };
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..3u64 {
+            match self.rp.query().player(video_id).await {
+                Ok(player) => {
+                    if let Some(stream) = player.select_audio_stream(&preferred) {
+                        return Ok(stream.url.clone());
+                    }
+                    let m4a = StreamFilter::new()
+                        .audio_max_bitrate(192_000)
+                        .audio_formats(vec![AudioFormat::M4a]);
+                    if let Some(stream) = player.select_audio_stream(&m4a) {
+                        return Ok(stream.url.clone());
+                    }
+                    let any = StreamFilter::new()
+                        .audio_max_bitrate(256_000)
+                        .audio_formats(vec![AudioFormat::M4a, AudioFormat::Webm]);
+                    if let Some(stream) = player.select_audio_stream(&any) {
+                        return Ok(stream.url.clone());
+                    }
+                    if let Some(stream) = player.audio_streams.iter().max_by_key(|s| s.bitrate) {
+                        return Ok(stream.url.clone());
+                    }
+                    last_err = Some(anyhow!("В треке нет доступного аудиопотока"));
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!("{e}"));
+                }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(350 * (attempt + 1))).await;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Не удалось получить аудиопоток")))
+    }
+
+    pub async fn album_details(&self, album_id: &str) -> Result<DetailPage> {
+        let album = self.rp.query().music_album(album_id).await.map_err(|e| anyhow!("{e}"))?;
+        let tracks: Vec<Track> = album.tracks.iter().map(track_from_item).collect();
+        let artists = album_artist_names(&album.artists);
+        let mut meta = album_type_label(album.album_type).to_string();
+        if let Some(y) = album.year {
+            meta = format!("{y} • {meta}");
+        }
+        if !tracks.is_empty() {
+            meta.push_str(&format!(" • {} tracks", tracks.len()));
+        }
+        let mut sections = Vec::new();
+        let variants: Vec<Card> = album.variants.iter().filter(|a| a.id != album.id).take(18).map(album_card).collect();
+        if !variants.is_empty() {
+            sections.push(HomeSection { title: "Other versions".into(), cards: variants });
+        }
+        Ok(DetailPage {
+            kind: CardKind::Album,
+            id: album.id.clone(),
+            title: album.name.clone(),
+            subtitle: if artists.is_empty() { "Album".into() } else { artists },
+            description: meta,
+            cover: pick_thumbnail(&album.cover),
+            tracks,
+            sections,
+        })
+    }
+
+    pub async fn playlist_details(&self, playlist_id: &str) -> Result<DetailPage> {
+        let playlist = self.rp.query().music_playlist(playlist_id).await.map_err(|e| anyhow!("{e}"))?;
+        let tracks: Vec<Track> = playlist.tracks.items.iter().map(track_from_item).collect();
+        let mut sections = Vec::new();
+        let related: Vec<Card> = playlist.related_playlists.items.iter()
+            .filter(|p| p.id != playlist.id)
+            .take(18)
+            .map(playlist_card)
+            .collect();
+        if !related.is_empty() {
+            sections.push(HomeSection { title: "Related playlists".into(), cards: related });
+        }
+        let channel_name = playlist
+            .channel
+            .as_ref()
+            .map(|channel| channel.name.trim())
+            .filter(|name| !name.is_empty());
+        let subtitle = playlist_subtitle(channel_name);
+        let mut description_parts = Vec::new();
+        if let Some(channel_name) = channel_name {
+            description_parts.push(format!("By {channel_name}"));
+        }
+        if let Some(description) = &playlist.description {
+            let text = description.to_plaintext();
+            let text = text.trim();
+            if !text.is_empty() {
+                description_parts.push(text.to_string());
+            }
+        }
+        let total_tracks = playlist
+            .track_count
+            .map(|count| count.max(tracks.len() as u64))
+            .unwrap_or(tracks.len() as u64);
+        description_parts.push(format!("{total_tracks} tracks"));
+        Ok(DetailPage {
+            kind: CardKind::Playlist,
+            id: playlist.id.clone(),
+            title: playlist.name.clone(),
+            subtitle,
+            description: description_parts.join("\n"),
+            cover: pick_thumbnail(&playlist.thumbnail),
+            tracks,
+            sections,
+        })
+    }
+
+    pub async fn artist_details(&self, artist_id: &str) -> Result<DetailPage> {
+        let artist = self.rp.query().music_artist(artist_id, false).await.map_err(|e| anyhow!("{e}"))?;
+        let tracks: Vec<Track> = artist.tracks.iter().map(track_from_item).collect();
+        let subtitle = match artist.subscriber_count {
+            Some(n) if n > 0 => format!("{} subscribers", compact_number(n)),
+            _ => "Artist".into(),
+        };
+        let mut sections = Vec::new();
+        let albums: Vec<Card> = artist.albums.iter().map(album_card).collect();
+        if !albums.is_empty() {
+        sections.push(HomeSection { title: "Albums".into(), cards: albums });
+        }
+        let playlists: Vec<Card> = artist.playlists.iter().map(playlist_card).collect();
+        if !playlists.is_empty() {
+        sections.push(HomeSection { title: "Playlists".into(), cards: playlists });
+        }
+        let similar: Vec<Card> = artist.similar_artists.iter().filter(|a| a.id != artist.id).map(artist_card).collect();
+        if !similar.is_empty() {
+        sections.push(HomeSection { title: "Similar artists".into(), cards: similar });
+        }
+        Ok(DetailPage {
+            kind: CardKind::Artist,
+            id: artist.id.clone(),
+            title: artist.name.clone(),
+            subtitle,
+            description: artist.description.unwrap_or_default(),
+            cover: pick_thumbnail(&artist.header_image),
+            tracks,
+            sections,
+        })
+    }
+
+    pub async fn lyrics(&self, video_id: &str) -> Result<LyricsData> {
+        let details = self.rp.query().music_details(video_id).await.map_err(|e| anyhow!("{e}"))?;
+        let Some(lyrics_id) = details.lyrics_id else {
+            return Err(anyhow!("Для этого трека текст не найден"));
+        };
+        let lyrics = self.rp.query().music_lyrics(&lyrics_id).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(LyricsData { body: lyrics.body, footer: lyrics.footer })
+    }
+
+    pub async fn radio_tracks(&self, video_id: &str) -> Result<Vec<Track>> {
+        let playlist = self.rp.query().music_radio_track(video_id).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(playlist.items.iter().map(track_from_item).collect())
+    }
+
+    pub async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
+        Ok(self.album_details(album_id).await?.tracks)
+    }
+
+    pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        Ok(self.playlist_details(playlist_id).await?.tracks)
+    }
+
+    pub async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        Ok(self.artist_details(artist_id).await?.tracks)
+    }
+}
+
+fn album_artist_names(artists: &[rustypipe::model::ArtistId]) -> String {
+    artists.iter().map(|a| a.name.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+fn pick_thumbnail(thumbs: &[Thumbnail]) -> Option<String> {
+    if let Some(t) = thumbs.iter().filter(|t| t.width >= 300).min_by_key(|t| t.width) {
+        return Some(t.url.clone());
+    }
+    thumbs.iter().max_by_key(|t| t.width).map(|t| t.url.clone())
+}
+
+fn track_from_item(item: &TrackItem) -> Track {
+    let artists = item.artists.iter().map(|a| a.name.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+    Track {
+        id: item.id.clone(),
+        title: item.name.clone(),
+        artists,
+        album: item.album.as_ref().map(|a| a.name.clone()),
+        duration_secs: item.duration,
+        thumbnail: pick_thumbnail(&item.cover),
+    }
+}
+
+pub fn card_from_track(track: Track) -> Card {
+    Card {
+        key: format!("track:{}", track.id),
+        kind: CardKind::Track,
+        id: track.id.clone(),
+        title: track.title.clone(),
+        subtitle: track.subtitle(),
+        thumbnail: track.thumbnail.clone(),
+        round: false,
+        track: Some(track),
+    }
+}
+
+fn music_item_card(item: &MusicItem) -> Option<Card> {
+    match item {
+        MusicItem::Track(t) => Some(track_card(t)),
+        MusicItem::Album(a) => Some(album_card(a)),
+        MusicItem::Artist(a) => Some(artist_card(a)),
+        MusicItem::Playlist(p) => Some(playlist_card(p)),
+        _ => None,
+    }
+}
+
+fn track_card(item: &TrackItem) -> Card {
+    card_from_track(track_from_item(item))
+}
+
+fn artist_card(item: &ArtistItem) -> Card {
+    let subtitle = match item.subscriber_count {
+        Some(n) if n > 0 => format!("{} subscribers", compact_number(n)),
+        _ => "Artist".into(),
+    };
+    Card {
+        key: format!("artist:{}", item.id),
+        kind: CardKind::Artist,
+        id: item.id.clone(),
+        title: item.name.clone(),
+        subtitle,
+        thumbnail: pick_thumbnail(&item.avatar),
+        round: true,
+        track: None,
+    }
+}
+
+fn album_card(item: &AlbumItem) -> Card {
+    let artists = album_artist_names(&item.artists);
+    let mut subtitle = if artists.is_empty() { "Альбом".to_string() } else { artists };
+    if let Some(y) = item.year {
+        subtitle.push_str(&format!(" • {y}"));
+    }
+    Card {
+        key: format!("album:{}", item.id),
+        kind: CardKind::Album,
+        id: item.id.clone(),
+        title: item.name.clone(),
+        subtitle,
+        thumbnail: pick_thumbnail(&item.cover),
+        round: false,
+        track: None,
+    }
+}
+
+fn playlist_card(item: &MusicPlaylistItem) -> Card {
+    let subtitle = match item.track_count {
+        Some(n) if n > 0 => format!("Playlist • {n} tracks"),
+        _ => "Playlist".into(),
+    };
+    Card {
+        key: format!("playlist:{}", item.id),
+        kind: CardKind::Playlist,
+        id: item.id.clone(),
+        title: item.name.clone(),
+        subtitle,
+        thumbnail: pick_thumbnail(&item.thumbnail),
+        round: false,
+        track: None,
+    }
+}
+
+fn album_type_label(album_type: AlbumType) -> &'static str {
+    match album_type {
+        AlbumType::Single => "Single",
+        AlbumType::Ep => "EP",
+        AlbumType::Audiobook => "Audiobook",
+        AlbumType::Show => "Show",
+        AlbumType::Album => "Album",
+        _ => "Album",
+    }
+}
+
+fn playlist_subtitle(channel_name: Option<&str>) -> String {
+    channel_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Playlist")
+        .to_string()
+}
+
+fn chart_country_for_key(chart_key: &str, fallback: Country) -> Country {
+    let trimmed = chart_key.trim();
+    if trimmed.is_empty() {
+        return Country::Zz;
+    }
+    trimmed
+        .to_ascii_uppercase()
+        .parse::<Country>()
+        .unwrap_or(fallback)
+}
+
+fn normalize_home_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        5
+    } else {
+        limit
+    }
+}
+
+fn compact_number(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn track_subtitle_for_test() {
+        let t = Track {
+            id: "id".into(),
+            title: "Title".into(),
+            artists: "Artist".into(),
+            album: None,
+            duration_secs: Some(125),
+            thumbnail: None,
+        };
+        assert_eq!(t.subtitle(), "Artist • 2:05");
+    }
+
+    #[test]
+    fn video_only_search_results_are_not_empty() {
+        let mut results = SearchResults::default();
+        results.videos.push(Card {
+            key: "track:v1".into(),
+            kind: CardKind::Track,
+            id: "v1".into(),
+            title: "Video".into(),
+            subtitle: "Artist".into(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        });
+        assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn chart_key_and_home_limit_helpers_are_sensible() {
+        assert_eq!(chart_country_for_key("ZZ", Country::Ru), Country::Zz);
+        assert_eq!(chart_country_for_key("us", Country::Ru), Country::Us);
+        assert_eq!(chart_country_for_key("", Country::Ru), Country::Zz);
+        assert_eq!(chart_country_for_key("not-a-country", Country::Ru), Country::Ru);
+        assert_eq!(normalize_home_limit(0), 5);
+        assert_eq!(normalize_home_limit(2), 2);
+    }
+
+    #[test]
+    fn playlist_labels_never_call_a_playlist_an_album() {
+        assert_eq!(playlist_subtitle(None), "Playlist");
+        assert_eq!(playlist_subtitle(Some("  ")), "Playlist");
+        assert_eq!(playlist_subtitle(Some("Channel Name")), "Channel Name");
+        assert_ne!(playlist_subtitle(None), "Album");
+        assert_eq!(album_type_label(AlbumType::Ep), "EP");
+        assert_eq!(album_type_label(AlbumType::Single), "Single");
+    }
+}

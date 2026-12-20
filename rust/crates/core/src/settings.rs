@@ -1,0 +1,2063 @@
+//! Typed application settings for the Rust/Slint Aira desktop client.
+//!
+//! Storage format
+//! --------------
+//! All settings are stored as a single JSON object under the `settings_json` key of the existing
+//! SQLite `settings` table (see [`crate::Store::get_setting`] / [`crate::Store::set_setting`]).
+//! The schema is additive/forward compatible:
+//! - every section and every field uses `#[serde(default)]`, so missing keys fall back to the
+//!   corresponding old Kotlin DataStore default (documented on each field);
+//! - unknown JSON fields are ignored by serde;
+//! - string-backed enums deserialize unknown values to their old default (see `str_enum!`), so a
+//!   downgrade or a value written by a newer build never breaks loading;
+//! - [`AppSettings::load`] never fails (invalid JSON falls back to defaults); use
+//!   [`AppSettings::load_checked`] when the caller wants to distinguish "not saved yet" from
+//!   "corrupt JSON".
+//!
+//! The mapping to the old Kotlin `DataStoreManagerImpl` preference keys is documented per field.
+//! Secret fields (cookies, session keys, tokens, proxy/TIDAL credentials) are intentionally kept
+//! as plain fields for now; they should move to the OS credential store later.
+//!
+//! Unlike the old stringly-typed DataStore, booleans/numbers/arrays are stored natively in JSON.
+//! Ranges that the old backend clamped on write (volume, EQ gains, preload count) are clamped by
+//! [`AppSettings::clamp_in_place`] on load and save; getters are provided for the remaining legacy
+//! conversions (quality labels/itags, AutoMix sentinel, effective VLC preload count).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+/// SQLite `settings` table key under which the whole [`AppSettings`] JSON is stored.
+pub const SETTINGS_JSON_KEY: &str = "settings_json";
+
+/// Old backend constant: `crossfade_duration == 0` means AutoMix.
+pub const CROSSFADE_DURATION_AUTO_MS: u32 = 0;
+
+/// Old backend onboarding sentinel (`doneOpenAppTime()` wrote 31 into `open_app_time`).
+pub const ONBOARDING_DONE_OPEN_COUNT: u32 = 31;
+
+/// Old VLC equalizer center frequencies (Hz), 10 bands.
+pub const EQUALIZER_BAND_FREQUENCIES_HZ: [f32; 10] = [
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+pub const EQUALIZER_CUSTOM_1_NAME: &str = "Custom 1";
+pub const EQUALIZER_CUSTOM_2_NAME: &str = "Custom 2";
+pub const EQUALIZER_GAIN_MIN_DB: f32 = -20.0;
+pub const EQUALIZER_GAIN_MAX_DB: f32 = 20.0;
+
+/// Old backend Discord application id (local IPC on desktop; token transport on mobile).
+pub const DISCORD_APPLICATION_ID: &str = "1530792392163328031";
+
+/// SponsorBlock categories understood by the old backend (`SponsorBlockType.toList()` order).
+pub const SPONSORBLOCK_CATEGORIES: [&str; 9] = [
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro",
+    "preview",
+    "music_offtopic",
+    "poi_highlight",
+    "filler",
+];
+
+/// Hardcoded Piped instances from the old `YouTube.listPipedInstances` (dead fallback; no legacy
+/// DataStore key existed for this list).
+pub const LEGACY_PIPED_INSTANCES: [&str; 8] = [
+    "https://pipedapi.nosebs.ru",
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.tokhmi.xyz",
+    "https://pipedapi.syncpundit.io",
+    "https://pipedapi.leptons.xyz",
+    "https://pipedapi.r4fo.com",
+    "https://yapi.vyper.me",
+    "https://pipedapi-libre.kavin.rocks",
+];
+
+/// Old `SUPPORTED_LOCATION.items` (content region / `gl`).
+pub const SUPPORTED_LOCATIONS: &[&str] = &[
+    "AE", "AR", "AT", "AU", "AZ", "BA", "BD", "BE", "BG", "BH", "BO", "BR", "BY", "CA", "CH", "CL",
+    "CO", "CR", "CY", "CZ", "DE", "DK", "DO", "DZ", "EC", "EE", "EG", "ES", "FI", "FR", "GB", "GE",
+    "GH", "GR", "GT", "HK", "HN", "HR", "HU", "ID", "IE", "IL", "IN", "IQ", "IS", "IT", "JM", "JO",
+    "JP", "KE", "KH", "KR", "KW", "KZ", "LA", "LB", "LI", "LK", "LT", "LU", "LV", "LY", "MA", "ME",
+    "MK", "MT", "MX", "MY", "NG", "NI", "NL", "NO", "NP", "NZ", "OM", "PA", "PE", "PG", "PH", "PK",
+    "PL", "PR", "PT", "PY", "QA", "RO", "RS", "RU", "SA", "SE", "SG", "SI", "SK", "SN", "SV", "TH",
+    "TN", "TR", "TW", "TZ", "UA", "UG", "US", "UY", "VE", "VN", "YE", "ZA", "ZW",
+];
+
+/// Old `SUPPORTED_LANGUAGE.codes` (26 UI/YouTube Music languages).
+pub const SUPPORTED_LANGUAGE_CODES: &[&str] = &[
+    "en-US",
+    "vi-VN",
+    "it-IT",
+    "de-DE",
+    "ru-RU",
+    "tr-TR",
+    "fi-FI",
+    "pl-PL",
+    "pt-PT",
+    "fr-FR",
+    "es-ES",
+    "zh-CN",
+    "id-ID",
+    "ar-SA",
+    "ja-JP",
+    "zh-Hant-TW",
+    "uk-UA",
+    "iw-IL",
+    "az-AZ",
+    "hi-IN",
+    "th-TH",
+    "nl-NL",
+    "ko-KR",
+    "ca-ES",
+    "fa-AF",
+    "bg-BG",
+];
+
+/// Old `QUALITY.items` / `QUALITY.itags` (audio streaming quality).
+pub const AUDIO_QUALITY_ITAGS: [u16; 3] = [250, 251, 774];
+/// Old `VIDEO_QUALITY.items` / `VIDEO_QUALITY.itags`.
+pub const VIDEO_QUALITY_ITAGS: [u16; 3] = [137, 136, 134];
+
+/// String-backed enum with lenient deserialization: aliases are accepted on input and unknown
+/// values fall back to the variant marked `default = ...`, mirroring the old backend's tolerant
+/// string comparisons. Serialization always writes the canonical string.
+macro_rules! str_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            default = $default:ident;
+            $(
+                $(#[$vmeta:meta])*
+                $variant:ident = $canonical:literal $(| $alias:literal)*,
+            )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $(
+                $(#[$vmeta])*
+                $variant,
+            )+
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::$default
+            }
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $canonical, )+
+                }
+            }
+
+            /// Lenient parser used by deserialization: accepts aliases and maps unknown values to
+            /// the legacy default instead of failing the whole settings load.
+            pub fn from_str_lossy(value: &str) -> Self {
+                match value {
+                    $( $canonical $(| $alias)* => Self::$variant, )+
+                    _ => Self::$default,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = std::convert::Infallible;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Ok(Self::from_str_lossy(s))
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let value = <String as Deserialize>::deserialize(deserializer)?;
+                Ok(Self::from_str_lossy(&value))
+            }
+        }
+    };
+}
+
+str_enum! {
+    /// Old keys `theme_mode` = `system` / `light` / `dark`, default `dark`.
+    pub enum ThemeMode {
+        default = Dark;
+        System = "system",
+        Light = "light",
+        Dark = "dark",
+    }
+}
+
+str_enum! {
+    /// Old key `lyrics_provider` = `lrclib` (default) / `better_lyrics` / `youtube`.
+    /// Legacy `"wavora"` (removed provider) is mapped to `lrclib`, matching
+    /// `DataStoreManagerImpl.lyricsProvider`.
+    pub enum LyricsProvider {
+        default = Lrclib;
+        Lrclib = "lrclib" | "wavora",
+        BetterLyrics = "better_lyrics",
+        YouTube = "youtube",
+    }
+}
+
+str_enum! {
+    /// Old keys `proxy_type` = `http` (default) / `socks`.
+    pub enum ProxyType {
+        default = Http;
+        Http = "http",
+        Socks = "socks",
+    }
+}
+
+str_enum! {
+    /// Old key `update_channel`, default `github_release` (old constant `GITHUB`).
+    pub enum UpdateChannel {
+        default = GitHubRelease;
+        GitHubRelease = "github_release",
+        Fdroid = "fdroid",
+        GitHubFossNightly = "github_foss_nightly",
+    }
+}
+
+str_enum! {
+    /// Old key `repeat_key` = `REPEAT_MODE_OFF` / `REPEAT_ONE` / `REPEAT_ALL`.
+    pub enum RepeatMode {
+        default = Off;
+        Off = "off" | "REPEAT_MODE_OFF",
+        One = "one" | "REPEAT_ONE" | "REPEAT_MODE_ONE",
+        All = "all" | "REPEAT_ALL" | "REPEAT_MODE_ALL",
+    }
+}
+
+str_enum! {
+    /// Old key `local_playlist_filter`, default `older_first`.
+    pub enum LocalPlaylistFilter {
+        default = OlderFirst;
+        OlderFirst = "older_first",
+        NewerFirst = "newer_first",
+        Title = "title",
+        CustomOrder = "custom_order",
+    }
+}
+
+str_enum! {
+    /// Old key `auto_backup_frequency`, default `daily`.
+    pub enum AutoBackupFrequency {
+        default = Daily;
+        Daily = "daily",
+        Weekly = "weekly",
+        Monthly = "monthly",
+    }
+}
+
+str_enum! {
+    /// Old key `quality` / `download_quality`; default `High - 256kps (YT Premium)` (itag 774,
+    /// falling back to AAC 141 when 774 is unavailable). Old labels are accepted as aliases.
+    pub enum AudioQuality {
+        default = High;
+        Low = "low" | "Low - 66kps",
+        Medium = "medium" | "Medium - 129kps",
+        High = "high" | "High - 256kps (YT Premium)",
+    }
+}
+
+str_enum! {
+    /// Old key `video_quality` / `video_download_quality`, default `720p`.
+    pub enum VideoQuality {
+        default = P720;
+        P1080 = "1080p",
+        P720 = "720p",
+        P360 = "360p",
+    }
+}
+
+impl AudioQuality {
+    /// Old `QUALITY.itags`: `[250, 251, 774]`.
+    pub const fn itag(self) -> u16 {
+        match self {
+            AudioQuality::Low => 250,
+            AudioQuality::Medium => 251,
+            AudioQuality::High => 774,
+        }
+    }
+
+    /// Exact old persisted display label (including the historical `kps` typo).
+    pub const fn legacy_label(self) -> &'static str {
+        match self {
+            AudioQuality::Low => "Low - 66kps",
+            AudioQuality::Medium => "Medium - 129kps",
+            AudioQuality::High => "High - 256kps (YT Premium)",
+        }
+    }
+}
+
+impl VideoQuality {
+    /// Old `VIDEO_QUALITY.itags`: `[137, 136, 134]`.
+    pub const fn itag(self) -> u16 {
+        match self {
+            VideoQuality::P1080 => 137,
+            VideoQuality::P720 => 136,
+            VideoQuality::P360 => 134,
+        }
+    }
+
+    pub const fn height(self) -> u32 {
+        match self {
+            VideoQuality::P1080 => 1080,
+            VideoQuality::P720 => 720,
+            VideoQuality::P360 => 360,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sections
+// ---------------------------------------------------------------------------
+
+/// App-level bookkeeping / onboarding state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralSettings {
+    /// old `app_version` (default `""`).
+    pub app_version: String,
+    /// old `open_app_time` (default `0`; `31` = onboarding completed, see [`AppSettings::complete_onboarding`]).
+    pub open_app_time: u32,
+}
+
+/// Theme / visual appearance settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    /// old `theme_mode` (default `dark`).
+    pub theme_mode: ThemeMode,
+    /// old `theme_primary_color` (accent color, default `#FDC5E2`).
+    pub primary_color: String,
+    /// old `theme_background_color` (default `#0F0E27`).
+    pub background_color: String,
+    /// old `theme_surface_color` (default `#06050F`).
+    pub surface_color: String,
+    /// old `theme_text_color` (default `#F2F2F2`).
+    pub text_color: String,
+    /// old `theme_secondary_text_color` (default `auto`).
+    pub secondary_text_color: String,
+    /// old `theme_custom_palette` — last custom palette (`bg|surface|text|accent|secondary`,
+    /// default `""`). Switching to a preset does not erase it in the old backend.
+    pub custom_palette: String,
+    /// old `liquid_glass` (default `false`).
+    pub liquid_glass: bool,
+    /// old `translucent_bottom_bar` (default `true`).
+    pub translucent_bottom_bar: bool,
+    /// old `blur_fullscreen_lyrics` (default `true`).
+    pub blur_fullscreen_lyrics: bool,
+    /// old `blur_player_background` (default `true`).
+    pub blur_player_background: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Dark,
+            primary_color: "#FDC5E2".to_string(),
+            background_color: "#0F0E27".to_string(),
+            surface_color: "#06050F".to_string(),
+            text_color: "#F2F2F2".to_string(),
+            secondary_text_color: "auto".to_string(),
+            custom_palette: String::new(),
+            liquid_glass: false,
+            translucent_bottom_bar: true,
+            blur_fullscreen_lyrics: true,
+            blur_player_background: true,
+        }
+    }
+}
+
+/// Language, region, home layout and content filters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContentSettings {
+    /// old `selected_language` (`SUPPORTED_LANGUAGE.codes` entry). Old default is the OS locale
+    /// matched against the supported list, falling back to `en-US`; this struct defaults to
+    /// `en-US` because the Rust core has no locale detector yet (see [`AppSettings::suggested_language_for_locale`]).
+    pub language: String,
+    /// old `location` (YouTube `gl` country code, default `VN`).
+    pub location: String,
+    /// old `chart_key` (charts country code, default `ZZ` = Global).
+    pub chart_key: String,
+    /// old `home_limit` (default `5`).
+    pub home_limit: u32,
+    /// old `home_genre_chip_titles` (old key stored `|`-joined titles; default empty = use default selection).
+    pub home_genre_chip_titles: Vec<String>,
+    /// old `local_playlist_filter` (default `older_first`).
+    pub local_playlist_filter: LocalPlaylistFilter,
+    /// old `keep_youtube_playlist_offline` (default `false`).
+    pub keep_youtube_playlist_offline: bool,
+    /// old `combine_local_and_youtube_liked` (default `false`).
+    pub combine_local_and_youtube_liked: bool,
+    /// old `explicit_content_enabled` (default `true`; when `false`, explicit tracks are skipped).
+    pub explicit_content_enabled: bool,
+}
+
+impl Default for ContentSettings {
+    fn default() -> Self {
+        Self {
+            language: "en-US".to_string(),
+            location: "VN".to_string(),
+            chart_key: "ZZ".to_string(),
+            home_limit: 5,
+            home_genre_chip_titles: Vec::new(),
+            local_playlist_filter: LocalPlaylistFilter::OlderFirst,
+            keep_youtube_playlist_offline: false,
+            combine_local_and_youtube_liked: false,
+            explicit_content_enabled: true,
+        }
+    }
+}
+
+/// Playback, queue/restore, crossfade/DJ/AutoMix, sleep timer and misc transport settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackSettings {
+    /// old `quality` (streaming audio quality; default High / itag 774).
+    pub audio_quality: AudioQuality,
+    /// old `video_quality` (streaming video quality; default `720p`).
+    pub video_quality: VideoQuality,
+    /// old `watch_video_instead_of_playing_audio` (default `false`).
+    pub watch_video_instead_of_playing_audio: bool,
+    /// old `player_volume` (Float 0..1, default `1.0`).
+    pub player_volume: f32,
+    /// old `playback_speed` (Float, default `1.0`).
+    pub playback_speed: f32,
+    /// old `pitch` (Int semitones, default `0`; old VLC path ignored it, Android used 2^(pitch/12)).
+    pub pitch_semitones: i32,
+    /// old `normalize_volume` (default `false`; legacy JVM path was a no-op, Android used LoudnessEnhancer).
+    pub normalize_volume: bool,
+    /// old `skip_silent` (default `false`; legacy JVM path read it but never applied it).
+    pub skip_silent: bool,
+    /// old `crossfade_enabled` (default `false`).
+    pub crossfade_enabled: bool,
+    /// old `crossfade_duration` in ms (default `5000`; `0` = AutoMix sentinel).
+    pub crossfade_duration_ms: u32,
+    /// Explicit AutoMix flag for the new backend. Legacy backend encoded AutoMix as
+    /// `crossfade_duration == 0`; see [`PlaybackSettings::effective_crossfade_duration_ms`].
+    pub automix_enabled: bool,
+    /// old `crossfade_dj_mode` (default `true` in DataStore; old VLC adapter field started `false`
+    /// until the flow emitted).
+    pub crossfade_dj_mode: bool,
+    /// old `media_preload_count` (Int 0..5, default `2`). Legacy VLC clamped the effective value to
+    /// 0..1 (see [`PlaybackSettings::effective_media_preload_count`]).
+    pub media_preload_count: u8,
+    /// Sleep timer duration in minutes (0 = off). Old backend had **no persisted key**; the timer
+    /// lived only in `JvmMediaPlayerHandlerImpl` and was lost on exit. Persisted here as a requested
+    /// parity extension for the new client.
+    pub sleep_timer_minutes: u32,
+    /// Sleep timer "end of current track" mode (old `Int.MAX_VALUE` sentinel in `sleepStart`).
+    /// Also a requested runtime-persistence extension; not persisted in the old backend.
+    pub sleep_timer_end_of_track: bool,
+    /// old `save_state_of_playback` (default `true`; restores shuffle/repeat on start).
+    pub save_state_of_playback: bool,
+    /// old `save_recent_song` (default `true`; gates recent song/queue save + restore).
+    pub save_recent_song_and_queue: bool,
+    /// old `shuffle_key` (default `false`).
+    pub shuffle: bool,
+    /// old `repeat_key` (default `REPEAT_MODE_OFF`).
+    pub repeat_mode: RepeatMode,
+    /// old `recent_song_media_id` (default `""`).
+    pub recent_song_media_id: String,
+    /// old `recent_song_position` (old stored ms as text, default `"0"`).
+    pub recent_song_position_ms: u64,
+    /// old `from_saved_playlist` (saved queue's playlist name, default `""`).
+    pub playlist_from_saved: String,
+    /// old `endless_queue` (default `false`; auto-extends non-local queues with YouTube radio).
+    pub endless_queue: bool,
+    /// old `ignore_audio_focus_loss` (default `false`; Android-only).
+    pub ignore_audio_focus_loss: bool,
+    /// old `kill_service_on_exit` (default `false`; Android service release behavior; JVM
+    /// `shouldReleaseOnTaskRemoved` read it).
+    pub kill_service_on_exit: bool,
+    /// old `keep_service_alive` (default `false`; Android service only).
+    pub keep_service_alive: bool,
+}
+
+impl Default for PlaybackSettings {
+    fn default() -> Self {
+        Self {
+            audio_quality: AudioQuality::High,
+            video_quality: VideoQuality::P720,
+            watch_video_instead_of_playing_audio: false,
+            player_volume: 1.0,
+            playback_speed: 1.0,
+            pitch_semitones: 0,
+            normalize_volume: false,
+            skip_silent: false,
+            crossfade_enabled: false,
+            crossfade_duration_ms: 5000,
+            automix_enabled: false,
+            crossfade_dj_mode: true,
+            media_preload_count: 2,
+            sleep_timer_minutes: 0,
+            sleep_timer_end_of_track: false,
+            save_state_of_playback: true,
+            save_recent_song_and_queue: true,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            recent_song_media_id: String::new(),
+            recent_song_position_ms: 0,
+            playlist_from_saved: String::new(),
+            endless_queue: false,
+            ignore_audio_focus_loss: false,
+            kill_service_on_exit: false,
+            keep_service_alive: false,
+        }
+    }
+}
+
+impl PlaybackSettings {
+    /// `0` means AutoMix, either via the explicit flag or the legacy duration-0 sentinel.
+    pub fn effective_crossfade_duration_ms(&self) -> u32 {
+        if self.automix_enabled || self.crossfade_duration_ms == CROSSFADE_DURATION_AUTO_MS {
+            CROSSFADE_DURATION_AUTO_MS
+        } else {
+            self.crossfade_duration_ms
+        }
+    }
+
+    pub fn is_automix(&self) -> bool {
+        self.effective_crossfade_duration_ms() == CROSSFADE_DURATION_AUTO_MS
+    }
+
+    /// Sets the duration; `0` enables the AutoMix flag, any other value disables it.
+    pub fn set_crossfade_duration_ms(&mut self, ms: u32) {
+        self.crossfade_duration_ms = ms;
+        self.automix_enabled = ms == CROSSFADE_DURATION_AUTO_MS;
+    }
+
+    /// Legacy VLC adapter coerced the 0..5 DataStore setting down to 0..1 player precache slots.
+    pub fn effective_media_preload_count(&self) -> u8 {
+        self.media_preload_count.min(1)
+    }
+
+    pub fn set_player_volume(&mut self, volume: f32) {
+        self.player_volume = clamp_unit(volume, 1.0);
+    }
+}
+
+/// One equalizer preset from the old curated VLC set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqualizerPreset {
+    pub name: &'static str,
+    pub preamp: f32,
+    pub bands: [f32; 10],
+}
+
+/// Curated equalizer presets (old `VlcPlayerAdapter.curatedPresets`; replaces VLC/Winamp presets).
+pub const EQUALIZER_PRESETS: [EqualizerPreset; 10] = [
+    EqualizerPreset {
+        name: "Flat",
+        preamp: 0.0,
+        bands: [0.0; 10],
+    },
+    EqualizerPreset {
+        name: "Bass Boost",
+        preamp: -2.0,
+        bands: [6.0, 5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    EqualizerPreset {
+        name: "Vocal Boost",
+        preamp: 0.0,
+        bands: [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 2.0, 0.0, -1.0, -1.0],
+    },
+    EqualizerPreset {
+        name: "Treble Boost",
+        preamp: -2.0,
+        bands: [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 5.0, 6.0, 6.0],
+    },
+    EqualizerPreset {
+        name: "V-Shape",
+        preamp: -2.0,
+        bands: [5.0, 4.0, 2.0, 0.0, -3.0, -3.0, 0.0, 2.0, 4.0, 5.0],
+    },
+    EqualizerPreset {
+        name: "Podcast",
+        preamp: 2.0,
+        bands: [-6.0, -4.0, -2.0, 0.0, 3.0, 4.0, 3.0, 0.0, -2.0, -4.0],
+    },
+    EqualizerPreset {
+        name: "Rock",
+        preamp: -1.0,
+        bands: [4.0, 3.0, 1.0, 0.0, -1.0, 0.0, 1.0, 3.0, 4.0, 4.0],
+    },
+    EqualizerPreset {
+        name: "Pop",
+        preamp: 0.0,
+        bands: [-1.0, 0.0, 2.0, 4.0, 4.0, 2.0, 0.0, -1.0, -1.0, -1.0],
+    },
+    EqualizerPreset {
+        name: "Electronic",
+        preamp: -2.0,
+        bands: [5.0, 4.0, 1.0, 0.0, -2.0, -1.0, 0.0, 2.0, 4.0, 5.0],
+    },
+    EqualizerPreset {
+        name: "Acoustic",
+        preamp: 0.0,
+        bands: [3.0, 2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0],
+    },
+];
+
+/// 10-band equalizer state (desktop/VLC only in legacy backend).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqualizerSettings {
+    /// old `equalizer_enabled` (default `false`).
+    pub enabled: bool,
+    /// old `equalizer_preamp` (dB, default `0.0`, clamped -20..20).
+    pub preamp: f32,
+    /// old `equalizer_band_amps` (old comma-separated floats; default all zeros).
+    pub band_amps: [f32; 10],
+    /// old `equalizer_preset_name` (default `""` = manual; `"Custom 1"` / `"Custom 2"` for slots).
+    pub preset_name: String,
+    /// old `equalizer_custom1_preamp` (default `0.0`, clamped -20..20).
+    pub custom1_preamp: f32,
+    /// old `equalizer_custom1_band_amps` (default all zeros).
+    pub custom1_band_amps: [f32; 10],
+    /// old `equalizer_custom2_preamp` (default `0.0`, clamped -20..20).
+    pub custom2_preamp: f32,
+    /// old `equalizer_custom2_band_amps` (default all zeros).
+    pub custom2_band_amps: [f32; 10],
+}
+
+impl Default for EqualizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preamp: 0.0,
+            band_amps: [0.0; 10],
+            preset_name: String::new(),
+            custom1_preamp: 0.0,
+            custom1_band_amps: [0.0; 10],
+            custom2_preamp: 0.0,
+            custom2_band_amps: [0.0; 10],
+        }
+    }
+}
+
+impl EqualizerSettings {
+    pub fn preset_names() -> Vec<&'static str> {
+        EQUALIZER_PRESETS.iter().map(|p| p.name).collect()
+    }
+
+    /// Loads a curated preset by exact name (old `loadEqualizerPreset`). Returns `false` if unknown.
+    pub fn apply_preset(&mut self, name: &str) -> bool {
+        let Some(preset) = EQUALIZER_PRESETS.iter().find(|p| p.name == name) else {
+            return false;
+        };
+        self.preamp = preset.preamp;
+        self.band_amps = preset.bands;
+        self.preset_name = preset.name.to_string();
+        true
+    }
+
+    /// Edits preamp. While a custom slot is selected the change is stored into that slot; editing
+    /// from a curated preset/manual state clears the preset name (old `persistCurrentBandsOrSlot`).
+    pub fn set_preamp_db(&mut self, preamp: f32) {
+        let preamp = clamp_eq_gain(preamp);
+        self.preamp = preamp;
+        match self.preset_name.as_str() {
+            EQUALIZER_CUSTOM_1_NAME => self.custom1_preamp = preamp,
+            EQUALIZER_CUSTOM_2_NAME => self.custom2_preamp = preamp,
+            _ => self.preset_name.clear(),
+        }
+    }
+
+    /// Edits one band gain (dB, clamped -20..20). Mirrors custom-slot persistence semantics.
+    pub fn set_band_db(&mut self, index: usize, db: f32) {
+        if index >= self.band_amps.len() {
+            return;
+        }
+        let db = clamp_eq_gain(db);
+        self.band_amps[index] = db;
+        match self.preset_name.as_str() {
+            EQUALIZER_CUSTOM_1_NAME => self.custom1_band_amps[index] = db,
+            EQUALIZER_CUSTOM_2_NAME => self.custom2_band_amps[index] = db,
+            _ => self.preset_name.clear(),
+        }
+    }
+
+    /// Loads `Custom 1` (`slot == 1`) or `Custom 2` (`slot == 2`) into the active values.
+    pub fn load_custom_slot(&mut self, slot: u8) -> bool {
+        match slot {
+            1 => {
+                self.preamp = clamp_eq_gain(self.custom1_preamp);
+                self.band_amps = self.custom1_band_amps.map(clamp_eq_gain);
+                self.preset_name = EQUALIZER_CUSTOM_1_NAME.to_string();
+                true
+            }
+            2 => {
+                self.preamp = clamp_eq_gain(self.custom2_preamp);
+                self.band_amps = self.custom2_band_amps.map(clamp_eq_gain);
+                self.preset_name = EQUALIZER_CUSTOM_2_NAME.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Saves the active preamp/bands into Custom 1/2 and selects that slot.
+    pub fn save_to_custom_slot(&mut self, slot: u8) -> bool {
+        let preamp = clamp_eq_gain(self.preamp);
+        let bands = self.band_amps.map(clamp_eq_gain);
+        self.preamp = preamp;
+        self.band_amps = bands;
+        match slot {
+            1 => {
+                self.custom1_preamp = preamp;
+                self.custom1_band_amps = bands;
+                self.preset_name = EQUALIZER_CUSTOM_1_NAME.to_string();
+                true
+            }
+            2 => {
+                self.custom2_preamp = preamp;
+                self.custom2_band_amps = bands;
+                self.preset_name = EQUALIZER_CUSTOM_2_NAME.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Old `resetEqualizerToDefault`: resets the selected custom slot to flat (keeping the slot
+    /// selected) or reloads the selected curated preset, falling back to Flat.
+    pub fn reset_to_default(&mut self) {
+        let current = self.preset_name.clone();
+        match current.as_str() {
+            EQUALIZER_CUSTOM_1_NAME => {
+                self.preamp = 0.0;
+                self.band_amps = [0.0; 10];
+                self.custom1_preamp = 0.0;
+                self.custom1_band_amps = [0.0; 10];
+            }
+            EQUALIZER_CUSTOM_2_NAME => {
+                self.preamp = 0.0;
+                self.band_amps = [0.0; 10];
+                self.custom2_preamp = 0.0;
+                self.custom2_band_amps = [0.0; 10];
+            }
+            "" => {
+                let _ = self.apply_preset("Flat");
+            }
+            name => {
+                if !self.apply_preset(name) {
+                    let _ = self.apply_preset("Flat");
+                }
+            }
+        }
+    }
+
+    pub fn clamp_in_place(&mut self) {
+        self.preamp = clamp_eq_gain(self.preamp);
+        self.band_amps = self.band_amps.map(clamp_eq_gain);
+        self.custom1_preamp = clamp_eq_gain(self.custom1_preamp);
+        self.custom1_band_amps = self.custom1_band_amps.map(clamp_eq_gain);
+        self.custom2_preamp = clamp_eq_gain(self.custom2_preamp);
+        self.custom2_band_amps = self.custom2_band_amps.map(clamp_eq_gain);
+    }
+}
+
+/// SponsorBlock category switches (old per-category string keys named by category value).
+/// Default is all `false` (old keys were absent until the user selected categories).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SponsorBlockCategories {
+    pub sponsor: bool,
+    pub selfpromo: bool,
+    pub interaction: bool,
+    pub intro: bool,
+    pub outro: bool,
+    pub preview: bool,
+    pub music_offtopic: bool,
+    pub poi_highlight: bool,
+    pub filler: bool,
+}
+
+impl SponsorBlockCategories {
+    pub fn get(&self, category: &str) -> Option<bool> {
+        Some(match category {
+            "sponsor" => self.sponsor,
+            "selfpromo" => self.selfpromo,
+            "interaction" => self.interaction,
+            "intro" => self.intro,
+            "outro" => self.outro,
+            "preview" => self.preview,
+            "music_offtopic" => self.music_offtopic,
+            "poi_highlight" => self.poi_highlight,
+            "filler" => self.filler,
+            _ => return None,
+        })
+    }
+
+    /// Sets a category by its old value string. Returns `false` for unknown category names.
+    pub fn set(&mut self, category: &str, enabled: bool) -> bool {
+        match category {
+            "sponsor" => self.sponsor = enabled,
+            "selfpromo" => self.selfpromo = enabled,
+            "interaction" => self.interaction = enabled,
+            "intro" => self.intro = enabled,
+            "outro" => self.outro = enabled,
+            "preview" => self.preview = enabled,
+            "music_offtopic" => self.music_offtopic = enabled,
+            "poi_highlight" => self.poi_highlight = enabled,
+            "filler" => self.filler = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn enabled_categories(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for category in SPONSORBLOCK_CATEGORIES {
+            if self.get(category).unwrap_or(false) {
+                out.push(category);
+            }
+        }
+        out
+    }
+
+    pub fn enabled_set(&self) -> BTreeSet<&'static str> {
+        self.enabled_categories().into_iter().collect()
+    }
+
+    pub fn set_all(&mut self, enabled: bool) {
+        for category in SPONSORBLOCK_CATEGORIES {
+            self.set(category, enabled);
+        }
+    }
+}
+
+/// SponsorBlock skip settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SponsorBlockSettings {
+    /// old `sponsor_block_enabled` (default `true`).
+    pub enabled: bool,
+    /// old per-category keys (`sponsor`, `selfpromo`, `interaction`, `intro`, `outro`, `preview`,
+    /// `music_offtopic`, `poi_highlight`, `filler`). All default `false`/unselected.
+    pub categories: SponsorBlockCategories,
+}
+
+impl Default for SponsorBlockSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            categories: SponsorBlockCategories::default(),
+        }
+    }
+}
+
+/// Download settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadsSettings {
+    /// old `download_quality` (default High = 256kbps preset; legacy JVM downloader actually chose
+    /// the highest-bitrate stream and ignored this setting).
+    pub audio_quality: AudioQuality,
+    /// old `video_download_quality` (default `720p`).
+    pub video_quality: VideoQuality,
+    /// old `download_video_enabled` (default `false` per implementation; old KDoc claimed `true`).
+    pub download_video_enabled: bool,
+    /// old `download_folder` (default `""` = default folder `~/.aira/downloads`).
+    pub download_folder: String,
+}
+
+impl Default for DownloadsSettings {
+    fn default() -> Self {
+        Self {
+            audio_quality: AudioQuality::High,
+            video_quality: VideoQuality::P720,
+            download_video_enabled: false,
+            download_folder: String::new(),
+        }
+    }
+}
+
+/// Storage/cache settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageSettings {
+    /// old `maxSongCacheSize` (Int, default `-1` = unlimited; MB in the old UI list). Android
+    /// ExoPlayer cache only; unused by the legacy JVM player.
+    pub max_song_cache_size_mb: i64,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            max_song_cache_size_mb: -1,
+        }
+    }
+}
+
+/// Proxy / network / stream transport settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// old `using_proxy` (default `false`).
+    pub using_proxy: bool,
+    /// old `proxy_type` (default `http`).
+    pub proxy_type: ProxyType,
+    /// old `proxy_host` (default `""`).
+    pub proxy_host: String,
+    /// old `proxy_port` (default `8000`).
+    pub proxy_port: u16,
+    /// old `proxy_username` (default `""`).
+    pub proxy_username: String,
+    /// old `proxy_password` (SECRET; default `""`, stored plaintext for now).
+    pub proxy_password: String,
+    /// old `direct_stream_enabled` (default `true`; try direct googlevideo before local proxy/HLS).
+    pub direct_stream_enabled: bool,
+    /// Optional dead/legacy Piped instance override. Old backend had a hardcoded list
+    /// ([`LEGACY_PIPED_INSTANCES`]) and an unused `pipeStream` call; there was no DataStore key.
+    pub piped_instance: String,
+    /// Optional dead/legacy Piped fallback toggle (no old DataStore key; default `false`).
+    pub piped_fallback_enabled: bool,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            using_proxy: false,
+            proxy_type: ProxyType::Http,
+            proxy_host: String::new(),
+            proxy_port: 8000,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            direct_stream_enabled: true,
+            piped_instance: String::new(),
+            piped_fallback_enabled: false,
+        }
+    }
+}
+
+impl NetworkSettings {
+    /// Schemes + host:port for the configured proxy, or `None` when disabled/host blank.
+    /// Credentials are kept separately (`proxy_username`/`proxy_password`).
+    pub fn proxy_url(&self) -> Option<String> {
+        if !self.using_proxy || self.proxy_host.trim().is_empty() {
+            return None;
+        }
+        let scheme = match self.proxy_type {
+            ProxyType::Http => "http",
+            ProxyType::Socks => "socks5",
+        };
+        Some(format!(
+            "{scheme}://{}:{}",
+            self.proxy_host.trim(),
+            self.proxy_port
+        ))
+    }
+}
+
+/// Lyrics settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsSettings {
+    /// old `lyrics_provider` (default `lrclib`; old `"wavora"` maps to `lrclib`).
+    pub provider: LyricsProvider,
+    /// old `youtube_subtitle_language`: old default derived from the first two letters of
+    /// `language`, else `"en"`; stored as `"en"` here with
+    /// [`AppSettings::effective_youtube_subtitle_language`] preserving the derivation.
+    pub youtube_subtitle_language: String,
+    /// Lyrics translation was removed in the old app (startup purge of `use_ai_translation`,
+    /// `translation_language`, etc.; see [`LegacyRemovedSettings`]). Kept disabled/empty as a
+    /// forward-compatible extension for the new backend.
+    pub translation_enabled: bool,
+    /// Target translation language/BCP-47 tag when translation is enabled (default `""`).
+    pub translation_language: String,
+}
+
+impl Default for LyricsSettings {
+    fn default() -> Self {
+        Self {
+            provider: LyricsProvider::Lrclib,
+            youtube_subtitle_language: "en".to_string(),
+            translation_enabled: false,
+            translation_language: String::new(),
+        }
+    }
+}
+
+/// Legacy removed-feature keys. The old backend purged these from DataStore at startup
+/// (`clearRemovedFeaturePreferences`) and deleted the Spotify/AI modules. They are represented
+/// here with cleared defaults for import compatibility and future migration; secrets are plain
+/// fields like the rest of the settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LegacyRemovedSettings {
+    /// old `sp_dc` (removed Spotify cookie).
+    pub sp_dc: String,
+    /// old `spotify_lyrics`.
+    pub spotify_lyrics: bool,
+    /// old `spotify_canvas`.
+    pub spotify_canvas: bool,
+    /// old `spotify_client_token` (SECRET).
+    pub spotify_client_token: String,
+    /// old `spotify_personal_token` (SECRET).
+    pub spotify_personal_token: String,
+    /// old `spotify_client_token_expires` (Long epoch, default `0`).
+    pub spotify_client_token_expires: i64,
+    /// old `spotify_personal_token_expires` (Long epoch, default `0`).
+    pub spotify_personal_token_expires: i64,
+    /// old `use_ai_translation`.
+    pub use_ai_translation: bool,
+    /// old `ai_provider`.
+    pub ai_provider: String,
+    /// old `ai_gemini_api_key` (SECRET).
+    pub ai_gemini_api_key: String,
+    /// old `custom_model_id`.
+    pub custom_model_id: String,
+    /// old `custom_openai_base_url`.
+    pub custom_openai_base_url: String,
+    /// old `custom_openai_headers`.
+    pub custom_openai_headers: String,
+    /// old `use_translation_language`.
+    pub use_translation_language: bool,
+    /// old `translation_language`.
+    pub translation_language: String,
+    /// old `help_build_lyrics_database`.
+    pub help_build_lyrics_database: bool,
+    /// old `contributor_name`.
+    pub contributor_name: String,
+    /// old `contributor_email`.
+    pub contributor_email: String,
+}
+
+/// Last.fm scrobbling. App API key/secret are build-time config in the old backend (BuildKonfig),
+/// not DataStore keys; only the user's username and permanent session key are persisted.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastFmSettings {
+    /// old `scrobble_lastfm_enabled` (default `false`).
+    pub enabled: bool,
+    /// old `scrobble_lastfm_username` (default `""`).
+    pub username: String,
+    /// old `scrobble_lastfm_session_key` (SECRET; default `""`). The password is never stored.
+    pub session_key: String,
+}
+
+impl LastFmSettings {
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.session_key.trim().is_empty()
+    }
+}
+
+/// ListenBrainz scrobbling.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenBrainzSettings {
+    /// old `scrobble_listenbrainz_enabled` (default `false`).
+    pub enabled: bool,
+    /// old `scrobble_listenbrainz_token` (SECRET; default `""`).
+    pub token: String,
+}
+
+impl ListenBrainzSettings {
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.token.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrobblingSettings {
+    pub last_fm: LastFmSettings,
+    pub listen_brainz: ListenBrainzSettings,
+}
+
+/// Discord Rich Presence settings. On desktop the old backend used local Discord IPC (no token);
+/// `token` is the mobile/Kizzy token transport key kept for parity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscordSettings {
+    /// old `rich_presence` (default `false`).
+    pub rich_presence_enabled: bool,
+    /// old `discord_token` (SECRET; default `""`; mobile/WebSocket transport only).
+    pub token: String,
+    /// old `discord_rpc_button_one_label` (default `Listen on Aira`).
+    pub button_one_label: String,
+    /// old `discord_rpc_button_one_enabled` (default `true`).
+    pub button_one_enabled: bool,
+    /// old `discord_rpc_button_one_url` (default `https://music.youtube.com/watch?v={videoId}`).
+    pub button_one_url: String,
+    /// old `discord_rpc_button_two_label` (default `Visit Aira`).
+    pub button_two_label: String,
+    /// old `discord_rpc_button_two_enabled` (default `true`).
+    pub button_two_enabled: bool,
+    /// old `discord_rpc_button_two_url` (default `https://github.com/Nicoap/Aira`).
+    pub button_two_url: String,
+    /// old `discord_rpc_small_image_url` (default `""` = bundled app logo asset).
+    pub small_image_url: String,
+    /// old `discord_rpc_paused_small_image_url` (default `""`).
+    pub paused_small_image_url: String,
+}
+
+impl Default for DiscordSettings {
+    fn default() -> Self {
+        Self {
+            rich_presence_enabled: false,
+            token: String::new(),
+            button_one_label: "Listen on Aira".to_string(),
+            button_one_enabled: true,
+            button_one_url: "https://music.youtube.com/watch?v={videoId}".to_string(),
+            button_two_label: "Visit Aira".to_string(),
+            button_two_enabled: true,
+            button_two_url: "https://github.com/Nicoap/Aira".to_string(),
+            small_image_url: String::new(),
+            paused_small_image_url: String::new(),
+        }
+    }
+}
+
+impl DiscordSettings {
+    pub fn active_buttons(&self) -> Vec<(&str, String)> {
+        let mut out = Vec::new();
+        if self.button_one_enabled
+            && !self.button_one_label.trim().is_empty()
+            && !self.button_one_url.trim().is_empty()
+        {
+            out.push((self.button_one_label.trim(), self.button_one_url.clone()));
+        }
+        if self.button_two_enabled
+            && !self.button_two_label.trim().is_empty()
+            && !self.button_two_url.trim().is_empty()
+        {
+            out.push((self.button_two_label.trim(), self.button_two_url.clone()));
+        }
+        out
+    }
+}
+
+/// Login/session state and cached account profile values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountSettings {
+    /// old `logged_in` (default `false`).
+    pub logged_in: bool,
+    /// old `cookie` (SECRET; YouTube Cookie header incl. SAPISID; default `""`).
+    pub cookie: String,
+    /// old `page_id` (Google account page id / `X-Goog-Pageid`; default `""`).
+    pub page_id: String,
+    /// old `data_sync_id` (default `""`).
+    pub data_sync_id: String,
+    /// old `visitor_data` (default `""`).
+    pub visitor_data: String,
+    /// old `tidal_client_id` (remote-config cached; default `""`).
+    pub tidal_client_id: String,
+    /// old `tidal_client_secret` (SECRET; remote-config cached; default `""`).
+    pub tidal_client_secret: String,
+    /// Old generic DataStore string `AccountName` (display cache; default `""`).
+    pub account_name: String,
+    /// Old generic DataStore string `AccountThumbUrl` (display cache; default `""`).
+    pub account_thumb_url: String,
+    /// old `should_show_log_in_required_alert` (default `true`).
+    pub should_show_log_in_required_alert: bool,
+}
+
+impl Default for AccountSettings {
+    fn default() -> Self {
+        Self {
+            logged_in: false,
+            cookie: String::new(),
+            page_id: String::new(),
+            data_sync_id: String::new(),
+            visitor_data: String::new(),
+            tidal_client_id: String::new(),
+            tidal_client_secret: String::new(),
+            account_name: String::new(),
+            account_thumb_url: String::new(),
+            should_show_log_in_required_alert: true,
+        }
+    }
+}
+
+impl AccountSettings {
+    pub fn has_session(&self) -> bool {
+        self.logged_in && !self.cookie.trim().is_empty()
+    }
+}
+
+/// Manual backup + auto-backup settings. Old desktop auto-backup was Android-only; keys existed
+/// in shared DataStore/settings UI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupSettings {
+    /// old `backup_downloaded` (default `false`; Android auto-backup includes downloads; desktop
+    /// `backupNative` ignored it).
+    pub backup_downloaded: bool,
+    /// old `auto_backup_enabled` (default `false`).
+    pub auto_backup_enabled: bool,
+    /// old `auto_backup_frequency` (default `daily`).
+    pub auto_backup_frequency: AutoBackupFrequency,
+    /// old `auto_backup_max_files` (Int, default `5`).
+    pub auto_backup_max_files: u32,
+    /// old `auto_backup_last_time` (Long epoch millis; default `0`).
+    pub auto_backup_last_time_ms: u64,
+}
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            backup_downloaded: false,
+            auto_backup_enabled: false,
+            auto_backup_frequency: AutoBackupFrequency::Daily,
+            auto_backup_max_files: 5,
+            auto_backup_last_time_ms: 0,
+        }
+    }
+}
+
+/// Update checks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// old `auto_check_for_updates` (default `true`).
+    pub auto_check_for_updates: bool,
+    /// old `update_channel` (default `github_release`).
+    pub channel: UpdateChannel,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check_for_updates: true,
+            channel: UpdateChannel::GitHubRelease,
+        }
+    }
+}
+
+/// Main-window geometry. Old backend stored this in `java.util.prefs.Preferences` node
+/// `Aira/MainWindow` (`width`/`height` floats, `x`/`y` ints with `-1` = unset, `maximized` bool).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowStateSettings {
+    /// default `1280.0` dp.
+    pub width: f64,
+    /// default `780.0` dp.
+    pub height: f64,
+    /// Default `None` (old sentinel `-1`). Restored only when on a connected screen.
+    pub x: Option<i32>,
+    /// Default `None` (old sentinel `-1`).
+    pub y: Option<i32>,
+    /// default `false`.
+    pub maximized: bool,
+}
+
+impl Default for WindowStateSettings {
+    fn default() -> Self {
+        Self {
+            width: 1280.0,
+            height: 780.0,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+}
+
+/// Mini-player / dynamic-island state. Old backend kept `isOpen` in memory only; geometry/theme
+/// keys were in `Aira/MiniPlayer` prefs and DataStore.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniPlayerSettings {
+    /// Old `MiniPlayerManager.isOpen` (in-memory, default `false`). Persisted here as a requested
+    /// convenience; may be left out of saved state if the new client keeps it runtime-only.
+    pub open: bool,
+    /// old Java Preferences `Aira/MiniPlayer:islandExpandOnHover` (default `true`).
+    pub island_expand_on_hover: bool,
+    /// old `mini_player_theme_enabled` (default `false`).
+    pub theme_enabled: bool,
+    /// old `mini_player_background_color` (default `auto`).
+    pub background_color: String,
+    /// old `mini_player_accent_color` (default `auto`).
+    pub accent_color: String,
+}
+
+impl Default for MiniPlayerSettings {
+    fn default() -> Self {
+        Self {
+            open: false,
+            island_expand_on_hover: true,
+            theme_enabled: false,
+            background_color: "auto".to_string(),
+            accent_color: "auto".to_string(),
+        }
+    }
+}
+
+/// Desktop shell settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopSettings {
+    pub window: WindowStateSettings,
+    pub mini_player: MiniPlayerSettings,
+    /// old `launch_at_startup` (default `false`; synced to OS Run key / LaunchAgent / XDG autostart).
+    pub launch_at_startup: bool,
+    /// old `silent_startup` (default `false`; adds `--silent` to autostart entry).
+    pub silent_startup: bool,
+}
+
+/// Privacy / network-identifying behavior toggles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacySettings {
+    /// old `local_tracking_enabled` (default `true`; local listening history/analytics only).
+    pub local_tracking_enabled: bool,
+    /// old `send_back_to_google` (default `false`; enables YouTube videostats/ATR watchtime pings).
+    pub send_back_to_google: bool,
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self {
+            local_tracking_enabled: true,
+            send_back_to_google: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root settings
+// ---------------------------------------------------------------------------
+
+/// Complete typed mirror of the old Kotlin DataStore settings, stored as JSON under
+/// `settings_json` (see module docs).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub general: GeneralSettings,
+    pub appearance: AppearanceSettings,
+    pub content: ContentSettings,
+    pub playback: PlaybackSettings,
+    pub equalizer: EqualizerSettings,
+    pub sponsor_block: SponsorBlockSettings,
+    pub downloads: DownloadsSettings,
+    pub storage: StorageSettings,
+    pub network: NetworkSettings,
+    pub lyrics: LyricsSettings,
+    pub scrobbling: ScrobblingSettings,
+    pub discord: DiscordSettings,
+    pub account: AccountSettings,
+    pub backup: BackupSettings,
+    pub updates: UpdateSettings,
+    pub desktop: DesktopSettings,
+    pub privacy: PrivacySettings,
+    pub legacy_removed: LegacyRemovedSettings,
+}
+
+impl AppSettings {
+    /// SQLite key in the `settings` table (`settings_json`).
+    pub const STORE_KEY: &'static str = SETTINGS_JSON_KEY;
+
+    /// Loads settings from the store. Missing key or invalid JSON falls back to defaults; valid
+    /// JSON is parsed leniently (missing fields/enum aliases) and clamped.
+    pub fn load(store: &crate::Store) -> Self {
+        Self::load_checked(store).ok().flatten().unwrap_or_default()
+    }
+
+    /// Like [`Self::load`], but distinguishes "not stored yet" (`Ok(None)`) from corrupt JSON
+    /// (`Err`).
+    pub fn load_checked(store: &crate::Store) -> anyhow::Result<Option<Self>> {
+        match store.get_setting(Self::STORE_KEY) {
+            None => Ok(None),
+            Some(raw) => {
+                let settings = Self::from_json(&raw)
+                    .map_err(|e| anyhow::anyhow!("invalid {SETTINGS_JSON_KEY}: {e}"))?;
+                Ok(Some(settings))
+            }
+        }
+    }
+
+    /// Parses and normalizes a settings JSON string.
+    pub fn from_json(raw: &str) -> anyhow::Result<Self> {
+        let mut settings: Self = serde_json::from_str(raw)?;
+        settings.clamp_in_place();
+        Ok(settings)
+    }
+
+    /// Serializes to compact JSON after normalizing ranges. Secrets are serialized in plain text
+    /// until the credential store lands.
+    pub fn to_json(&self) -> anyhow::Result<String> {
+        let mut normalized = self.clone();
+        normalized.clamp_in_place();
+        Ok(serde_json::to_string(&normalized)?)
+    }
+
+    /// Persists the whole struct as JSON in a single `settings_json` row.
+    pub fn save(&self, store: &crate::Store) -> anyhow::Result<()> {
+        let json = self.to_json()?;
+        store.set_setting(Self::STORE_KEY, &json)
+    }
+
+    /// Loads and replaces the current struct in place; returns `true` if a stored entry existed.
+    pub fn reload_into(&mut self, store: &crate::Store) -> bool {
+        match Self::load_checked(store) {
+            Ok(Some(loaded)) => {
+                *self = loaded;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => false,
+        }
+    }
+
+    /// Applies the write-time clamps from the old backend and heals non-finite values.
+    pub fn clamp_in_place(&mut self) {
+        self.playback.player_volume = clamp_unit(self.playback.player_volume, 1.0);
+        if !self.playback.playback_speed.is_finite() || self.playback.playback_speed <= 0.0 {
+            self.playback.playback_speed = 1.0;
+        }
+        self.playback.media_preload_count = self.playback.media_preload_count.min(5);
+        self.equalizer.clamp_in_place();
+
+        if !self.desktop.window.width.is_finite() || self.desktop.window.width <= 0.0 {
+            self.desktop.window.width = WindowStateSettings::default().width;
+        }
+        if !self.desktop.window.height.is_finite() || self.desktop.window.height <= 0.0 {
+            self.desktop.window.height = WindowStateSettings::default().height;
+        }
+        // Old prefs used -1 as "unset" for x/y.
+        if self.desktop.window.x == Some(-1) {
+            self.desktop.window.x = None;
+        }
+        if self.desktop.window.y == Some(-1) {
+            self.desktop.window.y = None;
+        }
+    }
+
+    /// Old `doneOpenAppTime()` marked onboarding complete by setting `open_app_time = 31`.
+    pub fn complete_onboarding(&mut self) {
+        self.general.open_app_time = ONBOARDING_DONE_OPEN_COUNT;
+    }
+
+    pub fn onboarding_complete(&self) -> bool {
+        self.general.open_app_time >= ONBOARDING_DONE_OPEN_COUNT
+    }
+
+    /// Old `increment open_app_time` (`openApp()` in DataStore).
+    pub fn note_app_opened(&mut self) {
+        self.general.open_app_time = self.general.open_app_time.saturating_add(1);
+    }
+
+    /// Old effective YouTube subtitle default: first two chars of selected language, else `en`,
+    /// unless the user explicitly set `youtube_subtitle_language`.
+    pub fn effective_youtube_subtitle_language(&self) -> String {
+        let configured = self.lyrics.youtube_subtitle_language.trim();
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+        let lang = self.content.language.trim();
+        if lang.len() >= 2 {
+            lang[..2].to_string()
+        } else {
+            "en".to_string()
+        }
+    }
+
+    /// Old startup rule: detect OS locale, match its primary language against the supported
+    /// language list, fall back to the first supported code (`en-US`). The Rust core currently
+    /// stores `en-US` by default; callers can use this helper with `sys-locale`/env when wiring UI.
+    pub fn suggested_language_for_locale(locale_tag: &str) -> &'static str {
+        let primary = locale_tag
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !primary.is_empty() {
+            for code in SUPPORTED_LANGUAGE_CODES {
+                if code
+                    .split(['-', '_'])
+                    .next()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case(&primary)
+                {
+                    return code;
+                }
+            }
+        }
+        SUPPORTED_LANGUAGE_CODES[0]
+    }
+
+    /// Old `resetThemeToDefaults()`: removes/resets theme keys (and mini-player theme keys,
+    /// leaving window geometry, island hover mode and other appearance toggles intact).
+    pub fn reset_theme_to_defaults(&mut self) {
+        let defaults = AppearanceSettings::default();
+        self.appearance.theme_mode = defaults.theme_mode;
+        self.appearance.primary_color = defaults.primary_color;
+        self.appearance.background_color = defaults.background_color;
+        self.appearance.surface_color = defaults.surface_color;
+        self.appearance.text_color = defaults.text_color;
+        self.appearance.secondary_text_color = defaults.secondary_text_color;
+        self.appearance.custom_palette = defaults.custom_palette;
+        self.desktop.mini_player.theme_enabled = false;
+        self.desktop.mini_player.background_color = "auto".to_string();
+        self.desktop.mini_player.accent_color = "auto".to_string();
+    }
+
+    /// Old `clearRemovedFeaturePreferences()`: resets removed Spotify/AI/translation/contributor
+    /// keys (kept cleared here so callers can apply the same migration on load).
+    pub fn clear_removed_feature_preferences(&mut self) {
+        self.legacy_removed = LegacyRemovedSettings::default();
+    }
+
+    pub fn is_dark_theme(&self) -> bool {
+        matches!(self.appearance.theme_mode, ThemeMode::Dark)
+    }
+
+    pub fn is_light_theme(&self) -> bool {
+        matches!(self.appearance.theme_mode, ThemeMode::Light)
+    }
+
+    pub fn lastfm(&self) -> &LastFmSettings {
+        &self.scrobbling.last_fm
+    }
+
+    pub fn listenbrainz(&self) -> &ListenBrainzSettings {
+        &self.scrobbling.listen_brainz
+    }
+
+    pub fn sponsorblock_enabled_categories(&self) -> Vec<&'static str> {
+        self.sponsor_block.categories.enabled_categories()
+    }
+}
+
+fn clamp_eq_gain(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(EQUALIZER_GAIN_MIN_DB, EQUALIZER_GAIN_MAX_DB)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_unit(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (crate::Store, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("aira-settings-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = dir.join("settings.sqlite");
+        let store = crate::Store::open(&db).expect("open temp store");
+        (store, dir)
+    }
+
+    #[test]
+    fn defaults_match_old_datastore() {
+        let s = AppSettings::default();
+        assert_eq!(s.general.app_version, "");
+        assert_eq!(s.general.open_app_time, 0);
+        assert!(!s.onboarding_complete());
+
+        assert_eq!(s.appearance.theme_mode, ThemeMode::Dark);
+        assert_eq!(s.appearance.primary_color, "#FDC5E2");
+        assert_eq!(s.appearance.background_color, "#0F0E27");
+        assert_eq!(s.appearance.surface_color, "#06050F");
+        assert_eq!(s.appearance.text_color, "#F2F2F2");
+        assert_eq!(s.appearance.secondary_text_color, "auto");
+        assert_eq!(s.appearance.custom_palette, "");
+        assert!(!s.appearance.liquid_glass);
+        assert!(s.appearance.translucent_bottom_bar);
+        assert!(s.appearance.blur_fullscreen_lyrics);
+        assert!(s.appearance.blur_player_background);
+
+        assert_eq!(s.content.language, "en-US");
+        assert_eq!(s.content.location, "VN");
+        assert_eq!(s.content.chart_key, "ZZ");
+        assert_eq!(s.content.home_limit, 5);
+        assert!(s.content.home_genre_chip_titles.is_empty());
+        assert_eq!(
+            s.content.local_playlist_filter,
+            LocalPlaylistFilter::OlderFirst
+        );
+        assert!(!s.content.keep_youtube_playlist_offline);
+        assert!(!s.content.combine_local_and_youtube_liked);
+        assert!(s.content.explicit_content_enabled);
+
+        assert_eq!(s.playback.audio_quality, AudioQuality::High);
+        assert_eq!(s.playback.audio_quality.itag(), 774);
+        assert_eq!(
+            s.playback.audio_quality.legacy_label(),
+            "High - 256kps (YT Premium)"
+        );
+        assert_eq!(s.playback.video_quality, VideoQuality::P720);
+        assert_eq!(s.playback.video_quality.itag(), 136);
+        assert_eq!(s.playback.player_volume, 1.0);
+        assert_eq!(s.playback.playback_speed, 1.0);
+        assert_eq!(s.playback.pitch_semitones, 0);
+        assert!(!s.playback.normalize_volume);
+        assert!(!s.playback.skip_silent);
+        assert!(!s.playback.crossfade_enabled);
+        assert_eq!(s.playback.crossfade_duration_ms, 5000);
+        assert!(!s.playback.automix_enabled);
+        assert!(!s.playback.is_automix());
+        assert_eq!(s.playback.effective_crossfade_duration_ms(), 5000);
+        assert!(s.playback.crossfade_dj_mode);
+        assert_eq!(s.playback.media_preload_count, 2);
+        assert_eq!(s.playback.effective_media_preload_count(), 1);
+        assert_eq!(s.playback.sleep_timer_minutes, 0);
+        assert!(!s.playback.sleep_timer_end_of_track);
+        assert!(s.playback.save_state_of_playback);
+        assert!(s.playback.save_recent_song_and_queue);
+        assert!(!s.playback.shuffle);
+        assert_eq!(s.playback.repeat_mode, RepeatMode::Off);
+        assert_eq!(s.playback.recent_song_media_id, "");
+        assert_eq!(s.playback.recent_song_position_ms, 0);
+        assert_eq!(s.playback.playlist_from_saved, "");
+        assert!(!s.playback.endless_queue);
+        assert!(!s.playback.watch_video_instead_of_playing_audio);
+        assert!(!s.playback.ignore_audio_focus_loss);
+        assert!(!s.playback.kill_service_on_exit);
+        assert!(!s.playback.keep_service_alive);
+
+        assert!(!s.equalizer.enabled);
+        assert_eq!(s.equalizer.preamp, 0.0);
+        assert_eq!(s.equalizer.band_amps, [0.0; 10]);
+        assert_eq!(s.equalizer.preset_name, "");
+        assert_eq!(s.equalizer.custom1_preamp, 0.0);
+        assert_eq!(s.equalizer.custom1_band_amps, [0.0; 10]);
+        assert_eq!(s.equalizer.custom2_preamp, 0.0);
+        assert_eq!(s.equalizer.custom2_band_amps, [0.0; 10]);
+        assert_eq!(EQUALIZER_PRESETS.len(), 10);
+
+        assert!(s.sponsor_block.enabled);
+        assert!(s.sponsor_block.categories.enabled_categories().is_empty());
+
+        assert_eq!(s.downloads.audio_quality, AudioQuality::High);
+        assert_eq!(s.downloads.video_quality, VideoQuality::P720);
+        assert!(!s.downloads.download_video_enabled);
+        assert_eq!(s.downloads.download_folder, "");
+
+        assert_eq!(s.storage.max_song_cache_size_mb, -1);
+
+        assert!(!s.network.using_proxy);
+        assert_eq!(s.network.proxy_type, ProxyType::Http);
+        assert_eq!(s.network.proxy_host, "");
+        assert_eq!(s.network.proxy_port, 8000);
+        assert_eq!(s.network.proxy_username, "");
+        assert_eq!(s.network.proxy_password, "");
+        assert!(s.network.direct_stream_enabled);
+        assert_eq!(s.network.piped_instance, "");
+        assert!(!s.network.piped_fallback_enabled);
+        assert_eq!(s.network.proxy_url(), None);
+
+        assert_eq!(s.lyrics.provider, LyricsProvider::Lrclib);
+        assert_eq!(s.lyrics.youtube_subtitle_language, "en");
+        assert!(!s.lyrics.translation_enabled);
+        assert_eq!(s.lyrics.translation_language, "");
+
+        assert_eq!(s.scrobbling, ScrobblingSettings::default());
+        assert!(!s.scrobbling.last_fm.enabled);
+        assert_eq!(s.scrobbling.last_fm.username, "");
+        assert_eq!(s.scrobbling.last_fm.session_key, "");
+        assert!(!s.scrobbling.last_fm.is_configured());
+        assert!(!s.scrobbling.listen_brainz.enabled);
+        assert_eq!(s.scrobbling.listen_brainz.token, "");
+        assert!(!s.scrobbling.listen_brainz.is_configured());
+
+        assert!(!s.discord.rich_presence_enabled);
+        assert_eq!(s.discord.token, "");
+        assert_eq!(s.discord.button_one_label, "Listen on Aira");
+        assert!(s.discord.button_one_enabled);
+        assert_eq!(
+            s.discord.button_one_url,
+            "https://music.youtube.com/watch?v={videoId}"
+        );
+        assert_eq!(s.discord.button_two_label, "Visit Aira");
+        assert!(s.discord.button_two_enabled);
+        assert_eq!(s.discord.button_two_url, "https://github.com/Nicoap/Aira");
+        assert_eq!(s.discord.small_image_url, "");
+        assert_eq!(s.discord.paused_small_image_url, "");
+        assert_eq!(s.discord.active_buttons().len(), 2);
+
+        assert!(!s.account.logged_in);
+        assert_eq!(s.account.cookie, "");
+        assert_eq!(s.account.page_id, "");
+        assert_eq!(s.account.data_sync_id, "");
+        assert_eq!(s.account.visitor_data, "");
+        assert_eq!(s.account.tidal_client_id, "");
+        assert_eq!(s.account.tidal_client_secret, "");
+        assert_eq!(s.account.account_name, "");
+        assert_eq!(s.account.account_thumb_url, "");
+        assert!(s.account.should_show_log_in_required_alert);
+        assert!(!s.account.has_session());
+
+        assert!(!s.backup.backup_downloaded);
+        assert!(!s.backup.auto_backup_enabled);
+        assert_eq!(s.backup.auto_backup_frequency, AutoBackupFrequency::Daily);
+        assert_eq!(s.backup.auto_backup_max_files, 5);
+        assert_eq!(s.backup.auto_backup_last_time_ms, 0);
+
+        assert!(s.updates.auto_check_for_updates);
+        assert_eq!(s.updates.channel, UpdateChannel::GitHubRelease);
+        assert_eq!(s.updates.channel.as_str(), "github_release");
+
+        assert_eq!(s.desktop.window.width, 1280.0);
+        assert_eq!(s.desktop.window.height, 780.0);
+        assert_eq!(s.desktop.window.x, None);
+        assert_eq!(s.desktop.window.y, None);
+        assert!(!s.desktop.window.maximized);
+        assert!(!s.desktop.mini_player.open);
+        assert!(s.desktop.mini_player.island_expand_on_hover);
+        assert!(!s.desktop.mini_player.theme_enabled);
+        assert_eq!(s.desktop.mini_player.background_color, "auto");
+        assert_eq!(s.desktop.mini_player.accent_color, "auto");
+        assert!(!s.desktop.launch_at_startup);
+        assert!(!s.desktop.silent_startup);
+
+        assert!(s.privacy.local_tracking_enabled);
+        assert!(!s.privacy.send_back_to_google);
+        assert_eq!(s.legacy_removed, LegacyRemovedSettings::default());
+    }
+
+    #[test]
+    fn serde_roundtrip_and_partial_defaults() {
+        let mut original = AppSettings::default();
+        original.appearance.theme_mode = ThemeMode::Light;
+        original.appearance.primary_color = "#112233".into();
+        original.appearance.liquid_glass = true;
+        original.content.language = "de-DE".into();
+        original.content.location = "DE".into();
+        original.content.home_genre_chip_titles = vec!["Rock, Pop".into(), "Jazz".into()];
+        original.playback.audio_quality = AudioQuality::Medium;
+        original.playback.crossfade_enabled = true;
+        original.playback.set_crossfade_duration_ms(0);
+        assert!(original.playback.automix_enabled);
+        assert!(original.playback.is_automix());
+        original.playback.media_preload_count = 5;
+        original.playback.repeat_mode = RepeatMode::One;
+        original.playback.player_volume = 0.42;
+        original.playback.sleep_timer_minutes = 30;
+        original.playback.sleep_timer_end_of_track = true;
+        original.equalizer.enabled = true;
+        assert!(original.equalizer.apply_preset("Bass Boost"));
+        original.sponsor_block.categories.set("sponsor", true);
+        original
+            .sponsor_block
+            .categories
+            .set("music_offtopic", true);
+        original.downloads.audio_quality = AudioQuality::Low;
+        original.downloads.download_video_enabled = true;
+        original.downloads.download_folder = "D:/Music".into();
+        original.network.using_proxy = true;
+        original.network.proxy_type = ProxyType::Socks;
+        original.network.proxy_host = "127.0.0.1".into();
+        original.network.proxy_port = 1080;
+        original.network.proxy_username = "u".into();
+        original.network.proxy_password = "p".into();
+        assert_eq!(
+            original.network.proxy_url().as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        original.lyrics.provider = LyricsProvider::BetterLyrics;
+        original.lyrics.youtube_subtitle_language = "de".into();
+        original.lyrics.translation_enabled = true;
+        original.lyrics.translation_language = "en".into();
+        original.scrobbling.last_fm.enabled = true;
+        original.scrobbling.last_fm.username = "user".into();
+        original.scrobbling.last_fm.session_key = "session".into();
+        original.scrobbling.listen_brainz.enabled = true;
+        original.scrobbling.listen_brainz.token = "token".into();
+        original.discord.rich_presence_enabled = true;
+        original.discord.button_one_label = "Play".into();
+        original.account.logged_in = true;
+        original.account.cookie = "SAPISID=abc".into();
+        original.account.page_id = "123".into();
+        original.backup.auto_backup_enabled = true;
+        original.backup.auto_backup_frequency = AutoBackupFrequency::Weekly;
+        original.backup.auto_backup_max_files = 10;
+        original.backup.auto_backup_last_time_ms = 1_700_000_000_000;
+        original.updates.channel = UpdateChannel::GitHubFossNightly;
+        original.desktop.window.x = Some(100);
+        original.desktop.window.y = Some(200);
+        original.desktop.window.maximized = true;
+        original.desktop.mini_player.island_expand_on_hover = false;
+        original.desktop.mini_player.theme_enabled = true;
+        original.desktop.mini_player.background_color = "#000000".into();
+        original.desktop.launch_at_startup = true;
+        original.desktop.silent_startup = true;
+        original.privacy.local_tracking_enabled = false;
+        original.privacy.send_back_to_google = true;
+        original.general.open_app_time = 31;
+        assert!(original.onboarding_complete());
+
+        let json = original.to_json().expect("serialize");
+        let parsed = AppSettings::from_json(&json).expect("deserialize");
+        assert_eq!(parsed, original);
+
+        // Missing fields and missing nested fields fall back to old defaults.
+        let partial = AppSettings::from_json(
+            r#"{"playback":{"crossfade_enabled":true},"appearance":{"theme_mode":"light"}}"#,
+        )
+        .expect("partial JSON");
+        assert!(partial.playback.crossfade_enabled);
+        assert_eq!(partial.playback.crossfade_duration_ms, 5000);
+        assert!(partial.playback.crossfade_dj_mode);
+        assert_eq!(partial.playback.audio_quality, AudioQuality::High);
+        assert_eq!(partial.appearance.theme_mode, ThemeMode::Light);
+        assert_eq!(partial.appearance.primary_color, "#FDC5E2");
+        assert!(partial.appearance.translucent_bottom_bar);
+        assert!(partial.privacy.local_tracking_enabled);
+    }
+
+    #[test]
+    fn lenient_enums_accept_legacy_aliases_and_fallback() {
+        let s = AppSettings::from_json(
+            r#"{
+                "lyrics": {"provider": "wavora"},
+                "playback": {
+                    "repeat_mode": "REPEAT_ONE",
+                    "audio_quality": "High - 256kps (YT Premium)",
+                    "video_quality": "1080p"
+                },
+                "updates": {"channel": "github"},
+                "appearance": {"theme_mode": "neon"},
+                "content": {"local_playlist_filter": "weird"}
+            }"#,
+        )
+        .expect("aliases");
+        assert_eq!(s.lyrics.provider, LyricsProvider::Lrclib);
+        assert_eq!(s.playback.repeat_mode, RepeatMode::One);
+        assert_eq!(s.playback.audio_quality, AudioQuality::High);
+        assert_eq!(s.playback.video_quality, VideoQuality::P1080);
+        assert_eq!(s.updates.channel, UpdateChannel::GitHubRelease);
+        // Unknown values fall back to defaults without failing the load.
+        assert_eq!(s.appearance.theme_mode, ThemeMode::Dark);
+        assert_eq!(
+            s.content.local_playlist_filter,
+            LocalPlaylistFilter::OlderFirst
+        );
+
+        let lyrics = AppSettings::from_json(r#"{"lyrics":{"provider":"better_lyrics"}}"#).unwrap();
+        assert_eq!(lyrics.lyrics.provider, LyricsProvider::BetterLyrics);
+        let yt = AppSettings::from_json(r#"{"lyrics":{"provider":"youtube"}}"#).unwrap();
+        assert_eq!(yt.lyrics.provider, LyricsProvider::YouTube);
+        let repeat =
+            AppSettings::from_json(r#"{"playback":{"repeat_mode":"REPEAT_ALL"}}"#).unwrap();
+        assert_eq!(repeat.playback.repeat_mode, RepeatMode::All);
+        let old_audio =
+            AppSettings::from_json(r#"{"playback":{"audio_quality":"Medium - 129kps"}}"#).unwrap();
+        assert_eq!(old_audio.playback.audio_quality, AudioQuality::Medium);
+    }
+
+    #[test]
+    fn clamp_heals_ranges_on_load_and_save() {
+        let mut s = AppSettings::default();
+        s.playback.player_volume = 9.0;
+        s.playback.playback_speed = -1.0;
+        s.playback.media_preload_count = 99;
+        s.equalizer.preamp = -100.0;
+        s.equalizer.band_amps[0] = 100.0;
+        s.equalizer.custom1_preamp = f32::NAN;
+        s.desktop.window.width = -5.0;
+        s.desktop.window.x = Some(-1);
+        let json = s.to_json().expect("save json");
+        let parsed = AppSettings::from_json(&json).expect("parse json");
+        assert_eq!(parsed.playback.player_volume, 1.0);
+        assert_eq!(parsed.playback.playback_speed, 1.0);
+        assert_eq!(parsed.playback.media_preload_count, 5);
+        assert_eq!(parsed.equalizer.preamp, -20.0);
+        assert_eq!(parsed.equalizer.band_amps[0], 20.0);
+        assert_eq!(parsed.equalizer.custom1_preamp, 0.0);
+        assert_eq!(parsed.desktop.window.width, 1280.0);
+        assert_eq!(parsed.desktop.window.x, None);
+    }
+
+    #[test]
+    fn equalizer_presets_and_custom_slots() {
+        let mut eq = EqualizerSettings::default();
+        assert_eq!(EqualizerSettings::preset_names().len(), 10);
+        assert!(eq.apply_preset("Bass Boost"));
+        assert_eq!(eq.preset_name, "Bass Boost");
+        assert_eq!(eq.preamp, -2.0);
+        assert_eq!(eq.band_amps[0], 6.0);
+
+        // Editing a curated preset turns it into manual mode.
+        eq.set_band_db(0, 3.0);
+        assert_eq!(eq.preset_name, "");
+        assert_eq!(eq.band_amps[0], 3.0);
+
+        // Save to Custom 1 and continue editing it: edits land in the slot.
+        assert!(eq.save_to_custom_slot(1));
+        assert_eq!(eq.preset_name, EQUALIZER_CUSTOM_1_NAME);
+        eq.set_band_db(0, 9.0);
+        eq.set_preamp_db(-5.0);
+        assert_eq!(eq.preset_name, EQUALIZER_CUSTOM_1_NAME);
+        assert_eq!(eq.custom1_band_amps[0], 9.0);
+        assert_eq!(eq.custom1_preamp, -5.0);
+
+        // Custom 2 starts flat and stores its own values.
+        assert!(eq.load_custom_slot(2));
+        assert_eq!(eq.preset_name, EQUALIZER_CUSTOM_2_NAME);
+        assert_eq!(eq.band_amps, [0.0; 10]);
+        eq.set_preamp_db(4.0);
+        assert_eq!(eq.custom2_preamp, 4.0);
+
+        // Switching back restores Custom 1 values.
+        assert!(eq.load_custom_slot(1));
+        assert_eq!(eq.preamp, -5.0);
+        assert_eq!(eq.band_amps[0], 9.0);
+        assert_eq!(eq.custom2_preamp, 4.0);
+        assert!(!eq.load_custom_slot(3));
+
+        // Reset resets the active custom slot only.
+        eq.reset_to_default();
+        assert_eq!(eq.preset_name, EQUALIZER_CUSTOM_1_NAME);
+        assert_eq!(eq.band_amps, [0.0; 10]);
+        assert_eq!(eq.custom1_band_amps, [0.0; 10]);
+        assert_eq!(eq.custom1_preamp, 0.0);
+        assert_eq!(eq.custom2_preamp, 4.0);
+
+        // Reset on a curated preset reloads that preset.
+        assert!(eq.apply_preset("Rock"));
+        eq.set_band_db(1, -15.0);
+        assert_eq!(eq.preset_name, "");
+        assert!(eq.apply_preset("Rock"));
+        eq.reset_to_default();
+        assert_eq!(eq.preset_name, "Rock");
+        assert_eq!(eq.band_amps[0], 4.0);
+    }
+
+    #[test]
+    fn sponsorblock_categories_and_helpers() {
+        let mut sb = SponsorBlockSettings::default();
+        assert!(sb.enabled);
+        assert!(sb.categories.enabled_categories().is_empty());
+        assert!(sb.categories.set("sponsor", true));
+        assert!(sb.categories.set("filler", true));
+        assert!(!sb.categories.set("nope", true));
+        assert_eq!(
+            sb.categories.enabled_categories(),
+            vec!["sponsor", "filler"]
+        );
+        assert!(sb.categories.set("sponsor", false));
+        assert_eq!(sb.categories.enabled_categories(), vec!["filler"]);
+        sb.categories.set_all(true);
+        assert_eq!(sb.categories.enabled_categories().len(), 9);
+        sb.categories.set_all(false);
+        assert!(sb.categories.enabled_categories().is_empty());
+    }
+
+    #[test]
+    fn theme_reset_and_legacy_cleanup_and_language_helpers() {
+        let mut s = AppSettings::default();
+        s.appearance.theme_mode = ThemeMode::Light;
+        s.appearance.primary_color = "#000000".into();
+        s.appearance.custom_palette = "a|b|c|d|e".into();
+        s.appearance.liquid_glass = true;
+        s.desktop.mini_player.theme_enabled = true;
+        s.desktop.mini_player.background_color = "#111111".into();
+        s.desktop.mini_player.island_expand_on_hover = false;
+        s.legacy_removed.use_ai_translation = true;
+        s.legacy_removed.ai_gemini_api_key = "secret".into();
+        s.appearance.liquid_glass = true;
+
+        s.reset_theme_to_defaults();
+        assert_eq!(s.appearance.theme_mode, ThemeMode::Dark);
+        assert_eq!(s.appearance.primary_color, "#FDC5E2");
+        assert_eq!(s.appearance.custom_palette, "");
+        // Only theme keys reset; other appearance/desktop preferences survive.
+        assert!(s.appearance.liquid_glass);
+        assert!(!s.desktop.mini_player.theme_enabled);
+        assert_eq!(s.desktop.mini_player.background_color, "auto");
+        assert_eq!(s.desktop.mini_player.accent_color, "auto");
+        assert!(!s.desktop.mini_player.island_expand_on_hover);
+
+        s.clear_removed_feature_preferences();
+        assert_eq!(s.legacy_removed, LegacyRemovedSettings::default());
+
+        assert_eq!(AppSettings::suggested_language_for_locale("de-AT"), "de-DE");
+        assert_eq!(AppSettings::suggested_language_for_locale("uk-UA"), "uk-UA");
+        // Old matcher compared the primary subtag literally (he != iw), so unmatched -> first code.
+        assert_eq!(AppSettings::suggested_language_for_locale("he-IL"), "en-US");
+        assert_eq!(AppSettings::suggested_language_for_locale("xx-YY"), "en-US");
+
+        s.content.language = "fr-FR".into();
+        s.lyrics.youtube_subtitle_language = String::new();
+        assert_eq!(s.effective_youtube_subtitle_language(), "fr");
+        s.lyrics.youtube_subtitle_language = "es".into();
+        assert_eq!(s.effective_youtube_subtitle_language(), "es");
+
+        s.complete_onboarding();
+        assert_eq!(s.general.open_app_time, ONBOARDING_DONE_OPEN_COUNT);
+        assert!(s.onboarding_complete());
+    }
+
+    #[test]
+    fn store_roundtrip_uses_settings_json_key() {
+        let (store, dir) = temp_store();
+        assert_eq!(AppSettings::load(&store), AppSettings::default());
+        assert_eq!(AppSettings::load_checked(&store).unwrap(), None);
+
+        let mut settings = AppSettings::default();
+        settings.account.logged_in = true;
+        settings.account.cookie = "SAPISID=xyz".into();
+        settings.playback.crossfade_enabled = true;
+        settings.playback.set_crossfade_duration_ms(0);
+        settings.equalizer.enabled = true;
+        assert!(settings.equalizer.apply_preset("Podcast"));
+        settings.desktop.window.x = Some(10);
+        settings.desktop.window.y = Some(20);
+        settings.save(&store).expect("save settings");
+
+        let stored = store
+            .get_setting(SETTINGS_JSON_KEY)
+            .expect("settings_json row exists");
+        assert!(stored.contains("\"crossfade_enabled\":true"));
+        assert!(stored.contains("\"theme_mode\":\"dark\""));
+
+        let loaded = AppSettings::load(&store);
+        assert_eq!(loaded, settings);
+        let checked = AppSettings::load_checked(&store).unwrap().expect("present");
+        assert_eq!(checked, settings);
+
+        // Corrupt JSON never crashes load(); checked load reports the error.
+        store.set_setting(SETTINGS_JSON_KEY, "{ not json").unwrap();
+        assert_eq!(AppSettings::load(&store), AppSettings::default());
+        assert!(AppSettings::load_checked(&store).is_err());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
