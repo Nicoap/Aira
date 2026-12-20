@@ -177,6 +177,7 @@ dependencies = [
  "aira-player",
  "aira-ui",
  "anyhow",
+ "arboard",
  "image",
  "raw-window-handle",
  "reqwest",

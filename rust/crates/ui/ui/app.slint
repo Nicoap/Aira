@@ -9,6 +9,7 @@ export struct CardItem {
     subtitle: string,
     cover: image,
     is-round: bool,
+    liked: bool,
 }
 
 export struct DialogOption {
@@ -717,7 +718,11 @@ component TrackRow inherits Rectangle {
     in property <CardItem> item;
     in property <int> index: 0;
     in property <bool> show-index: false;
+    in property <bool> liked: false;
     callback clicked();
+    callback like();
+    callback more();
+    callback context-menu();
 
     height: 58px;
     background: ta.has-hover ? Theme.surface-container-high : transparent;
@@ -731,21 +736,21 @@ component TrackRow inherits Rectangle {
         alignment: stretch;
 
         if root.show-index : Rectangle {
-            width: 32px; height: 100%;
+            width: 28px; height: 100%;
             background: transparent;
             Text {
                 text: "" + (root.index + 1);
                 color: ta.has-hover ? Theme.on-surface : Theme.on-surface-variant;
                 font-family: "Poppins";
-                font-size: 15px;
+                font-size: 14px;
                 font-weight: 600;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
-        if !root.show-index : Rectangle {
-            width: 44px; height: 44px;
-            border-radius: root.item.is-round ? 22px : 4px;
+        Rectangle {
+            width: 42px; height: 42px;
+            border-radius: root.item.is-round ? 21px : 4px;
             clip: true;
             background: Theme.surface-container-high;
             Icon {
@@ -784,27 +789,36 @@ component TrackRow inherits Rectangle {
             }
         }
         Rectangle {
-            width: 22px; height: 100%;
-            background: transparent;
+            width: 30px; height: 30px;
+            border-radius: 15px;
+            background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: ta.has-hover ? "play" : "heart-o";
-                icon-size: ta.has-hover ? 16px : 18px;
-                tint: ta.has-hover ? Theme.primary : Theme.on-surface-variant;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                name: root.liked ? "heart" : "heart-o";
+                icon-size: 18px;
+                tint: root.liked ? Theme.primary : Theme.on-surface-variant;
+                x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
+            like-ta := TouchArea { clicked => { root.like(); } }
         }
         Rectangle {
-            width: 18px; height: 100%;
-            background: transparent;
+            width: 30px; height: 30px;
+            border-radius: 15px;
+            background: more-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
                 name: "more-vert"; icon-size: 18px; tint: Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
+            more-ta := TouchArea { clicked => { root.more(); } }
         }
     }
     ta := TouchArea {
+        x: 0; y: 0; width: max(0px, parent.width - 72px); height: 100%;
         clicked => { root.clicked(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu();
+            }
+        }
     }
 }
 
@@ -1002,7 +1016,9 @@ component TilingCard inherits Rectangle {
 
     height: 78px;
     border-radius: 8px;
-    background: ta.has-hover ? Theme.primary-container.mix(Theme.on-primary-container, 0.06) : Theme.primary-container;
+    background: Theme.primary-container;
+    border-width: ta.has-hover ? 1px : 0px;
+    border-color: Theme.primary.with-alpha(0.45);
     animate background { duration: 140ms; easing: ease-out; }
 
     HorizontalLayout {
@@ -2968,6 +2984,11 @@ export component AppWindow inherits Window {
     in-out property <[CardItem]> stats-albums;
     in-out property <[CardItem]> stats-tracks;
     in-out property <bool> show-now-menu: false;
+    in-out property <bool> show-track-menu: false;
+    in-out property <string> track-menu-title: "";
+    in-out property <string> track-menu-subtitle: "";
+    in-out property <bool> track-menu-liked: false;
+    in-out property <bool> track-menu-in-queue: false;
     in-out property <bool> dlg-visible: false;
     in-out property <string> dlg-kind: "select";
     in-out property <string> dlg-title: "";
@@ -3025,6 +3046,16 @@ export component AppWindow inherits Window {
     callback seek(float);
     callback set-volume(float);
     callback toggle-like();
+    callback close-track-menu();
+    callback track-menu-like();
+    callback track-menu-play-next();
+    callback track-menu-add-queue();
+    callback track-menu-radio();
+    callback track-menu-download();
+    callback track-menu-remove-queue();
+    callback row-like(string, int);
+    callback row-more(string, int);
+    callback row-context(string, int);
     callback set-search-tab(string);
     callback open-search-album(int);
     callback open-search-artist(int);
@@ -3066,6 +3097,7 @@ export component AppWindow inherits Window {
     callback login-close();
     callback login-start-oauth();
     callback login-open-url();
+    callback login-copy-code();
     callback dlg-check-toggle(string);
     callback home-chips-save();
     callback retry-home();
@@ -3975,7 +4007,11 @@ export component AppWindow inherits Window {
                                                 }
                                                 for item[idx] in root.search-items : TrackRow {
                                                     item: item;
+                                                    liked: item.liked;
                                                     clicked => { root.play-search(idx); }
+                                                    like => { root.row-like("search", idx); }
+                                                    more => { root.row-more("search", idx); }
+                                                    context-menu => { root.row-context("search", idx); }
                                                 }
                                             }
                                             if (root.search-tab == "videos" || root.search-tab == "all") && root.search-videos.length > 0 : VerticalLayout {
@@ -3990,7 +4026,11 @@ export component AppWindow inherits Window {
                                                 }
                                                 for item[idx] in root.search-videos : TrackRow {
                                                     item: item;
+                                                    liked: item.liked;
                                                     clicked => { root.play-search-video(idx); }
+                                                    like => { root.row-like("search-videos", idx); }
+                                                    more => { root.row-more("search-videos", idx); }
+                                                    context-menu => { root.row-context("search-videos", idx); }
                                                 }
                                             }
                                             if (root.search-tab == "albums" || root.search-tab == "all") && root.search-albums.length > 0 : VerticalLayout {
@@ -4544,7 +4584,11 @@ export component AppWindow inherits Window {
                                         item: item;
                                         index: idx;
                                         show-index: true;
+                                        liked: item.liked;
                                         clicked => { root.play-detail-track(idx); }
+                                        like => { root.row-like("detail", idx); }
+                                        more => { root.row-more("detail", idx); }
+                                        context-menu => { root.row-context("detail", idx); }
                                     }
                                 }
                                 if root.is-loading && root.detail-tracks.length == 0 : VerticalLayout {
@@ -5536,7 +5580,7 @@ export component AppWindow inherits Window {
                                             Text { horizontal-stretch: 1; text: "Your recently played"; color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
                                             TextButton { label: "More"; small: true; width: 76px; clicked => { root.setting-changed("home", "recent"); } }
                                         }
-                                        for item[idx] in root.recent-items : TrackRow { item: item; clicked => { root.play-recent(idx); } }
+                                        for item[idx] in root.recent-items : TrackRow { item: item; liked: item.liked; clicked => { root.play-recent(idx); } like => { root.row-like("recent", idx); } more => { root.row-more("recent", idx); } context-menu => { root.row-context("recent", idx); } }
                                     }
 
                                     // Top artists
@@ -5868,6 +5912,40 @@ export component AppWindow inherits Window {
     // =======================================================================
     // Global overlays
     // =======================================================================
+
+    // ---- Track row context / more menu ----
+    Rectangle {
+        visible: root.show-track-menu;
+        opacity: root.show-track-menu ? 1.0 : 0.0;
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #77000000;
+        animate opacity { duration: 150ms; easing: ease-out; }
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.close-track-menu(); } }
+        Rectangle {
+            x: parent.width - 348px;
+            y: 72px;
+            width: 332px;
+            height: track-menu-col.preferred-height + 24px;
+            border-radius: 12px;
+            background: Theme.surface-container-high;
+            border-width: 1px;
+            border-color: Theme.outline-variant;
+            touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+            track-menu-col := VerticalLayout {
+                x: 8px; y: 8px; width: parent.width - 16px;
+                spacing: 2px;
+                Text { text: root.track-menu-title; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 700; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
+                Text { text: root.track-menu-subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
+                Rectangle { height: 6px; background: transparent; }
+                PopupMenuItem { label: root.track-menu-liked ? "Unlike" : "Like"; glyph: "heart-o"; clicked => { root.track-menu-like(); } }
+                PopupMenuItem { label: "Play next"; glyph: "play"; clicked => { root.track-menu-play-next(); } }
+                PopupMenuItem { label: "Add to queue"; glyph: "playlist-add"; clicked => { root.track-menu-add-queue(); } }
+                PopupMenuItem { label: "Start radio"; glyph: "sensors"; clicked => { root.track-menu-radio(); } }
+                PopupMenuItem { label: "Download track"; glyph: "download"; clicked => { root.track-menu-download(); } }
+                if root.track-menu-in-queue : PopupMenuItem { label: "Remove from queue"; glyph: "close"; clicked => { root.track-menu-remove-queue(); } }
+            }
+        }
+    }
 
     // ---- Now Playing / track options bottom sheet (old NowPlayingBottomSheet) ----
     Rectangle {
@@ -6256,21 +6334,30 @@ export component AppWindow inherits Window {
                             Spinner { size: 26px; }
                             Text { text: "Requesting a sign-in code…"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 14px; font-weight: 500; }
                         }
-                        if root.login-oauth-code != "" : Rectangle {
-                            width: 340px; height: 72px;
-                            border-radius: 12px;
-                            background: Theme.surface-container-high;
-                            border-width: 1px; border-color: Theme.outline-variant;
-                            Text {
-                                x: 0; y: 0; width: 100%; height: 100%;
-                                text: root.login-oauth-code;
-                                color: Theme.primary;
-                                font-family: "Poppins";
-                                font-size: 28px;
-                                font-weight: 700;
-                                letter-spacing: 4px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                        if root.login-oauth-code != "" : HorizontalLayout {
+                            spacing: 10px; alignment: center; cross-axis-alignment: center;
+                            Rectangle {
+                                width: 300px; height: 72px;
+                                border-radius: 12px;
+                                background: Theme.surface-container-high;
+                                border-width: 1px; border-color: Theme.outline-variant;
+                                Text {
+                                    x: 0; y: 0; width: 100%; height: 100%;
+                                    text: root.login-oauth-code;
+                                    color: Theme.primary;
+                                    font-family: "Poppins";
+                                    font-size: 26px;
+                                    font-weight: 700;
+                                    letter-spacing: 3px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TextButton {
+                                label: "Copy code";
+                                width: 116px;
+                                height: 44px;
+                                clicked => { root.login-copy-code(); }
                             }
                         }
                         HorizontalLayout {

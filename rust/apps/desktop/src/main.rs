@@ -371,6 +371,8 @@ fn main() -> anyhow::Result<()> {
         island_expanded: false,
         pending_update_url: String::new(),
         pending_restore_path: None,
+        track_menu_target: None,
+        track_menu_origin: None,
     }));
 
     install_models(&ui, &state.borrow());
@@ -1213,6 +1215,141 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut()
                     .activate_list(&ui, ListRef::StatsTracks, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_row_like(move |list, idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let list = list.to_string();
+                let idx = idx.max(0) as usize;
+                let Some(track) = s.row_track(&list, idx) else { return; };
+                let liked = s.toggle_track_like(&ui, &track);
+                s.row_apply_liked(&list, idx, liked);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_row_more(move |list, idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.show_track_menu(&ui, list.as_str(), idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_row_context(move |list, idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.show_track_menu(&ui, list.as_str(), idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_close_track_menu(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_like(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                let liked = s.toggle_track_like(&ui, &track);
+                if let Some((list, idx)) = s.track_menu_origin.clone() {
+                    s.row_apply_liked(&list, idx, liked);
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_play_next(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                s.close_track_menu(&ui);
+                s.insert_track_after_current(&ui, track, true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_add_queue(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                s.close_track_menu(&ui);
+                s.insert_track_after_current(&ui, track, false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_radio(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                s.close_track_menu(&ui);
+                s.radio_seq += 1;
+                let seq = s.radio_seq;
+                let catalog = s.catalog.clone();
+                let tx = s.event_tx.clone();
+                let rt = s.runtime.clone();
+                rt.spawn(async move {
+                    let result = catalog.radio_tracks(&track.id).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(UiEvent::Radio { seq, result });
+                });
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_download(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                s.close_track_menu(&ui);
+                s.download_track(&ui, track);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_remove_queue(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                let is_current = s.current_track.as_ref().map(|t| t.id == track.id).unwrap_or(false);
+                if !is_current {
+                    s.queue.retain(|t| t.id != track.id);
+                    if s.shuffle_on {
+                        let cur = s.queue_index.unwrap_or(0);
+                        s.rebuild_shuffle_order(cur);
+                    }
+                    s.refresh_queue();
+                    s.persist_queue_state();
+                }
+                s.close_track_menu(&ui);
             }
         });
     }
@@ -2275,6 +2412,19 @@ fn install_callbacks(
                 open_external_url(&url);
             }
         });
+    {
+        let w = weak.clone();
+        ui.on_login_copy_code(move || {
+            if let Some(ui) = w.upgrade() {
+                let code = ui.get_login_oauth_code().to_string();
+                if code.trim().is_empty() { return; }
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code)) {
+                    Ok(()) => { ui.set_login_status("Code copied to clipboard".into()); }
+                    Err(e) => { ui.set_login_status(format!("Could not copy code: {e}").into()); }
+                }
+            }
+        });
+    }
     }
     {
         let w = weak.clone();
@@ -2577,6 +2727,7 @@ impl CardList {
                         subtitle: card.subtitle.clone().into(),
                         cover: image.clone(),
                         is_round: card.round,
+                        liked: self.model.row_data(i).map(|old| old.liked).unwrap_or(false),
                     };
                     self.model.set_row_data(i, item);
                     changed = true;
@@ -2677,6 +2828,8 @@ struct AppState {
     island_expanded: bool,
     pending_update_url: String,
     pending_restore_path: Option<String>,
+    track_menu_target: Option<Track>,
+    track_menu_origin: Option<(String, usize)>,
     last_window_observed: Option<platform_win::WindowState>,
     window_dirty_since: Option<Instant>,
     last_saved_floating: Option<platform_win::WindowState>,
@@ -3663,6 +3816,97 @@ impl AppState {
         });
     }
 
+    fn row_card_list_mut(&mut self, list: &str) -> Option<&mut CardList> {
+        match list {
+            "search" => Some(&mut self.search),
+            "search-videos" => Some(&mut self.search_videos),
+            "detail" => Some(&mut self.detail_tracks),
+            "recent" => Some(&mut self.recent),
+            "liked" => Some(&mut self.liked),
+            "downloaded" => Some(&mut self.downloaded_tracks),
+            _ => None,
+        }
+    }
+
+    fn row_track(&self, list: &str, idx: usize) -> Option<Track> {
+        let cl = match list {
+            "search" => &self.search,
+            "search-videos" => &self.search_videos,
+            "detail" => &self.detail_tracks,
+            "recent" => &self.recent,
+            "liked" => &self.liked,
+            "downloaded" => &self.downloaded_tracks,
+            _ => return None,
+        };
+        cl.entries.get(idx).and_then(|c| c.track.clone())
+    }
+
+    fn row_apply_liked(&mut self, list: &str, idx: usize, liked: bool) {
+        if let Some(cl) = self.row_card_list_mut(list) {
+            if let Some(mut item) = cl.model.row_data(idx) {
+                item.liked = liked;
+                cl.model.set_row_data(idx, item);
+            }
+        }
+    }
+
+    fn toggle_track_like(&mut self, ui: &AppWindow, track: &Track) -> bool {
+        let liked = !self.store.is_liked(&track.id);
+        if self.store.set_liked(track, liked).is_ok() {
+            if self.current_track.as_ref().map(|t| t.id == track.id).unwrap_or(false) {
+                ui.set_liked(liked);
+            }
+            self.refresh_library(ui);
+        }
+        liked
+    }
+
+    fn show_track_menu(&mut self, ui: &AppWindow, list: &str, idx: usize) {
+        let Some(track) = self.row_track(list, idx) else { return; };
+        let liked = self.store.is_liked(&track.id);
+        let in_queue = self.queue.iter().any(|t| t.id == track.id);
+        self.track_menu_target = Some(track.clone());
+        self.track_menu_origin = Some((list.to_string(), idx));
+        ui.set_track_menu_title(track.title.clone().into());
+        ui.set_track_menu_subtitle(track.artists.clone().into());
+        ui.set_track_menu_liked(liked);
+        ui.set_track_menu_in_queue(in_queue);
+        ui.set_show_track_menu(true);
+    }
+
+    fn close_track_menu(&mut self, ui: &AppWindow) {
+        ui.set_show_track_menu(false);
+        self.track_menu_target = None;
+        self.track_menu_origin = None;
+    }
+
+    fn insert_track_after_current(&mut self, ui: &AppWindow, track: Track, play_next: bool) {
+        if play_next {
+            if let Some(cur) = self.queue_index {
+                let at = (cur + 1).min(self.queue.len());
+                self.queue.insert(at, track);
+            } else if self.queue.is_empty() {
+                self.queue.push(track);
+                self.queue_index = Some(0);
+            } else {
+                self.queue.insert(0, track);
+            }
+        } else {
+            if self.queue.iter().any(|t| t.id == track.id) {
+                ui.set_status_text("Already in queue".into());
+                return;
+            }
+            self.queue.push(track);
+        }
+        if self.shuffle_on {
+            let cur = self.queue_index.unwrap_or(0);
+            self.rebuild_shuffle_order(cur);
+        }
+        self.refresh_queue();
+        self.persist_queue_state();
+        ui.set_status_text(if play_next { "Will play next".into() } else { "Added to queue".into() });
+    }
+
     fn fetch_home(&self, ui: &AppWindow) {
         ui.set_is_loading(true);
         let catalog = self.catalog.clone();
@@ -3733,6 +3977,7 @@ impl AppState {
                 subtitle: card.subtitle.clone().into(),
                 cover,
                 is_round: card.round,
+                liked: card.kind == CardKind::Track && self.store.is_liked(&card.id),
             });
         }
         (items, keys)
@@ -4145,6 +4390,8 @@ impl AppState {
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
                         self.refresh_library(ui);
+                        self.fetch_home(ui);
+                        self.fetch_genres(ui);
                     }
                     Err(e) => {
                         ui.set_login_status(format!("Sign-in failed: {e}").into());

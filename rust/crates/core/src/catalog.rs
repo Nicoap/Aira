@@ -352,7 +352,38 @@ impl Catalog {
     }
 
     pub async fn auth_wait_login(&self, code: &OauthDeviceCode) -> Result<()> {
-        self.rp.user_auth_wait_for_login(code).await.map_err(|e| anyhow!("{e}"))
+        // rustypipe 0.11.4 calls `error_for_status()` before decoding the token
+        // response. Google answers a still-pending device login with HTTP 400
+        // `authorization_pending`, which made `user_auth_wait_for_login` fail on
+        // its very first poll. Poll here, treating HTTP 400 as "still pending"
+        // until the device code expires; a completed login still returns 200
+        // with the token and is cached by rustypipe.
+        let deadline = std::time::Instant::now()
+            + Duration::from_secs(u64::from(code.expires_in.max(1)));
+        loop {
+            match self.rp.user_auth_login(code).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    let err = anyhow!("{e}");
+                    let pending = err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<reqwest::Error>()
+                            .and_then(|r| r.status())
+                            .map(|s| s.as_u16() == 400)
+                            .unwrap_or(false)
+                    });
+                    if !pending {
+                        return Err(err);
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!("Sign-in code expired; request a new code"));
+            }
+            let interval = u64::from(code.interval.max(2));
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+        }
     }
 
     pub async fn auth_check_login(&self) -> Result<()> {

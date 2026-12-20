@@ -20,3 +20,4 @@ aira-ui = { path = "../../crates/ui" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 raw-window-handle = "0.6"
+arboard = { version = "3", default-features = false }
