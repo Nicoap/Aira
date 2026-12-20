@@ -2957,6 +2957,8 @@ export component AppWindow inherits Window {
     in-out property <string> listenbrainz-token: "";
     in-out property <bool> show-onboarding: false;
     in-out property <bool> show-login: false;
+    in-out property <bool> account-logged-in: false;
+    in-out property <string> account-name: "YouTube Music account";
     in-out property <string> login-kind: "youtube";
     in-out property <string> manual-token: "";
     in-out property <bool> login-manual: false;
@@ -4788,10 +4790,11 @@ export component AppWindow inherits Window {
                                     SectionHeader { label: "Content"; }
                                     SettingRow {
                                         title: "YouTube account";
-                                        subtitle: "Manage your YouTube accounts";
+                                        subtitle: root.account-logged-in ? ("Signed in: " + root.account-name) : "Manage your YouTube accounts";
                                         clicked => {
     root.dlg-kind = "info"; root.dlg-section = "youtube-login"; root.dlg-title = "YouTube account";
-    root.dlg-message = "No account"; root.dlg-confirm-label = "Log in"; root.dlg-dismiss-label = "Cancel";
+    root.dlg-message = root.account-logged-in ? ("Signed in as " + root.account-name + ". Likes and playlists are synced with YouTube Music.") : "No account";
+    root.dlg-confirm-label = root.account-logged-in ? "Sign out" : "Log in"; root.dlg-dismiss-label = "Cancel";
     root.dlg-visible = true;
 }
                                     }
@@ -6840,11 +6843,15 @@ export component AppWindow inherits Window {
                             } else if (root.dlg-section == "reset-theme") {
                                 root.reset-theme();
                             } else if (root.dlg-section == "youtube-login") {
-                                root.login-manual = false;
-                                root.login-oauth-code = "";
-                                root.login-status = "";
-                                root.show-login = true;
-                                root.login-start-oauth();
+                                if (root.account-logged-in) {
+                                    root.setting-changed("youtube-logout", "yes");
+                                } else {
+                                    root.login-manual = false;
+                                    root.login-oauth-code = "";
+                                    root.login-status = "";
+                                    root.show-login = true;
+                                    root.login-start-oauth();
+                                }
                             } else if (root.dlg-section == "home-chips") {
                                 root.home-chips-save();
                             } else if (root.dlg-section == "update-download") {

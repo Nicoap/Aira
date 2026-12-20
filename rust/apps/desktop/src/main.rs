@@ -767,6 +767,13 @@ fn audio_quality_label(q: AudioQuality) -> &'static str {
 }
 
 fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    ui.set_account_logged_in(settings.account.logged_in);
+    let account_label = if settings.account.account_name.trim().is_empty() {
+        "YouTube Music account".to_string()
+    } else {
+        settings.account.account_name.clone()
+    };
+    ui.set_account_name(account_label.into());
     ui.set_app_language(language_label_from_code(&settings.content.language).into());
     ui.set_content_country(settings.content.location.clone().into());
     ui.set_audio_quality(match settings.playback.audio_quality {
@@ -2573,6 +2580,7 @@ enum UiEvent {
         result: Result<(), String>,
     },
     SessionRestore(Result<(), String>),
+    LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
 }
 
@@ -3620,6 +3628,15 @@ impl AppState {
             "open-url" => {
                 open_external_url(value);
             }
+            "youtube-logout" => {
+                ui.set_login_busy(true);
+                let catalog = self.catalog.clone();
+                let tx = self.event_tx.clone();
+                self.runtime.spawn(async move {
+                    let _ = catalog.auth_logout().await;
+                    let _ = tx.send(UiEvent::LogoutDone);
+                });
+            }
             "login-token" => {
                 let token = value.trim().to_string();
                 if token.is_empty() {
@@ -4385,7 +4402,11 @@ impl AppState {
                     Ok(()) => {
                         self.settings.account.logged_in = true;
                         self.settings.account.cookie.clear();
+                        if self.settings.account.account_name.trim().is_empty() {
+                            self.settings.account.account_name = "YouTube Music account".to_string();
+                        }
                         let _ = self.settings.save(&self.store);
+                        sync_settings_to_ui(ui, &self.settings);
                         ui.set_login_status("Signed in successfully".into());
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
@@ -4407,7 +4428,11 @@ impl AppState {
                             self.settings.account.cookie = cookie;
                         }
                         self.settings.account.logged_in = true;
+                        if self.settings.account.account_name.trim().is_empty() {
+                            self.settings.account.account_name = "YouTube Music account".to_string();
+                        }
                         let _ = self.settings.save(&self.store);
+                        sync_settings_to_ui(ui, &self.settings);
                         ui.set_login_status("Signed in successfully".into());
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
@@ -4419,6 +4444,17 @@ impl AppState {
                         ui.set_status_text(format!("Ошибка входа: {e}").into());
                     }
                 }
+            }
+            UiEvent::LogoutDone => {
+                ui.set_login_busy(false);
+                self.settings.account.logged_in = false;
+                self.settings.account.cookie.clear();
+                self.settings.account.account_name.clear();
+                self.settings.account.account_thumb_url.clear();
+                let _ = self.settings.save(&self.store);
+                sync_settings_to_ui(ui, &self.settings);
+                ui.set_status_text("Signed out".into());
+                self.refresh_library(ui);
             }
             UiEvent::SessionRestore(result) => {
                 if let Err(e) = result {
