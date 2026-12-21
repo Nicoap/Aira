@@ -112,6 +112,11 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Не удалось загрузить фоновое изображение",
     ),
     (
+        "background_copy_error",
+        "Could not copy the background image into app data",
+        "Не удалось скопировать фоновое изображение в данные приложения",
+    ),
+    (
         "explicit_skipped",
         "Explicit content is disabled in Settings",
         "Явный контент отключён в настройках",

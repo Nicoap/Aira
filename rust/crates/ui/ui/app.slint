@@ -3136,6 +3136,84 @@ component SearchInput inherits TextInput {
     changed focus-tick => { self.focus(); }
 }
 
+// Custom background photo/GIF layer: source aspect + fit mode (cover/contain/tile) + zoom + pan.
+// Mirrors `aira_core::background_fit::background_rect` so slider ticks only update layout
+// (no host-side re-decode/re-blur). Used for both the full-window backdrop and the Settings
+// preview thumbnail so the preview matches the live result, including theme scrim/opacity.
+component BackgroundPhoto inherits Rectangle {
+    in property <image> photo;
+    in property <float> photo-aspect: 1.7777778;
+    in property <string> fit: "cover";
+    in property <float> photo-scale: 1.0;
+    in property <float> offset-x: 0.0;
+    in property <float> offset-y: 0.0;
+    in property <float> photo-opacity: 0.85;
+    in property <color> theme-background: #0F0E27;
+    in property <float> scrim-alpha: 0.5;
+
+    property <float> safe-aspect: root.photo-aspect > 0.01 ? root.photo-aspect : 1.7777778;
+    property <bool> viewport-wider: root.width > root.height * root.safe-aspect;
+    property <length> cover-w: root.viewport-wider ? root.width : root.height * root.safe-aspect;
+    property <length> cover-h: root.viewport-wider ? root.width / root.safe-aspect : root.height;
+    property <length> contain-w: root.viewport-wider ? root.height * root.safe-aspect : root.width;
+    property <length> contain-h: root.viewport-wider ? root.height : root.width / root.safe-aspect;
+    property <length> base-w: root.fit == "contain" ? root.contain-w : root.cover-w;
+    property <length> base-h: root.fit == "contain" ? root.contain-h : root.cover-h;
+    property <length> photo-w: root.base-w * root.photo-scale;
+    property <length> photo-h: root.base-h * root.photo-scale;
+    property <length> photo-x: (root.width - root.photo-w) / 2 + ((root.photo-w - root.width) * root.offset-x) / 2;
+    property <length> photo-y: (root.height - root.photo-h) / 2 + ((root.photo-h - root.height) * root.offset-y) / 2;
+    // Tile grid (8x8, mirrors background_tile_cell): the cell keeps the image aspect and is
+    // clamped so the grid with up to half-cell phase offset still covers the viewport.
+    property <length> tile-w: max(root.contain-w * root.photo-scale, max(root.width / 6.5, (root.height * root.safe-aspect) / 6.5));
+    property <length> tile-h: root.tile-w / root.safe-aspect;
+    property <length> tile-x0: (root.offset-x * root.tile-w) / 2 - root.tile-w;
+    property <length> tile-y0: (root.offset-y * root.tile-h) / 2 - root.tile-h;
+    property <[float]> tile-slots: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+
+    clip: true;
+    background: root.theme-background;
+    if root.fit == "tile" : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: transparent;
+        for ty in root.tile-slots : Rectangle {
+            x: 0;
+            y: root.tile-y0 + ty * root.tile-h;
+            width: 100%;
+            height: root.tile-h;
+            background: transparent;
+            for tx in root.tile-slots : Image {
+                visible: (root.tile-x0 + tx * root.tile-w) < root.width
+                    && (root.tile-x0 + (tx + 1.0) * root.tile-w) > 0px
+                    && (root.tile-y0 + ty * root.tile-h) < root.height
+                    && (root.tile-y0 + (ty + 1.0) * root.tile-h) > 0px;
+                x: root.tile-x0 + tx * root.tile-w;
+                y: 0;
+                width: root.tile-w;
+                height: root.tile-h;
+                source: root.photo;
+                image-fit: fill;
+                opacity: root.photo-opacity;
+            }
+        }
+    }
+    if root.fit != "tile" : Image {
+        x: root.photo-x;
+        y: root.photo-y;
+        width: root.photo-w;
+        height: root.photo-h;
+        source: root.photo;
+        image-fit: fill;
+        opacity: root.photo-opacity;
+    }
+    // Readability scrim over the photo; pages become transparent while bg-active so the image
+    // is composited exactly once underneath the whole shell.
+    Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: root.theme-background.with-alpha(root.scrim-alpha);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AppWindow
 // ---------------------------------------------------------------------------
@@ -3212,6 +3290,11 @@ export component AppWindow inherits Window {
     in-out property <float> background-brightness: 1.0;
     in-out property <float> background-blur: 0.0;
     in-out property <float> background-opacity: 0.85;
+    in-out property <string> background-fit: "cover";
+    in-out property <float> background-scale: 1.0;
+    in-out property <float> background-offset-x: 0.0;
+    in-out property <float> background-offset-y: 0.0;
+    in-out property <float> background-image-aspect: 1.7777778;
 
     // ---- Mini player custom colors (old "Custom mini player theme") ----
     in-out property <bool> mini-theme-enabled: false;
@@ -3621,7 +3704,7 @@ export component AppWindow inherits Window {
     callback refresh-library();
     callback eq-value-changed(string, float);
     callback theme-color-set(string, string);
-    // Live background slider preview: ("brightness" | "blur" | "opacity", normalized 0..1).
+    // Live background slider preview: ("brightness" | "blur" | "opacity" | "scale" | "offset-x" | "offset-y", normalized 0..1).
     callback background-setting-changed(string, float);
     callback speed-step(float);
     callback pitch-step(int);
@@ -3783,22 +3866,17 @@ export component AppWindow inherits Window {
     // Main window column: shell (rail + content) + 84 dp mini player bar
     // =======================================================================
     // ---- Custom background photo / animated GIF layer (behind the whole app shell) ----
-    if root.background-image-enabled : Rectangle {
+    if root.background-image-enabled : BackgroundPhoto {
         x: 0; y: 0; width: 100%; height: 100%;
-        background: root.theme-background;
-        clip: true;
-        Image {
-            x: 0; y: 0; width: 100%; height: 100%;
-            source: root.background-image;
-            image-fit: cover;
-            opacity: root.background-image-opacity;
-        }
-        // Readability scrim over the photo; pages become transparent while bg-active so the image
-        // is composited exactly once underneath the whole shell.
-        Rectangle {
-            x: 0; y: 0; width: 100%; height: 100%;
-            background: root.theme-background.with-alpha(root.theme-dark ? 0.50 : 0.38);
-        }
+        photo: root.background-image;
+        photo-aspect: root.background-image-aspect;
+        fit: root.background-fit;
+        photo-scale: root.background-scale;
+        offset-x: root.background-offset-x;
+        offset-y: root.background-offset-y;
+        photo-opacity: root.background-image-opacity;
+        theme-background: root.theme-background;
+        scrim-alpha: root.theme-dark ? 0.50 : 0.38;
     }
 
     // Root key handling mirrors old AppShortcuts.kt: Ctrl+K / Ctrl+F opens Search even while
@@ -3953,10 +4031,12 @@ export component AppWindow inherits Window {
                             x: 0; y: 0; width: 100%; height: 100%;
                             background: Theme.bg-active ? #00000000 : Theme.background;
 
-                            // Fixed top header: title/greeting + actions, chips row
+                            // Fixed top header: title/greeting + actions, chips row.
+                            // Uses the theme surface colour (same as the nav rail) instead of the
+                            // page background so the app header follows Settings > Surface color.
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 112px;
-                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                background: Theme.surface;
                                 HorizontalLayout {
                                     x: 0; y: 0;
                                     width: 100%; height: 64px;
@@ -4215,15 +4295,19 @@ export component AppWindow inherits Window {
                                 x: 0; y: 0; width: 100%; height: 100%;
                                 spacing: 0px;
 
-                                // Search bar
-                                HorizontalLayout {
+                                // Search bar (top header uses the theme surface colour)
+                                Rectangle {
                                     width: 100%;
                                     height: 66px;
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    padding-top: 10px;
-                                    padding-bottom: 6px;
-                                    alignment: stretch;
+                                    background: Theme.surface;
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        height: 100%;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        padding-top: 10px;
+                                        padding-bottom: 6px;
+                                        alignment: stretch;
                                     Rectangle {
                                         horizontal-stretch: 1;
                                         height: 48px;
@@ -4285,6 +4369,7 @@ export component AppWindow inherits Window {
                                                 root.search-query-edited("");
                                             }
                                         }
+                                    }
                                     }
                                 }
 
@@ -4659,7 +4744,7 @@ export component AppWindow inherits Window {
                             // Header + chips row
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 104px;
-                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                background: Theme.surface;
                                 HorizontalLayout {
                                     x: 0; y: 0;
                                     width: 100%; height: 56px;
@@ -5125,7 +5210,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 64px;
-                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                background: Theme.surface;
                                 HorizontalLayout {
                                     x: 0; y: 0; width: 100%; height: 64px;
                                     padding-left: 10px; padding-right: 12px;
@@ -5219,7 +5304,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 64px;
-                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                background: Theme.surface;
                                 HorizontalLayout {
                                     x: 0; y: 0; width: 100%; height: 64px;
                                     padding-left: 10px; padding-right: 12px;
@@ -5318,7 +5403,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 64px;
-                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                background: Theme.surface;
                                 HorizontalLayout {
                                     x: 0; y: 0; width: 100%; height: 64px;
                                     padding-left: 10px; padding-right: 12px;
@@ -5677,11 +5762,11 @@ export component AppWindow inherits Window {
                             // Top bar
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 56px;
-                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                background: Theme.surface;
                                 if root.settings-page != "" : IconButton {
                                     x: 12px; y: 8px;
                                     glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px;
-                                    fg: Theme.on-background;
+                                    fg: Theme.on-surface;
                                     clicked => { root.settings-page = ""; }
                                 }
                                 Text {
@@ -5689,7 +5774,7 @@ export component AppWindow inherits Window {
                                     y: 0;
                                     height: 100%;
                                     text: root.settings-page == "equalizer" ? @tr("Equalizer") : root.settings-page == "scrobbling" ? @tr("Scrobbling") : root.settings-page == "about" ? @tr("About Aira") : @tr("Settings");
-                                    color: Theme.on-background;
+                                    color: Theme.on-surface;
                                     font-family: "Poppins";
                                     font-size: 18px;
                                     font-weight: 600;
@@ -5781,6 +5866,58 @@ export component AppWindow inherits Window {
                                         glyph: "sparkle";
                                         clicked => { root.setting-changed("background-pick", "pick"); }
                                     }
+                                    if root.background-image-enabled : Rectangle {
+                                        background: transparent;
+                                        height: 116px;
+                                        // Preview thumbnail mirrors the full backdrop (theme background,
+                                        // fit, size, offsets, opacity and readability scrim).
+                                        Rectangle {
+                                            x: 16px; y: 4px;
+                                            width: 192px; height: 108px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Theme.outline-variant;
+                                            clip: true;
+                                            BackgroundPhoto {
+                                                x: 1px; y: 1px;
+                                                width: parent.width - 2px; height: parent.height - 2px;
+                                                photo: root.background-image;
+                                                photo-aspect: root.background-image-aspect;
+                                                fit: root.background-fit;
+                                                photo-scale: root.background-scale;
+                                                offset-x: root.background-offset-x;
+                                                offset-y: root.background-offset-y;
+                                                photo-opacity: root.background-image-opacity;
+                                                theme-background: root.theme-background;
+                                                scrim-alpha: root.theme-dark ? 0.50 : 0.38;
+                                            }
+                                        }
+                                    }
+                                    if root.background-image-enabled : Rectangle {
+                                        background: transparent;
+                                        height: 48px;
+                                        HorizontalLayout {
+                                            x: 16px; y: 4px;
+                                            width: parent.width - 32px; height: 40px;
+                                            spacing: 8px; alignment: start; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background fit"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            FilterChip {
+                                                label: @tr("Cover");
+                                                selected: root.background-fit == "cover";
+                                                clicked => { root.background-fit = "cover"; root.setting-changed("background-fit", "cover"); }
+                                            }
+                                            FilterChip {
+                                                label: @tr("Contain");
+                                                selected: root.background-fit == "contain";
+                                                clicked => { root.background-fit = "contain"; root.setting-changed("background-fit", "contain"); }
+                                            }
+                                            FilterChip {
+                                                label: @tr("Tile");
+                                                selected: root.background-fit == "tile";
+                                                clicked => { root.background-fit = "tile"; root.setting-changed("background-fit", "tile"); }
+                                            }
+                                        }
+                                    }
                                     if root.background-image-enabled : SettingRow {
                                         title: @tr("Remove background image");
                                         subtitle: @tr("Restore the solid theme background");
@@ -5837,6 +5974,51 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                                 Text { width: 52px; text: "" + Math.round(root.background-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                                Text { width: 184px; text: @tr("Background size"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                                SeekBar {
+                                                    horizontal-stretch: 1;
+                                                    value: (root.background-scale - 0.5) / 2.5;
+                                                    active-color: Theme.primary;
+                                                    active-color2: Theme.accent-gradient-end;
+                                                    changed(v) => {
+                                                        root.background-scale = 0.5 + v * 2.5;
+                                                        root.background-setting-changed("scale", v);
+                                                    }
+                                                }
+                                                Text { width: 52px; text: "" + Math.round(root.background-scale * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                                Text { width: 184px; text: @tr("Background X offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                                SeekBar {
+                                                    horizontal-stretch: 1;
+                                                    value: (root.background-offset-x + 1.0) / 2.0;
+                                                    active-color: Theme.primary;
+                                                    active-color2: Theme.accent-gradient-end;
+                                                    changed(v) => {
+                                                        root.background-offset-x = -1.0 + v * 2.0;
+                                                        root.background-setting-changed("offset-x", v);
+                                                    }
+                                                }
+                                                Text { width: 52px; text: "" + Math.round(root.background-offset-x * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                                Text { width: 184px; text: @tr("Background Y offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                                SeekBar {
+                                                    horizontal-stretch: 1;
+                                                    value: (root.background-offset-y + 1.0) / 2.0;
+                                                    active-color: Theme.primary;
+                                                    active-color2: Theme.accent-gradient-end;
+                                                    changed(v) => {
+                                                        root.background-offset-y = -1.0 + v * 2.0;
+                                                        root.background-setting-changed("offset-y", v);
+                                                    }
+                                                }
+                                                Text { width: 52px; text: "" + Math.round(root.background-offset-y * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
                                         }
                                     }

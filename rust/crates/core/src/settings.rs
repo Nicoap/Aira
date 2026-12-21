@@ -213,6 +213,16 @@ str_enum! {
 }
 
 str_enum! {
+    /// Custom background fit mode: `cover` (default), `contain` or `tile`.
+    pub enum BackgroundFit {
+        default = Cover;
+        Cover = "cover",
+        Contain = "contain",
+        Tile = "tile",
+    }
+}
+
+str_enum! {
     /// Old key `lyrics_provider` = `lrclib` (default) / `better_lyrics` / `youtube`.
     /// Legacy `"wavora"` (removed provider) is mapped to `lrclib`, matching
     /// `DataStoreManagerImpl.lyricsProvider`.
@@ -384,6 +394,16 @@ pub struct AppearanceSettings {
     pub background_blur: f32,
     /// Background image opacity (0.10..=1.0, default 0.85).
     pub background_opacity: f32,
+    /// Background image fit mode (`cover`, `contain` or `tile`, default `cover`).
+    pub background_fit: BackgroundFit,
+    /// Background image size multiplier relative to the selected fit (0.5..=3.0, default 1.0).
+    pub background_scale: f32,
+    /// Background image horizontal offset (-1.0..=1.0, default 0.0). `+1` aligns the image's
+    /// left edge with the viewport's left edge; `-1` aligns the right edges.
+    pub background_offset_x: f32,
+    /// Background image vertical offset (-1.0..=1.0, default 0.0). `+1` aligns the image's
+    /// top edge with the viewport's top edge; `-1` aligns the bottom edges.
+    pub background_offset_y: f32,
 }
 
 impl Default for AppearanceSettings {
@@ -404,6 +424,10 @@ impl Default for AppearanceSettings {
             background_brightness: 1.0,
             background_blur: 0.0,
             background_opacity: 0.85,
+            background_fit: BackgroundFit::Cover,
+            background_scale: 1.0,
+            background_offset_x: 0.0,
+            background_offset_y: 0.0,
         }
     }
 }
@@ -424,6 +448,38 @@ impl AppearanceSettings {
             self.background_opacity = 0.85;
         }
         self.background_opacity = self.background_opacity.clamp(0.1, 1.0);
+        if !self.background_scale.is_finite() {
+            self.background_scale = 1.0;
+        }
+        self.background_scale = self.background_scale.clamp(0.5, 3.0);
+        if !self.background_offset_x.is_finite() {
+            self.background_offset_x = 0.0;
+        }
+        self.background_offset_x = self.background_offset_x.clamp(-1.0, 1.0);
+        if !self.background_offset_y.is_finite() {
+            self.background_offset_y = 0.0;
+        }
+        self.background_offset_y = self.background_offset_y.clamp(-1.0, 1.0);
+    }
+
+    /// Apply a normalized (`0.0..=1.0`) custom background slider value. Returns `false` for an
+    /// unknown control or a non-finite value so the host can ignore malformed UI callbacks.
+    pub fn apply_background_slider(&mut self, control: &str, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+        let v = normalized.clamp(0.0, 1.0);
+        match control {
+            "brightness" => self.background_brightness = 0.25 + v * 1.5,
+            "blur" => self.background_blur = v * 40.0,
+            "opacity" => self.background_opacity = 0.1 + v * 0.9,
+            "scale" => self.background_scale = 0.5 + v * 2.5,
+            "offset-x" => self.background_offset_x = -1.0 + v * 2.0,
+            "offset-y" => self.background_offset_y = -1.0 + v * 2.0,
+            _ => return false,
+        }
+        self.clamp_background_in_place();
+        true
     }
 }
 
@@ -1816,6 +1872,10 @@ impl AppSettings {
         self.appearance.background_brightness = defaults.background_brightness;
         self.appearance.background_blur = defaults.background_blur;
         self.appearance.background_opacity = defaults.background_opacity;
+        self.appearance.background_fit = defaults.background_fit;
+        self.appearance.background_scale = defaults.background_scale;
+        self.appearance.background_offset_x = defaults.background_offset_x;
+        self.appearance.background_offset_y = defaults.background_offset_y;
         self.desktop.mini_player.theme_enabled = false;
         self.desktop.mini_player.background_color = "auto".to_string();
         self.desktop.mini_player.accent_color = "auto".to_string();
@@ -2506,18 +2566,56 @@ mod tests {
         assert_eq!(d.background_brightness, 1.0);
         assert_eq!(d.background_blur, 0.0);
         assert_eq!(d.background_opacity, 0.85);
+        assert_eq!(d.background_fit, BackgroundFit::Cover);
+        assert_eq!(d.background_scale, 1.0);
+        assert_eq!(d.background_offset_x, 0.0);
+        assert_eq!(d.background_offset_y, 0.0);
 
         let mut s = AppSettings::default();
         s.appearance.background_image = "C:/pics/wall.gif".into();
         s.appearance.background_brightness = 9.0;
         s.appearance.background_blur = -5.0;
         s.appearance.background_opacity = f32::NAN;
+        s.appearance.background_scale = 9.0;
+        s.appearance.background_offset_x = -4.0;
+        s.appearance.background_offset_y = f32::NAN;
         let json = s.to_json().unwrap();
         let parsed = AppSettings::from_json(&json).unwrap();
         assert_eq!(parsed.appearance.background_image, "C:/pics/wall.gif");
         assert_eq!(parsed.appearance.background_brightness, 1.75);
         assert_eq!(parsed.appearance.background_blur, 0.0);
         assert_eq!(parsed.appearance.background_opacity, 0.85);
+        assert_eq!(parsed.appearance.background_scale, 3.0);
+        assert_eq!(parsed.appearance.background_offset_x, -1.0);
+        assert_eq!(parsed.appearance.background_offset_y, 0.0);
+
+        // Valid scale/offset values survive a JSON roundtrip.
+        let mut tuned = AppSettings::default();
+        tuned.appearance.background_scale = 1.75;
+        tuned.appearance.background_offset_x = 0.4;
+        tuned.appearance.background_offset_y = -0.6;
+        tuned.appearance.background_fit = BackgroundFit::Contain;
+        let tuned_json = tuned.to_json().unwrap();
+        let tuned_parsed = AppSettings::from_json(&tuned_json).unwrap();
+        assert_eq!(tuned_parsed.appearance.background_scale, 1.75);
+        assert_eq!(tuned_parsed.appearance.background_offset_x, 0.4);
+        assert_eq!(tuned_parsed.appearance.background_offset_y, -0.6);
+        assert_eq!(
+            tuned_parsed.appearance.background_fit,
+            BackgroundFit::Contain
+        );
+        tuned.appearance.background_fit = BackgroundFit::Tile;
+        let tile_parsed = AppSettings::from_json(&tuned.to_json().unwrap()).unwrap();
+        assert_eq!(tile_parsed.appearance.background_fit, BackgroundFit::Tile);
+        // Unknown fit values fall back to cover instead of failing settings load.
+        let unknown_fit = r##"{"appearance":{"background_fit":"stretch-bad"}}"##;
+        assert_eq!(
+            AppSettings::from_json(unknown_fit)
+                .unwrap()
+                .appearance
+                .background_fit,
+            BackgroundFit::Cover
+        );
 
         // Settings JSON written before these fields existed still loads with defaults.
         let old = r##"{"appearance":{"background_color":"#112233"}}"##;
@@ -2525,12 +2623,63 @@ mod tests {
         assert_eq!(old_parsed.appearance.background_color, "#112233");
         assert_eq!(old_parsed.appearance.background_image, "");
         assert_eq!(old_parsed.appearance.background_brightness, 1.0);
+        assert_eq!(old_parsed.appearance.background_fit, BackgroundFit::Cover);
+        assert_eq!(old_parsed.appearance.background_scale, 1.0);
+        assert_eq!(old_parsed.appearance.background_offset_x, 0.0);
+        assert_eq!(old_parsed.appearance.background_offset_y, 0.0);
 
         // Reset theme clears the custom background as well.
         let mut reset = parsed.clone();
+        reset.appearance.background_scale = 2.0;
+        reset.appearance.background_offset_x = 0.5;
+        reset.appearance.background_offset_y = -0.5;
+        reset.appearance.background_fit = BackgroundFit::Tile;
         reset.reset_theme_to_defaults();
         assert_eq!(reset.appearance.background_image, "");
         assert_eq!(reset.appearance.background_opacity, 0.85);
+        assert_eq!(reset.appearance.background_fit, BackgroundFit::Cover);
+        assert_eq!(reset.appearance.background_scale, 1.0);
+        assert_eq!(reset.appearance.background_offset_x, 0.0);
+        assert_eq!(reset.appearance.background_offset_y, 0.0);
+    }
+
+    #[test]
+    fn background_slider_mapping_covers_all_controls_and_rejects_invalid() {
+        let mut a = AppearanceSettings::default();
+        assert!(a.apply_background_slider("scale", 0.0));
+        assert_eq!(a.background_scale, 0.5);
+        assert!(a.apply_background_slider("scale", 1.0));
+        assert_eq!(a.background_scale, 3.0);
+        assert!(a.apply_background_slider("scale", 0.5));
+        assert_eq!(a.background_scale, 1.75);
+
+        assert!(a.apply_background_slider("offset-x", 0.0));
+        assert_eq!(a.background_offset_x, -1.0);
+        assert!(a.apply_background_slider("offset-x", 0.5));
+        assert_eq!(a.background_offset_x, 0.0);
+        assert!(a.apply_background_slider("offset-x", 1.0));
+        assert_eq!(a.background_offset_x, 1.0);
+
+        assert!(a.apply_background_slider("offset-y", 0.25));
+        assert_eq!(a.background_offset_y, -0.5);
+        assert!(a.apply_background_slider("offset-y", 0.75));
+        assert_eq!(a.background_offset_y, 0.5);
+
+        // Existing controls keep their mapping through the shared model helper.
+        assert!(a.apply_background_slider("brightness", 0.5));
+        assert_eq!(a.background_brightness, 1.0);
+        assert!(a.apply_background_slider("blur", 0.25));
+        assert_eq!(a.background_blur, 10.0);
+        assert!(a.apply_background_slider("opacity", 0.5));
+        assert_eq!(a.background_opacity, 0.55);
+
+        // Out-of-range normalized values clamp; NaN/infinity and unknown fields are ignored.
+        assert!(a.apply_background_slider("scale", 7.0));
+        assert_eq!(a.background_scale, 3.0);
+        assert!(!a.apply_background_slider("scale", f32::NAN));
+        assert!(!a.apply_background_slider("offset-x", f32::INFINITY));
+        assert!(!a.apply_background_slider("unknown", 0.5));
+        assert_eq!(a.background_scale, 3.0);
     }
 
     #[test]

@@ -484,6 +484,11 @@ fn sync_background_to_ui(
     ui.set_background_blur(a.background_blur);
     ui.set_background_opacity(a.background_opacity);
     ui.set_background_image_opacity(a.background_opacity);
+    ui.set_background_fit(a.background_fit.as_str().into());
+    ui.set_background_scale(a.background_scale);
+    ui.set_background_offset_x(a.background_offset_x);
+    ui.set_background_offset_y(a.background_offset_y);
+    ui.set_background_image_aspect(background.aspect_ratio().unwrap_or(16.0 / 9.0));
     let active = background.is_active();
     if let Some(image) = background.current_image() {
         ui.set_background_image(image);
@@ -1052,6 +1057,24 @@ fn main() -> anyhow::Result<()> {
             },
         );
     }
+    // Dedicated fast timer for the animated background so GIF delays (20-100 ms) are honoured
+    // without polling player/integrations at 60 Hz. `tick_background` itself pauses when the
+    // window is hidden/minimised and applies brightness/blur only after the debounce.
+    let background_timer = slint::Timer::default();
+    {
+        let state_timer = state.clone();
+        let ui_weak = ui.as_weak();
+        background_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let mut st = state_timer.borrow_mut();
+                    st.tick_background(&ui);
+                }
+            },
+        );
+    }
 
     if !startup_silent {
         ui.show()?;
@@ -1104,6 +1127,7 @@ fn main() -> anyhow::Result<()> {
         st.persist_queue_state();
         st.save_window_state_now(&ui);
     }
+    drop(background_timer);
     drop(timer);
     Ok(())
 }
@@ -1130,7 +1154,7 @@ fn apply_dark_titlebar(ui: &AppWindow, settings: &AppSettings) {
         theme.dark,
         colorref(theme.colors.surface),
         colorref(theme.colors.on_surface),
-        colorref(theme.colors.background),
+        colorref(theme.colors.surface),
     );
 }
 
@@ -1476,6 +1500,10 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_background_blur(appearance.background_blur);
     ui.set_background_opacity(appearance.background_opacity);
     ui.set_background_image_opacity(appearance.background_opacity);
+    ui.set_background_fit(appearance.background_fit.as_str().into());
+    ui.set_background_scale(appearance.background_scale);
+    ui.set_background_offset_x(appearance.background_offset_x);
+    ui.set_background_offset_y(appearance.background_offset_y);
     let eq = &settings.equalizer;
     ui.set_eq_enabled(eq.enabled);
     ui.set_eq_preset(if eq.preset_name.is_empty() {
@@ -2972,27 +3000,41 @@ fn install_callbacks(
         ui.on_background_setting_changed(move |field, value| {
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
-            let v = value.clamp(0.0, 1.0);
-            match field.as_str() {
+            let field = field.as_str();
+            if !s.settings.appearance.apply_background_slider(field, value) {
+                return;
+            }
+            let a = &s.settings.appearance;
+            let brightness = a.background_brightness;
+            let blur = a.background_blur;
+            let opacity = a.background_opacity;
+            let scale = a.background_scale;
+            let offset_x = a.background_offset_x;
+            let offset_y = a.background_offset_y;
+            match field {
                 "brightness" => {
-                    s.settings.appearance.background_brightness = 0.25 + v * 1.5;
-                    s.settings.appearance.clamp_background_in_place();
-                    ui.set_background_brightness(s.settings.appearance.background_brightness);
+                    ui.set_background_brightness(brightness);
                     // Reprocessing blur/brightness is debounced to avoid re-blurring on every drag tick.
                     s.background_dirty_at = Some(Instant::now() + Duration::from_millis(160));
                 }
                 "blur" => {
-                    s.settings.appearance.background_blur = v * 40.0;
-                    s.settings.appearance.clamp_background_in_place();
-                    ui.set_background_blur(s.settings.appearance.background_blur);
+                    ui.set_background_blur(blur);
                     s.background_dirty_at = Some(Instant::now() + Duration::from_millis(160));
                 }
                 "opacity" => {
-                    s.settings.appearance.background_opacity = 0.1 + v * 0.9;
-                    s.settings.appearance.clamp_background_in_place();
-                    let op = s.settings.appearance.background_opacity;
-                    ui.set_background_opacity(op);
-                    ui.set_background_image_opacity(op);
+                    ui.set_background_opacity(opacity);
+                    ui.set_background_image_opacity(opacity);
+                }
+                "scale" => {
+                    // Size and offsets are render-only transforms in Slint (no frame re-upload),
+                    // so they apply immediately and stay smooth for animated GIFs.
+                    ui.set_background_scale(scale);
+                }
+                "offset-x" => {
+                    ui.set_background_offset_x(offset_x);
+                }
+                "offset-y" => {
+                    ui.set_background_offset_y(offset_y);
                 }
                 _ => return,
             }
@@ -3077,6 +3119,7 @@ fn install_callbacks(
                 let _ = s.settings.save(&s.store);
                 apply_theme_to_ui(&ui, &s.settings);
                 sync_settings_to_ui(&ui, &s.settings);
+                s.reload_background(&ui);
             }
         });
     }
@@ -4773,6 +4816,10 @@ impl AppState {
                 return;
             }
         }
+        // Pause GIF animation while the main window is hidden to tray or minimised.
+        if !main_window_native_visible(ui) || ui.window().is_minimized() {
+            return;
+        }
         if let background::TickResult::Frame(image) = self.background.tick(now) {
             ui.set_background_image(image);
         }
@@ -5232,13 +5279,32 @@ impl AppState {
                 }
                 self.apply_playback_processing();
             }
+            "background-fit" => {
+                self.settings.appearance.background_fit =
+                    aira_core::settings::BackgroundFit::from_str_lossy(value);
+                ui.set_background_fit(self.settings.appearance.background_fit.as_str().into());
+            }
             "background-pick" => {
                 let lang = self.settings.content.language.clone();
                 let title = localization::host_text(&lang, "background_pick_title");
                 if let Some(path) = platform_win::pick_image_file(&title, &lang) {
-                    self.settings.appearance.background_image = path;
-                    self.settings.appearance.clamp_background_in_place();
-                    self.reload_background(ui);
+                    let dest_dir = app_data_dir().join("backgrounds");
+                    match background::import_background_file(
+                        std::path::Path::new(&path),
+                        &dest_dir,
+                    ) {
+                        Ok(copied) => {
+                            self.settings.appearance.background_image =
+                                copied.to_string_lossy().into_owned();
+                            self.settings.appearance.clamp_background_in_place();
+                            self.reload_background(ui);
+                        }
+                        Err(e) => {
+                            let headline =
+                                localization::host_text(&lang, "background_copy_error");
+                            ui.set_status_text(format!("{headline}: {e}").into());
+                        }
+                    }
                 }
             }
             "background-clear" => {
@@ -8798,7 +8864,6 @@ impl AppState {
         ui.set_detail_is_playing(detail_playing);
         let now = Instant::now();
         self.tick_tray_popup();
-        self.tick_background(ui);
         if let Some(at) = self.island_shrink_at {
             if now >= at {
                 self.island_shrink_at = None;
@@ -10211,6 +10276,7 @@ impl AppState {
                 apply_theme_to_ui(ui, &self.settings);
                 localization::apply_slint_language(&self.settings.content.language);
                 sync_settings_to_ui(ui, &self.settings);
+                self.reload_background(ui);
                 self.sync_cache_ui(ui);
                 self.sync_account_ui(ui);
                 apply_dark_titlebar(ui, &self.settings);

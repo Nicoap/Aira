@@ -599,7 +599,13 @@ pub fn pick_image_file(_title: &str, _locale: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool, locale: &str) -> Option<String> {
+fn pick_file_dialog(
+    default_name: &str,
+    ext: &str,
+    title: &str,
+    save: bool,
+    locale: &str,
+) -> Option<String> {
     const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
@@ -722,7 +728,12 @@ pub fn pick_folder(_title: &str) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-pub fn pick_save_file(_default_name: &str, _ext: &str, _title: &str, _locale: &str) -> Option<String> {
+pub fn pick_save_file(
+    _default_name: &str,
+    _ext: &str,
+    _title: &str,
+    _locale: &str,
+) -> Option<String> {
     None
 }
 
@@ -742,6 +753,7 @@ pub fn apply_titlebar_theme(hwnd: Hwnd, dark: bool, caption: u32, text: u32, bor
     let size = std::mem::size_of::<i32>() as u32;
     unsafe {
         let _ = dwm_set_window_attribute(handle, 20, (&dark_value as *const i32).cast(), size);
+        let _ = dwm_set_window_attribute(handle, 19, (&dark_value as *const i32).cast(), size);
         for (attr, value) in [(35u32, caption), (36u32, text), (34u32, border)] {
             let _ = dwm_set_window_attribute(handle, attr, (&value as *const u32).cast(), size);
         }

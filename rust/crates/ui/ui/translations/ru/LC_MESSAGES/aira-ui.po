@@ -274,11 +274,23 @@ msgstr "Цвет фона"
 msgid "Background color (HEX)"
 msgstr "Цвет фона (HEX)"
 
+msgid "Background fit"
+msgstr "Режим фона"
+
 msgid "Background image or animated GIF"
 msgstr "Фоновое изображение или GIF-анимация"
 
 msgid "Background opacity"
 msgstr "Прозрачность фона"
+
+msgid "Background size"
+msgstr "Размер фона"
+
+msgid "Background X offset"
+msgstr "Смещение фона по X"
+
+msgid "Background Y offset"
+msgstr "Смещение фона по Y"
 
 msgid "Backup"
 msgstr "Резервная копия"
@@ -370,6 +382,9 @@ msgstr "Подключаться напрямую к URL потока"
 msgid "Connected as "
 msgstr "Вы вошли как "
 
+msgid "Contain"
+msgstr "Вместить"
+
 msgid "Content"
 msgstr "Контент"
 
@@ -378,6 +393,9 @@ msgstr "Страна контента"
 
 msgid "Continue in "
 msgstr "Продолжить на "
+
+msgid "Cover"
+msgstr "Заполнить"
 
 msgid "Cover artwork decoding and blur processing."
 msgstr "Декодирование обложек и обработка размытия."
@@ -1527,6 +1545,9 @@ msgstr "Сторонние библиотеки"
 
 msgid "This year"
 msgstr "Этот год"
+
+msgid "Tile"
+msgstr "Плитка"
 
 msgid "Title"
 msgstr "Название"

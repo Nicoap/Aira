@@ -19,9 +19,11 @@ use image::{AnimationDecoder, DynamicImage, RgbaImage};
 /// Maximum stored edge for a static photo (larger images are downscaled before upload).
 pub const MAX_STATIC_EDGE: u32 = 1920;
 /// Animated GIFs are capped harder: frames are stored uncompressed in RAM.
-pub const MAX_ANIMATED_EDGE: u32 = 960;
+pub const MAX_ANIMATED_EDGE: u32 = 480;
 /// Hard cap on decoded GIF frames. Excess frames are ignored rather than exhausting memory.
-pub const MAX_GIF_FRAMES: usize = 240;
+pub const MAX_GIF_FRAMES: usize = 120;
+/// Hard cap on raw decoded GIF bytes (~64 MB; processed frames roughly double that).
+pub const MAX_ANIMATED_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Largest accepted source file (bytes). Aira backgrounds are photos, not video.
 pub const MAX_BACKGROUND_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Supported file extensions (lower-case, without dot).
@@ -96,6 +98,16 @@ impl BackgroundState {
         self.frames.get(self.current).map(|f| f.image.clone())
     }
 
+    /// Aspect ratio (`width / height`) of the decoded source frame, used by the Slint
+    /// `BackgroundPhoto` component to reproduce cover-fit sizing before applying zoom/offsets.
+    pub fn aspect_ratio(&self) -> Option<f32> {
+        self.raw
+            .as_ref()
+            .and_then(|raw| raw.frames.first())
+            .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+    }
+
     #[cfg(test)]
     pub fn frame_count(&self) -> usize {
         self.frames.len()
@@ -118,7 +130,8 @@ impl BackgroundState {
             settings.background_brightness.clamp(0.25, 1.75),
             settings.background_blur.clamp(0.0, 40.0),
         );
-        if path != self.path {
+        let path_changed = path != self.path;
+        if path_changed {
             self.path = path.clone();
             self.raw = None;
             self.frames.clear();
@@ -126,21 +139,29 @@ impl BackgroundState {
             self.is_animated = false;
             self.error = None;
             self.params = (f32::NAN, f32::NAN);
-            if path.is_empty() {
-                return true;
-            }
+        }
+        if path.is_empty() {
+            return path_changed;
+        }
+        if self.raw.is_none() {
+            // Either the path changed or a previous load failed (for example the picked file was
+            // temporarily missing). Retry loading on every apply so a restored file recovers
+            // without requiring the user to pick it again.
             match load_raw_background(Path::new(&path)) {
                 Ok(raw) => {
                     self.is_animated = raw.animated;
                     self.raw = Some(raw);
+                    self.error = None;
                 }
                 Err(e) => {
                     self.error = Some(e);
-                    eprintln!(
-                        "[background] failed to load {path}: {}",
-                        self.error.as_deref().unwrap_or("")
-                    );
-                    return true;
+                    if path_changed || self.frames.is_empty() {
+                        eprintln!(
+                            "[background] failed to load {path}: {}",
+                            self.error.as_deref().unwrap_or("")
+                        );
+                    }
+                    return path_changed || !self.frames.is_empty();
                 }
             }
         }
@@ -167,15 +188,70 @@ impl BackgroundState {
             return TickResult::Idle;
         }
         let delay = self.frames[self.current].delay;
-        if now.duration_since(self.frame_started) < delay {
+        let elapsed = now.saturating_duration_since(self.frame_started);
+        if elapsed < delay {
             return TickResult::Idle;
         }
         self.current = (self.current + 1) % self.frames.len();
-        // Preserve phase when a frame ran long so playback doesn't drift, but never skip more
-        // than one frame per UI tick.
-        self.frame_started = now;
+        // Preserve the animation phase for normal ticks (16 ms UI timer vs 20-100 ms GIF delays)
+        // instead of quantising to the timer period; after a long pause (hidden window, sleep)
+        // restart the clock so playback doesn't fast-forward to catch up.
+        if elapsed >= delay.saturating_mul(2) {
+            self.frame_started = now;
+        } else {
+            self.frame_started += delay;
+        }
         TickResult::Frame(self.frames[self.current].image.clone())
     }
+}
+
+/// Copy a picked photo/GIF into the app data `backgrounds` directory under a stable content
+/// hash name, so deleting or moving the original file later does not break the saved setting.
+pub fn import_background_file(
+    source: &Path,
+    dest_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let meta = std::fs::metadata(source).map_err(|e| format!("file not found: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a file".to_string());
+    }
+    if meta.len() > MAX_BACKGROUND_FILE_BYTES {
+        return Err(format!(
+            "file is too large ({:.1} MB, maximum {} MB)",
+            meta.len() as f64 / (1024.0 * 1024.0),
+            MAX_BACKGROUND_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(source).map_err(|e| format!("cannot read file: {e}"))?;
+    let hash = fnv1a64(&bytes);
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "img".to_string());
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("cannot create background folder: {e}"))?;
+    let dest = dest_dir.join(format!("bg-{hash:016x}.{ext}"));
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    let tmp = dest.with_extension(format!("{ext}.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot copy background: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot store background: {e}"));
+    }
+    Ok(dest)
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// Decode an image/GIF file from disk into raw RGBA frames.
@@ -229,8 +305,9 @@ fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
         GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("invalid GIF: {e}"))?;
     let mut frames = Vec::new();
     let mut animated = false;
+    let mut total_raw_bytes = 0usize;
     for (idx, frame) in decoder.into_frames().enumerate() {
-        if idx >= MAX_GIF_FRAMES {
+        if idx >= MAX_GIF_FRAMES || total_raw_bytes >= MAX_ANIMATED_RAW_BYTES {
             break;
         }
         let frame = frame.map_err(|e| format!("GIF frame {idx}: {e}"))?;
@@ -253,6 +330,10 @@ fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
         } else {
             (width, height, buffer.into_raw())
         };
+        if total_raw_bytes + rgba.len() > MAX_ANIMATED_RAW_BYTES {
+            break;
+        }
+        total_raw_bytes += rgba.len();
         frames.push(RawFrame {
             width,
             height,
@@ -622,6 +703,14 @@ mod tests {
         assert!(state.error.is_none());
         // Same params -> no work.
         assert!(!state.apply(&settings));
+        assert!((state.aspect_ratio().unwrap() - 2.0).abs() < 0.001);
+        // Zoom/position are applied by the Slint layer; they must not re-decode or re-blur
+        // frames on every slider tick.
+        settings.background_scale = 2.5;
+        settings.background_offset_x = 0.75;
+        settings.background_offset_y = -0.5;
+        assert!(!state.apply(&settings));
+        assert_eq!(state.frame_count(), 1);
         // Brightness change re-processes without failing.
         settings.background_brightness = 1.4;
         assert!(state.apply(&settings));
@@ -638,9 +727,110 @@ mod tests {
         assert!(state.apply(&settings));
         assert!(!state.is_active());
         assert!(state.error.is_some());
+        // Re-applying the same path retries loading once the file appears again.
+        std::fs::write(dir.join("missing.png"), sample_png()).unwrap();
+        assert!(state.apply(&settings));
+        assert!(state.is_active());
+        assert!(state.error.is_none());
         settings.background_image.clear();
         assert!(state.apply(&settings));
         assert!(!state.is_active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gif_tick_preserves_phase_on_fast_ticks_and_resets_after_long_pause() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-phase-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("anim.gif");
+        std::fs::write(&path, sample_gif()).unwrap();
+        let mut settings = AppearanceSettings::default();
+        settings.background_image = path.to_string_lossy().into_owned();
+        let mut state = BackgroundState::default();
+        assert!(state.apply(&settings));
+        let start = Instant::now();
+        let mut advances = 0;
+        // 16 ms UI ticks over one second should yield ~1000/80 = 12 frame advances, not the
+        // ~10 fps quantised result of resetting the phase to `now`.
+        for step in 1..=63 {
+            if matches!(
+                state.tick(start + Duration::from_millis(step * 16)),
+                TickResult::Frame(_)
+            ) {
+                advances += 1;
+            }
+        }
+        assert!(
+            (11..=13).contains(&advances),
+            "advances over ~1s: {advances}"
+        );
+        // A long pause (hidden window/sleep) restarts the clock instead of fast-forwarding.
+        let paused = start + Duration::from_secs(10);
+        assert!(matches!(state.tick(paused), TickResult::Frame(_)));
+        assert!(matches!(
+            state.tick(paused + Duration::from_millis(16)),
+            TickResult::Idle
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gif_frame_count_and_raw_memory_are_bounded() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut gif_bytes);
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut cursor);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            for i in 0..(MAX_GIF_FRAMES + 20) {
+                let color = [(i % 256) as u8, ((i * 3) % 256) as u8, 20, 255];
+                let frame = image::RgbaImage::from_pixel(8, 8, image::Rgba(color));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        frame,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(40, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let raw = decode_background_bytes(&gif_bytes).unwrap();
+        assert_eq!(raw.frames.len(), MAX_GIF_FRAMES);
+        let total: usize = raw.frames.iter().map(|f| f.rgba.len()).sum();
+        assert!(total <= MAX_ANIMATED_RAW_BYTES);
+        assert_eq!(raw.frames[0].delay_ms, 40);
+    }
+
+    #[test]
+    fn import_background_copies_into_app_data_and_survives_source_removal() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("picked");
+        let dest_dir = dir.join("app-data").join("backgrounds");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = src_dir.join("My Photo.PNG");
+        std::fs::write(&source, sample_png()).unwrap();
+        let imported = import_background_file(&source, &dest_dir).unwrap();
+        assert_eq!(imported.parent(), Some(dest_dir.as_path()));
+        let name = imported.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("bg-") && name.ends_with(".png"),
+            "name: {name}"
+        );
+        assert_eq!(std::fs::read(&imported).unwrap(), sample_png());
+        // Same content maps to the same stable file (no duplicate copies).
+        assert_eq!(
+            import_background_file(&source, &dest_dir).unwrap(),
+            imported
+        );
+        // Removing the original picked file does not break the copied background.
+        std::fs::remove_dir_all(&src_dir).unwrap();
+        let raw = load_raw_background(&imported).unwrap();
+        assert_eq!(raw.frames.len(), 1);
+        // Missing source surfaces an error instead of storing a broken path.
+        assert!(import_background_file(&source, &dest_dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
