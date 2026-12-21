@@ -1732,7 +1732,7 @@ component SidePane inherits Rectangle {
                             clicked => { root.play-queue(idx); }
                             like => { root.like-queue(idx); }
                             more => { root.queue-menu = idx; }
-                            context-menu => { root.queue-context(idx); }
+                            context-menu => { root.queue-menu = idx; }
                             artist-clicked => { root.open-artist(item.artists); }
                         }
                     }
@@ -4870,6 +4870,16 @@ export component AppWindow inherits Window {
                                             fg: Theme.primary;
                                             clicked => { root.setting-changed("local", "suggest"); }
                                         }
+                                        if root.detail-kind == "local" : IconButton {
+                                            glyph: "edit"; btn-size: 40px; glyph-size: 22px;
+                                            fg: Theme.on-background;
+                                            clicked => { root.setting-changed("local", "rename"); }
+                                        }
+                                        if root.detail-kind == "local" : IconButton {
+                                            glyph: "close"; btn-size: 40px; glyph-size: 22px;
+                                            fg: Theme.on-background;
+                                            clicked => { root.setting-changed("local", "delete"); }
+                                        }
                                         if root.detail-kind != "artist" && root.detail-kind != "local" : IconButton {
                                             glyph: "sensors"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
@@ -6490,6 +6500,9 @@ fullscreen => { root.enter-fullscreen(); }
                 PopupMenuItem { label: "Start radio"; glyph: "sensors"; clicked => { root.track-menu-radio(); } }
                 PopupMenuItem { label: "Download track"; glyph: "download"; clicked => { root.track-menu-download(); } }
                 if root.track-menu-in-queue : PopupMenuItem { label: "Remove from queue"; glyph: "close"; clicked => { root.track-menu-remove-queue(); } }
+                if root.track-menu-local && root.track-menu-can-up : PopupMenuItem { label: "Move up"; glyph: "chevron-down"; clicked => { root.track-menu-move-up(); } }
+                if root.track-menu-local && root.track-menu-can-down : PopupMenuItem { label: "Move down"; glyph: "chevron-down"; clicked => { root.track-menu-move-down(); } }
+                if root.track-menu-local : PopupMenuItem { label: "Remove from playlist"; glyph: "close"; clicked => { root.track-menu-remove-playlist(); } }
             }
         }
     }
@@ -7469,6 +7482,8 @@ fullscreen => { root.enter-fullscreen(); }
                                     (root.cat-filler ? "filler," : ""));
                             } else if (root.dlg-section == "restore-confirm") {
                                 root.setting-changed("restore-confirm", "yes");
+                            } else if (root.dlg-section == "local-delete-confirm") {
+                                root.setting-changed("local-delete-confirm", "yes");
                             } else if (root.dlg-kind == "select") {
                                 root.setting-changed(root.dlg-section, root.dlg-selected);
                             } else if (root.dlg-kind == "text") {

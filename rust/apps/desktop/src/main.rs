@@ -1400,6 +1400,60 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_track_menu_remove_playlist(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let track = s.track_menu_target.clone();
+                let origin = s.track_menu_origin.clone();
+                let Some(id) = s.detail_local_id else {
+                    s.close_track_menu(&ui);
+                    return;
+                };
+                if let (Some(track), Some((list, _idx))) = (track, origin) {
+                    if list == "detail" {
+                        let _ = s.store.remove_track_from_playlist(id, &track.id);
+                        s.apply_local_detail(&ui, id);
+                        s.refresh_local_playlists(&ui);
+                        ui.set_status_text("Removed from playlist".into());
+                    }
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_move_up(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some((list, idx)) = s.track_menu_origin.clone() {
+                    if list == "detail" {
+                        let _ = s.move_local_playlist_track(&ui, idx, -1);
+                    }
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_move_down(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if let Some((list, idx)) = s.track_menu_origin.clone() {
+                    if list == "detail" {
+                        let _ = s.move_local_playlist_track(&ui, idx, 1);
+                    }
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_recent(move |idx| {
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut()
@@ -3789,6 +3843,104 @@ impl AppState {
                 }
                 _ => {}
             },
+            "local" => match value {
+                "rename" => {
+                    if let Some(id) = self.detail_local_id {
+                        let cur = self
+                            .store
+                            .local_playlists()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|p| p.id == id)
+                            .map(|p| p.name)
+                            .unwrap_or_default();
+                        ui.set_dlg_kind("text".into());
+                        ui.set_dlg_section("local-rename".into());
+                        ui.set_dlg_title("Rename playlist".into());
+                        ui.set_dlg_message("".into());
+                        ui.set_dlg_input(cur.into());
+                        ui.set_dlg_confirm_label("Save".into());
+                        ui.set_dlg_dismiss_label("Cancel".into());
+                        ui.set_dlg_visible(true);
+                    }
+                }
+                "delete" => {
+                    if self.detail_local_id.is_some() {
+                        ui.set_dlg_kind("confirm".into());
+                        ui.set_dlg_section("local-delete-confirm".into());
+                        ui.set_dlg_title("Delete playlist".into());
+                        ui.set_dlg_message(
+                            "Delete this playlist? Downloaded tracks stay on disk.".into(),
+                        );
+                        ui.set_dlg_confirm_label("Delete".into());
+                        ui.set_dlg_dismiss_label("Cancel".into());
+                        ui.set_dlg_visible(true);
+                    }
+                }
+                "suggest" => {
+                    if let Some(id) = self.detail_local_id {
+                        let existing: HashSet<String> = self
+                            .store
+                            .local_playlist_tracks(id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|t| t.id)
+                            .collect();
+                        let mut pool = self.store.recent_tracks(60).unwrap_or_default();
+                        pool.extend(self.store.liked_tracks(60).unwrap_or_default());
+                        let mut added = 0usize;
+                        let mut seen = HashSet::new();
+                        for track in pool {
+                            if added >= 5 {
+                                break;
+                            }
+                            if existing.contains(&track.id) || !seen.insert(track.id.clone()) {
+                                continue;
+                            }
+                            if self
+                                .store
+                                .add_track_to_playlist(id, &track)
+                                .unwrap_or(false)
+                            {
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            self.apply_local_detail(ui, id);
+                            self.refresh_local_playlists(ui);
+                            ui.set_status_text(
+                                format!("Added {added} suggested tracks").into(),
+                            );
+                        } else {
+                            ui.set_status_text("No suggestions yet".into());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "local-rename" => {
+                if let Some(id) = self.detail_local_id {
+                    let name = value.trim();
+                    if !name.is_empty() {
+                        if self.store.rename_playlist(id, name).is_ok() {
+                            ui.set_detail_title(name.to_string().into());
+                            self.refresh_local_playlists(ui);
+                            ui.set_status_text("Playlist renamed".into());
+                        }
+                    }
+                }
+            }
+            "local-delete-confirm" => {
+                if let Some(id) = self.detail_local_id.take() {
+                    let _ = self.store.delete_playlist(id);
+                    ui.set_show_track_menu(false);
+                    self.refresh_local_playlists(ui);
+                    self.current_page = "library".into();
+                    ui.set_library_tab("local".into());
+                    ui.set_active_page("library".into());
+                    ui.set_status_text("Playlist deleted".into());
+                }
+            }
             "detail-download" => {
                 if let Some(track) = self.current_track.clone() {
                     self.download_track(ui, track);
@@ -4328,11 +4480,18 @@ impl AppState {
         ui.set_track_menu_liked(liked);
         ui.set_track_menu_disliked(disliked);
         ui.set_track_menu_in_queue(in_queue);
+        let is_local = list == "detail" && self.detail_local_id.is_some();
+        ui.set_track_menu_local(is_local);
+        ui.set_track_menu_can_up(is_local && idx > 0);
+        ui.set_track_menu_can_down(is_local && idx + 1 < self.detail_tracks.entries.len());
         ui.set_show_track_menu(true);
     }
 
     fn close_track_menu(&mut self, ui: &AppWindow) {
         ui.set_show_track_menu(false);
+        ui.set_track_menu_local(false);
+        ui.set_track_menu_can_up(false);
+        ui.set_track_menu_can_down(false);
         self.track_menu_target = None;
         self.track_menu_origin = None;
     }
@@ -4734,6 +4893,26 @@ impl AppState {
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
         self.clear_detail_sections(ui);
         self.refresh_detail_liked(ui);
+        true
+    }
+
+    fn move_local_playlist_track(&mut self, ui: &AppWindow, idx: usize, delta: i32) -> bool {
+        let Some(id) = self.detail_local_id else {
+            return false;
+        };
+        let mut tracks = self.detail_tracks_vec();
+        if idx >= tracks.len() {
+            return false;
+        }
+        let target = idx as i32 + delta;
+        if target < 0 || target as usize >= tracks.len() {
+            return false;
+        }
+        tracks.swap(idx, target as usize);
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let _ = self.store.reorder_playlist(id, &ids);
+        self.apply_local_detail(ui, id);
+        self.refresh_local_playlists(ui);
         true
     }
 
