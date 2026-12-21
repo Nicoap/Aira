@@ -31,6 +31,64 @@ pub fn format_duration(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// YouTube Music / InnerTube rating state for a track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum LikeStatus {
+    Like,
+    Dislike,
+    #[default]
+    #[serde(alias = "NONE", alias = "INDIFFERENT")]
+    None,
+}
+
+impl LikeStatus {
+    /// YouTube's `likeStatus` string (`LIKE`, `DISLIKE`, `INDIFFERENT`).
+    pub fn as_yt_str(self) -> &'static str {
+        match self {
+            LikeStatus::Like => "LIKE",
+            LikeStatus::Dislike => "DISLIKE",
+            LikeStatus::None => "INDIFFERENT",
+        }
+    }
+
+    /// Storage value used by `Store` (`LIKE`, `DISLIKE`; `None` is not stored).
+    pub fn as_storage_str(self) -> Option<&'static str> {
+        match self {
+            LikeStatus::Like => Some("LIKE"),
+            LikeStatus::Dislike => Some("DISLIKE"),
+            LikeStatus::None => None,
+        }
+    }
+
+    pub fn from_storage_str(value: &str) -> Self {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "LIKE" => LikeStatus::Like,
+            "DISLIKE" => LikeStatus::Dislike,
+            _ => LikeStatus::None,
+        }
+    }
+
+    /// Parse the InnerTube `likeStatus` enum (tolerates lowercase/legacy names).
+    pub fn parse_yt_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "LIKE" => Some(LikeStatus::Like),
+            "DISLIKE" => Some(LikeStatus::Dislike),
+            "INDIFFERENT" | "NONE" => Some(LikeStatus::None),
+            _ => None,
+        }
+    }
+
+    /// Result of pressing a like/dislike button while the track is in `self` state.
+    pub fn toggled_with(self, pressed: LikeStatus) -> LikeStatus {
+        match pressed {
+            LikeStatus::None => LikeStatus::None,
+            other if self == other => LikeStatus::None,
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardKind {
     Track,

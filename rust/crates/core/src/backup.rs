@@ -50,7 +50,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{DownloadRecord, FollowedArtist, PlaybackQueueState, Track};
+use crate::models::{DownloadRecord, FollowedArtist, LikeStatus, PlaybackQueueState, Track};
 use crate::store::Store;
 
 /// Archive envelope identifier.
@@ -99,6 +99,8 @@ pub struct BackupData {
     #[serde(default)]
     pub liked_tracks: Vec<Track>,
     #[serde(default)]
+    pub disliked_tracks: Vec<Track>,
+    #[serde(default)]
     pub recent_tracks: Vec<Track>,
     #[serde(default)]
     pub local_playlists: Vec<BackupPlaylist>,
@@ -121,6 +123,8 @@ pub struct BackupCounts {
     #[serde(default)]
     pub liked_tracks: usize,
     #[serde(default)]
+    pub disliked_tracks: usize,
+    #[serde(default)]
     pub recent_tracks: usize,
     #[serde(default)]
     pub local_playlists: usize,
@@ -140,6 +144,7 @@ impl BackupCounts {
     fn from_data(data: &BackupData) -> Self {
         Self {
             liked_tracks: data.liked_tracks.len(),
+            disliked_tracks: data.disliked_tracks.len(),
             recent_tracks: data.recent_tracks.len(),
             local_playlists: data.local_playlists.len(),
             playlist_tracks: data
@@ -270,6 +275,9 @@ pub fn collect_backup_data_with_queue_and_downloads(
     let liked_tracks = store
         .liked_tracks(ALL_ROWS)
         .context("failed to read liked tracks for backup")?;
+    let disliked_tracks = store
+        .disliked_tracks(ALL_ROWS)
+        .context("failed to read disliked tracks for backup")?;
     let recent_tracks = store
         .recent_tracks(ALL_ROWS)
         .context("failed to read recent tracks for backup")?;
@@ -316,6 +324,7 @@ pub fn collect_backup_data_with_queue_and_downloads(
     Ok(BackupData {
         settings,
         liked_tracks,
+        disliked_tracks,
         recent_tracks,
         local_playlists,
         followed_artists,
@@ -487,6 +496,20 @@ fn validate_backup_data(data: &BackupData) -> Result<()> {
         validate_track(track, &format!("liked_tracks[{index}]"))?;
         if !seen_ids.insert(track.id.as_str()) {
             bail!("invalid backup: duplicate liked track '{}'", track.id);
+        }
+    }
+
+    let mut seen_disliked_ids = HashSet::new();
+    for (index, track) in data.disliked_tracks.iter().enumerate() {
+        validate_track(track, &format!("disliked_tracks[{index}]"))?;
+        if !seen_disliked_ids.insert(track.id.as_str()) {
+            bail!("invalid backup: duplicate disliked track '{}'", track.id);
+        }
+        if seen_ids.contains(track.id.as_str()) {
+            bail!(
+                "invalid backup: track '{}' is both liked and disliked",
+                track.id
+            );
         }
     }
 
@@ -693,6 +716,14 @@ fn apply_backup_data(store: &Store, data: &BackupData) -> Result<AppliedRestore>
             .set_liked(&track, false)
             .context("failed to clear existing liked tracks")?;
     }
+    for track in store
+        .disliked_tracks(ALL_ROWS)
+        .context("failed to read existing disliked tracks")?
+    {
+        store
+            .set_rating(&track, LikeStatus::None)
+            .context("failed to clear existing disliked tracks")?;
+    }
     store
         .clear_recent()
         .context("failed to clear existing recent tracks")?;
@@ -744,6 +775,11 @@ fn apply_backup_data(store: &Store, data: &BackupData) -> Result<AppliedRestore>
         store
             .set_liked(track, true)
             .with_context(|| format!("failed to restore liked track '{}'", track.id))?;
+    }
+    for track in &data.disliked_tracks {
+        store
+            .set_rating(track, LikeStatus::Dislike)
+            .with_context(|| format!("failed to restore disliked track '{}'", track.id))?;
     }
     for track in &data.recent_tracks {
         store
@@ -1505,8 +1541,8 @@ mod tests {
         assert_eq!(source.downloaded_tracks(100).unwrap().len(), 2);
 
         let without = dir.path.join("without.json");
-        let summary = create_backup_with_queue_and_downloads(&source, &without, None, false)
-            .unwrap();
+        let summary =
+            create_backup_with_queue_and_downloads(&source, &without, None, false).unwrap();
         assert_eq!(summary.counts.downloads, 0);
 
         let mut target = Store::open(&dir.join("target.db")).unwrap();
@@ -1520,5 +1556,37 @@ mod tests {
         assert_eq!(summary.counts.downloads, 2);
         let restored = restore_backup(&mut target, &with).unwrap();
         assert_eq!(restored.restored.downloads, 2);
+    }
+
+    #[test]
+    fn disliked_tracks_roundtrip_and_restore_clears_stale_ratings() {
+        let dir = TestDir::new("dislikes");
+        let source = Store::open(&dir.join("source.db")).unwrap();
+        source
+            .set_rating(&track("liked-1", "Liked"), LikeStatus::Like)
+            .unwrap();
+        source
+            .set_rating(&track("disliked-1", "Disliked"), LikeStatus::Dislike)
+            .unwrap();
+        let path = dir.join("ratings.json");
+        let summary = create_backup(&source, &path).unwrap();
+        assert_eq!(summary.counts.liked_tracks, 1);
+        assert_eq!(summary.counts.disliked_tracks, 1);
+
+        let mut target = Store::open(&dir.join("target.db")).unwrap();
+        target
+            .set_rating(&track("old-liked", "Old Liked"), LikeStatus::Like)
+            .unwrap();
+        target
+            .set_rating(&track("old-disliked", "Old Disliked"), LikeStatus::Dislike)
+            .unwrap();
+        let restored = restore_backup(&mut target, &path).unwrap();
+        assert_eq!(restored.restored.liked_tracks, 1);
+        assert_eq!(restored.restored.disliked_tracks, 1);
+        assert!(!target.is_liked("old-liked"));
+        assert!(!target.is_disliked("old-disliked"));
+        assert!(target.is_liked("liked-1"));
+        assert!(target.is_disliked("disliked-1"));
+        assert!(!target.is_liked("disliked-1"));
     }
 }

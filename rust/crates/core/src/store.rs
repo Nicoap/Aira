@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::{
-    DownloadRecord, FollowedArtist, LocalPlaylistSummary, TopAlbum, TopArtist, Track,
+    DownloadRecord, FollowedArtist, LikeStatus, LocalPlaylistSummary, TopAlbum, TopArtist, Track,
 };
 
 pub struct Store {
@@ -34,6 +34,7 @@ impl Store {
                 album TEXT,
                 duration_secs INTEGER,
                 thumbnail TEXT,
+                rating TEXT NOT NULL DEFAULT 'LIKE',
                 liked_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS recent (
@@ -114,55 +115,129 @@ impl Store {
                 ON play_history(video_id);
             ",
         )?;
+        // Older databases only had the boolean `liked` table. Add the rating
+        // column in place so LIKE/DISLIKE share one row per track.
+        let has_rating = {
+            let mut stmt = conn.prepare("PRAGMA table_info(liked)")?;
+            let mut found = false;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in rows {
+                if col?.eq_ignore_ascii_case("rating") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_rating {
+            conn.execute_batch(
+                "ALTER TABLE liked ADD COLUMN rating TEXT NOT NULL DEFAULT 'LIKE';",
+            )?;
+        }
         Ok(Self { conn })
     }
 
     pub fn is_liked(&self, video_id: &str) -> bool {
+        self.rating_of(video_id) == LikeStatus::Like
+    }
+
+    pub fn is_disliked(&self, video_id: &str) -> bool {
+        self.rating_of(video_id) == LikeStatus::Dislike
+    }
+
+    /// Current local rating for a track (`None` = unrated).
+    pub fn rating_of(&self, video_id: &str) -> LikeStatus {
         self.conn
             .query_row(
-                "SELECT 1 FROM liked WHERE video_id = ?1",
+                "SELECT rating FROM liked WHERE video_id = ?1",
                 params![video_id],
-                |_| Ok(()),
+                |row| row.get::<_, String>(0),
             )
             .optional()
             .ok()
             .flatten()
-            .is_some()
+            .map(|value| LikeStatus::from_storage_str(&value))
+            .unwrap_or(LikeStatus::None)
     }
 
-    pub fn set_liked(&self, track: &Track, liked: bool) -> Result<()> {
-        if liked {
-            self.conn.execute(
-                "INSERT INTO liked (video_id, title, artists, album, duration_secs, thumbnail, liked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(video_id) DO UPDATE SET
-                    title = excluded.title,
-                    artists = excluded.artists,
-                    album = excluded.album,
-                    duration_secs = excluded.duration_secs,
-                    thumbnail = excluded.thumbnail,
-                    liked_at = excluded.liked_at",
-                params![
-                    track.id,
-                    track.title,
-                    track.artists,
-                    track.album,
-                    track.duration_secs,
-                    track.thumbnail,
-                    now()
-                ],
-            )?;
-        } else {
-            self.conn
-                .execute("DELETE FROM liked WHERE video_id = ?1", params![track.id])?;
+    pub fn set_rating(&self, track: &Track, rating: LikeStatus) -> Result<()> {
+        match rating.as_storage_str() {
+            Some(stored) => {
+                self.conn.execute(
+                    "INSERT INTO liked (video_id, title, artists, album, duration_secs, thumbnail, rating, liked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(video_id) DO UPDATE SET
+                        title = excluded.title,
+                        artists = excluded.artists,
+                        album = excluded.album,
+                        duration_secs = excluded.duration_secs,
+                        thumbnail = excluded.thumbnail,
+                        rating = excluded.rating,
+                        liked_at = excluded.liked_at",
+                    params![
+                        track.id,
+                        track.title,
+                        track.artists,
+                        track.album,
+                        track.duration_secs,
+                        track.thumbnail,
+                        stored,
+                        now()
+                    ],
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM liked WHERE video_id = ?1", params![track.id])?;
+            }
         }
         Ok(())
+    }
+
+    /// Compatibility helper for the existing backup/liked-only paths.
+    pub fn set_liked(&self, track: &Track, liked: bool) -> Result<()> {
+        if liked {
+            self.set_rating(track, LikeStatus::Like)
+        } else {
+            self.conn.execute(
+                "DELETE FROM liked WHERE video_id = ?1 AND rating = 'LIKE'",
+                params![track.id],
+            )?;
+            Ok(())
+        }
     }
 
     pub fn liked_tracks(&self, limit: i64) -> Result<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             "SELECT video_id, title, artists, album, duration_secs, thumbnail
-             FROM liked ORDER BY liked_at DESC LIMIT ?1",
+             FROM liked WHERE rating = 'LIKE' ORDER BY liked_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], row_to_track)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Timestamp of the local liked row (used to avoid dropping a like that was
+    /// made while a remote library sync was already in flight).
+    pub fn liked_at(&self, video_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT liked_at FROM liked WHERE video_id = ?1 AND rating = 'LIKE'",
+                params![video_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn disliked_tracks(&self, limit: i64) -> Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail
+             FROM liked WHERE rating = 'DISLIKE' ORDER BY liked_at DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], row_to_track)?;
         let mut out = Vec::new();
@@ -173,6 +248,12 @@ impl Store {
     }
 
     pub fn add_recent(&self, track: &Track) -> Result<()> {
+        self.add_recent_at(track, now())
+    }
+
+    /// Insert/update a recent track with an explicit timestamp (history sync
+    /// preserves the remote newest-first order).
+    pub fn add_recent_at(&self, track: &Track, played_at: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO recent (video_id, title, artists, album, duration_secs, thumbnail, played_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -190,7 +271,7 @@ impl Store {
                 track.album,
                 track.duration_secs,
                 track.thumbnail,
-                now()
+                played_at
             ],
         )?;
         Ok(())
@@ -199,7 +280,7 @@ impl Store {
     pub fn recent_tracks(&self, limit: i64) -> Result<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             "SELECT video_id, title, artists, album, duration_secs, thumbnail
-             FROM recent ORDER BY played_at DESC LIMIT ?1",
+             FROM recent ORDER BY played_at DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], row_to_track)?;
         let mut out = Vec::new();
@@ -770,7 +851,12 @@ impl Store {
         Ok(out)
     }
 
-    pub fn insert_play_history_entry(&self, track: &Track, played_at: i64, played_ms: i64) -> Result<()> {
+    pub fn insert_play_history_entry(
+        &self,
+        track: &Track,
+        played_at: i64,
+        played_ms: i64,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO play_history
                 (video_id, title, artists, album, duration_secs, thumbnail, played_at, played_ms)
@@ -800,7 +886,8 @@ impl Store {
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        self.conn
+            .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
     }
 }
@@ -821,4 +908,114 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::LikeStatus;
+
+    fn temp_db_path(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("aira-store-{name}-{nanos}.db"))
+    }
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artists: "Artist".into(),
+            album: None,
+            duration_secs: Some(180),
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn rating_roundtrip_like_dislike_and_remove() {
+        let path = temp_db_path("rating");
+        let store = Store::open(&path).unwrap();
+        let t = track("v1");
+        assert_eq!(store.rating_of("v1"), LikeStatus::None);
+        store.set_rating(&t, LikeStatus::Like).unwrap();
+        assert!(store.is_liked("v1"));
+        assert!(!store.is_disliked("v1"));
+        assert_eq!(store.liked_tracks(10).unwrap().len(), 1);
+        assert!(store.disliked_tracks(10).unwrap().is_empty());
+
+        // Switching like -> dislike replaces the single row.
+        store.set_rating(&t, LikeStatus::Dislike).unwrap();
+        assert!(!store.is_liked("v1"));
+        assert!(store.is_disliked("v1"));
+        assert_eq!(store.rating_of("v1"), LikeStatus::Dislike);
+        assert!(store.liked_tracks(10).unwrap().is_empty());
+        assert_eq!(store.disliked_tracks(10).unwrap().len(), 1);
+
+        store.set_rating(&t, LikeStatus::None).unwrap();
+        assert_eq!(store.rating_of("v1"), LikeStatus::None);
+        assert!(store.disliked_tracks(10).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn legacy_liked_table_is_migrated_without_losing_rows() {
+        let path = temp_db_path("migrate");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE liked (
+                    video_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    artists TEXT NOT NULL,
+                    album TEXT,
+                    duration_secs INTEGER,
+                    thumbnail TEXT,
+                    liked_at INTEGER NOT NULL
+                );
+                INSERT INTO liked (video_id, title, artists, liked_at)
+                VALUES ('legacy', 'Legacy', 'Artist', 1);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.is_liked("legacy"));
+        assert_eq!(store.liked_tracks(10).unwrap().len(), 1);
+
+        let t = track("new");
+        store.set_rating(&t, LikeStatus::Dislike).unwrap();
+        assert!(store.is_disliked("new"));
+        assert!(store.is_liked("legacy"));
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recent_history_sync_preserves_newest_first_order() {
+        let path = temp_db_path("recent");
+        let store = Store::open(&path).unwrap();
+        let newest = track("newest");
+        let middle = track("middle");
+        let oldest = track("oldest");
+        let base = 1_700_000_000;
+        store.add_recent_at(&newest, base).unwrap();
+        store.add_recent_at(&middle, base - 1).unwrap();
+        store.add_recent_at(&oldest, base - 2).unwrap();
+        let ids: Vec<String> = store
+            .recent_tracks(10)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec!["newest", "middle", "oldest"]);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
 }

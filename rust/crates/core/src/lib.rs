@@ -6,6 +6,7 @@ pub mod downloads;
 pub mod lyrics;
 pub mod models;
 pub mod network;
+pub mod ratings;
 pub mod scrobble;
 pub mod settings;
 pub mod sponsorblock;
@@ -22,7 +23,7 @@ pub use discovery::{generate_genre_mix, generate_local_mix, listening_analytics,
 pub use discord::{DiscordActivity, DiscordRpc, DiscordRpcSettings};
 pub use downloads::{download_to_file, DownloadProgress};
 pub use lyrics::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
-pub use models::{Card, CardKind, HomeFeed, HomeSection, Track};
+pub use models::{Card, CardKind, HomeFeed, HomeSection, LikeStatus, Track};
 pub use scrobble::{ScrobbleManager, ScrobbleSettings};
 pub use settings::AppSettings;
 pub use sponsorblock::{SkipSegment, SkipTracker, SponsorBlockClient};

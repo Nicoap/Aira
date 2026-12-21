@@ -367,8 +367,7 @@ pub fn cookies_logged_in(cookies: &[serde_json::Value]) -> bool {
                     .unwrap_or(false)
         })
     };
-    has("LOGIN_INFO")
-        && (has("SAPISID") || has("__Secure-3PAPISID") || has("__Secure-1PAPISID") || has("APISID"))
+    has("LOGIN_INFO") && (has("SAPISID") || has("__Secure-3PAPISID") || has("__Secure-1PAPISID"))
 }
 
 pub fn cookie_header(cookies: &[serde_json::Value]) -> String {
@@ -941,9 +940,12 @@ mod tests {
     fn logged_in_requires_login_info_and_sapisid() {
         let login = json!({"domain": ".youtube.com", "name": "LOGIN_INFO", "value": "x"});
         let sapi = json!({"domain": ".youtube.com", "name": "__Secure-3PAPISID", "value": "y"});
+        let apisid = json!({"domain": ".youtube.com", "name": "APISID", "value": "z"});
         assert!(!cookies_logged_in(&[login.clone()]));
         assert!(cookies_logged_in(&[login.clone(), sapi.clone()]));
         assert!(!cookies_logged_in(&[sapi]));
+        // APISID cannot sign SAPISIDHASH requests, so it must not end browser login.
+        assert!(!cookies_logged_in(&[login, apisid]));
     }
 
     #[test]

@@ -34,7 +34,7 @@ use aira_core::settings::{
 use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
 use aira_core::{
     app_data_dir, create_backup_with_queue_and_downloads, download_to_file, generate_local_mix, restore_backup,
-    AppSettings, Card, CardKind, Catalog, HomeFeed, Store, Track,
+    AppSettings, Card, CardKind, Catalog, HomeFeed, LikeStatus, Store, Track,
 };
 use aira_player::MpvPlayer;
 use aira_ui::{AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem};
@@ -311,6 +311,7 @@ fn main() -> anyhow::Result<()> {
         queue: saved_queue.as_ref().map(|q| q.queue.clone()).unwrap_or_default(),
         queue_index: saved_queue.as_ref().and_then(|q| q.index),
         play_seq: 0,
+        rating_status_seq: 0,
         image_cache: HashMap::new(),
         requested_images: HashSet::new(),
         image_tx: image_queue,
@@ -426,7 +427,9 @@ fn main() -> anyhow::Result<()> {
             ui.set_position_text(restored_pos_text.clone().into());
             ui.set_duration_text(restored_dur_text.clone().into());
             ui.set_liked(st.store.is_liked(&track.id));
+            ui.set_disliked(st.store.is_disliked(&track.id));
             st.request_now_images(&ui);
+            st.request_remote_rating(&track);
         }
         st.refresh_library(&ui);
         st.refresh_local_playlists(&ui);
@@ -1305,6 +1308,22 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_track_menu_dislike(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                s.toggle_track_dislike(&ui, &track);
+                if let Some((list, idx)) = s.track_menu_origin.clone() {
+                    let liked = s.store.is_liked(&track.id);
+                    s.row_apply_liked(&list, idx, liked);
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_track_menu_play_next(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
@@ -1494,13 +1513,7 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 let idx = idx.max(0) as usize;
                 let Some(track) = s.queue.get(idx).cloned() else { return };
-                let liked = !s.store.is_liked(&track.id);
-                let _ = s.store.set_liked(&track, liked);
-                if s.current_track.as_ref().map(|t| t.id == track.id).unwrap_or(false) {
-                    ui.set_liked(liked);
-                }
-                s.refresh_queue();
-                s.refresh_library(&ui);
+                s.toggle_track_like(&ui, &track);
             }
         });
     }
@@ -1714,17 +1727,30 @@ fn install_callbacks(
                     s.toggle_like_current(&ui);
                 } else {
                     let any_liked = tracks.iter().any(|t| s.store.is_liked(&t.id));
-                    let target = !any_liked;
+                    let target = if any_liked { LikeStatus::None } else { LikeStatus::Like };
+                    let mut remote = Vec::new();
                     for track in &tracks {
-                        let _ = s.store.set_liked(track, target);
-                    }
-                    if let Some(cur) = &s.current_track {
-                        if tracks.iter().any(|t| t.id == cur.id) {
-                            ui.set_liked(target);
+                        let _ = s.store.set_rating(track, target);
+                        if s.account_has_cookie() {
+                            remote.push((track.clone(), target));
                         }
                     }
+                    s.rating_status_seq += 1;
+                    s.refresh_all_rating_marks();
                     s.refresh_library(&ui);
+                    s.refresh_queue();
+                    let current_matches = s
+                        .current_track
+                        .as_ref()
+                        .map(|cur| tracks.iter().any(|t| t.id == cur.id))
+                        .unwrap_or(false);
+                    if current_matches {
+                        ui.set_liked(target == LikeStatus::Like);
+                        ui.set_disliked(target == LikeStatus::Dislike);
+                        s.sync_island();
+                    }
                     s.refresh_detail_liked(&ui);
+                    s.push_remote_ratings(remote);
                 }
             }
         });
@@ -2110,12 +2136,16 @@ fn install_callbacks(
         ui.on_toggle_like(move || {
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
-            let Some(track) = s.current_track.clone() else { return };
-            let liked = !s.store.is_liked(&track.id);
-            if s.store.set_liked(&track, liked).is_ok() {
-                ui.set_liked(liked);
-                s.refresh_library(&ui);
-            }
+            s.toggle_like_current(&ui);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_toggle_dislike(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            s.toggle_dislike_current(&ui);
         });
     }
     {
@@ -2367,6 +2397,7 @@ fn install_callbacks(
                 ui.set_now_visible(false);
                 ui.set_is_playing(false);
                 ui.set_liked(false);
+                ui.set_disliked(false);
                 ui.set_position(0.0);
                 ui.set_position_text("0:00".into());
                 ui.set_duration_text("0:00".into());
@@ -2744,9 +2775,20 @@ enum UiEvent {
     AccountProfile(Result<(String, Option<String>), String>),
     OpenArtist(Result<Option<String>, String>),
     RemoteLibrary {
+        started_at: i64,
         liked: Result<Vec<Track>, String>,
         history: Result<Vec<Track>, String>,
         artists: Result<Vec<(String, String, Option<String>)>, String>,
+    },
+    RatingStatus {
+        seq: u64,
+        track: Track,
+        result: Result<LikeStatus, String>,
+    },
+    RatingSynced {
+        track: Track,
+        rating: LikeStatus,
+        result: Result<(), String>,
     },
     LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
@@ -2760,6 +2802,34 @@ struct UpdateInfo {
 }
 
 const APP_VERSION: &str = "1.0.5";
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Resolve the account display name/avatar: browser-cookie profile first when a
+/// cookie session is present (TV OAuth has no token for cookie logins), with the
+/// TV OAuth accounts endpoint as fallback.
+async fn fetch_account_profile(
+    catalog: &Catalog,
+    cookie: &str,
+) -> Result<(String, Option<String>), String> {
+    if !cookie.trim().is_empty() {
+        match catalog.account_profile_cookie(cookie).await {
+            Ok(profile) => return Ok(profile),
+            Err(cookie_err) => {
+                return catalog
+                    .account_profile()
+                    .await
+                    .map_err(|e| format!("cookie profile: {cookie_err:#}; TV profile: {e:#}"));
+            }
+        }
+    }
+    catalog.account_profile().await.map_err(|e| format!("{e:#}"))
+}
 
 fn version_newer(latest: &str, current: &str) -> bool {
     let parse = |s: &str| -> Vec<u32> {
@@ -2923,6 +2993,22 @@ impl CardList {
         }
         changed
     }
+
+    /// Refresh the heart flag of every track card from the local rating store.
+    fn sync_liked_from_store(&mut self, store: &Store) {
+        for (i, card) in self.entries.iter().enumerate() {
+            if card.kind != CardKind::Track {
+                continue;
+            }
+            let liked = store.is_liked(&card.id);
+            if let Some(mut item) = self.model.row_data(i) {
+                if item.liked != liked {
+                    item.liked = liked;
+                    self.model.set_row_data(i, item);
+                }
+            }
+        }
+    }
 }
 
 struct AppState {
@@ -2944,6 +3030,7 @@ struct AppState {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     play_seq: u64,
+    rating_status_seq: u64,
     image_cache: HashMap<String, Image>,
     requested_images: HashSet<String>,
     image_tx: Arc<ImageQueue>,
@@ -3119,6 +3206,15 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     {
         let st = state.clone();
         let w = ui.as_weak();
+        island.on_toggle_dislike(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().toggle_dislike_current(&ui);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
         island.on_seek(move |value| {
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
@@ -3272,10 +3368,12 @@ impl AppState {
             island.set_track_title(track.title.clone().into());
             island.set_track_subtitle(track.artists.clone().into());
             island.set_liked(self.store.is_liked(&track.id));
+            island.set_disliked(self.store.is_disliked(&track.id));
         } else {
             island.set_track_title("Aira".into());
             island.set_track_subtitle("".into());
             island.set_liked(false);
+            island.set_disliked(false);
         }
         island.set_is_playing(self.last_is_playing);
         island.set_loading(false);
@@ -3972,7 +4070,21 @@ impl AppState {
                 self.settings.content.chart_key.clone(),
                 self.settings.content.home_limit,
             );
-            self.catalog = Arc::new(catalog);
+            let cookie = self.settings.account.cookie.trim().to_string();
+            if !cookie.is_empty() {
+                catalog.prime_auth_cookie(&cookie);
+            }
+            let new_catalog = Arc::new(catalog);
+            // Re-apply a saved browser session to the new rustypipe client. The
+            // scoring/profile path works immediately via prime_auth_cookie above;
+            // rustypipe's cookie cache is normally reloaded from disk as well.
+            if !cookie.is_empty() {
+                let catalog_for_auth = new_catalog.clone();
+                self.runtime.spawn(async move {
+                    let _ = catalog_for_auth.set_auth_cookie(&cookie).await;
+                });
+            }
+            self.catalog = new_catalog;
         }
     }
 
@@ -4100,26 +4212,131 @@ impl AppState {
         }
     }
 
-    fn toggle_track_like(&mut self, ui: &AppWindow, track: &Track) -> bool {
-        let liked = !self.store.is_liked(&track.id);
-        if self.store.set_liked(track, liked).is_ok() {
-            if self.current_track.as_ref().map(|t| t.id == track.id).unwrap_or(false) {
-                ui.set_liked(liked);
-            }
-            self.refresh_library(ui);
+    fn account_has_cookie(&self) -> bool {
+        self.settings.account.logged_in && !self.settings.account.cookie.trim().is_empty()
+    }
+
+    fn refresh_all_rating_marks(&mut self) {
+        let store = &self.store;
+        self.quick.sync_liked_from_store(store);
+        for row in &mut self.rows {
+            row.sync_liked_from_store(store);
         }
-        liked
+        self.search.sync_liked_from_store(store);
+        self.search_videos.sync_liked_from_store(store);
+        self.search_suggestions.sync_liked_from_store(store);
+        self.search_albums.sync_liked_from_store(store);
+        self.search_artists.sync_liked_from_store(store);
+        self.search_playlists.sync_liked_from_store(store);
+        self.liked.sync_liked_from_store(store);
+        self.recent.sync_liked_from_store(store);
+        self.followed_artists.sync_liked_from_store(store);
+        self.downloaded_tracks.sync_liked_from_store(store);
+        self.queue_list.sync_liked_from_store(store);
+        self.local_playlists.sync_liked_from_store(store);
+        self.detail_tracks.sync_liked_from_store(store);
+        for cards in &mut self.detail_cards {
+            cards.sync_liked_from_store(store);
+        }
+        self.stats_artists.sync_liked_from_store(store);
+        self.stats_albums.sync_liked_from_store(store);
+        self.stats_tracks.sync_liked_from_store(store);
+    }
+
+    /// Read the server-side rating for the current track when signed in with a
+    /// browser cookie. Stale responses are ignored via `rating_status_seq`.
+    fn request_remote_rating(&mut self, track: &Track) {
+        if !self.account_has_cookie() {
+            return;
+        }
+        self.rating_status_seq += 1;
+        let seq = self.rating_status_seq;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let track = track.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .rating_status(&track.id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::RatingStatus { seq, track, result });
+        });
+    }
+
+    fn push_remote_ratings(&mut self, items: Vec<(Track, LikeStatus)>) {
+        if items.is_empty() || !self.account_has_cookie() {
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            for (track, rating) in items {
+                let result = catalog
+                    .set_rating(&track.id, rating)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::RatingSynced {
+                    track,
+                    rating,
+                    result,
+                });
+            }
+        });
+    }
+
+    /// Persist a rating locally, refresh every visible like/dislike control and
+    /// write the same state to YouTube Music when signed in.
+    fn apply_track_rating(&mut self, ui: &AppWindow, track: &Track, rating: LikeStatus) {
+        let changed = self.store.rating_of(&track.id) != rating;
+        if changed {
+            let _ = self.store.set_rating(track, rating);
+        }
+        // Any pending remote read is now stale relative to the user's click.
+        self.rating_status_seq += 1;
+        self.refresh_all_rating_marks();
+        self.refresh_library(ui);
+        self.refresh_queue();
+        if self
+            .current_track
+            .as_ref()
+            .map(|t| t.id == track.id)
+            .unwrap_or(false)
+        {
+            ui.set_liked(rating == LikeStatus::Like);
+            ui.set_disliked(rating == LikeStatus::Dislike);
+        }
+        self.sync_island();
+        self.refresh_detail_liked(ui);
+        if changed && self.account_has_cookie() {
+            self.push_remote_ratings(vec![(track.clone(), rating)]);
+        }
+    }
+
+    fn toggle_track_like(&mut self, ui: &AppWindow, track: &Track) -> bool {
+        let target = self.store.rating_of(&track.id).toggled_with(LikeStatus::Like);
+        self.apply_track_rating(ui, track, target);
+        target == LikeStatus::Like
+    }
+
+    fn toggle_track_dislike(&mut self, ui: &AppWindow, track: &Track) {
+        let target = self
+            .store
+            .rating_of(&track.id)
+            .toggled_with(LikeStatus::Dislike);
+        self.apply_track_rating(ui, track, target);
     }
 
     fn show_track_menu(&mut self, ui: &AppWindow, list: &str, idx: usize) {
         let Some(track) = self.row_track(list, idx) else { return; };
         let liked = self.store.is_liked(&track.id);
+        let disliked = self.store.is_disliked(&track.id);
         let in_queue = self.queue.iter().any(|t| t.id == track.id);
         self.track_menu_target = Some(track.clone());
         self.track_menu_origin = Some((list.to_string(), idx));
         ui.set_track_menu_title(track.title.clone().into());
         ui.set_track_menu_subtitle(track.artists.clone().into());
         ui.set_track_menu_liked(liked);
+        ui.set_track_menu_disliked(disliked);
         ui.set_track_menu_in_queue(in_queue);
         ui.set_show_track_menu(true);
     }
@@ -4166,15 +4383,24 @@ impl AppState {
     fn spawn_library_sync(&self) {
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
+        let started_at = unix_now();
         self.runtime.spawn(async move {
-            let liked = catalog.liked_remote().await.map_err(|e| format!("{e:#}"));
-            let history = catalog.history_tracks().await.map_err(|e| format!("{e:#}"));
-            let artists = catalog
-                .saved_artists()
-                .await
+            let (liked_res, history_res, artists_res) = tokio::join!(
+                catalog.liked_remote(),
+                catalog.history_tracks(),
+                catalog.saved_artists()
+            );
+            let liked = liked_res.map_err(|e| format!("{e:#}"));
+            let history = history_res.map_err(|e| format!("{e:#}"));
+            let artists = artists_res
                 .map(|v| v.into_iter().map(|c| (c.id, c.title, c.thumbnail)).collect::<Vec<_>>())
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::RemoteLibrary { liked, history, artists });
+            let _ = tx.send(UiEvent::RemoteLibrary {
+                started_at,
+                liked,
+                history,
+                artists,
+            });
         });
     }
 
@@ -4687,10 +4913,14 @@ impl AppState {
                         self.fetch_genres(ui);
                         let catalog = self.catalog.clone();
                         let tx = self.event_tx.clone();
+                        let cookie_for_profile = self.settings.account.cookie.clone();
                         self.runtime.spawn(async move {
-                            let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
+                            let profile = fetch_account_profile(&catalog, &cookie_for_profile).await;
                             let _ = tx.send(UiEvent::AccountProfile(profile));
                         });
+                        if let Some(track) = self.current_track.clone() {
+                            self.request_remote_rating(&track);
+                        }
                     }
                     Err(e) => {
                         ui.set_login_status(format!("Sign-in failed: {e}").into());
@@ -4722,15 +4952,12 @@ impl AppState {
                         let tx = self.event_tx.clone();
                         let cookie_for_profile = self.settings.account.cookie.clone();
                         self.runtime.spawn(async move {
-                            let profile = match catalog.account_profile().await {
-                                Ok(p) => Ok(p),
-                                Err(e) => catalog
-                                    .account_profile_cookie(&cookie_for_profile)
-                                    .await
-                                    .map_err(|e2| format!("{e:#}; cookie profile: {e2:#}")),
-                            };
+                            let profile = fetch_account_profile(&catalog, &cookie_for_profile).await;
                             let _ = tx.send(UiEvent::AccountProfile(profile));
                         });
+                        if let Some(track) = self.current_track.clone() {
+                            self.request_remote_rating(&track);
+                        }
                     }
                     Err(e) => {
                         let es = e.to_string();
@@ -4754,6 +4981,7 @@ impl AppState {
                 sync_settings_to_ui(ui, &self.settings);
                 ui.set_status_text("Signed out".into());
                 self.refresh_library(ui);
+                self.fetch_home(ui);
             }
             UiEvent::SessionRestore(result) => {
                 match result {
@@ -4762,21 +4990,20 @@ impl AppState {
                         let tx = self.event_tx.clone();
                         let cookie_for_profile = self.settings.account.cookie.clone();
                         self.runtime.spawn(async move {
-                            let profile = match catalog.account_profile().await {
-                                Ok(p) => Ok(p),
-                                Err(e) if !cookie_for_profile.trim().is_empty() => catalog
-                                    .account_profile_cookie(&cookie_for_profile)
-                                    .await
-                                    .map_err(|e2| format!("{e:#}; cookie profile: {e2:#}")),
-                                Err(e) => Err(format!("{e:#}")),
-                            };
+                            let profile = fetch_account_profile(&catalog, &cookie_for_profile).await;
                             let _ = tx.send(UiEvent::AccountProfile(profile));
                         });
                         if !self.settings.account.cookie.trim().is_empty() {
                             self.spawn_library_sync();
                         }
+                        if let Some(track) = self.current_track.clone() {
+                            self.request_remote_rating(&track);
+                        }
                     }
-                    Err(e) => eprintln!("[auth] saved session could not be applied: {e}"),
+                    Err(e) => {
+                        eprintln!("[auth] saved session could not be applied: {e}");
+                        ui.set_status_text("Saved YouTube session could not be restored".into());
+                    }
                 }
             }
             UiEvent::AccountProfile(result) => {
@@ -4800,25 +5027,104 @@ impl AppState {
                     ui.set_status_text(format!("Artist error: {e}").into());
                 }
             },
-            UiEvent::RemoteLibrary { liked, history, artists } => {
+            UiEvent::RemoteLibrary { started_at, liked, history, artists } => {
                 if let Ok(tracks) = liked {
-                    for track in tracks {
-                        let _ = self.store.set_liked(&track, true);
+                    let remote_ids: HashSet<String> =
+                        tracks.iter().map(|track| track.id.clone()).collect();
+                    for track in &tracks {
+                        let _ = self.store.set_rating(track, LikeStatus::Like);
+                    }
+                    // The signed-in YouTube Music library is authoritative for likes.
+                    // When "combine local and YouTube liked songs" is off, remove stale
+                    // local likes that were unliked on another client; keep likes made
+                    // while this sync request was already in flight.
+                    if !self.settings.content.combine_local_and_youtube_liked {
+                        for local in self.store.liked_tracks(i64::MAX).unwrap_or_default() {
+                            if remote_ids.contains(&local.id) {
+                                continue;
+                            }
+                            let just_liked = self
+                                .store
+                                .liked_at(&local.id)
+                                .map(|ts| ts >= started_at)
+                                .unwrap_or(false);
+                            if !just_liked {
+                                let _ = self.store.set_rating(&local, LikeStatus::None);
+                            }
+                        }
                     }
                 }
                 if let Ok(tracks) = history {
-                    for track in tracks.into_iter().rev() {
-                        let _ = self.store.add_recent(&track);
+                    // Remote history arrives newest-first; assign descending timestamps
+                    // so the local recent list keeps the same order (the old reversed
+                    // add_recent loop lost the order when all writes shared one second).
+                    let base = unix_now();
+                    for (i, track) in tracks.iter().enumerate() {
+                        let _ = self.store.add_recent_at(track, base - i as i64);
                     }
                 }
                 if let Ok(items) = artists {
+                    let remote_ids: HashSet<String> =
+                        items.iter().map(|(id, _, _)| id.clone()).collect();
                     for (id, name, thumbnail) in items {
                         let artist = FollowedArtist { id, name, thumbnail };
                         let _ = self.store.set_followed_artist(&artist, true);
                     }
+                    // Mirror unsubscribes made on YouTube Music instead of keeping
+                    // stale followed artists forever.
+                    for local in self.store.followed_artists(i64::MAX).unwrap_or_default() {
+                        if !remote_ids.contains(&local.id) {
+                            let _ = self.store.set_followed_artist(&local, false);
+                        }
+                    }
                 }
+                self.refresh_all_rating_marks();
                 self.refresh_library(ui);
+                self.refresh_queue();
+                if let Some(id) = self.current_track.as_ref().map(|t| t.id.clone()) {
+                    ui.set_liked(self.store.is_liked(&id));
+                    ui.set_disliked(self.store.is_disliked(&id));
+                }
+                self.refresh_detail_liked(ui);
+                self.sync_island();
                 self.refresh_statistics(ui);
+            }
+            UiEvent::RatingStatus { seq, track, result } => {
+                if seq != self.rating_status_seq {
+                    return;
+                }
+                match result {
+                    Ok(status) => {
+                        if self.store.rating_of(&track.id) != status {
+                            let _ = self.store.set_rating(&track, status);
+                            self.refresh_all_rating_marks();
+                            self.refresh_library(ui);
+                            self.refresh_queue();
+                            if self
+                                .current_track
+                                .as_ref()
+                                .map(|t| t.id == track.id)
+                                .unwrap_or(false)
+                            {
+                                ui.set_liked(status == LikeStatus::Like);
+                                ui.set_disliked(status == LikeStatus::Dislike);
+                            }
+                            self.refresh_detail_liked(ui);
+                            self.sync_island();
+                        }
+                    }
+                    Err(e) => eprintln!("[rating] status {}: {e}", track.id),
+                }
+            }
+            UiEvent::RatingSynced { track, rating, result } => {
+                if let Err(e) = result {
+                    eprintln!(
+                        "[rating] YouTube sync failed for {} ({}): {e}",
+                        track.id,
+                        rating.as_yt_str()
+                    );
+                    ui.set_status_text(format!("YouTube Music rating sync failed: {e}").into());
+                }
             }
             UiEvent::GenrePage { seq, result } => {
                 if seq != self.genre_seq {
@@ -5499,11 +5805,19 @@ impl AppState {
         let Some(track) = self.current_track.clone() else {
             return;
         };
-        let liked = !self.store.is_liked(&track.id);
-        if self.store.set_liked(&track, liked).is_ok() {
-            ui.set_liked(liked);
-            self.refresh_library(ui);
-        }
+        let target = self.store.rating_of(&track.id).toggled_with(LikeStatus::Like);
+        self.apply_track_rating(ui, &track, target);
+    }
+
+    fn toggle_dislike_current(&mut self, ui: &AppWindow) {
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        let target = self
+            .store
+            .rating_of(&track.id)
+            .toggled_with(LikeStatus::Dislike);
+        self.apply_track_rating(ui, &track, target);
     }
 
     fn adjust_volume(&mut self, ui: &AppWindow, delta: f32) {
@@ -5728,6 +6042,8 @@ impl AppState {
         ui.set_now_description(now_desc.into());
         let liked = self.store.is_liked(&track.id);
         ui.set_liked(liked);
+        ui.set_disliked(self.store.is_disliked(&track.id));
+        self.request_remote_rating(&track);
         let dur_secs = track.duration_secs.unwrap_or(0);
         let dur_text = format_duration(dur_secs);
         let resume_pos = self
@@ -6186,13 +6502,16 @@ impl AppState {
                         };
                         ui.set_now_description(now_desc.into());
                         ui.set_liked(self.store.is_liked(&track.id));
+                        ui.set_disliked(self.store.is_disliked(&track.id));
                         self.request_now_images(ui);
+                        self.request_remote_rating(&track);
                     } else {
                         ui.set_now_title("Select a track".into());
                         ui.set_now_track_id("".into());
                         ui.set_now_subtitle("Aira".into());
                         ui.set_now_description("".into());
                         ui.set_liked(false);
+                        ui.set_disliked(false);
                         ui.set_now_cover(Image::default());
                         ui.set_now_backdrop(Image::default());
                     }
@@ -6215,6 +6534,7 @@ impl AppState {
                     ui.set_now_subtitle("Aira".into());
                     ui.set_now_description("".into());
                     ui.set_liked(false);
+                    ui.set_disliked(false);
                     ui.set_now_cover(Image::default());
                     ui.set_now_backdrop(Image::default());
                 }

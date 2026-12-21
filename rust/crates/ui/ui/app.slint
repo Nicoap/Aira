@@ -150,6 +150,11 @@ component Icon inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.9px;
     }
+    if root.name == "thumb-down" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 4 L 6 4 C 5.2 4 4.5 4.5 4.2 5.2 L 1.3 11.8 C 1.1 12.2 1 12.6 1 13 L 1 15 C 1 16.1 1.9 17 3 17 L 9 17 L 8.1 21.4 L 8.1 21.7 C 8.1 22.1 8.3 22.5 8.5 22.7 L 9.6 23.8 L 16.4 17 C 16.7 16.6 17 16.1 17 15.5 L 17 6 C 17 4.9 16.1 4 15 4 Z M 19 4 L 19 16 L 23 16 L 23 4 Z";
+        fill: root.tint;
+    }
     if root.name == "search" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 10.5 4 C 6.9 4 4 6.9 4 10.5 C 4 14.1 6.9 17 10.5 17 C 14.1 17 17 14.1 17 10.5 C 17 6.9 14.1 4 10.5 4 Z M 15.2 15.2 L 21 21";
@@ -1895,6 +1900,7 @@ component NowPlayingPanel inherits Rectangle {
     in property <bool> compact: true;
     in property <bool> is-playing: false;
     in property <bool> liked: false;
+    in property <bool> disliked: false;
     in property <bool> shuffle-on: false;
     in property <string> repeat-mode: "off";
     in property <float> position: 0.0;
@@ -1938,6 +1944,7 @@ component NowPlayingPanel inherits Rectangle {
     callback seek(float);
     callback set-volume(float);
     callback toggle-like();
+    callback toggle-dislike();
     callback toggle-shuffle();
     callback cycle-repeat();
     callback open-lyrics();
@@ -2122,6 +2129,12 @@ component NowPlayingPanel inherits Rectangle {
                     clicked => { root.toggle-like(); }
                 }
                 IconButton {
+                    glyph: "thumb-down";
+                    btn-size: 36px; glyph-size: 20px;
+                    fg: root.disliked ? Theme.primary : Theme.on-surface-variant;
+                    clicked => { root.toggle-dislike(); }
+                }
+                IconButton {
                     glyph: "add-circle";
                     btn-size: 36px; glyph-size: 22px;
                     fg: Theme.on-surface-variant;
@@ -2260,6 +2273,12 @@ component NowPlayingPanel inherits Rectangle {
                         btn-size: 40px; glyph-size: 26px;
                         fg: root.liked ? Theme.primary : Theme.on-surface-variant;
                         clicked => { root.toggle-like(); }
+                    }
+                    IconButton {
+                        glyph: "thumb-down";
+                        btn-size: 40px; glyph-size: 22px;
+                        fg: root.disliked ? Theme.primary : Theme.on-surface-variant;
+                        clicked => { root.toggle-dislike(); }
                     }
                     IconButton {
                         glyph: "add-circle";
@@ -2472,6 +2491,7 @@ component MiniPlayerBar inherits Rectangle {
     in property <bool> is-playing: false;
     in property <bool> loading: false;
     in property <bool> liked: false;
+    in property <bool> disliked: false;
     in property <bool> shuffle-on: false;
     in property <string> repeat-mode: "off";
     in property <float> position: 0.0;
@@ -2491,6 +2511,7 @@ component MiniPlayerBar inherits Rectangle {
     callback seek(float);
     callback set-volume(float);
     callback toggle-like();
+    callback toggle-dislike();
     callback toggle-shuffle();
     callback cycle-repeat();
     callback toggle-mini-player();
@@ -2677,6 +2698,12 @@ component MiniPlayerBar inherits Rectangle {
                 btn-size: 36px; glyph-size: 22px;
                 fg: root.liked ? root.accent : Theme.on-surface-variant;
                 clicked => { root.toggle-like(); }
+            }
+            IconButton {
+                glyph: "thumb-down";
+                btn-size: 36px; glyph-size: 19px;
+                fg: root.disliked ? root.accent : Theme.on-surface-variant;
+                clicked => { root.toggle-dislike(); }
             }
             IconButton {
                 glyph: "open-in-new";
@@ -2924,6 +2951,7 @@ export component AppWindow inherits Window {
     in-out property <bool> library-refreshing: false;
     in property <bool> is-playing: false;
     in property <bool> liked: false;
+    in property <bool> disliked: false;
     in property <bool> now-visible: false;
     in property <float> position: 0.0;
     in property <float> volume: 0.48;
@@ -3089,6 +3117,7 @@ export component AppWindow inherits Window {
     in-out property <string> track-menu-title: "";
     in-out property <string> track-menu-subtitle: "";
     in-out property <bool> track-menu-liked: false;
+    in-out property <bool> track-menu-disliked: false;
     in-out property <bool> track-menu-in-queue: false;
     in-out property <bool> dlg-visible: false;
     in-out property <string> dlg-kind: "select";
@@ -3147,8 +3176,10 @@ export component AppWindow inherits Window {
     callback seek(float);
     callback set-volume(float);
     callback toggle-like();
+    callback toggle-dislike();
     callback close-track-menu();
     callback track-menu-like();
+    callback track-menu-dislike();
     callback track-menu-play-next();
     callback track-menu-add-queue();
     callback track-menu-radio();
@@ -5801,6 +5832,7 @@ export component AppWindow inherits Window {
                             glow-color: root.now-glow-color;
                             is-playing: root.is-playing;
                             liked: root.liked;
+                            disliked: root.disliked;
                             shuffle-on: root.shuffle-on;
                             repeat-mode: root.repeat-mode;
                             position: root.position;
@@ -5842,6 +5874,7 @@ export component AppWindow inherits Window {
                             seek(v) => { root.seek(v); }
                             set-volume(v) => { root.set-volume(v); }
                             toggle-like => { root.toggle-like(); }
+                            toggle-dislike => { root.toggle-dislike(); }
                             toggle-shuffle => { root.toggle-shuffle(); }
                             cycle-repeat => { root.cycle-repeat(); }
                             open-lyrics => { root.open-lyrics(); }
@@ -5864,6 +5897,7 @@ export component AppWindow inherits Window {
                         glow-color: root.now-glow-color;
                         is-playing: root.is-playing;
                         liked: root.liked;
+                        disliked: root.disliked;
                         shuffle-on: root.shuffle-on;
                         repeat-mode: root.repeat-mode;
                         position: root.position;
@@ -5905,6 +5939,7 @@ fullscreen => { root.enter-fullscreen(); }
                         seek(v) => { root.seek(v); }
                         set-volume(v) => { root.set-volume(v); }
                         toggle-like => { root.toggle-like(); }
+                        toggle-dislike => { root.toggle-dislike(); }
                         toggle-shuffle => { root.toggle-shuffle(); }
                         cycle-repeat => { root.cycle-repeat(); }
                         open-lyrics => { root.open-lyrics(); }
@@ -5926,6 +5961,7 @@ fullscreen => { root.enter-fullscreen(); }
             is-playing: root.is-playing;
             loading: root.is-loading;
             liked: root.liked;
+            disliked: root.disliked;
             shuffle-on: root.shuffle-on;
             repeat-mode: root.repeat-mode;
             position: root.position;
@@ -5942,6 +5978,7 @@ fullscreen => { root.enter-fullscreen(); }
             seek(v) => { root.seek(v); }
             set-volume(v) => { root.set-volume(v); }
             toggle-like => { root.toggle-like(); }
+            toggle-dislike => { root.toggle-dislike(); }
             toggle-shuffle => { root.toggle-shuffle(); }
             cycle-repeat => { root.cycle-repeat(); }
             toggle-mini-player => { root.toggle-mini-player(); }
@@ -5995,6 +6032,7 @@ fullscreen => { root.enter-fullscreen(); }
             glow-color: root.now-glow-color;
             is-playing: root.is-playing;
             liked: root.liked;
+            disliked: root.disliked;
             shuffle-on: root.shuffle-on;
             repeat-mode: root.repeat-mode;
             position: root.position;
@@ -6036,6 +6074,7 @@ fullscreen => { root.enter-fullscreen(); }
             seek(v) => { root.seek(v); }
             set-volume(v) => { root.set-volume(v); }
             toggle-like => { root.toggle-like(); }
+            toggle-dislike => { root.toggle-dislike(); }
             toggle-shuffle => { root.toggle-shuffle(); }
             cycle-repeat => { root.cycle-repeat(); }
             open-lyrics => { root.open-lyrics(); }
@@ -6083,6 +6122,11 @@ fullscreen => { root.enter-fullscreen(); }
                     glyph: root.liked ? "heart" : "heart-o"; btn-size: 40px; glyph-size: 20px;
                     fg: root.liked ? Theme.primary : #ffffff;
                     clicked => { root.toggle-like(); }
+                }
+                IconButton {
+                    glyph: "thumb-down"; btn-size: 40px; glyph-size: 19px;
+                    fg: root.disliked ? Theme.primary : #ffffff;
+                    clicked => { root.toggle-dislike(); }
                 }
                 IconButton {
                     glyph: "more-vert"; btn-size: 40px; glyph-size: 20px; fg: #ffffff;
@@ -6221,6 +6265,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Text { text: root.track-menu-subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
                 Rectangle { height: 6px; background: transparent; }
                 PopupMenuItem { label: root.track-menu-liked ? "Unlike" : "Like"; glyph: "heart-o"; clicked => { root.track-menu-like(); } }
+                PopupMenuItem { label: root.track-menu-disliked ? "Remove dislike" : "Dislike"; glyph: "thumb-down"; clicked => { root.track-menu-dislike(); } }
                 PopupMenuItem { label: "Play next"; glyph: "play"; clicked => { root.track-menu-play-next(); } }
                 PopupMenuItem { label: "Add to queue"; glyph: "playlist-add"; clicked => { root.track-menu-add-queue(); } }
                 PopupMenuItem { label: "Start radio"; glyph: "sensors"; clicked => { root.track-menu-radio(); } }
@@ -6260,6 +6305,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Rectangle { height: 4px; }
                 PopupMenuItem { label: "Add to playlist"; glyph: "playlist-add"; clicked => { root.show-now-menu = false; root.open-playlist-picker(); } }
                 PopupMenuItem { label: root.liked ? "Unlike" : "Like"; glyph: "heart-o"; clicked => { root.toggle-like(); root.show-now-menu = false; } }
+                PopupMenuItem { label: root.disliked ? "Remove dislike" : "Dislike"; glyph: "thumb-down"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
                 PopupMenuItem { label: "Start radio"; glyph: "sensors"; clicked => { root.show-now-menu = false; root.start-radio(); } }
                 PopupMenuItem { label: "Download track"; glyph: "download"; clicked => { root.setting-changed("detail-download", root.now-title); root.show-now-menu = false; } }
                 PopupMenuItem { label: "Sleep timer"; glyph: "history"; clicked => {
@@ -7145,6 +7191,7 @@ export component IslandWindow inherits Window {
     in property <bool> is-playing: false;
     in property <bool> loading: false;
     in property <bool> liked: false;
+    in property <bool> disliked: false;
     in property <float> position: 0.0;
     in property <float> volume: 0.5;
     in property <string> position-text: "0:00";
@@ -7159,6 +7206,7 @@ export component IslandWindow inherits Window {
     callback prev-track();
     callback next-track();
     callback toggle-like();
+    callback toggle-dislike();
     callback seek(float);
     callback set-volume(float);
     callback mode-changed(bool);
@@ -7392,7 +7440,7 @@ export component IslandWindow inherits Window {
                     }
                 }
                 Rectangle {
-                    width: 30px; height: 64px;
+                    width: 60px; height: 64px;
                     background: transparent;
                     Rectangle {
                         x: 0; y: 0; width: 22px; height: 22px;
@@ -7412,6 +7460,18 @@ export component IslandWindow inherits Window {
                             x: 5px; y: 5px;
                         }
                         like-ta := TouchArea { clicked => { root.toggle-like(); } }
+                    }
+                    Rectangle {
+                        x: 30px; y: 34px; width: 30px; height: 30px;
+                        border-radius: 15px;
+                        background: dislike-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                        Icon {
+                            name: "thumb-down";
+                            icon-size: 17px;
+                            tint: root.disliked ? root.accent-color : root.text-color;
+                            x: 6px; y: 6px;
+                        }
+                        dislike-ta := TouchArea { clicked => { root.toggle-dislike(); } }
                     }
                 }
             }

@@ -13,8 +13,9 @@ use rustypipe::param::{Country, Language, StreamFilter};
 
 pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
-    Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LyricsData, SearchResults, SearchSuggestion, Track,
+    Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus, LyricsData, SearchResults, SearchSuggestion, Track,
 };
+use crate::ratings::{self, SessionScope};
 use crate::yt_tv::{self, TvPlayerJs};
 
 pub struct Catalog {
@@ -28,6 +29,8 @@ pub struct Catalog {
     storage_dir: PathBuf,
     http: reqwest::Client,
     tv_player: Mutex<Option<TvPlayerJs>>,
+    auth_cookie: Mutex<Option<String>>,
+    session_scope: Mutex<Option<(String, SessionScope)>>,
 }
 
 impl Catalog {
@@ -53,6 +56,8 @@ impl Catalog {
             storage_dir: storage_dir.to_path_buf(),
             http: reqwest::Client::new(),
             tv_player: Mutex::new(None),
+            auth_cookie: Mutex::new(None),
+            session_scope: Mutex::new(None),
         })
     }
 
@@ -94,6 +99,8 @@ impl Catalog {
             storage_dir: storage_dir.to_path_buf(),
             http: reqwest::Client::new(),
             tv_player: Mutex::new(None),
+            auth_cookie: Mutex::new(None),
+            session_scope: Mutex::new(None),
         })
     }
 
@@ -549,20 +556,19 @@ impl Catalog {
             .user_auth_access_token()
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        let client = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NativeTVAds Safari/538.1")
-            .build()?;
         let body = serde_json::json!({
             "context": { "client": {
                 "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
                 "clientVersion": "2.0", "hl": "en", "gl": "US"
             }}
         });
-        let value: serde_json::Value = client
+        let value: serde_json::Value = self
+            .http
             .post("https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false")
             .bearer_auth(token)
             .header("X-Goog-Api-Format-Version", "2")
             .header("Origin", "https://www.youtube.com")
+            .header("User-Agent", "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NativeTVAds Safari/538.1")
             .json(&body)
             .send()
             .await
@@ -592,78 +598,333 @@ impl Catalog {
     }
 
     /// Read the signed-in account header using web cookies (used by browser login,
-    /// where TV OAuth profile API is unavailable).
+    /// where TV OAuth profile API is unavailable). Tries WEB_REMIX `account_menu`
+    /// first, then the youtube.com account switcher endpoint as a fallback.
     pub async fn account_profile_cookie(&self, cookie: &str) -> Result<(String, Option<String>)> {
-        if cookie.trim().is_empty() {
+        let cookie = cookie.trim();
+        if cookie.is_empty() {
             return Err(anyhow!("no browser cookie"));
         }
+        if ratings::sapisid_from_cookie(cookie).is_none() {
+            return Err(anyhow!("cookie has no SAPISID/__Secure-3PAPISID/__Secure-1PAPISID"));
+        }
+        let scope = self
+            .ensure_session_scope(cookie)
+            .await
+            .unwrap_or_else(|_| SessionScope {
+                logged_in: true,
+                auth_user: "0".to_string(),
+                ..SessionScope::default()
+            });
+        let auth = ratings::sapisid_hash_header(
+            cookie,
+            ratings::MUSIC_ORIGIN,
+            ratings::now_unix_secs(),
+        )
+        .ok_or_else(|| anyhow!("cookie has no SAPISID family value"))?;
+
         let body = serde_json::json!({
-            "context": { "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20241211.14.00",
-                "hl": &self.hl,
-                "gl": &self.gl
-            }}
+            "context": ratings::build_context(&self.hl, &self.gl, &scope),
         });
-        let value: serde_json::Value = self
+        let mut req = self
             .http
-            .post("https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false")
+            .post(ratings::account_menu_url())
             .header("Cookie", cookie)
-            .header("Origin", "https://music.youtube.com")
-            .header("Referer", "https://music.youtube.com/")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .header("X-Goog-Api-Format-Version", "2")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| anyhow!("account menu request: {e}"))?
-            .error_for_status()
-            .map_err(|e| anyhow!("account menu status: {e}"))?
-            .json()
-            .await
-            .map_err(|e| anyhow!("account menu json: {e}"))?;
-        fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-            match v {
-                serde_json::Value::Object(m) => {
-                    if let Some(x) = m.get(key) {
-                        return Some(x);
+            .header("Authorization", &auth)
+            .header("X-Origin", ratings::MUSIC_ORIGIN)
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("X-YouTube-Client-Name", ratings::WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", scope.client_version())
+            .header("X-Goog-Api-Format-Version", "1")
+            .header("X-Goog-AuthUser", scope.auth_user());
+        if let Some(page_id) = scope.page_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.header("X-Goog-PageId", page_id);
+        }
+        let menu_error: Option<String> = match req.json(&body).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(profile) = ratings::parse_account_menu(&value) {
+                            return Ok(profile);
+                        }
+                        Some("account name missing in cookie account response".into())
+                    } else {
+                        Some("account menu response was not JSON".into())
                     }
-                    m.values().find_map(|x| find_key(x, key))
+                } else {
+                    Some(format!("account menu status: HTTP {status}"))
                 }
-                serde_json::Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
-                _ => None,
             }
+            Err(e) => Some(format!("account menu request: {e}")),
+        };
+
+        // Fallback: the youtube.com account switcher endpoint (plain signed GET
+        // behind Google's XSSI guard), used by the old Kotlin client.
+        let auth = ratings::sapisid_hash_header(
+            cookie,
+            ratings::MUSIC_ORIGIN,
+            ratings::now_unix_secs(),
+        )
+        .ok_or_else(|| anyhow!("cookie has no SAPISID family value"))?;
+        let mut req = self
+            .http
+            .get(ratings::account_switcher_url())
+            .header("Cookie", cookie)
+            .header("Authorization", &auth)
+            .header("X-Origin", ratings::MUSIC_ORIGIN)
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("X-Goog-AuthUser", scope.auth_user());
+        if let Some(page_id) = scope.page_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.header("X-Goog-PageId", page_id);
         }
-        let name = find_key(&value, "accountName")
-            .and_then(|n| {
-                n.pointer("/runs/0/text")
-                    .or_else(|| n.get("simpleText"))
-                    .and_then(|s| s.as_str())
-            })
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if name.is_empty() {
-            return Err(anyhow!("account name missing in cookie account response"));
+        let switcher = match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    ratings::parse_account_switcher(&text)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        if let Some(profile) = switcher {
+            return Ok(profile);
         }
-        let header = find_key(&value, "activeAccountHeaderRenderer");
-        let thumb = header
-            .and_then(|h| h.pointer("/accountPhoto/thumbnails"))
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.iter().rev().find_map(|t| t.get("url").and_then(|u| u.as_str()).map(str::to_string)));
-        Ok((name, thumb))
+        Err(anyhow!(
+            "{}; account switcher fallback failed",
+            menu_error.unwrap_or_else(|| "account profile unavailable".into())
+        ))
     }
 
     pub async fn auth_logout(&self) -> Result<()> {
-        self.rp.user_auth_logout().await.map_err(|e| anyhow!("{e}"))
+        // Clear both auth mechanisms: TV OAuth token and browser cookie cached by
+        // rustypipe. `user_auth_logout` only knows about the OAuth token and returns
+        // NoLogin for browser-cookie sessions, which used to leave the old cookie
+        // authenticated in the live catalog after logout.
+        let _ = self.rp.user_auth_logout().await;
+        let _ = self.rp.user_auth_remove_cookie().await;
+        self.prime_auth_cookie("");
+        Ok(())
     }
 
     /// Apply a manually pasted YouTube Music cookie header to the live catalog client.
     pub async fn set_auth_cookie(&self, cookie: &str) -> Result<()> {
+        let cookie = cookie.trim();
+        if ratings::sapisid_from_cookie(cookie).is_none() {
+            return Err(anyhow!(
+                "YouTube cookie is missing SAPISID/__Secure-3PAPISID/__Secure-1PAPISID"
+            ));
+        }
         self.rp
-            .user_auth_set_cookie(cookie)
+            .user_auth_set_cookie(cookie.to_string())
             .await
-            .map_err(|e| anyhow!("{e}"))
+            .map_err(|e| anyhow!("{e}"))?;
+        self.prime_auth_cookie(cookie);
+        Ok(())
+    }
+
+    /// Store the cookie for rating/profile requests without re-running rustypipe's
+    /// session validation (used after rebuilding the catalog from saved settings;
+    /// rustypipe reloads its own cached cookie from the shared storage dir).
+    pub fn prime_auth_cookie(&self, cookie: &str) {
+        let trimmed = cookie.trim();
+        if let Ok(mut guard) = self.auth_cookie.lock() {
+            *guard = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Ok(mut guard) = self.session_scope.lock() {
+            *guard = None;
+        }
+    }
+
+    fn current_auth_cookie(&self) -> Option<String> {
+        if let Ok(guard) = self.auth_cookie.lock() {
+            if let Some(cookie) = guard.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+                return Some(cookie.to_string());
+            }
+        }
+        // Fallback when the catalog was rebuilt in-process: rustypipe persists
+        // `auth_cookie` in its cache file in the same storage directory.
+        let raw = std::fs::read_to_string(self.storage_dir.join("rustypipe_cache.json")).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        value
+            .pointer("/auth_cookie/cookie")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+    }
+
+    async fn ensure_session_scope(&self, cookie: &str) -> Result<SessionScope> {
+        if let Ok(guard) = self.session_scope.lock() {
+            if let Some((cached_cookie, scope)) = guard.as_ref() {
+                if cached_cookie == cookie {
+                    return Ok(scope.clone());
+                }
+            }
+        }
+        let auth = ratings::sapisid_hash_header(
+            cookie,
+            ratings::MUSIC_ORIGIN,
+            ratings::now_unix_secs(),
+        )
+        .ok_or_else(|| anyhow!("YouTube cookie has no SAPISID family value"))?;
+        let response = self
+            .http
+            .get(format!("{}/", ratings::MUSIC_ORIGIN))
+            .header("Cookie", cookie)
+            .header("Authorization", auth)
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("X-Origin", ratings::MUSIC_ORIGIN)
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music session check failed: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow!("YouTube Music session check returned HTTP {status}"));
+        }
+        let html = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("YouTube Music session page read failed: {e}"))?;
+        let scope = ratings::parse_session_scope(&html);
+        if let Ok(mut guard) = self.session_scope.lock() {
+            *guard = Some((cookie.to_string(), scope.clone()));
+        }
+        Ok(scope)
+    }
+
+    fn music_web_request(
+        &self,
+        url: &str,
+        cookie: &str,
+        scope: &SessionScope,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::RequestBuilder> {
+        let auth = ratings::sapisid_hash_header(
+            cookie,
+            ratings::MUSIC_ORIGIN,
+            ratings::now_unix_secs(),
+        )
+        .ok_or_else(|| anyhow!("YouTube cookie has no SAPISID family value"))?;
+        let mut req = self
+            .http
+            .post(url)
+            .header("Cookie", cookie)
+            .header("Authorization", auth)
+            .header("X-Origin", ratings::MUSIC_ORIGIN)
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("X-YouTube-Client-Name", ratings::WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", scope.client_version())
+            .header("X-Goog-Api-Format-Version", "1")
+            .header("X-Goog-AuthUser", scope.auth_user());
+        if let Some(page_id) = scope.page_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.header("X-Goog-PageId", page_id);
+        }
+        if let Some(visitor) = scope
+            .visitor_data
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            req = req.header("X-Goog-Visitor-Id", visitor);
+        }
+        Ok(req.json(body))
+    }
+
+    /// Like, dislike or remove the rating of a video on the signed-in YouTube
+    /// Music account. The active session cookie is used for auth; TV OAuth tokens
+    /// are not valid for WEB_REMIX writes.
+    pub async fn set_rating(&self, video_id: &str, rating: LikeStatus) -> Result<()> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Err(anyhow!("Cannot rate an empty video id"));
+        }
+        let cookie = self
+            .current_auth_cookie()
+            .ok_or_else(|| anyhow!("Sign in to YouTube Music to rate tracks"))?;
+        let scope = self.ensure_session_scope(&cookie).await?;
+        if !scope.logged_in {
+            return Err(anyhow!(
+                "YouTube Music session is not signed in (cookie may have expired)"
+            ));
+        }
+        let body = ratings::build_rating_body(&self.hl, &self.gl, &scope, video_id, rating);
+        let response = self
+            .music_web_request(&ratings::rating_url(rating), &cookie, &scope, &body)?
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music rating request failed: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        if let Some(value) = &parsed {
+            if let Some(message) = ratings::parse_error_message(value) {
+                return Err(anyhow!("YouTube Music refused the rating: {message}"));
+            }
+        }
+        if !status.is_success() {
+            let preview: String = text.chars().take(180).collect();
+            return Err(anyhow!(
+                "YouTube Music rating request returned HTTP {status}: {preview}"
+            ));
+        }
+        if parsed.is_none() {
+            return Err(anyhow!("YouTube Music rating response was not JSON"));
+        }
+        Ok(())
+    }
+
+    /// Read the signed-in account's current rating for a video through `/next`.
+    pub async fn rating_status(&self, video_id: &str) -> Result<LikeStatus> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Err(anyhow!("Cannot read rating for an empty video id"));
+        }
+        let cookie = self
+            .current_auth_cookie()
+            .ok_or_else(|| anyhow!("Sign in to YouTube Music to read ratings"))?;
+        let scope = self.ensure_session_scope(&cookie).await?;
+        if !scope.logged_in {
+            return Err(anyhow!(
+                "YouTube Music session is not signed in (cookie may have expired)"
+            ));
+        }
+        let body = ratings::build_next_body(&self.hl, &self.gl, &scope, video_id);
+        let response = self
+            .music_web_request(&ratings::next_url(), &cookie, &scope, &body)?
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music rating status request failed: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            anyhow!("YouTube Music rating status response was not JSON (HTTP {status}): {e}")
+        })?;
+        if let Some(message) = ratings::parse_error_message(&value) {
+            return Err(anyhow!("YouTube Music rating status error: {message}"));
+        }
+        if !status.is_success() {
+            return Err(anyhow!(
+                "YouTube Music rating status request returned HTTP {status}"
+            ));
+        }
+        ratings::parse_like_status(&value)
+            .ok_or_else(|| anyhow!("YouTube Music rating status missing in response"))
     }
 
     pub async fn liked_remote(&self) -> Result<Vec<Track>> {
