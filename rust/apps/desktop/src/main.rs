@@ -48,8 +48,8 @@ use aira_core::{
 };
 use aira_player::MpvPlayer;
 use aira_ui::{
-    AccountItem, AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem,
-    LyricWordItem, TrayPopupWindow,
+    island_wave_path, AccountItem, AppWindow, CardItem, CheckOption, GenreChip, IslandWindow,
+    LyricLineItem, LyricWordItem, TrayPopupWindow,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -1007,6 +1007,7 @@ fn main() -> anyhow::Result<()> {
         island_open: false,
         island_expanded: false,
         island_shrink_at: None,
+        island_wave_phase: 0.0,
         pending_update_url: String::new(),
         update_status_key: "update_up_to_date".to_string(),
         update_status_arg: String::new(),
@@ -1144,6 +1145,20 @@ fn main() -> anyhow::Result<()> {
                     let mut st = state_timer.borrow_mut();
                     st.tick_background(&ui);
                 }
+            },
+        );
+    }
+    // Fast timer for the Dynamic Island bottom waveform so its synthetic playback phase
+    // advances smoothly (~25 fps, close to Kotlin AudioVisualizer's 28 ms capture loop) while
+    // the rest of the player UI stays on the 100 ms integration tick.
+    let island_wave_timer = slint::Timer::default();
+    {
+        let state_timer = state.clone();
+        island_wave_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(40),
+            move || {
+                state_timer.borrow_mut().tick_island_wave();
             },
         );
     }
@@ -4606,6 +4621,7 @@ struct AppState {
     island_open: bool,
     island_expanded: bool,
     island_shrink_at: Option<Instant>,
+    island_wave_phase: f32,
     pending_update_url: String,
     update_status_key: String,
     update_status_arg: String,
@@ -5010,6 +5026,48 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         island.set_cover(cover);
+        self.push_island_wave(
+            &island,
+            island_playing(self.last_is_playing, has_track),
+            has_track,
+        );
+    }
+
+    /// Update the compact/expanded bottom-edge waveform polylines from the current phase.
+    fn push_island_wave(&self, island: &IslandWindow, playing: bool, has_track: bool) {
+        island.set_wave_path_compact(
+            island_wave_path(
+                ISLAND_COMPACT_WIDTH,
+                ISLAND_COMPACT_HEIGHT,
+                self.island_wave_phase,
+                playing,
+                has_track,
+            )
+            .into(),
+        );
+        island.set_wave_path_expanded(
+            island_wave_path(
+                ISLAND_EXPANDED_WIDTH,
+                ISLAND_EXPANDED_HEIGHT,
+                self.island_wave_phase,
+                playing,
+                has_track,
+            )
+            .into(),
+        );
+    }
+
+    /// Advance the synthetic waveform phase while the island is visible and playing.
+    fn tick_island_wave(&mut self) {
+        let Some(island) = self.island.clone() else {
+            return;
+        };
+        let has_track = self.current_track.is_some();
+        let playing = island_playing(self.last_is_playing, has_track);
+        if playing && self.island_open {
+            self.island_wave_phase = (self.island_wave_phase + 0.374).rem_euclid(std::f32::consts::TAU);
+            self.push_island_wave(&island, playing, has_track);
+        }
     }
 
     fn reload_background(&mut self, ui: &AppWindow) {
@@ -12881,6 +12939,9 @@ mod tests {
         let vinyl_start = src
             .find("component VinylDisc inherits Rectangle")
             .expect("VinylDisc component");
+        let wave_start = src
+            .find("component IslandWave inherits Rectangle")
+            .expect("IslandWave component");
         let island_start = src
             .find("export component IslandWindow inherits Window")
             .expect("IslandWindow component");
@@ -12889,6 +12950,7 @@ mod tests {
             .map(|i| island_start + i)
             .unwrap_or(src.len());
         let vinyl = &src[vinyl_start..island_start];
+        let wave = &src[wave_start..vinyl_start];
         let island = &src[island_start..island_end];
 
         // Vinyl component: disc-sized circle, spinning timer gated by playing, album cover label.
@@ -12909,14 +12971,43 @@ mod tests {
             island
                 .matches("playing: root.is-playing && root.has-track && !root.loading && root.shown;")
                 .count(),
-            2
+            4
         );
+        // Bottom-edge waveform component (Kotlin appendBottomWave/drawIslandSurface): host
+        // polyline, accent glow while playing, subtle stroke when paused, clipped to island.
+        assert!(wave.contains("in property <string> path: \"\";"));
+        assert!(wave.contains("commands: root.path;"));
+        assert!(wave.contains("stroke-width: 5.5px;"));
+        assert!(wave.contains("stroke-width: root.playing ? 1.8px : 1.1px;"));
+        assert!(wave.contains("stroke: root.tint.with-alpha(0.22);"));
+        assert!(wave.contains("clip: true;"));
+        assert!(island.contains("in property <string> wave-path-compact: \"\";"));
+        assert!(island.contains("in property <string> wave-path-expanded: \"\";"));
+        assert_eq!(island.matches("IslandWave {").count(), 2);
+        assert!(island.contains("path: root.wave-path-compact;"));
+        assert!(island.contains("path: root.wave-path-expanded;"));
+        // Explicit metadata/header layout: title and artist column is 230 px wide next to the
+        // 64 px vinyl and 60 px action column, so it can no longer collapse to zero width.
+        assert!(!island.contains("VerticalLayout"));
+        assert!(island.contains("x: 76px; y: 11px;"));
+        assert!(island.contains("width: 230px; height: 22px;"));
+        assert!(island.contains("x: 76px; y: 35px;"));
+        assert!(island.contains("width: 230px; height: 18px;"));
+        assert!(island.contains("x: 318px; y: 0;"));
+        assert!(island.contains("x: 50px; y: 0;"));
+        assert!(island.contains("width: 160px; height: 36px;"));
+        assert!(island.contains("x: 219px; y: 6px;"));
+        // Localized labels exposed for tests (Kotlin island_mode_hover/click/nothing_playing).
+        assert!(island.contains("out property <string> mode-label:"));
+        assert!(island.contains("out property <string> empty-label:"));
+        assert!(island.contains("text: root.mode-label;"));
+        assert!(island.contains("text: root.empty-label;"));
         assert!(island.contains("property <bool> shown: false;"));
         assert!(!island.contains("root.phase"));
         assert!(!island.contains("width: 18px; height: 16px"));
         assert!(!island.contains("Live waveform"));
         assert!(!island.contains("Math.mod(root.phase"));
-        // Expanded panel keeps Kotlin layout values and no longer draws a static cover/waveform line.
+        // Expanded panel keeps Kotlin layout values.
         assert!(island.contains("x: 23px; y: 12px;"));
         assert!(island.contains("width: parent.width - 46px; height: 64px;"));
         assert!(!island.contains("width: 64px; height: 64px;"));

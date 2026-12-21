@@ -1043,7 +1043,7 @@ msgid "Nothing played yet"
 msgstr "Пока ничего не воспроизводилось"
 
 msgid "Nothing playing"
-msgstr "Ничего не воспроизводится"
+msgstr "Ничего не играет"
 
 msgid "Notifications"
 msgstr "Уведомления"
