@@ -29,7 +29,10 @@ pub use downloads::{
     DownloadProgress,
 };
 pub use lyrics::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
-pub use models::{Card, CardKind, HomeFeed, HomeSection, LikeStatus, Track};
+pub use models::{
+    Card, CardKind, HomeFeed, HomeSection, LikeStatus, RemoteAction, RemoteCollection,
+    RemoteOutboxEntry, RemoteTargetKind, Track, outbox_backoff_secs,
+};
 pub use scrobble::{ScrobbleManager, ScrobbleSettings};
 pub use settings::AppSettings;
 pub use song_info::{SongInfo, SongInfoUi};

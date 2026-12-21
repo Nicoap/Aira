@@ -122,6 +122,55 @@ pub fn rating_url(rating: LikeStatus) -> String {
     )
 }
 
+/// Normalize a YouTube Music playlist id for API targets (`VL` browse prefix stripped).
+pub fn normalize_playlist_id(playlist_id: &str) -> String {
+    let trimmed = playlist_id.trim();
+    trimmed
+        .strip_prefix("VL")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+/// Radio/mix playlists (`RD*`) cannot be saved to the YouTube Music library;
+/// old `PlaylistRepositoryImpl.updatePlaylistLiked` skips the remote call for them.
+pub fn is_radio_playlist_id(playlist_id: &str) -> bool {
+    normalize_playlist_id(playlist_id).starts_with("RD")
+}
+
+/// InnerTube endpoint for saving/removing an album (`audioPlaylistId`) or playlist.
+/// Playlist targets only support like / removelike (no dislike), matching the old
+/// Kotlin `Ytmusic.setPlaylistLiked`.
+pub fn playlist_rating_endpoint(rating: LikeStatus) -> &'static str {
+    match rating {
+        LikeStatus::Like => "like/like",
+        _ => "like/removelike",
+    }
+}
+
+pub fn playlist_rating_url(rating: LikeStatus) -> String {
+    format!(
+        "{MUSIC_API_BASE}/{}?prettyPrint=false",
+        playlist_rating_endpoint(rating)
+    )
+}
+
+/// InnerTube endpoint for subscribing/unsubscribing an artist channel.
+pub fn subscription_endpoint(subscribed: bool) -> &'static str {
+    if subscribed {
+        "subscription/subscribe"
+    } else {
+        "subscription/unsubscribe"
+    }
+}
+
+pub fn subscription_url(subscribed: bool) -> String {
+    format!(
+        "{MUSIC_API_BASE}/{}?prettyPrint=false",
+        subscription_endpoint(subscribed)
+    )
+}
+
 pub fn next_url() -> String {
     format!("{MUSIC_API_BASE}/next?prettyPrint=false")
 }
@@ -175,6 +224,36 @@ pub fn build_rating_body(
     json!({
         "context": build_context(hl, gl, scope),
         "target": { "videoId": video_id },
+    })
+}
+
+/// Request body for saving/removing an album (`audioPlaylistId`) or playlist:
+/// `target.playlistId` with the `VL` browse prefix stripped.
+pub fn build_playlist_rating_body(
+    hl: &str,
+    gl: &str,
+    scope: &SessionScope,
+    playlist_id: &str,
+    _rating: LikeStatus,
+) -> Value {
+    json!({
+        "context": build_context(hl, gl, scope),
+        "target": { "playlistId": normalize_playlist_id(playlist_id) },
+    })
+}
+
+/// Request body for `/subscription/subscribe` and `/subscription/unsubscribe`
+/// (old Kotlin `SubscribeBody`: `channelIds: [channelId]` + WEB_REMIX context).
+pub fn build_subscribe_body(
+    hl: &str,
+    gl: &str,
+    scope: &SessionScope,
+    channel_id: &str,
+    _subscribed: bool,
+) -> Value {
+    json!({
+        "context": build_context(hl, gl, scope),
+        "channelIds": [channel_id.trim()],
     })
 }
 
@@ -537,6 +616,55 @@ mod tests {
         assert_eq!(body["context"]["client"]["visitorData"], "Cgtvisit");
         assert_eq!(body["context"]["user"]["onBehalfOfUser"], "sync456");
         assert_eq!(body["context"]["user"]["lockedSafetyMode"], false);
+    }
+
+    #[test]
+    fn playlist_rating_and_subscription_builders_match_old_ytmusic_requests() {
+        let scope = SessionScope {
+            logged_in: true,
+            auth_user: "1".into(),
+            page_id: Some("page123".into()),
+            data_sync_id: Some("sync456".into()),
+            visitor_data: Some("Cgtvisit".into()),
+            client_version: Some("1.20260101.01.00".into()),
+        };
+        assert_eq!(normalize_playlist_id("VLPLabc123"), "PLabc123");
+        assert_eq!(normalize_playlist_id("  PLabc123  "), "PLabc123");
+        assert_eq!(normalize_playlist_id("OLAK5uy_album"), "OLAK5uy_album");
+        assert!(is_radio_playlist_id("VLRDCLAK5uy_x"));
+        assert!(is_radio_playlist_id("RDCLAK5uy_x"));
+        assert!(!is_radio_playlist_id("VLPLabc123"));
+
+        assert_eq!(playlist_rating_endpoint(LikeStatus::Like), "like/like");
+        assert_eq!(
+            playlist_rating_endpoint(LikeStatus::None),
+            "like/removelike"
+        );
+        assert_eq!(
+            playlist_rating_endpoint(LikeStatus::Dislike),
+            "like/removelike"
+        );
+        assert_eq!(
+            playlist_rating_url(LikeStatus::Like),
+            "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false"
+        );
+        let body = build_playlist_rating_body("en", "US", &scope, "VLPLabc123", LikeStatus::Like);
+        assert_eq!(body["target"]["playlistId"], "PLabc123");
+        assert!(body["target"].get("videoId").is_none());
+        assert_eq!(body["context"]["client"]["clientName"], "WEB_REMIX");
+        assert_eq!(body["context"]["user"]["onBehalfOfUser"], "sync456");
+
+        assert_eq!(subscription_endpoint(true), "subscription/subscribe");
+        assert_eq!(subscription_endpoint(false), "subscription/unsubscribe");
+        assert_eq!(
+            subscription_url(false),
+            "https://music.youtube.com/youtubei/v1/subscription/unsubscribe?prettyPrint=false"
+        );
+        let subscribe = build_subscribe_body("en", "US", &scope, " UCchannel123 ", true);
+        assert_eq!(subscribe["channelIds"], serde_json::json!(["UCchannel123"]));
+        assert_eq!(subscribe["context"]["client"]["clientName"], "WEB_REMIX");
+        let unsubscribe = build_subscribe_body("en", "US", &scope, "UCchannel123", false);
+        assert_eq!(unsubscribe["channelIds"], subscribe["channelIds"]);
     }
 
     #[test]

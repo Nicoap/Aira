@@ -89,6 +89,134 @@ impl LikeStatus {
     }
 }
 
+/// Result of a paginated remote library fetch.
+///
+/// `complete` is only true when the remote paginator was exhausted and no
+/// items were cut off by the safety cap. Reconciliation of remote removals
+/// must only run for complete snapshots so a mid-pagination error or cap
+/// never wipes local data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteCollection<T> {
+    pub items: Vec<T>,
+    pub complete: bool,
+}
+
+impl<T> RemoteCollection<T> {
+    pub fn complete(items: Vec<T>) -> Self {
+        Self {
+            items,
+            complete: true,
+        }
+    }
+
+    pub fn partial(items: Vec<T>) -> Self {
+        Self {
+            items,
+            complete: false,
+        }
+    }
+}
+
+/// Target type of a queued local -> YouTube Music write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTargetKind {
+    Video,
+    Playlist,
+    Artist,
+}
+
+impl RemoteTargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteTargetKind::Video => "video",
+            RemoteTargetKind::Playlist => "playlist",
+            RemoteTargetKind::Artist => "artist",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "video" => Some(RemoteTargetKind::Video),
+            "playlist" | "album" => Some(RemoteTargetKind::Playlist),
+            "artist" | "channel" => Some(RemoteTargetKind::Artist),
+            _ => None,
+        }
+    }
+}
+
+/// Action of a queued local -> YouTube Music write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RemoteAction {
+    Like,
+    Dislike,
+    None,
+    Subscribe,
+    Unsubscribe,
+}
+
+impl RemoteAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteAction::Like => "LIKE",
+            RemoteAction::Dislike => "DISLIKE",
+            RemoteAction::None => "NONE",
+            RemoteAction::Subscribe => "SUBSCRIBE",
+            RemoteAction::Unsubscribe => "UNSUBSCRIBE",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "LIKE" => Some(RemoteAction::Like),
+            "DISLIKE" => Some(RemoteAction::Dislike),
+            "NONE" | "INDIFFERENT" | "REMOVE" => Some(RemoteAction::None),
+            "SUBSCRIBE" => Some(RemoteAction::Subscribe),
+            "UNSUBSCRIBE" => Some(RemoteAction::Unsubscribe),
+            _ => None,
+        }
+    }
+
+    pub fn like_status(self) -> Option<LikeStatus> {
+        match self {
+            RemoteAction::Like => Some(LikeStatus::Like),
+            RemoteAction::Dislike => Some(LikeStatus::Dislike),
+            RemoteAction::None => Some(LikeStatus::None),
+            RemoteAction::Subscribe | RemoteAction::Unsubscribe => None,
+        }
+    }
+
+    pub fn from_like_status(status: LikeStatus) -> Self {
+        match status {
+            LikeStatus::Like => RemoteAction::Like,
+            LikeStatus::Dislike => RemoteAction::Dislike,
+            LikeStatus::None => RemoteAction::None,
+        }
+    }
+}
+
+/// Durable local -> remote write waiting to be acknowledged by YouTube Music.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteOutboxEntry {
+    pub id: i64,
+    pub kind: RemoteTargetKind,
+    pub target_id: String,
+    pub action: RemoteAction,
+    pub created_at: i64,
+    pub attempts: i64,
+    pub next_attempt_at: i64,
+    pub last_error: Option<String>,
+}
+
+/// Exponential retry delay (5s, 10s, 20s, ... capped at 1 hour) after the
+/// given number of failed remote write attempts (1-based).
+pub fn outbox_backoff_secs(attempts: i64) -> i64 {
+    let attempts = attempts.max(1);
+    let exp = (attempts - 1).min(10) as u32;
+    5i64.saturating_mul(1i64 << exp).min(3600)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardKind {
     Track,
@@ -161,6 +289,10 @@ pub struct DetailPage {
     pub cover: Option<String>,
     pub tracks: Vec<Track>,
     pub sections: Vec<HomeSection>,
+    /// Remote YouTube Music playlist id associated with the page: the
+    /// album's `audioPlaylistId` (OLAK5uy_...) for albums, the playlist id
+    /// for playlists, `None` for artists. Used for remote save/like writes.
+    pub playlist_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

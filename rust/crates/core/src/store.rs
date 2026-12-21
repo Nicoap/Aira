@@ -1,11 +1,13 @@
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::{
-    DownloadRecord, FollowedArtist, GoogleAccount, LikeStatus, LocalPlaylistSummary, TopAlbum,
-    TopArtist, Track,
+    outbox_backoff_secs, Card, CardKind, DownloadRecord, FollowedArtist, GoogleAccount, LikeStatus,
+    LocalPlaylistSummary, RemoteAction, RemoteOutboxEntry, RemoteTargetKind, TopAlbum, TopArtist,
+    Track,
 };
 
 pub struct Store {
@@ -119,10 +121,50 @@ impl Store {
                 is_used INTEGER NOT NULL DEFAULT 0,
                 added_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS rating_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_kind TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                UNIQUE(target_kind, target_id)
+            );
+            CREATE TABLE IF NOT EXISTS saved_albums (
+                album_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL DEFAULT '',
+                thumbnail TEXT,
+                playlist_id TEXT,
+                position INTEGER NOT NULL DEFAULT 0,
+                saved_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS saved_playlists (
+                playlist_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL DEFAULT '',
+                thumbnail TEXT,
+                position INTEGER NOT NULL DEFAULT 0,
+                saved_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS saved_tracks (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL DEFAULT '',
+                album TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                position INTEGER NOT NULL DEFAULT 0,
+                saved_at INTEGER NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_play_history_played_at
                 ON play_history(played_at);
             CREATE INDEX IF NOT EXISTS idx_play_history_video_id
                 ON play_history(video_id);
+            CREATE INDEX IF NOT EXISTS idx_rating_outbox_due
+                ON rating_outbox(next_attempt_at);
             ",
         )?;
         // Older databases only had the boolean `liked` table. Add the rating
@@ -244,6 +286,20 @@ impl Store {
             .flatten()
     }
 
+    /// Timestamp of the local rating row regardless of LIKE/DISLIKE (used to
+    /// protect local changes made while a remote sync was in flight).
+    pub fn rating_at(&self, video_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT liked_at FROM liked WHERE video_id = ?1",
+                params![video_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn disliked_tracks(&self, limit: i64) -> Result<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             "SELECT video_id, title, artists, album, duration_secs, thumbnail
@@ -255,6 +311,561 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    // ---- Saved YouTube Music library items (albums / playlists / tracks) ----
+
+    pub fn set_saved_playlist(&self, card: &Card, saved: bool) -> Result<()> {
+        if saved {
+            self.conn.execute(
+                "INSERT INTO saved_playlists (playlist_id, title, subtitle, thumbnail, position, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)
+                 ON CONFLICT(playlist_id) DO UPDATE SET
+                    title = excluded.title,
+                    subtitle = excluded.subtitle,
+                    thumbnail = excluded.thumbnail",
+                params![card.id, card.title, card.subtitle, card.thumbnail, now()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM saved_playlists WHERE playlist_id = ?1",
+                params![card.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_saved_playlist_remote(
+        &self,
+        card: &Card,
+        position: i64,
+        saved_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO saved_playlists (playlist_id, title, subtitle, thumbnail, position, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(playlist_id) DO UPDATE SET
+                title = excluded.title,
+                subtitle = excluded.subtitle,
+                thumbnail = excluded.thumbnail,
+                position = excluded.position",
+            params![
+                card.id,
+                card.title,
+                card.subtitle,
+                card.thumbnail,
+                position,
+                saved_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_saved_playlist(&self, playlist_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM saved_playlists WHERE playlist_id = ?1",
+                params![playlist_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn saved_playlist_saved_at(&self, playlist_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT saved_at FROM saved_playlists WHERE playlist_id = ?1",
+                params![playlist_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn saved_playlists(&self, limit: i64) -> Result<Vec<Card>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT playlist_id, title, subtitle, thumbnail FROM saved_playlists
+             ORDER BY position ASC, saved_at DESC, playlist_id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            let id: String = row.get(0)?;
+            Ok(Card {
+                key: format!("playlist:{id}"),
+                kind: CardKind::Playlist,
+                id,
+                title: row.get(1)?,
+                subtitle: row.get(2)?,
+                thumbnail: row.get(3)?,
+                round: false,
+                track: None,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_saved_album(
+        &self,
+        card: &Card,
+        playlist_id: Option<&str>,
+        saved: bool,
+    ) -> Result<()> {
+        if saved {
+            let playlist_id = playlist_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            self.conn.execute(
+                "INSERT INTO saved_albums (album_id, title, subtitle, thumbnail, playlist_id, position, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                 ON CONFLICT(album_id) DO UPDATE SET
+                    title = excluded.title,
+                    subtitle = excluded.subtitle,
+                    thumbnail = excluded.thumbnail,
+                    playlist_id = COALESCE(excluded.playlist_id, saved_albums.playlist_id)",
+                params![
+                    card.id,
+                    card.title,
+                    card.subtitle,
+                    card.thumbnail,
+                    playlist_id,
+                    now()
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM saved_albums WHERE album_id = ?1",
+                params![card.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_saved_album_remote(
+        &self,
+        card: &Card,
+        playlist_id: Option<&str>,
+        position: i64,
+        saved_at: i64,
+    ) -> Result<()> {
+        let playlist_id = playlist_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.conn.execute(
+            "INSERT INTO saved_albums (album_id, title, subtitle, thumbnail, playlist_id, position, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(album_id) DO UPDATE SET
+                title = excluded.title,
+                subtitle = excluded.subtitle,
+                thumbnail = excluded.thumbnail,
+                playlist_id = COALESCE(excluded.playlist_id, saved_albums.playlist_id),
+                position = excluded.position",
+            params![
+                card.id,
+                card.title,
+                card.subtitle,
+                card.thumbnail,
+                playlist_id,
+                position,
+                saved_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_saved_album(&self, album_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM saved_albums WHERE album_id = ?1",
+                params![album_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn saved_album_saved_at(&self, album_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT saved_at FROM saved_albums WHERE album_id = ?1",
+                params![album_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn saved_album_playlist_id(&self, album_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT playlist_id FROM saved_albums WHERE album_id = ?1",
+                params![album_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Remember the album's remote `audioPlaylistId` once album details are
+    /// loaded so a later save/un-save can address the correct playlist target.
+    pub fn update_saved_album_playlist_id(&self, album_id: &str, playlist_id: &str) -> Result<()> {
+        let playlist_id = playlist_id.trim();
+        if playlist_id.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE saved_albums SET playlist_id = ?1 WHERE album_id = ?2",
+            params![playlist_id, album_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn saved_albums(&self, limit: i64) -> Result<Vec<Card>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT album_id, title, subtitle, thumbnail FROM saved_albums
+             ORDER BY position ASC, saved_at DESC, album_id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            let id: String = row.get(0)?;
+            Ok(Card {
+                key: format!("album:{id}"),
+                kind: CardKind::Album,
+                id,
+                title: row.get(1)?,
+                subtitle: row.get(2)?,
+                thumbnail: row.get(3)?,
+                round: false,
+                track: None,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_saved_track(&self, track: &Track, saved: bool) -> Result<()> {
+        if saved {
+            self.conn.execute(
+                "INSERT INTO saved_tracks
+                    (video_id, title, artists, album, duration_secs, thumbnail, position, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                    title = excluded.title,
+                    artists = excluded.artists,
+                    album = excluded.album,
+                    duration_secs = excluded.duration_secs,
+                    thumbnail = excluded.thumbnail",
+                params![
+                    track.id,
+                    track.title,
+                    track.artists,
+                    track.album,
+                    track.duration_secs,
+                    track.thumbnail,
+                    now()
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM saved_tracks WHERE video_id = ?1",
+                params![track.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_saved_track_remote(
+        &self,
+        track: &Track,
+        position: i64,
+        saved_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO saved_tracks
+                (video_id, title, artists, album, duration_secs, thumbnail, position, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artists = excluded.artists,
+                album = excluded.album,
+                duration_secs = excluded.duration_secs,
+                thumbnail = excluded.thumbnail,
+                position = excluded.position",
+            params![
+                track.id,
+                track.title,
+                track.artists,
+                track.album,
+                track.duration_secs,
+                track.thumbnail,
+                position,
+                saved_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_saved_track(&self, video_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM saved_tracks WHERE video_id = ?1",
+                params![video_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn saved_track_saved_at(&self, video_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT saved_at FROM saved_tracks WHERE video_id = ?1",
+                params![video_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn saved_tracks(&self, limit: i64) -> Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, artists, album, duration_secs, thumbnail
+             FROM saved_tracks
+             ORDER BY position ASC, saved_at DESC, video_id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], row_to_track)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // ---- Durable local -> YouTube Music write outbox ----
+
+    fn normalize_outbox_target(kind: RemoteTargetKind, target_id: &str) -> String {
+        let trimmed = target_id.trim();
+        match kind {
+            RemoteTargetKind::Playlist => trimmed
+                .strip_prefix("VL")
+                .unwrap_or(trimmed)
+                .trim()
+                .to_string(),
+            _ => trimmed.to_string(),
+        }
+    }
+
+    pub fn enqueue_remote_write(
+        &self,
+        kind: RemoteTargetKind,
+        target_id: &str,
+        action: RemoteAction,
+    ) -> Result<()> {
+        self.enqueue_remote_write_at(kind, target_id, action, now())
+    }
+
+    /// Enqueue (or replace) the pending action for a target with an explicit timestamp.
+    /// Re-queuing resets attempts/backoff so a fresh user change is attempted immediately.
+    pub fn enqueue_remote_write_at(
+        &self,
+        kind: RemoteTargetKind,
+        target_id: &str,
+        action: RemoteAction,
+        created_at: i64,
+    ) -> Result<()> {
+        let target_id = Self::normalize_outbox_target(kind, target_id);
+        if target_id.is_empty() {
+            return Err(anyhow!("Cannot queue a remote write for an empty id"));
+        }
+        self.conn.execute(
+            "INSERT INTO rating_outbox
+                (target_kind, target_id, action, created_at, attempts, next_attempt_at, last_error)
+             VALUES (?1, ?2, ?3, ?4, 0, ?4, NULL)
+             ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                action = excluded.action,
+                created_at = excluded.created_at,
+                attempts = 0,
+                next_attempt_at = excluded.next_attempt_at,
+                last_error = NULL",
+            params![kind.as_str(), target_id, action.as_str(), created_at],
+        )?;
+        Ok(())
+    }
+
+    fn row_to_outbox_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteOutboxEntry> {
+        let kind_raw: String = row.get(1)?;
+        let action_raw: String = row.get(3)?;
+        Ok(RemoteOutboxEntry {
+            id: row.get(0)?,
+            kind: RemoteTargetKind::parse(&kind_raw).unwrap_or(RemoteTargetKind::Video),
+            target_id: row.get(2)?,
+            action: RemoteAction::parse(&action_raw).unwrap_or(RemoteAction::None),
+            created_at: row.get(4)?,
+            attempts: row.get(5)?,
+            next_attempt_at: row.get(6)?,
+            last_error: row.get(7)?,
+        })
+    }
+
+    pub fn pending_remote_writes(&self) -> Result<Vec<RemoteOutboxEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, target_kind, target_id, action, created_at, attempts, next_attempt_at, last_error
+             FROM rating_outbox ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_outbox_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn due_remote_writes(&self, now_ts: i64, limit: i64) -> Result<Vec<RemoteOutboxEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, target_kind, target_id, action, created_at, attempts, next_attempt_at, last_error
+             FROM rating_outbox
+             WHERE next_attempt_at <= ?1
+             ORDER BY created_at ASC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now_ts, limit], Self::row_to_outbox_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn next_remote_write_due_at(&self) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT MIN(next_attempt_at) FROM rating_outbox",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn pending_remote_targets(&self, kind: RemoteTargetKind) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT target_id FROM rating_outbox WHERE target_kind = ?1")?;
+        let rows = stmt.query_map(params![kind.as_str()], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn has_pending_remote_write(&self, kind: RemoteTargetKind, target_id: &str) -> bool {
+        let target_id = Self::normalize_outbox_target(kind, target_id);
+        self.conn
+            .query_row(
+                "SELECT 1 FROM rating_outbox WHERE target_kind = ?1 AND target_id = ?2",
+                params![kind.as_str(), target_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn pending_remote_action(
+        &self,
+        kind: RemoteTargetKind,
+        target_id: &str,
+    ) -> Option<RemoteAction> {
+        let target_id = Self::normalize_outbox_target(kind, target_id);
+        self.conn
+            .query_row(
+                "SELECT action FROM rating_outbox WHERE target_kind = ?1 AND target_id = ?2",
+                params![kind.as_str(), target_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| RemoteAction::parse(&raw))
+    }
+
+    /// Remove an acknowledged outbox entry only when its action still matches
+    /// (a newer click while the request was in flight must not be discarded).
+    pub fn ack_remote_write(&self, id: i64, action: RemoteAction) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM rating_outbox WHERE id = ?1 AND action = ?2",
+            params![id, action.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record a failed write and schedule an exponential backoff retry.
+    pub fn fail_remote_write(
+        &self,
+        id: i64,
+        action: RemoteAction,
+        error: &str,
+        now_ts: i64,
+    ) -> Result<bool> {
+        let attempts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT attempts FROM rating_outbox WHERE id = ?1 AND action = ?2",
+                params![id, action.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(attempts) = attempts else {
+            return Ok(false);
+        };
+        let next_attempts = attempts.saturating_add(1);
+        let next_attempt_at = now_ts.saturating_add(outbox_backoff_secs(next_attempts));
+        let message: String = error.chars().take(300).collect();
+        let changed = self.conn.execute(
+            "UPDATE rating_outbox
+             SET attempts = ?1, next_attempt_at = ?2, last_error = ?3
+             WHERE id = ?4 AND action = ?5",
+            params![next_attempts, next_attempt_at, message, id, action.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_remote_writes(&self, kind: Option<RemoteTargetKind>) -> Result<()> {
+        match kind {
+            Some(kind) => {
+                self.conn.execute(
+                    "DELETE FROM rating_outbox WHERE target_kind = ?1",
+                    params![kind.as_str()],
+                )?;
+            }
+            None => {
+                self.conn.execute("DELETE FROM rating_outbox", [])?;
+            }
+        }
+        Ok(())
     }
 
     pub fn add_recent(&self, track: &Track) -> Result<()> {
@@ -516,8 +1127,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(artist_id) DO UPDATE SET
                     name = excluded.name,
-                    thumbnail = excluded.thumbnail,
-                    followed_at = excluded.followed_at",
+                    thumbnail = excluded.thumbnail",
                 params![artist.id, artist.name, artist.thumbnail, now()],
             )?;
         } else {
@@ -540,6 +1150,18 @@ impl Store {
             .ok()
             .flatten()
             .is_some()
+    }
+
+    pub fn followed_at(&self, artist_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT followed_at FROM followed_artists WHERE artist_id = ?1",
+                params![artist_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn followed_artists(&self, limit: i64) -> Result<Vec<FollowedArtist>> {
@@ -1200,6 +1822,219 @@ mod tests {
         assert_eq!(store.google_accounts().unwrap().len(), 1);
         store.clear_google_accounts().unwrap();
         assert!(store.google_accounts().unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remote_write_outbox_persists_retries_backoff_and_latest_action() {
+        let path = temp_db_path("outbox");
+        let store = Store::open(&path).unwrap();
+        store
+            .enqueue_remote_write_at(RemoteTargetKind::Video, "v1", RemoteAction::Like, 100)
+            .unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Playlist,
+                "VLPLabc",
+                RemoteAction::None,
+                100,
+            )
+            .unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Artist,
+                "UC1",
+                RemoteAction::Subscribe,
+                100,
+            )
+            .unwrap();
+        assert!(store
+            .enqueue_remote_write_at(RemoteTargetKind::Video, "  ", RemoteAction::Like, 100)
+            .is_err());
+
+        let pending = store.pending_remote_writes().unwrap();
+        assert_eq!(pending.len(), 3);
+        let playlist = pending
+            .iter()
+            .find(|entry| entry.kind == RemoteTargetKind::Playlist)
+            .unwrap();
+        assert_eq!(playlist.target_id, "PLabc");
+        assert_eq!(playlist.action, RemoteAction::None);
+        assert!(store.has_pending_remote_write(RemoteTargetKind::Playlist, "VLPLabc"));
+        assert_eq!(
+            store.pending_remote_action(RemoteTargetKind::Video, "v1"),
+            Some(RemoteAction::Like)
+        );
+        assert_eq!(store.due_remote_writes(100, 10).unwrap().len(), 3);
+        assert!(store.due_remote_writes(99, 10).unwrap().is_empty());
+
+        // A newer click replaces the pending action and resets retry state.
+        store
+            .enqueue_remote_write_at(RemoteTargetKind::Video, "v1", RemoteAction::Dislike, 101)
+            .unwrap();
+        let pending = store.pending_remote_writes().unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|entry| entry.kind == RemoteTargetKind::Video)
+                .count(),
+            1
+        );
+        let video = pending
+            .iter()
+            .find(|entry| entry.kind == RemoteTargetKind::Video)
+            .unwrap();
+        assert_eq!(video.action, RemoteAction::Dislike);
+        assert_eq!(video.attempts, 0);
+
+        // Failures schedule exponential backoff: 5s then 10s.
+        assert!(store
+            .fail_remote_write(video.id, RemoteAction::Dislike, "network down", 101)
+            .unwrap());
+        let after = store
+            .pending_remote_writes()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.kind == RemoteTargetKind::Video)
+            .unwrap();
+        assert_eq!(after.attempts, 1);
+        assert_eq!(after.next_attempt_at, 106);
+        assert_eq!(after.last_error.as_deref(), Some("network down"));
+        assert!(store
+            .due_remote_writes(105, 10)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.kind != RemoteTargetKind::Video));
+        assert!(store
+            .fail_remote_write(video.id, RemoteAction::Dislike, "still down", 106)
+            .unwrap());
+        let after = store
+            .pending_remote_writes()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.kind == RemoteTargetKind::Video)
+            .unwrap();
+        assert_eq!(after.attempts, 2);
+        assert_eq!(after.next_attempt_at, 116);
+
+        // Stale acknowledgement for an older action must not drop the newer click.
+        assert!(!store
+            .ack_remote_write(video.id, RemoteAction::Like)
+            .unwrap());
+        assert!(store.has_pending_remote_write(RemoteTargetKind::Video, "v1"));
+        assert!(store
+            .ack_remote_write(video.id, RemoteAction::Dislike)
+            .unwrap());
+        assert!(!store.has_pending_remote_write(RemoteTargetKind::Video, "v1"));
+
+        store
+            .clear_remote_writes(Some(RemoteTargetKind::Playlist))
+            .unwrap();
+        assert!(!store.has_pending_remote_write(RemoteTargetKind::Playlist, "PLabc"));
+        assert!(store.has_pending_remote_write(RemoteTargetKind::Artist, "UC1"));
+        store.clear_remote_writes(None).unwrap();
+        assert!(store.pending_remote_writes().unwrap().is_empty());
+        assert_eq!(store.next_remote_write_due_at(), None);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn saved_library_tables_roundtrip_and_preserve_local_timestamps() {
+        let path = temp_db_path("saved-library");
+        let store = Store::open(&path).unwrap();
+        let card = |kind: CardKind, id: &str, title: &str| Card {
+            key: format!("{id}"),
+            kind,
+            id: id.into(),
+            title: title.into(),
+            subtitle: "Artist".into(),
+            thumbnail: Some(format!("https://example/{id}.jpg")),
+            round: false,
+            track: None,
+        };
+        let album = card(CardKind::Album, "MPREb_album", "Album");
+        let playlist = card(CardKind::Playlist, "PLplaylist", "Playlist");
+        let track = track("v1");
+
+        store
+            .set_saved_album(&album, Some("OLAK5uy_album"), true)
+            .unwrap();
+        assert!(store.is_saved_album("MPREb_album"));
+        assert_eq!(
+            store.saved_album_playlist_id("MPREb_album").as_deref(),
+            Some("OLAK5uy_album")
+        );
+        store
+            .update_saved_album_playlist_id("MPREb_album", "OLAK5uy_updated")
+            .unwrap();
+        assert_eq!(
+            store.saved_album_playlist_id("MPREb_album").as_deref(),
+            Some("OLAK5uy_updated")
+        );
+        assert_eq!(store.saved_albums(10).unwrap()[0].title, "Album");
+
+        // Remote upsert updates metadata/position but keeps an existing saved_at.
+        let local_saved_at = store.saved_album_saved_at("MPREb_album").unwrap();
+        let mut renamed = album.clone();
+        renamed.title = "Album Remote".into();
+        store
+            .upsert_saved_album_remote(&renamed, Some("OLAK5uy_updated"), 3, 900)
+            .unwrap();
+        assert_eq!(
+            store.saved_album_saved_at("MPREb_album"),
+            Some(local_saved_at)
+        );
+        assert_eq!(store.saved_albums(10).unwrap()[0].title, "Album Remote");
+        assert_eq!(
+            store.saved_album_playlist_id("MPREb_album").as_deref(),
+            Some("OLAK5uy_updated")
+        );
+        store.set_saved_album(&album, None, false).unwrap();
+        assert!(!store.is_saved_album("MPREb_album"));
+
+        // A fresh remote row uses the supplied remote saved_at and preserves it.
+        let remote_album = card(CardKind::Album, "MPREb_remote", "Remote Album");
+        store
+            .upsert_saved_album_remote(&remote_album, None, 1, 500)
+            .unwrap();
+        store
+            .upsert_saved_album_remote(&remote_album, None, 2, 800)
+            .unwrap();
+        assert_eq!(store.saved_album_saved_at("MPREb_remote"), Some(500));
+        store.set_saved_album(&remote_album, None, false).unwrap();
+
+        store.set_saved_playlist(&playlist, true).unwrap();
+        assert!(store.is_saved_playlist("PLplaylist"));
+        assert_eq!(store.saved_playlists(10).unwrap()[0].id, "PLplaylist");
+        let local_playlist_saved_at = store.saved_playlist_saved_at("PLplaylist").unwrap();
+        store
+            .upsert_saved_playlist_remote(&playlist, 1, 600)
+            .unwrap();
+        assert_eq!(
+            store.saved_playlist_saved_at("PLplaylist"),
+            Some(local_playlist_saved_at)
+        );
+        store.set_saved_playlist(&playlist, false).unwrap();
+        assert!(!store.is_saved_playlist("PLplaylist"));
+
+        store.set_saved_track(&track, true).unwrap();
+        assert!(store.is_saved_track("v1"));
+        assert_eq!(store.saved_tracks(10).unwrap()[0].id, "v1");
+        let local_track_saved_at = store.saved_track_saved_at("v1").unwrap();
+        store.upsert_saved_track_remote(&track, 2, 700).unwrap();
+        assert_eq!(store.saved_track_saved_at("v1"), Some(local_track_saved_at));
+        store.set_saved_track(&track, false).unwrap();
+        assert!(!store.is_saved_track("v1"));
+
+        store.set_rating(&track, LikeStatus::Dislike).unwrap();
+        assert!(store.rating_at("v1").is_some());
+        assert!(store.liked_at("v1").is_none());
+        store.set_rating(&track, LikeStatus::Like).unwrap();
+        assert!(store.liked_at("v1").is_some());
+
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

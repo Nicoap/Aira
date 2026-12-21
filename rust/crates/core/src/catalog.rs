@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -14,12 +15,47 @@ use rustypipe::param::{Country, Language, StreamFilter};
 
 pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
-    Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus, LyricsData, SearchResults, SearchSuggestion, Track,
+    Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus,
+    LyricsData, RemoteCollection, SearchResults, SearchSuggestion, Track,
 };
 use crate::ratings::{self, SessionScope};
 use crate::song_info;
 use crate::yt_media::{self, CaptionTrack, ResolvedMedia};
 use crate::yt_tv::{self, TvPlayerJs};
+
+/// Safety cap for one category of a full remote library sync. If a paginator
+/// still has a continuation token (or more items than this cap) after paging,
+/// the collection is returned as incomplete so reconciliation skips deletions.
+pub const LIBRARY_SYNC_ITEM_LIMIT: usize = 1000;
+const LIBRARY_SYNC_MAX_PAGES: usize = 60;
+
+fn dedupe_preserving_order<T, K: Eq + std::hash::Hash>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(key(item)))
+        .collect()
+}
+
+fn finalize_remote_collection<T, K: Eq + std::hash::Hash>(
+    items: Vec<T>,
+    has_more: bool,
+    item_limit: usize,
+    key: impl Fn(&T) -> K,
+) -> RemoteCollection<T> {
+    let mut items = dedupe_preserving_order(items, key);
+    let truncated = items.len() > item_limit;
+    if truncated {
+        items.truncate(item_limit);
+    }
+    RemoteCollection {
+        items,
+        complete: !has_more && !truncated,
+    }
+}
 
 pub struct Catalog {
     rp: RustyPipe,
@@ -1033,6 +1069,52 @@ impl Catalog {
         Ok(req.json(body))
     }
 
+    async fn ensure_write_scope(&self, sign_in_message: &str) -> Result<(String, SessionScope)> {
+        let cookie = self
+            .current_auth_cookie()
+            .ok_or_else(|| anyhow!("{sign_in_message}"))?;
+        let scope = self.ensure_session_scope(&cookie).await?;
+        if !scope.logged_in {
+            return Err(anyhow!(
+                "YouTube Music session is not signed in (cookie may have expired)"
+            ));
+        }
+        Ok((cookie, scope))
+    }
+
+    async fn send_music_web_write(
+        &self,
+        url: &str,
+        cookie: &str,
+        scope: &SessionScope,
+        body: &serde_json::Value,
+        label: &str,
+    ) -> Result<()> {
+        let response = self
+            .music_web_request(url, cookie, scope, body)?
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music {label} request failed: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        if let Some(value) = &parsed {
+            if let Some(message) = ratings::parse_error_message(value) {
+                return Err(anyhow!("YouTube Music refused the {label}: {message}"));
+            }
+        }
+        if !status.is_success() {
+            let preview: String = text.chars().take(180).collect();
+            return Err(anyhow!(
+                "YouTube Music {label} request returned HTTP {status}: {preview}"
+            ));
+        }
+        if parsed.is_none() {
+            return Err(anyhow!("YouTube Music {label} response was not JSON"));
+        }
+        Ok(())
+    }
+
     /// Like, dislike or remove the rating of a video on the signed-in YouTube
     /// Music account. The active session cookie is used for auth; TV OAuth tokens
     /// are not valid for WEB_REMIX writes.
@@ -1041,39 +1123,86 @@ impl Catalog {
         if video_id.is_empty() {
             return Err(anyhow!("Cannot rate an empty video id"));
         }
-        let cookie = self
-            .current_auth_cookie()
-            .ok_or_else(|| anyhow!("Sign in to YouTube Music to rate tracks"))?;
-        let scope = self.ensure_session_scope(&cookie).await?;
-        if !scope.logged_in {
-            return Err(anyhow!(
-                "YouTube Music session is not signed in (cookie may have expired)"
-            ));
-        }
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to rate tracks")
+            .await?;
         let body = ratings::build_rating_body(&self.hl, &self.gl, &scope, video_id, rating);
-        let response = self
-            .music_web_request(&ratings::rating_url(rating), &cookie, &scope, &body)?
-            .send()
-            .await
-            .map_err(|e| anyhow!("YouTube Music rating request failed: {e}"))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
-        if let Some(value) = &parsed {
-            if let Some(message) = ratings::parse_error_message(value) {
-                return Err(anyhow!("YouTube Music refused the rating: {message}"));
-            }
+        self.send_music_web_write(
+            &ratings::rating_url(rating),
+            &cookie,
+            &scope,
+            &body,
+            "rating",
+        )
+        .await
+    }
+
+    /// Save or remove an album (`audioPlaylistId`) or playlist in the signed-in
+    /// YouTube Music library via `like/like` / `like/removelike` with
+    /// `target.playlistId`. Radio/mix playlists (`RD*`) are skipped like the old
+    /// Kotlin client because YouTube Music does not allow saving them.
+    pub async fn set_playlist_rating(&self, playlist_id: &str, rating: LikeStatus) -> Result<()> {
+        let playlist_id = ratings::normalize_playlist_id(playlist_id);
+        if playlist_id.is_empty() {
+            return Err(anyhow!("Cannot rate an empty playlist id"));
         }
-        if !status.is_success() {
-            let preview: String = text.chars().take(180).collect();
-            return Err(anyhow!(
-                "YouTube Music rating request returned HTTP {status}: {preview}"
-            ));
+        if ratings::is_radio_playlist_id(&playlist_id) {
+            return Ok(());
         }
-        if parsed.is_none() {
-            return Err(anyhow!("YouTube Music rating response was not JSON"));
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to save albums and playlists")
+            .await?;
+        let endpoint_rating = if rating == LikeStatus::Like {
+            LikeStatus::Like
+        } else {
+            LikeStatus::None
+        };
+        let body =
+            ratings::build_playlist_rating_body(&self.hl, &self.gl, &scope, &playlist_id, endpoint_rating);
+        self.send_music_web_write(
+            &ratings::playlist_rating_url(endpoint_rating),
+            &cookie,
+            &scope,
+            &body,
+            "playlist rating",
+        )
+        .await
+    }
+
+    /// Save/remove a track in the library. In YouTube Music saving a track is
+    /// the same `like/like` / `like/removelike` video rating used by `set_rating`.
+    pub async fn set_track_saved(&self, video_id: &str, saved: bool) -> Result<()> {
+        self.set_rating(
+            video_id,
+            if saved {
+                LikeStatus::Like
+            } else {
+                LikeStatus::None
+            },
+        )
+        .await
+    }
+
+    /// Subscribe or unsubscribe an artist channel via `subscription/subscribe`
+    /// and `subscription/unsubscribe` (`channelIds: [channelId]`, WEB_REMIX context).
+    pub async fn set_artist_subscription(&self, channel_id: &str, subscribed: bool) -> Result<()> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return Err(anyhow!("Cannot update subscription for an empty channel id"));
         }
-        Ok(())
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to follow artists")
+            .await?;
+        let body =
+            ratings::build_subscribe_body(&self.hl, &self.gl, &scope, channel_id, subscribed);
+        self.send_music_web_write(
+            &ratings::subscription_url(subscribed),
+            &cookie,
+            &scope,
+            &body,
+            "artist subscription",
+        )
+        .await
     }
 
     /// Read the signed-in account's current rating for a video through `/next`.
@@ -1257,40 +1386,228 @@ impl Catalog {
         }
     }
 
-    pub async fn liked_remote(&self) -> Result<Vec<Track>> {
-        let playlist = self
+    /// Full liked-songs list, following rustypipe continuation pages up to the
+    /// safety cap. Returns `complete=false` if pagination stopped early.
+    pub async fn liked_remote_full(&self) -> Result<RemoteCollection<Track>> {
+        let mut playlist = self
             .rp
             .query()
             .authenticated()
             .music_liked_tracks()
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        Ok(playlist.tracks.items.iter().map(track_from_item).collect())
+        let mut pages = 0usize;
+        while playlist.tracks.ctoken.is_some()
+            && playlist.tracks.items.len() < LIBRARY_SYNC_ITEM_LIMIT
+            && pages < LIBRARY_SYNC_MAX_PAGES
+        {
+            let before = playlist.tracks.items.len();
+            playlist
+                .tracks
+                .extend(&self.rp.query().authenticated())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            pages += 1;
+            if playlist.tracks.items.len() == before {
+                break;
+            }
+        }
+        let has_more = playlist.tracks.ctoken.is_some();
+        let items: Vec<Track> = playlist.tracks.items.iter().map(track_from_item).collect();
+        Ok(finalize_remote_collection(
+            items,
+            has_more,
+            LIBRARY_SYNC_ITEM_LIMIT,
+            |track| track.id.clone(),
+        ))
+    }
+
+    pub async fn liked_remote(&self) -> Result<Vec<Track>> {
+        Ok(self.liked_remote_full().await?.items)
+    }
+
+    pub async fn saved_tracks_full(&self) -> Result<RemoteCollection<Track>> {
+        let mut p = self
+            .rp
+            .query()
+            .authenticated()
+            .music_saved_tracks()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut pages = 0usize;
+        while p.ctoken.is_some()
+            && p.items.len() < LIBRARY_SYNC_ITEM_LIMIT
+            && pages < LIBRARY_SYNC_MAX_PAGES
+        {
+            let before = p.items.len();
+            p.extend(&self.rp.query().authenticated())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            pages += 1;
+            if p.items.len() == before {
+                break;
+            }
+        }
+        let has_more = p.ctoken.is_some();
+        let items: Vec<Track> = p.items.iter().map(track_from_item).collect();
+        Ok(finalize_remote_collection(
+            items,
+            has_more,
+            LIBRARY_SYNC_ITEM_LIMIT,
+            |track| track.id.clone(),
+        ))
     }
 
     pub async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        let p = self.rp.query().authenticated().music_saved_tracks().await.map_err(|e| anyhow!("{e}"))?;
-        Ok(p.items.iter().map(track_from_item).collect())
+        Ok(self.saved_tracks_full().await?.items)
+    }
+
+    pub async fn saved_albums_full(&self) -> Result<RemoteCollection<Card>> {
+        let mut p = self
+            .rp
+            .query()
+            .authenticated()
+            .music_saved_albums()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut pages = 0usize;
+        while p.ctoken.is_some()
+            && p.items.len() < LIBRARY_SYNC_ITEM_LIMIT
+            && pages < LIBRARY_SYNC_MAX_PAGES
+        {
+            let before = p.items.len();
+            p.extend(&self.rp.query().authenticated())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            pages += 1;
+            if p.items.len() == before {
+                break;
+            }
+        }
+        let has_more = p.ctoken.is_some();
+        let items: Vec<Card> = p.items.iter().map(album_card).collect();
+        Ok(finalize_remote_collection(
+            items,
+            has_more,
+            LIBRARY_SYNC_ITEM_LIMIT,
+            |card| card.id.clone(),
+        ))
     }
 
     pub async fn saved_albums(&self) -> Result<Vec<Card>> {
-        let p = self.rp.query().authenticated().music_saved_albums().await.map_err(|e| anyhow!("{e}"))?;
-        Ok(p.items.iter().map(album_card).collect())
+        Ok(self.saved_albums_full().await?.items)
+    }
+
+    pub async fn saved_artists_full(&self) -> Result<RemoteCollection<Card>> {
+        let mut p = self
+            .rp
+            .query()
+            .authenticated()
+            .music_saved_artists()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut pages = 0usize;
+        while p.ctoken.is_some()
+            && p.items.len() < LIBRARY_SYNC_ITEM_LIMIT
+            && pages < LIBRARY_SYNC_MAX_PAGES
+        {
+            let before = p.items.len();
+            p.extend(&self.rp.query().authenticated())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            pages += 1;
+            if p.items.len() == before {
+                break;
+            }
+        }
+        let has_more = p.ctoken.is_some();
+        let items: Vec<Card> = p.items.iter().map(artist_card).collect();
+        Ok(finalize_remote_collection(
+            items,
+            has_more,
+            LIBRARY_SYNC_ITEM_LIMIT,
+            |card| card.id.clone(),
+        ))
     }
 
     pub async fn saved_artists(&self) -> Result<Vec<Card>> {
-        let p = self.rp.query().authenticated().music_saved_artists().await.map_err(|e| anyhow!("{e}"))?;
-        Ok(p.items.iter().map(artist_card).collect())
+        Ok(self.saved_artists_full().await?.items)
+    }
+
+    pub async fn saved_playlists_full(&self) -> Result<RemoteCollection<Card>> {
+        let mut p = self
+            .rp
+            .query()
+            .authenticated()
+            .music_saved_playlists()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut pages = 0usize;
+        while p.ctoken.is_some()
+            && p.items.len() < LIBRARY_SYNC_ITEM_LIMIT
+            && pages < LIBRARY_SYNC_MAX_PAGES
+        {
+            let before = p.items.len();
+            p.extend(&self.rp.query().authenticated())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            pages += 1;
+            if p.items.len() == before {
+                break;
+            }
+        }
+        let has_more = p.ctoken.is_some();
+        let items: Vec<Card> = p.items.iter().map(playlist_card).collect();
+        Ok(finalize_remote_collection(
+            items,
+            has_more,
+            LIBRARY_SYNC_ITEM_LIMIT,
+            |card| card.id.clone(),
+        ))
     }
 
     pub async fn saved_playlists(&self) -> Result<Vec<Card>> {
-        let p = self.rp.query().authenticated().music_saved_playlists().await.map_err(|e| anyhow!("{e}"))?;
-        Ok(p.items.iter().map(playlist_card).collect())
+        Ok(self.saved_playlists_full().await?.items)
+    }
+
+    pub async fn history_tracks_full(&self) -> Result<RemoteCollection<Track>> {
+        let mut p = self
+            .rp
+            .query()
+            .authenticated()
+            .music_history()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut pages = 0usize;
+        while p.ctoken.is_some()
+            && p.items.len() < LIBRARY_SYNC_ITEM_LIMIT
+            && pages < LIBRARY_SYNC_MAX_PAGES
+        {
+            let before = p.items.len();
+            p.extend(&self.rp.query().authenticated())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            pages += 1;
+            if p.items.len() == before {
+                break;
+            }
+        }
+        let has_more = p.ctoken.is_some();
+        let items: Vec<Track> = p
+            .items
+            .iter()
+            .map(|history| track_from_item(&history.item))
+            .collect();
+        Ok(finalize_remote_collection(
+            items,
+            has_more,
+            LIBRARY_SYNC_ITEM_LIMIT,
+            |track| track.id.clone(),
+        ))
     }
 
     pub async fn history_tracks(&self) -> Result<Vec<Track>> {
-        let p = self.rp.query().authenticated().music_history().await.map_err(|e| anyhow!("{e}"))?;
-        Ok(p.items.iter().map(|h| track_from_item(&h.item)).collect())
+        Ok(self.history_tracks_full().await?.items)
     }
 
     /// Resolve a shared YouTube/YouTube Music video id into a playable track (old
@@ -1588,6 +1905,7 @@ impl Catalog {
             cover: pick_thumbnail(&album.cover),
             tracks,
             sections,
+            playlist_id: album.playlist_id.clone(),
         })
     }
 
@@ -1634,6 +1952,7 @@ impl Catalog {
             cover: pick_thumbnail(&playlist.thumbnail),
             tracks,
             sections,
+            playlist_id: Some(playlist.id.clone()),
         })
     }
 
@@ -1666,6 +1985,7 @@ impl Catalog {
             cover: pick_thumbnail(&artist.header_image),
             tracks,
             sections,
+            playlist_id: None,
         })
     }
 
@@ -1937,6 +2257,81 @@ mod tests {
         assert_eq!(parse_content_language("pt-PT"), Language::PtPt);
         assert_eq!(parse_content_language("xx-YY"), Language::En);
         assert_eq!(parse_content_language(""), Language::En);
+    }
+
+    #[test]
+    fn remote_collection_dedupes_preserves_order_and_marks_truncation_incomplete() {
+        let deduped = finalize_remote_collection(
+            vec![
+                "a".to_string(),
+                "b".to_string(),
+                "a".to_string(),
+                "c".to_string(),
+            ],
+            false,
+            10,
+            |value| value.clone(),
+        );
+        assert_eq!(deduped.items, vec!["a", "b", "c"]);
+        assert!(deduped.complete);
+
+        let capped = finalize_remote_collection(
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            false,
+            2,
+            |value| value.clone(),
+        );
+        assert_eq!(capped.items, vec!["a", "b"]);
+        assert!(!capped.complete);
+
+        let has_more = finalize_remote_collection(
+            vec!["a".to_string()],
+            true,
+            10,
+            |value| value.clone(),
+        );
+        assert!(!has_more.complete);
+    }
+
+    #[test]
+    fn playlist_and_artist_writes_validate_before_touching_network() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-catalog-writes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let catalog = Catalog::new(&dir).expect("catalog");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            assert!(catalog.set_playlist_rating("  ", LikeStatus::Like).await.is_err());
+            // Radio playlists are a no-op even without auth (old Kotlin behavior).
+            assert!(catalog
+                .set_playlist_rating("RDCLAK5uy_radio", LikeStatus::Like)
+                .await
+                .is_ok());
+            assert!(catalog
+                .set_playlist_rating("VLRDCLAK5uy_radio", LikeStatus::None)
+                .await
+                .is_ok());
+            // Normal targets require a cookie and fail locally without one.
+            assert!(catalog
+                .set_playlist_rating("VLPLabc123", LikeStatus::Like)
+                .await
+                .is_err());
+            assert!(catalog.set_track_saved("", true).await.is_err());
+            assert!(catalog.set_artist_subscription("  ", true).await.is_err());
+            assert!(catalog
+                .set_artist_subscription("UCabc123", false)
+                .await
+                .is_err());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
