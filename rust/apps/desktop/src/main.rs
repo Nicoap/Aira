@@ -6963,7 +6963,7 @@ impl AppState {
         } = page;
         self.detail_local_id = None;
         self.detail_artist_id = if kind == CardKind::Artist {
-            Some(id)
+            Some(id.clone())
         } else {
             None
         };
