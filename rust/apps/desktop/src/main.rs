@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser_login;
 mod platform_win;
 
 use std::cell::RefCell;
@@ -2449,6 +2450,49 @@ fn install_callbacks(
     }
     {
         let w = weak.clone();
+        let st = state.clone();
+        ui.on_login_browser(move || {
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_login_busy() {
+                return;
+            }
+            let (catalog, runtime, tx) = {
+                let s = st.borrow();
+                (s.catalog.clone(), s.runtime.clone(), s.event_tx.clone())
+            };
+            ui.set_login_busy(true);
+            ui.set_login_oauth_code("".into());
+            ui.set_login_status("Waiting for sign-in in the browser window...".into());
+            let profile_dir = app_data_dir().join("browser-login-profile");
+            runtime.spawn(async move {
+                let cookie = tokio::task::spawn_blocking(move || {
+                    browser_login::run_browser_login(&profile_dir, Duration::from_secs(600))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("browser sign-in task failed: {e}")));
+                match cookie {
+                    Ok(cookie) => {
+                        let result = catalog
+                            .set_auth_cookie(&cookie)
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(UiEvent::ManualLogin {
+                            cookie: Some(cookie),
+                            result,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::ManualLogin {
+                            cookie: None,
+                            result: Err(e),
+                        });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let w = weak.clone();
         ui.on_login_open_url(move || {
             if let Some(ui) = w.upgrade() {
                 let url = ui.get_login_oauth_url();
@@ -4574,6 +4618,12 @@ impl AppState {
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
                         self.spawn_library_sync();
+                        let catalog = self.catalog.clone();
+                        let tx = self.event_tx.clone();
+                        self.runtime.spawn(async move {
+                            let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(UiEvent::AccountProfile(profile));
+                        });
                     }
                     Err(e) => {
                         let msg = format!("Sign-in failed: {e}");

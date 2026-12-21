@@ -3129,6 +3129,7 @@ export component AppWindow inherits Window {
     callback onboarding-finished(string);
     callback login-close();
     callback login-start-oauth();
+    callback login-browser();
     callback login-open-url();
     callback login-copy-code();
     callback dlg-check-toggle(string);
@@ -6309,11 +6310,11 @@ export component AppWindow inherits Window {
                 }
                 TextButton {
                     x: parent.width - 196px; y: 11px;
-                    label: root.login-manual ? "Use sign-in code" : "Log in manually";
+                    label: root.login-manual ? "Use browser sign-in" : "Paste cookies instead";
                     small: true; width: 180px;
                     clicked => {
                         root.login-manual = !root.login-manual;
-                        if (!root.login-manual && root.login-kind != "discord") { root.login-start-oauth(); }
+                        if (!root.login-manual && root.login-kind != "discord") { root.login-browser(); }
                     }
                 }
             }
@@ -6330,7 +6331,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: root.login-kind == "discord" ? "Log in to Discord to enable Rich Presence and show what you're listening to." : "Sign in with a code for your account profile. To sync likes, history and playlists from YouTube Music, use Log in manually with your browser cookies. Your session is stored only on this device.";
+                        text: root.login-kind == "discord" ? "Log in to Discord to enable Rich Presence and show what you're listening to." : "Sign in with your Google account in the browser window. Aira captures the YouTube Music session to sync your likes, history, playlists and recommendations. Your session is stored only on this device.";
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -6370,7 +6371,7 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             width: 460px;
-                            text: "Open the verification page in your browser and enter the one-time code below to authorize Aira.";
+                            text: root.login-kind == "discord" ? "Paste your Discord token to enable Rich Presence." : "The YouTube Music sign-in opens in a browser window. Sign in with your Google account there; Aira will capture the session and close the window automatically.";
                             color: Theme.on-surface-variant;
                             font-family: "Poppins";
                             font-size: 13px;
@@ -6378,11 +6379,19 @@ export component AppWindow inherits Window {
                             horizontal-alignment: center;
                             wrap: word-wrap;
                         }
-                        if root.login-busy || root.login-oauth-code == "" : HorizontalLayout {
-                            width: 100%; height: 64px;
+                        if !root.login-busy && root.login-oauth-code == "" : TextButton {
+                            label: "Sign in with browser"; primary: true; width: 220px;
+                            clicked => { root.login-browser(); }
+                        }
+                        if root.login-busy && root.login-oauth-code == "" : HorizontalLayout {
+                            width: 100%; height: 48px;
                             alignment: center; cross-axis-alignment: center; spacing: 12px;
                             Spinner { size: 26px; }
-                            Text { text: "Requesting a sign-in code…"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 14px; font-weight: 500; }
+                            Text { text: "Waiting for sign-in in the browser..."; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 14px; font-weight: 500; }
+                        }
+                        if root.login-oauth-code == "" : TextButton {
+                            label: "Use verification code instead"; small: true; width: 230px;
+                            clicked => { root.login-start-oauth(); }
                         }
                         if root.login-oauth-code != "" : HorizontalLayout {
                             spacing: 10px; alignment: center; cross-axis-alignment: center;
@@ -6410,7 +6419,7 @@ export component AppWindow inherits Window {
                                 clicked => { root.login-copy-code(); }
                             }
                         }
-                        HorizontalLayout {
+                        if root.login-oauth-code != "" : HorizontalLayout {
                             spacing: 10px; alignment: center; cross-axis-alignment: center;
                             TextButton { label: "Open verification page"; primary: true; width: 220px; clicked => { root.login-open-url(); } }
                         }
@@ -6897,6 +6906,7 @@ export component AppWindow inherits Window {
                                     root.login-oauth-code = "";
                                     root.login-status = "";
                                     root.show-login = true;
+                                    if (root.login-kind != "discord") { root.login-browser(); }
                                     root.login-start-oauth();
                                 }
                             } else if (root.dlg-section == "home-chips") {
