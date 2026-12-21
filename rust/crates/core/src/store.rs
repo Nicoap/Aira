@@ -944,11 +944,16 @@ impl Store {
     }
 
     pub fn recent_tracks(&self, limit: i64) -> Result<Vec<Track>> {
+        self.recent_tracks_page(limit, 0)
+    }
+
+    /// Page through locally played tracks newest first (old RecentlySongsScreen paging).
+    pub fn recent_tracks_page(&self, limit: i64, offset: i64) -> Result<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             "SELECT video_id, title, artists, album, duration_secs, thumbnail
-             FROM recent ORDER BY played_at DESC, rowid DESC LIMIT ?1",
+             FROM recent ORDER BY played_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![limit], row_to_track)?;
+        let rows = stmt.query_map(params![limit.max(0), offset.max(0)], row_to_track)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1843,6 +1848,34 @@ mod tests {
         assert_eq!(ids, vec!["newest", "middle", "oldest"]);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recent_tracks_page_slices_newest_first() {
+        let path = temp_db_path("recent-page");
+        let store = Store::open(&path).unwrap();
+        let base = 1_700_000_000;
+        for (i, id) in ["t1", "t2", "t3", "t4", "t5"].iter().enumerate() {
+            store.add_recent_at(&track(id), base + i as i64).unwrap();
+        }
+        let ids =
+            |tracks: Vec<Track>| -> Vec<String> { tracks.into_iter().map(|t| t.id).collect() };
+        assert_eq!(
+            ids(store.recent_tracks_page(2, 0).unwrap()),
+            vec!["t5", "t4"]
+        );
+        assert_eq!(
+            ids(store.recent_tracks_page(2, 2).unwrap()),
+            vec!["t3", "t2"]
+        );
+        assert_eq!(ids(store.recent_tracks_page(2, 4).unwrap()), vec!["t1"]);
+        assert!(store.recent_tracks_page(2, 5).unwrap().is_empty());
+        assert!(store.recent_tracks_page(0, 0).unwrap().is_empty());
+        assert_eq!(ids(store.recent_tracks(3).unwrap()), vec!["t5", "t4", "t3"]);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]

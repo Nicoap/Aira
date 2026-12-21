@@ -61,6 +61,8 @@ const NOW_COVER_SIZE: u32 = 360;
 const DETAIL_COVER_SIZE: u32 = 320;
 const BACKDROP_SIZE: u32 = 64;
 const AUTHOR_THUMB_SIZE: u32 = 176;
+/// Old RecentlySongsViewModel PagingConfig pageSize.
+const RECENT_PAGE_SIZE: usize = 20;
 
 fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
@@ -845,6 +847,8 @@ fn main() -> anyhow::Result<()> {
         queue_list: CardList::new(),
         local_playlists: CardList::new(),
         local_mix: CardList::new(),
+        recently_added: CardList::new(),
+        recently_added_has_more: false,
         more_albums: CardList::new(),
         more_albums_seq: 0,
         more_albums_kind: String::new(),
@@ -2058,6 +2062,25 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut()
                     .activate_list(&ui, ListRef::LocalMix, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_recently_added(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::RecentlyAdded, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_load_more_recently_added(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().load_more_recently_added(&ui);
             }
         });
     }
@@ -4056,6 +4079,8 @@ struct AppState {
     queue_list: CardList,
     local_playlists: CardList,
     local_mix: CardList,
+    recently_added: CardList,
+    recently_added_has_more: bool,
     more_albums: CardList,
     more_albums_seq: u64,
     more_albums_kind: String,
@@ -5089,9 +5114,7 @@ impl AppState {
                     self.open_local_mix(ui);
                 }
                 "recent" => {
-                    ui.set_active_page("library".into());
-                    ui.set_library_tab("recent".into());
-                    self.refresh_library(ui);
+                    self.open_recently_added(ui);
                 }
                 "notifications" => {
                 }
@@ -5625,6 +5648,7 @@ impl AppState {
             "downloaded" => Some(&mut self.downloaded_tracks),
             "queue" => Some(&mut self.queue_list),
             "local-mix" => Some(&mut self.local_mix),
+            "recently-added" => Some(&mut self.recently_added),
             "more-albums" => Some(&mut self.more_albums),
             _ => None,
         }
@@ -5641,6 +5665,7 @@ impl AppState {
             "downloaded" => &self.downloaded_tracks,
             "queue" => &self.queue_list,
             "local-mix" => &self.local_mix,
+            "recently-added" => &self.recently_added,
             "more-albums" => &self.more_albums,
             _ => return None,
         };
@@ -5684,6 +5709,7 @@ impl AppState {
         self.queue_list.sync_liked_from_store(store);
         self.local_playlists.sync_liked_from_store(store);
         self.local_mix.sync_liked_from_store(store);
+        self.recently_added.sync_liked_from_store(store);
         self.more_albums.sync_liked_from_store(store);
         self.detail_tracks.sync_liked_from_store(store);
         for cards in &mut self.detail_cards {
@@ -6280,6 +6306,7 @@ impl AppState {
             ListRef::Queue => &mut self.queue_list,
             ListRef::LocalPlaylists => &mut self.local_playlists,
             ListRef::LocalMix => &mut self.local_mix,
+            ListRef::RecentlyAdded => &mut self.recently_added,
             ListRef::MoreAlbums => &mut self.more_albums,
             ListRef::DetailTracks => &mut self.detail_tracks,
             ListRef::DetailCards(i) if i < 3 => &mut self.detail_cards[i],
@@ -6317,6 +6344,58 @@ impl AppState {
         self.current_page = "local-mix".into();
         self.refresh_local_mix(ui);
         ui.set_active_page("local-mix".into());
+    }
+
+    /// Reload the first page of the "Recently added" screen (old RecentlySongsScreen).
+    fn refresh_recently_added(&mut self, ui: &AppWindow) {
+        let page = self
+            .store
+            .recent_tracks_page((RECENT_PAGE_SIZE + 1) as i64, 0)
+            .unwrap_or_default();
+        let has_more = page.len() > RECENT_PAGE_SIZE;
+        let mut tracks = page;
+        tracks.truncate(RECENT_PAGE_SIZE);
+        self.set_track_list(ListRef::RecentlyAdded, &tracks, ROW_COVER_SIZE);
+        self.recently_added_has_more = has_more;
+        ui.set_recently_added_has_more(has_more);
+    }
+
+    fn open_recently_added(&mut self, ui: &AppWindow) {
+        if self.current_page != "recently-added" {
+            self.page_stack.push(self.current_page.clone());
+        }
+        self.current_page = "recently-added".into();
+        self.refresh_recently_added(ui);
+        ui.set_active_page("recently-added".into());
+    }
+
+    /// Append the next page of local recents (old Paging append for RecentlySongsScreen).
+    fn load_more_recently_added(&mut self, ui: &AppWindow) {
+        if !self.recently_added_has_more {
+            return;
+        }
+        let offset = self.recently_added.entries.len();
+        let page = self
+            .store
+            .recent_tracks_page((RECENT_PAGE_SIZE + 1) as i64, offset as i64)
+            .unwrap_or_default();
+        let has_more = page.len() > RECENT_PAGE_SIZE;
+        let new_tracks: Vec<Track> = page.into_iter().take(RECENT_PAGE_SIZE).collect();
+        if new_tracks.is_empty() {
+            self.recently_added_has_more = false;
+            ui.set_recently_added_has_more(false);
+            return;
+        }
+        let mut tracks: Vec<Track> = self
+            .recently_added
+            .entries
+            .iter()
+            .filter_map(|c| c.track.clone())
+            .collect();
+        tracks.extend(new_tracks);
+        self.set_track_list(ListRef::RecentlyAdded, &tracks, ROW_COVER_SIZE);
+        self.recently_added_has_more = has_more;
+        ui.set_recently_added_has_more(has_more);
     }
 
     /// Open the old MoreAlbumsScreen for the current artist detail page.
@@ -7100,6 +7179,7 @@ impl AppState {
             ListRef::Queue => self.queue_list.entries.clone(),
             ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
             ListRef::LocalMix => self.local_mix.entries.clone(),
+            ListRef::RecentlyAdded => self.recently_added.entries.clone(),
             ListRef::MoreAlbums => self.more_albums.entries.clone(),
             ListRef::DetailTracks => self.detail_tracks.entries.clone(),
             ListRef::DetailCards(i) if i < 3 => self.detail_cards[i].entries.clone(),
@@ -9975,6 +10055,7 @@ enum ListRef {
     Queue,
     LocalPlaylists,
     LocalMix,
+    RecentlyAdded,
     MoreAlbums,
     DetailTracks,
     DetailCards(usize),

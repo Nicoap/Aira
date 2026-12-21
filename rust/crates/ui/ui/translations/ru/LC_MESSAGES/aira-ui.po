@@ -1905,3 +1905,6 @@ msgstr "Больше синглов"
 
 msgid "No albums found"
 msgstr "Альбомы не найдены"
+
+msgid "Load more"
+msgstr "Загрузить ещё"
