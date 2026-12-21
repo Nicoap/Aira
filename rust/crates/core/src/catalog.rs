@@ -430,7 +430,21 @@ impl Catalog {
         Ok(out)
     }
 
-
+    /// Resolve a free-form artist name (from a track row) to an artist card via search.
+    pub async fn find_artist(&self, name: &str) -> Result<Option<Card>> {
+        let query = name.trim();
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let r = self.rp.query().music_search_artists(query).await.map_err(|e| anyhow!("{e}"))?;
+        let cards: Vec<Card> = r.items.items.iter().map(artist_card).collect();
+        let needle = query.to_lowercase();
+        Ok(cards
+            .iter()
+            .find(|c| c.title.to_lowercase() == needle)
+            .or_else(|| cards.first())
+            .cloned())
+    }
 
     pub async fn suggestions(&self, query: &str) -> Result<SearchSuggestion> {
         let res = self
@@ -574,6 +588,69 @@ impl Catalog {
             .pointer("/accountPhoto/thumbnails")
             .and_then(|v| v.as_array())
             .and_then(|arr| arr.iter().find_map(|t| t.get("url").and_then(|u| u.as_str()).map(str::to_string)));
+        Ok((name, thumb))
+    }
+
+    /// Read the signed-in account header using web cookies (used by browser login,
+    /// where TV OAuth profile API is unavailable).
+    pub async fn account_profile_cookie(&self, cookie: &str) -> Result<(String, Option<String>)> {
+        if cookie.trim().is_empty() {
+            return Err(anyhow!("no browser cookie"));
+        }
+        let body = serde_json::json!({
+            "context": { "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20241211.14.00",
+                "hl": &self.hl,
+                "gl": &self.gl
+            }}
+        });
+        let value: serde_json::Value = self
+            .http
+            .post("https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false")
+            .header("Cookie", cookie)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("X-Goog-Api-Format-Version", "2")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("account menu request: {e}"))?
+            .error_for_status()
+            .map_err(|e| anyhow!("account menu status: {e}"))?
+            .json()
+            .await
+            .map_err(|e| anyhow!("account menu json: {e}"))?;
+        fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+            match v {
+                serde_json::Value::Object(m) => {
+                    if let Some(x) = m.get(key) {
+                        return Some(x);
+                    }
+                    m.values().find_map(|x| find_key(x, key))
+                }
+                serde_json::Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+                _ => None,
+            }
+        }
+        let name = find_key(&value, "accountName")
+            .and_then(|n| {
+                n.pointer("/runs/0/text")
+                    .or_else(|| n.get("simpleText"))
+                    .and_then(|s| s.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err(anyhow!("account name missing in cookie account response"));
+        }
+        let header = find_key(&value, "activeAccountHeaderRenderer");
+        let thumb = header
+            .and_then(|h| h.pointer("/accountPhoto/thumbnails"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().rev().find_map(|t| t.get("url").and_then(|u| u.as_str()).map(str::to_string)));
         Ok((name, thumb))
     }
 

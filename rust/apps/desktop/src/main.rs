@@ -1417,6 +1417,63 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_open_artist(move |name| {
+            if w.upgrade().is_none() {
+                return;
+            }
+            let name = name.to_string();
+            let s = st.borrow_mut();
+            let catalog = s.catalog.clone();
+            let tx = s.event_tx.clone();
+            s.runtime.spawn(async move {
+                let result = catalog
+                    .find_artist(&name)
+                    .await
+                    .map(|o| o.map(|c| c.id))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::OpenArtist(result));
+            });
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_enter_fullscreen(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.window().set_fullscreen(true);
+                ui.set_app_fullscreen(true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_exit_fullscreen(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.window().set_fullscreen(false);
+                ui.set_app_fullscreen(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_seek_backward_5(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().seek_relative(&ui, -5.0);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_seek_forward_5(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().seek_relative(&ui, 5.0);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_queue(move |idx| {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
@@ -2677,6 +2734,7 @@ enum UiEvent {
     },
     SessionRestore(Result<(), String>),
     AccountProfile(Result<(String, Option<String>), String>),
+    OpenArtist(Result<Option<String>, String>),
     RemoteLibrary {
         liked: Result<Vec<Track>, String>,
         history: Result<Vec<Track>, String>,
@@ -2835,6 +2893,17 @@ impl CardList {
                         id: card.key.clone().into(),
                         title: card.title.clone().into(),
                         subtitle: card.subtitle.clone().into(),
+                        artists: card
+                            .track
+                            .as_ref()
+                            .map(|t| t.artists.clone())
+                            .unwrap_or_else(|| {
+                                self.model
+                                    .row_data(i)
+                                    .map(|old| old.artists.to_string())
+                                    .unwrap_or_default()
+                            })
+                            .into(),
                         cover: image.clone(),
                         is_round: card.round,
                         liked: self.model.row_data(i).map(|old| old.liked).unwrap_or(false),
@@ -3995,6 +4064,7 @@ impl AppState {
             "recent" => Some(&mut self.recent),
             "liked" => Some(&mut self.liked),
             "downloaded" => Some(&mut self.downloaded_tracks),
+            "queue" => Some(&mut self.queue_list),
             _ => None,
         }
     }
@@ -4007,6 +4077,7 @@ impl AppState {
             "recent" => &self.recent,
             "liked" => &self.liked,
             "downloaded" => &self.downloaded_tracks,
+            "queue" => &self.queue_list,
             _ => return None,
         };
         cl.entries.get(idx).and_then(|c| c.track.clone())
@@ -4178,6 +4249,12 @@ impl AppState {
                 id: card.key.clone().into(),
                 title: card.title.clone().into(),
                 subtitle: card.subtitle.clone().into(),
+                artists: card
+                    .track
+                    .as_ref()
+                    .map(|t| t.artists.clone())
+                    .unwrap_or_default()
+                    .into(),
                 cover,
                 is_round: card.round,
                 liked: card.kind == CardKind::Track && self.store.is_liked(&card.id),
@@ -4635,8 +4712,15 @@ impl AppState {
                         self.spawn_library_sync();
                         let catalog = self.catalog.clone();
                         let tx = self.event_tx.clone();
+                        let cookie_for_profile = self.settings.account.cookie.clone();
                         self.runtime.spawn(async move {
-                            let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
+                            let profile = match catalog.account_profile().await {
+                                Ok(p) => Ok(p),
+                                Err(e) => catalog
+                                    .account_profile_cookie(&cookie_for_profile)
+                                    .await
+                                    .map_err(|e2| format!("{e:#}; cookie profile: {e2:#}")),
+                            };
                             let _ = tx.send(UiEvent::AccountProfile(profile));
                         });
                     }
@@ -4663,8 +4747,16 @@ impl AppState {
                     Ok(()) => {
                         let catalog = self.catalog.clone();
                         let tx = self.event_tx.clone();
+                        let cookie_for_profile = self.settings.account.cookie.clone();
                         self.runtime.spawn(async move {
-                            let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
+                            let profile = match catalog.account_profile().await {
+                                Ok(p) => Ok(p),
+                                Err(e) if !cookie_for_profile.trim().is_empty() => catalog
+                                    .account_profile_cookie(&cookie_for_profile)
+                                    .await
+                                    .map_err(|e2| format!("{e:#}; cookie profile: {e2:#}")),
+                                Err(e) => Err(format!("{e:#}")),
+                            };
                             let _ = tx.send(UiEvent::AccountProfile(profile));
                         });
                         if !self.settings.account.cookie.trim().is_empty() {
@@ -4684,6 +4776,17 @@ impl AppState {
                     sync_settings_to_ui(ui, &self.settings);
                 }
             }
+            UiEvent::OpenArtist(result) => match result {
+                Ok(Some(id)) => {
+                    self.open_detail(ui, CardKind::Artist, id);
+                }
+                Ok(None) => {
+                    ui.set_status_text("Artist not found".into());
+                }
+                Err(e) => {
+                    ui.set_status_text(format!("Artist error: {e}").into());
+                }
+            },
             UiEvent::RemoteLibrary { liked, history, artists } => {
                 if let Ok(tracks) = liked {
                     for track in tracks {
