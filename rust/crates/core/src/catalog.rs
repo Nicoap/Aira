@@ -16,6 +16,7 @@ use crate::models::{
     Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus, LyricsData, SearchResults, SearchSuggestion, Track,
 };
 use crate::ratings::{self, SessionScope};
+use crate::song_info;
 use crate::yt_media::{self, CaptionTrack, ResolvedMedia};
 use crate::yt_tv::{self, TvPlayerJs};
 
@@ -976,6 +977,149 @@ impl Catalog {
             .ok_or_else(|| anyhow!("YouTube Music rating status missing in response"))
     }
 
+    /// Fetch song info (owner card, subscribers, upload date, view count,
+    /// description and optional Return YouTube Dislike counts) for the Now
+    /// Playing Description tab.
+    ///
+    /// Primary source: regular YouTube WEB `next` (the same endpoint the old
+    /// Kotlin `getSongInfo` used). Fallback: anonymous VISIONOS `player`
+    /// metadata via the existing media-resolve path when `next` fails or is
+    /// incomplete. RYD counts are best-effort; their failure never fails the
+    /// whole lookup and unknown values stay `None`.
+    pub async fn song_info(&self, video_id: &str) -> Result<song_info::SongInfo> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Err(anyhow!("Cannot fetch song info for an empty video id"));
+        }
+        let mut info = song_info::SongInfo::new(video_id);
+        let mut errors: Vec<String> = Vec::new();
+
+        let (next_result, ryd_result) = tokio::join!(
+            self.fetch_web_next_song_info(video_id),
+            self.fetch_ryd_counts(video_id)
+        );
+        match next_result {
+            Ok(next) => info.merge_missing(next),
+            Err(e) => errors.push(format!("next: {e}")),
+        }
+        match ryd_result {
+            Ok(Some(counts)) => info.apply_ryd(counts),
+            Ok(None) => {}
+            Err(e) => errors.push(format!("ryd: {e}")),
+        }
+
+        let needs_player = info.author.is_none()
+            || info.description.is_none()
+            || info.view_count.is_none()
+            || info.title.is_none();
+        if needs_player {
+            match yt_media::visionos_response(&self.http, video_id, &self.hl, &self.gl).await {
+                Ok(root) => {
+                    let player_info = song_info::parse_player_song_info(&root);
+                    if player_info.is_empty() {
+                        errors.push("player: no videoDetails in response".into());
+                    } else {
+                        info.merge_missing(player_info);
+                    }
+                }
+                Err(e) => errors.push(format!("player: {e}")),
+            }
+        }
+
+        if info.is_empty() {
+            return Err(anyhow!(
+                "Song info unavailable for {video_id}: {}",
+                if errors.is_empty() {
+                    "no metadata returned".to_string()
+                } else {
+                    errors.join("; ")
+                }
+            ));
+        }
+        Ok(info)
+    }
+
+    async fn fetch_web_next_song_info(&self, video_id: &str) -> Result<song_info::SongInfo> {
+        let body = song_info::build_web_next_body(&self.hl, &self.gl, video_id);
+        let mut req = self
+            .http
+            .post(song_info::web_next_url())
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Origin", song_info::YOUTUBE_ORIGIN)
+            .header(
+                "Referer",
+                format!("{}/watch?v={video_id}", song_info::YOUTUBE_ORIGIN),
+            )
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("X-YouTube-Client-Name", song_info::WEB_CLIENT_ID)
+            .header("X-YouTube-Client-Version", song_info::WEB_CLIENT_VERSION)
+            .header("X-Goog-Api-Format-Version", "1")
+            .timeout(Duration::from_secs(15));
+        if let Some(cookie) = self.current_auth_cookie() {
+            if let Some(auth) = ratings::sapisid_hash_header(
+                &cookie,
+                song_info::YOUTUBE_ORIGIN,
+                ratings::now_unix_secs(),
+            ) {
+                req = req
+                    .header("Cookie", cookie)
+                    .header("Authorization", auth)
+                    .header("X-Goog-AuthUser", "0");
+            }
+        }
+        let response = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("WEB next request failed: {e}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("WEB next response read failed: {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("WEB next response was not JSON (HTTP {status}): {e}"))?;
+        if let Some(message) = ratings::parse_error_message(&value) {
+            return Err(anyhow!("WEB next error: {message}"));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("WEB next returned HTTP {status}"));
+        }
+        let parsed = song_info::parse_web_next(&value);
+        if parsed.is_empty() {
+            return Err(anyhow!("WEB next response contained no song metadata"));
+        }
+        Ok(parsed)
+    }
+
+    async fn fetch_ryd_counts(&self, video_id: &str) -> Result<Option<song_info::RydCounts>> {
+        let response = self
+            .http
+            .get(song_info::ryd_url(video_id))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| anyhow!("RYD request failed: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow!("RYD returned HTTP {status}"));
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("RYD response read failed: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| anyhow!("RYD response was not JSON: {e}"))?;
+        let counts = song_info::parse_ryd_counts(&value);
+        if counts.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(counts))
+        }
+    }
+
     pub async fn liked_remote(&self) -> Result<Vec<Track>> {
         let playlist = self
             .rp
@@ -1283,12 +1427,22 @@ impl Catalog {
         if !variants.is_empty() {
             sections.push(HomeSection { title: "Other versions".into(), cards: variants });
         }
+        // Extend existing detail metadata with the album description when
+        // rustypipe provides one (same source the old album detail screen used).
+        let mut description_parts = vec![meta];
+        if let Some(description) = &album.description {
+            let text = description.to_plaintext();
+            let text = text.trim();
+            if !text.is_empty() {
+                description_parts.push(text.to_string());
+            }
+        }
         Ok(DetailPage {
             kind: CardKind::Album,
             id: album.id.clone(),
             title: album.name.clone(),
             subtitle: if artists.is_empty() { "Album".into() } else { artists },
-            description: meta,
+            description: description_parts.join("\n"),
             cover: pick_thumbnail(&album.cover),
             tracks,
             sections,
