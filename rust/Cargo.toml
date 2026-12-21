@@ -26,3 +26,6 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+[patch.crates-io]
+# Local rustypipe patch: do not unwrap network errors while refreshing visitor data.
+rustypipe = { path = "vendor/rustypipe" }
