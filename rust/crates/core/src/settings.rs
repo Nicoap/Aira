@@ -375,6 +375,15 @@ pub struct AppearanceSettings {
     pub blur_fullscreen_lyrics: bool,
     /// old `blur_player_background` (default `true`).
     pub blur_player_background: bool,
+    /// Custom app background image path (photo or animated GIF). Empty = theme color only.
+    /// Rust desktop extension (not present in the old DataStore schema).
+    pub background_image: String,
+    /// Background image brightness multiplier (0.25..=1.75, default 1.0).
+    pub background_brightness: f32,
+    /// Background image blur radius in logical pixels (0..=40, default 0).
+    pub background_blur: f32,
+    /// Background image opacity (0.10..=1.0, default 0.85).
+    pub background_opacity: f32,
 }
 
 impl Default for AppearanceSettings {
@@ -391,7 +400,30 @@ impl Default for AppearanceSettings {
             translucent_bottom_bar: true,
             blur_fullscreen_lyrics: true,
             blur_player_background: true,
+            background_image: String::new(),
+            background_brightness: 1.0,
+            background_blur: 0.0,
+            background_opacity: 0.85,
         }
+    }
+}
+
+impl AppearanceSettings {
+    /// Clamp the custom background controls into their supported ranges and heal non-finite
+    /// values written by hand-edited settings/backup JSON.
+    pub fn clamp_background_in_place(&mut self) {
+        if !self.background_brightness.is_finite() {
+            self.background_brightness = 1.0;
+        }
+        self.background_brightness = self.background_brightness.clamp(0.25, 1.75);
+        if !self.background_blur.is_finite() {
+            self.background_blur = 0.0;
+        }
+        self.background_blur = self.background_blur.clamp(0.0, 40.0);
+        if !self.background_opacity.is_finite() {
+            self.background_opacity = 0.85;
+        }
+        self.background_opacity = self.background_opacity.clamp(0.1, 1.0);
     }
 }
 
@@ -1665,6 +1697,7 @@ impl AppSettings {
         }
         self.playback.media_preload_count = self.playback.media_preload_count.min(5);
         self.equalizer.clamp_in_place();
+        self.appearance.clamp_background_in_place();
 
         if !self.desktop.window.width.is_finite() || self.desktop.window.width <= 0.0 {
             self.desktop.window.width = WindowStateSettings::default().width;
@@ -1745,6 +1778,10 @@ impl AppSettings {
         self.appearance.text_color = defaults.text_color;
         self.appearance.secondary_text_color = defaults.secondary_text_color;
         self.appearance.custom_palette = defaults.custom_palette;
+        self.appearance.background_image = defaults.background_image;
+        self.appearance.background_brightness = defaults.background_brightness;
+        self.appearance.background_blur = defaults.background_blur;
+        self.appearance.background_opacity = defaults.background_opacity;
         self.desktop.mini_player.theme_enabled = false;
         self.desktop.mini_player.background_color = "auto".to_string();
         self.desktop.mini_player.accent_color = "auto".to_string();
@@ -2421,5 +2458,39 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_appearance_defaults_clamp_and_roundtrip() {
+        let d = AppearanceSettings::default();
+        assert_eq!(d.background_image, "");
+        assert_eq!(d.background_brightness, 1.0);
+        assert_eq!(d.background_blur, 0.0);
+        assert_eq!(d.background_opacity, 0.85);
+
+        let mut s = AppSettings::default();
+        s.appearance.background_image = "C:/pics/wall.gif".into();
+        s.appearance.background_brightness = 9.0;
+        s.appearance.background_blur = -5.0;
+        s.appearance.background_opacity = f32::NAN;
+        let json = s.to_json().unwrap();
+        let parsed = AppSettings::from_json(&json).unwrap();
+        assert_eq!(parsed.appearance.background_image, "C:/pics/wall.gif");
+        assert_eq!(parsed.appearance.background_brightness, 1.75);
+        assert_eq!(parsed.appearance.background_blur, 0.0);
+        assert_eq!(parsed.appearance.background_opacity, 0.85);
+
+        // Settings JSON written before these fields existed still loads with defaults.
+        let old = r##"{"appearance":{"background_color":"#112233"}}"##;
+        let old_parsed = AppSettings::from_json(old).unwrap();
+        assert_eq!(old_parsed.appearance.background_color, "#112233");
+        assert_eq!(old_parsed.appearance.background_image, "");
+        assert_eq!(old_parsed.appearance.background_brightness, 1.0);
+
+        // Reset theme clears the custom background as well.
+        let mut reset = parsed.clone();
+        reset.reset_theme_to_defaults();
+        assert_eq!(reset.appearance.background_image, "");
+        assert_eq!(reset.appearance.background_opacity, 0.85);
     }
 }

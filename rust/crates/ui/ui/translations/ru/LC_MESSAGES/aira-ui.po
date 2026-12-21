@@ -1,0 +1,1014 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: aira-ui 1.0\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "+ New playlist"
+msgstr "+ Новый плейлист"
+
+msgid "15 minutes"
+msgstr "15 минут"
+
+msgid "30 minutes"
+msgstr "30 минут"
+
+msgid "5 minutes"
+msgstr "5 минут"
+
+msgid "60 minutes"
+msgstr "60 минут"
+
+msgid "About Aira"
+msgstr "О приложении Aira"
+
+msgid "About us"
+msgstr "О приложении"
+
+msgid "Accent color"
+msgstr "Акцентный цвет"
+
+msgid "Accent color (HEX)"
+msgstr "Акцентный цвет (HEX)"
+
+msgid "Acoustic"
+msgstr "Акустика"
+
+msgid "Add to playlist"
+msgstr "Добавить в плейлист"
+
+msgid "Add to queue"
+msgstr "Добавить в очередь"
+
+msgid "Aira uses your language for menus, settings and lyrics search. You can change it later in Settings."
+msgstr "Aira использует выбранный язык для меню, настроек и поиска текстов. Его можно изменить позже в настройках."
+
+msgid "Albums"
+msgstr "Альбомы"
+
+msgid "All"
+msgstr "Все"
+
+msgid "Allow explicit content to be played"
+msgstr "Разрешить воспроизведение явного контента"
+
+msgid "Artists"
+msgstr "Исполнители"
+
+msgid "Artists you follow will appear here"
+msgstr "Здесь появятся исполнители, на которых вы подписаны"
+
+msgid "Author"
+msgstr "Автор"
+
+msgid "Auto"
+msgstr "Авто"
+
+msgid "AutoMix"
+msgstr "AutoMix"
+
+msgid "Automatic check for update"
+msgstr "Автоматическая проверка обновлений"
+
+msgid "Automatically keep your YouTube playlists offline"
+msgstr "Автоматически сохранять плейлисты YouTube офлайн"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Background blur"
+msgstr "Размытие фона"
+
+msgid "Background brightness"
+msgstr "Яркость фона"
+
+msgid "Background color"
+msgstr "Цвет фона"
+
+msgid "Background color (HEX)"
+msgstr "Цвет фона (HEX)"
+
+msgid "Background image or animated GIF"
+msgstr "Фоновое изображение или GIF-анимация"
+
+msgid "Background opacity"
+msgstr "Прозрачность фона"
+
+msgid "Backup"
+msgstr "Резервная копия"
+
+msgid "Backup all downloaded songs's data"
+msgstr "Резервная копия данных скачанных песен"
+
+msgid "Backup downloaded data"
+msgstr "Сохранять скачанные данные"
+
+msgid "Bass Boost"
+msgstr "Усиление басов"
+
+msgid "BetterLyrics"
+msgstr "BetterLyrics"
+
+msgid "Browse for a folder on this PC"
+msgstr "Выбрать папку на этом компьютере"
+
+msgid "Buy me a coffee"
+msgstr "Угостить кофе"
+
+msgid "Can't connect"
+msgstr "Нет подключения"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Categories"
+msgstr "Категории"
+
+msgid "Check for update"
+msgstr "Проверить обновление"
+
+msgid "Check your internet connection and try again, or listen to your downloaded music."
+msgstr "Проверьте подключение к интернету и попробуйте снова или слушайте скачанную музыку."
+
+msgid "Checking for update when you open app"
+msgstr "Проверять обновления при запуске"
+
+msgid "Choose download folder"
+msgstr "Выбрать папку загрузок"
+
+msgid "Choose your language"
+msgstr "Выберите язык"
+
+msgid "Clear"
+msgstr "Очистить"
+
+msgid "Clear search history"
+msgstr "Очистить историю поиска"
+
+msgid "Click"
+msgstr "Клик"
+
+msgid "Connect"
+msgstr "Подключить"
+
+msgid "Connected as "
+msgstr "Вы вошли как "
+
+msgid "Content"
+msgstr "Контент"
+
+msgid "Content country"
+msgstr "Страна контента"
+
+msgid "Continue in "
+msgstr "Продолжить на "
+
+msgid "Create"
+msgstr "Создать"
+
+msgid "Create a playlist in Library to add tracks"
+msgstr "Создайте плейлист в библиотеке, чтобы добавлять треки"
+
+msgid "Create account"
+msgstr "Создать аккаунт"
+
+msgid "Create an account or add playlists to get personal mixes"
+msgstr "Войдите в аккаунт или добавьте плейлисты, чтобы получать персональные миксы"
+
+msgid "Crossfade (BETA)"
+msgstr "Кроссфейд (BETA)"
+
+msgid "Crossfade duration"
+msgstr "Длительность кроссфейда"
+
+msgid "Custom"
+msgstr "Пользовательская"
+
+msgid "Custom 1"
+msgstr "Своя 1"
+
+msgid "Custom 2"
+msgstr "Своя 2"
+
+msgid "Custom mini player theme"
+msgstr "Своя тема мини-плеера"
+
+msgid "DJ mode crossfade"
+msgstr "Кроссфейд в режиме DJ"
+
+msgid "Date range"
+msgstr "Период"
+
+msgid "Description"
+msgstr "Описание"
+
+msgid "Description and licenses"
+msgstr "Описание и лицензии"
+
+msgid "Direct stream"
+msgstr "Прямой поток"
+
+msgid "Disconnect"
+msgstr "Отключить"
+
+msgid "Discord RPC button 1 URL"
+msgstr "URL кнопки 1 Discord RPC"
+
+msgid "Discord RPC button 1 label"
+msgstr "Текст кнопки 1 Discord RPC"
+
+msgid "Discord RPC button 2 URL"
+msgstr "URL кнопки 2 Discord RPC"
+
+msgid "Discord RPC button 2 label"
+msgstr "Текст кнопки 2 Discord RPC"
+
+msgid "Discord integration"
+msgstr "Интеграция с Discord"
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "Download & listen offline"
+msgstr "Скачивайте и слушайте офлайн"
+
+msgid "Download folder"
+msgstr "Папка загрузок"
+
+msgid "Download quality"
+msgstr "Качество загрузки"
+
+msgid "Download track"
+msgstr "Скачать трек"
+
+msgid "Download video for video tracks"
+msgstr "Скачивать видео для видеотреков"
+
+msgid "Downloaded"
+msgstr "Скачанное"
+
+msgid "Downloaded songs"
+msgstr "Скачанные песни"
+
+msgid "Electronic"
+msgstr "Электроника"
+
+msgid "Enable SponsorBlock"
+msgstr "Включить SponsorBlock"
+
+msgid "Enable equalizer"
+msgstr "Включить эквалайзер"
+
+msgid "Enable rich presence"
+msgstr "Включить Rich Presence"
+
+msgid "End of current track"
+msgstr "После текущего трека"
+
+msgid "Endless"
+msgstr "Без конца"
+
+msgid "Enter a 2-letter language code (e.g. en). Preferred translation language for YouTube subtitles."
+msgstr "Введите двухбуквенный код языка (например, en). Предпочтительный язык перевода субтитров YouTube."
+
+msgid "Enter semitones from -12 to +12 (0 = original pitch)."
+msgstr "Введите полутона от -12 до +12 (0 = исходная высота тона)."
+
+msgid "Enter the folder path where downloaded tracks will be saved."
+msgstr "Введите путь к папке для сохранения скачанных треков."
+
+msgid "Enter the proxy server address."
+msgstr "Введите адрес прокси-сервера."
+
+msgid "Enter the proxy server port."
+msgstr "Введите порт прокси-сервера."
+
+msgid "Equalizer"
+msgstr "Эквалайзер"
+
+msgid "Equalizer presets"
+msgstr "Пресеты эквалайзера"
+
+msgid "Even out loudness between quiet and loud tracks"
+msgstr "Выравнивать громкость тихих и громких треков"
+
+msgid "Everything you need"
+msgstr "Всё, что вам нужно"
+
+msgid "Favorite"
+msgstr "Избранное"
+
+msgid "Favorite playlists"
+msgstr "Избранные плейлисты"
+
+msgid "Favorite songs"
+msgstr "Любимые песни"
+
+msgid "Filler tangent"
+msgstr "Заполнитель"
+
+msgid "Flat"
+msgstr "Ровный"
+
+msgid "Follow along with synced lyrics from LRCLIB, BetterLyrics and YouTube transcripts, right inside Now Playing."
+msgstr "Слушайте с синхронизированными текстами из LRCLIB, BetterLyrics и субтитров YouTube прямо в окне «Сейчас играет»."
+
+msgid "Followed"
+msgstr "Подписки"
+
+msgid "Followed artists"
+msgstr "Отслеживаемые исполнители"
+
+msgid "Genre"
+msgstr "Жанр"
+
+msgid "Get Started"
+msgstr "Начать"
+
+msgid "Get yours at listenbrainz.org/settings"
+msgstr "Получите токен на listenbrainz.org/settings"
+
+msgid "GitHub"
+msgstr "GitHub"
+
+msgid "Graphite"
+msgstr "Графит"
+
+msgid "High - 256kps (YT Premium)"
+msgstr "Высокое — 256 кбит/с (YT Premium)"
+
+msgid "Highlight / point of interest"
+msgstr "Важный момент"
+
+msgid "Home"
+msgstr "Главная"
+
+msgid "Hover"
+msgstr "Наведение"
+
+msgid "Interaction reminder"
+msgstr "Напоминание о взаимодействии"
+
+msgid "Interface"
+msgstr "Интерфейс"
+
+msgid "Intro animation"
+msgstr "Вступление"
+
+msgid "Issue tracker"
+msgstr "Трекер ошибок"
+
+msgid "Keep your YouTube playlist offline"
+msgstr "Сохранять плейлисты YouTube офлайн"
+
+msgid "Label for the first Discord button. Leave empty to hide."
+msgstr "Текст первой кнопки Discord. Оставьте пустым, чтобы скрыть."
+
+msgid "Label for the second Discord button. Leave empty to hide."
+msgstr "Текст второй кнопки Discord. Оставьте пустым, чтобы скрыть."
+
+msgid "Language"
+msgstr "Язык"
+
+msgid "Last 30 days"
+msgstr "Последние 30 дней"
+
+msgid "Last 7 days"
+msgstr "Последние 7 дней"
+
+msgid "Last 90 days"
+msgstr "Последние 90 дней"
+
+msgid "Last.fm"
+msgstr "Last.fm"
+
+msgid "Last.fm / ListenBrainz"
+msgstr "Last.fm / ListenBrainz"
+
+msgid "Launch Aira automatically when you sign in to your computer"
+msgstr "Запускать Aira автоматически при входе в систему"
+
+msgid "Launch at startup"
+msgstr "Запуск при старте"
+
+msgid "Leave the label or URL empty to hide this button. Use {{videoId}} in the first URL for the current track."
+msgstr "Оставьте текст или URL пустыми, чтобы скрыть кнопку. Используйте {{videoId}} в первом URL для текущего трека."
+
+msgid "Less"
+msgstr "Меньше"
+
+msgid "Library"
+msgstr "Библиотека"
+
+msgid "ListenBrainz"
+msgstr "ListenBrainz"
+
+msgid "Listened time"
+msgstr "Время прослушивания"
+
+msgid "Listening activity"
+msgstr "Активность прослушивания"
+
+msgid "Local tracking"
+msgstr "Локальная статистика"
+
+msgid "Low - 66kps"
+msgstr "Низкое — 66 кбит/с"
+
+msgid "Lyrics"
+msgstr "Текст песни"
+
+msgid "Lyrics that just work"
+msgstr "Тексты, которые просто работают"
+
+msgid "Main lyrics provider"
+msgstr "Основной источник текстов"
+
+msgid "Medium - 129kps"
+msgstr "Среднее — 129 кбит/с"
+
+msgid "Midnight"
+msgstr "Полночь"
+
+msgid "Mini player accent color"
+msgstr "Акцентный цвет мини-плеера"
+
+msgid "Mini player accent color (HEX)"
+msgstr "Акцентный цвет мини-плеера (HEX)"
+
+msgid "Mini player background color"
+msgstr "Фон мини-плеера"
+
+msgid "Mini player background color (HEX)"
+msgstr "Фон мини-плеера (HEX)"
+
+msgid "Mixes for you"
+msgstr "Миксы для вас"
+
+msgid "Moods & moments"
+msgstr "Настроения и моменты"
+
+msgid "More"
+msgstr "Ещё"
+
+msgid "Most Played"
+msgstr "Чаще всего"
+
+msgid "Most played"
+msgstr "Чаще всего слушаемые"
+
+msgid "Move down"
+msgstr "Переместить вниз"
+
+msgid "Move up"
+msgstr "Переместить вверх"
+
+msgid "Next"
+msgstr "Далее"
+
+msgid "Nicoap"
+msgstr "Nicoap"
+
+msgid "No data for analytics yet"
+msgstr "Пока нет данных для аналитики"
+
+msgid "No description"
+msgstr "Нет описания"
+
+msgid "No downloaded songs"
+msgstr "Нет скачанных песен"
+
+msgid "No favorite playlists"
+msgstr "Нет избранных плейлистов"
+
+msgid "No local playlists"
+msgstr "Нет локальных плейлистов"
+
+msgid "No lyrics for this track"
+msgstr "Нет текста для этого трека"
+
+msgid "No recent searches"
+msgstr "Нет недавних запросов"
+
+msgid "No results found"
+msgstr "Ничего не найдено"
+
+msgid "No tracks"
+msgstr "Нет треков"
+
+msgid "Non-music section"
+msgstr "Немузыкальный фрагмент"
+
+msgid "Nord"
+msgstr "Норд"
+
+msgid "Nothing here yet"
+msgstr "Здесь пока пусто"
+
+msgid "Nothing played yet"
+msgstr "Пока ничего не воспроизводилось"
+
+msgid "Nothing playing"
+msgstr "Ничего не воспроизводится"
+
+msgid "Now playing"
+msgstr "Сейчас играет"
+
+msgid "OK"
+msgstr "ОК"
+
+msgid "Off"
+msgstr "Выкл."
+
+msgid "Open source licenses"
+msgstr "Лицензии открытого кода"
+
+msgid "Opening YouTube Music..."
+msgstr "Открытие YouTube Music..."
+
+msgid "Optional"
+msgstr "Необязательно"
+
+msgid "Optional image URL for the small Discord activity icon."
+msgstr "Необязательный URL изображения для маленькой иконки активности Discord."
+
+msgid "Optional proxy authentication password."
+msgstr "Необязательный пароль прокси."
+
+msgid "Optional proxy authentication username."
+msgstr "Необязательное имя пользователя прокси."
+
+msgid "Outro / endcards"
+msgstr "Концовка / титры"
+
+msgid "Paper"
+msgstr "Бумага"
+
+msgid "Password"
+msgstr "Пароль"
+
+msgid "Pick the crossfade length automatically (BPM-aware when metadata is available)"
+msgstr "Подбирать длительность кроссфейда автоматически (с учётом BPM, если есть данные)"
+
+msgid "Pitch shift"
+msgstr "Сдвиг тона"
+
+msgid "Play explicit content"
+msgstr "Воспроизводить явный контент"
+
+msgid "Play next"
+msgstr "Следующим треком"
+
+msgid "Play some songs to build your top tracks"
+msgstr "Послушайте песни, чтобы сформировать топ треков"
+
+msgid "Play video for video tracks instead of audio only"
+msgstr "Воспроизводить видео для видеотреков вместо только аудио"
+
+msgid "Playback"
+msgstr "Воспроизведение"
+
+msgid "Playlists"
+msgstr "Плейлисты"
+
+msgid "Podcast"
+msgstr "Подкаст"
+
+msgid "Pop"
+msgstr "Поп"
+
+msgid "Preamp"
+msgstr "Предусиление"
+
+msgid "Prepare upcoming queue tracks in advance. Set to 0 to disable."
+msgstr "Заранее готовить следующие треки очереди. 0 — отключить."
+
+msgid "Preview / recap"
+msgstr "Превью / обзор"
+
+msgid "Primary text color"
+msgstr "Основной цвет текста"
+
+msgid "Primary text color (HEX)"
+msgstr "Основной цвет текста (HEX)"
+
+msgid "Proxy"
+msgstr "Прокси"
+
+msgid "Proxy host"
+msgstr "Хост прокси"
+
+msgid "Proxy password"
+msgstr "Пароль прокси"
+
+msgid "Proxy port"
+msgstr "Порт прокси"
+
+msgid "Proxy type"
+msgstr "Тип прокси"
+
+msgid "Proxy username"
+msgstr "Имя пользователя прокси"
+
+msgid "Quality"
+msgstr "Качество"
+
+msgid "Queue"
+msgstr "Очередь"
+
+msgid "Queue is empty"
+msgstr "Очередь пуста"
+
+msgid "Recent"
+msgstr "Недавние"
+
+msgid "Recently added"
+msgstr "Недавно добавленные"
+
+msgid "Recently played"
+msgstr "Недавно прослушанные"
+
+msgid "Remove background image"
+msgstr "Убрать фоновое изображение"
+
+msgid "Remove duplicates"
+msgstr "Убрать дубликаты"
+
+msgid "Remove from queue"
+msgstr "Убрать из очереди"
+
+msgid "Report bugs and request features"
+msgstr "Сообщить об ошибке или предложить функцию"
+
+msgid "Reset"
+msgstr "Сбросить"
+
+msgid "Reset download folder"
+msgstr "Сбросить папку загрузок"
+
+msgid "Reset download folder to default"
+msgstr "Сбросить папку загрузок по умолчанию"
+
+msgid "Reset theme"
+msgstr "Сбросить тему"
+
+msgid "Restore the default Graphite theme and Aira colors"
+msgstr "Восстановить тему «Графит» и цвета Aira по умолчанию"
+
+msgid "Restore the solid theme background"
+msgstr "Вернуть сплошной цвет фона темы"
+
+msgid "Restore your data"
+msgstr "Восстановить данные"
+
+msgid "Restore your saved data from a backup file"
+msgstr "Восстановить сохранённые данные из файла резервной копии"
+
+msgid "Retry"
+msgstr "Повторить"
+
+msgid "Rock"
+msgstr "Рок"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Save all your playlist data"
+msgstr "Сохранять данные всех плейлистов"
+
+msgid "Save backup"
+msgstr "Сохранить резервную копию"
+
+msgid "Save last played"
+msgstr "Сохранять последний трек"
+
+msgid "Save last played track and queue"
+msgstr "Сохранять последний трек и очередь"
+
+msgid "Save playback state"
+msgstr "Сохранять состояние воспроизведения"
+
+msgid "Save shuffle and repeat mode"
+msgstr "Сохранять режимы перемешивания и повтора"
+
+msgid "Save songs and playlists for offline listening, customize your theme and make Aira truly yours."
+msgstr "Сохраняйте песни и плейлисты для офлайн-прослушивания, настраивайте тему и сделайте Aira своей."
+
+msgid "Scrobbling"
+msgstr "Скробблинг"
+
+msgid "Search"
+msgstr "Поиск"
+
+msgid "Search for albums..."
+msgstr "Поиск альбомов..."
+
+msgid "Search for artists..."
+msgstr "Поиск исполнителей..."
+
+msgid "Search for playlists..."
+msgstr "Поиск плейлистов..."
+
+msgid "Search for podcasts..."
+msgstr "Поиск подкастов..."
+
+msgid "Search for songs, artists, albums, playlists, and more"
+msgstr "Поиск песен, исполнителей, альбомов, плейлистов и другого"
+
+msgid "Search for songs..."
+msgstr "Поиск песен..."
+
+msgid "Search for videos..."
+msgstr "Поиск видео..."
+
+msgid "Secondary text color"
+msgstr "Дополнительный цвет текста"
+
+msgid "Secondary text color (HEX)"
+msgstr "Дополнительный цвет текста (HEX)"
+
+msgid "Select a track"
+msgstr "Выберите трек"
+
+msgid "Select segments to skip automatically"
+msgstr "Выберите фрагменты для автоматического пропуска"
+
+msgid "Self-promotion"
+msgstr "Самореклама"
+
+msgid "Send listening data to Google"
+msgstr "Отправлять историю прослушивания в Google"
+
+msgid "Sepia"
+msgstr "Сепия"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Show less"
+msgstr "Свернуть"
+
+msgid "Show more"
+msgstr "Показать ещё"
+
+msgid "Show what you're listening to on your Discord profile"
+msgstr "Показывать, что вы слушаете, в профиле Discord"
+
+msgid "Sign in with browser"
+msgstr "Войти через браузер"
+
+msgid "Silent startup"
+msgstr "Тихий запуск"
+
+msgid "Skip"
+msgstr "Пропустить"
+
+msgid "Skip silent parts"
+msgstr "Пропускать тишину"
+
+msgid "Skip sponsor parts of video"
+msgstr "Пропускать спонсорские фрагменты"
+
+msgid "Sleep timer"
+msgstr "Таймер сна"
+
+msgid "Small activity image URL"
+msgstr "URL картинки активности"
+
+msgid "Smoothly transition between songs by fading out the current track while fading in the next one."
+msgstr "Плавный переход между треками: затухание текущего и появление следующего."
+
+msgid "Song info"
+msgstr "О треке"
+
+msgid "Songs"
+msgstr "Песни"
+
+msgid "Songs played"
+msgstr "Прослушано песен"
+
+msgid "Songs you like will appear here"
+msgstr "Здесь появятся песни, которые вам нравятся"
+
+msgid "Source code and releases"
+msgstr "Исходный код и релизы"
+
+msgid "Sponsor"
+msgstr "Спонсор"
+
+msgid "SponsorBlock"
+msgstr "SponsorBlock"
+
+msgid "SponsorBlock categories"
+msgstr "Категории SponsorBlock"
+
+msgid "Start minimized to tray"
+msgstr "Запускать свёрнутым в трей"
+
+msgid "Start radio"
+msgstr "Запустить радио"
+
+msgid "Statistics"
+msgstr "Статистика"
+
+msgid "Stream from YouTube and YouTube Music with no ads, no tracking, no limits. Your music, your way."
+msgstr "Стриминг из YouTube и YouTube Music без рекламы, слежки и ограничений. Ваша музыка — по-вашему."
+
+msgid "Such as Music Video, Lyrics Video, Podcasts, and more"
+msgstr "Клипы, лирик-видео, подкасты и другое"
+
+msgid "Support Aira development"
+msgstr "Поддержать разработку Aira"
+
+msgid "Surface color"
+msgstr "Цвет поверхности"
+
+msgid "Surface color (HEX)"
+msgstr "Цвет поверхности (HEX)"
+
+msgid "Sweep a low-pass/high-pass filter during the crossfade"
+msgstr "Плавно менять фильтр низких/высоких частот во время кроссфейда"
+
+msgid "Theme"
+msgstr "Тема"
+
+msgid "Third party libraries"
+msgstr "Сторонние библиотеки"
+
+msgid "Third-party libraries"
+msgstr "Сторонние библиотеки"
+
+msgid "This year"
+msgstr "Этот год"
+
+msgid "Top song"
+msgstr "Лучшая песня"
+
+msgid "Total listened time"
+msgstr "Общее время прослушивания"
+
+msgid "Track your listening history locally for statistics and local mix"
+msgstr "Хранить историю прослушивания локально для статистики и локального микса"
+
+msgid "Tracks to preload"
+msgstr "Треков для предзагрузки"
+
+msgid "Treble Boost"
+msgstr "Усиление высоких"
+
+msgid "Trim leading and in-track silence"
+msgstr "Обрезать тишину в начале и внутри трека"
+
+msgid "Try different keywords or choose another filter."
+msgstr "Попробуйте другие слова или выберите другой фильтр."
+
+msgid "URL for the first Discord button. Use {{videoId}} for the current track."
+msgstr "URL первой кнопки Discord. Используйте {{videoId}} для текущего трека."
+
+msgid "URL for the second Discord button."
+msgstr "URL второй кнопки Discord."
+
+msgid "Unknown artist"
+msgstr "Неизвестный исполнитель"
+
+msgid "Upload your listening history to YouTube Music server. It will make YouTube Music recommendation system better. Working only if logged in."
+msgstr "Отправлять историю прослушивания на сервер YouTube Music для улучшения рекомендаций. Работает только после входа."
+
+msgid "Use a proxy for network requests"
+msgstr "Использовать прокси для сетевых запросов"
+
+msgid "User token"
+msgstr "Токен пользователя"
+
+msgid "Username"
+msgstr "Имя пользователя"
+
+msgid "V-Shape"
+msgstr "V-образный"
+
+msgid "Version"
+msgstr "Версия"
+
+msgid "Video download quality"
+msgstr "Качество скачиваемого видео"
+
+msgid "Video quality"
+msgstr "Качество видео"
+
+msgid "Videos"
+msgstr "Видео"
+
+msgid "Vocal Boost"
+msgstr "Усиление вокала"
+
+msgid "Volume normalization"
+msgstr "Нормализация громкости"
+
+msgid "Welcome to Aira"
+msgstr "Добро пожаловать в Aira"
+
+msgid "When off, only audio is downloaded for video tracks. Regular songs are not affected."
+msgstr "Если выключено, для видеотреков скачивается только аудио. Обычные песни не затрагиваются."
+
+msgid "YouTube account"
+msgstr "Аккаунт YouTube"
+
+msgid "YouTube subtitle language"
+msgstr "Язык субтитров YouTube"
+
+msgid "YouTube subtitle translation language"
+msgstr "Язык перевода субтитров YouTube"
+
+msgid "YouTube transcript"
+msgstr "Транскрипт YouTube"
+
+msgid "Your Local Playlists"
+msgstr "Ваши локальные плейлисты"
+
+msgid "Your library"
+msgstr "Ваша библиотека"
+
+msgid "Your local playlists"
+msgstr "Ваши локальные плейлисты"
+
+msgid "Your recently played"
+msgstr "Недавно прослушанные"
+
+msgid "Your top albums"
+msgstr "Лучшие альбомы"
+
+msgid "Your top artists"
+msgstr "Лучшие исполнители"
+
+msgid "Your top tracks"
+msgstr "Лучшие треки"
+
+msgid "Dislike"
+msgstr "Не нравится"
+
+msgid "Remove dislike"
+msgstr "Убрать отметку «Не нравится»"
+
+msgid "Fullscreen lyrics"
+msgstr "Текст во весь экран"
+
+msgid "Remove from playlist"
+msgstr "Убрать из плейлиста"
+
+msgid "Set"
+msgstr "Установить"
+
+msgid "min"
+msgstr "мин"
+
+msgid "Loading lyrics:"
+msgstr "Загрузка текста:"
+
+msgid "Aira is built with these open-source libraries. Full license texts are available in the project repository."
+msgstr "Aira создана на этих библиотеках с открытым исходным кодом. Полные тексты лицензий доступны в репозитории проекта."
+
+msgid "Follow your favorite artists on YouTube Music to see new releases and updates here."
+msgstr "Подпишитесь на любимых исполнителей в YouTube Music, чтобы видеть здесь новые релизы и обновления."
+
+msgid "Sleep Timer"
+msgstr "Таймер сна"
+
+msgid "End of song"
+msgstr "После песни"
+
+msgid "Turn off"
+msgstr "Выключить"
+
+msgid "5 min"
+msgstr "5 мин"
+
+msgid "10 min"
+msgstr "10 мин"
+
+msgid "15 min"
+msgstr "15 мин"
+
+msgid "30 min"
+msgstr "30 мин"
+
+msgid "45 min"
+msgstr "45 мин"
+
+msgid "1 hour"
+msgstr "1 час"
+
+msgid "Notifications"
+msgstr "Уведомления"
+
+msgid "Disliked"
+msgstr "Не нравится"
+
+msgid "Disliked songs"
+msgstr "Песни, которые не нравятся"
+
+msgid "Songs you dislike will appear here"
+msgstr "Здесь появятся песни, отмеченные «Не нравится»"
+

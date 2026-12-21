@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod background;
 mod browser_login;
+mod localization;
+mod playback_effects;
 mod platform_win;
 
 use std::cell::RefCell;
@@ -40,7 +43,9 @@ use aira_core::{
     HomeFeed, LikeStatus, ResolvedMedia, Store, Track,
 };
 use aira_player::MpvPlayer;
-use aira_ui::{AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem};
+use aira_ui::{
+    AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem, TrayPopupWindow,
+};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
 };
@@ -159,6 +164,49 @@ fn configure_catalog_network(catalog: &mut Catalog, settings: &AppSettings) {
     }
 }
 
+/// Push the combined effects (EQ/normalise/skip-silent/pitch/DJ/fade gain) to libmpv.
+fn apply_player_audio(
+    player: &MpvPlayer,
+    settings: &AppSettings,
+    volume: f32,
+    muted: bool,
+    stage: playback_effects::FadeStage,
+    last_signature: &mut String,
+) {
+    let dj = stage.dj_cutoffs(settings.playback.crossfade_dj_mode);
+    let filter = playback_effects::build_audio_filter(&settings.playback, &settings.equalizer, dj);
+    let signature = filter.clone().unwrap_or_default();
+    if signature != *last_signature {
+        let _ = player.set_audio_filter(&signature);
+        *last_signature = signature;
+    }
+    let _ = player.set_rate(settings.playback.playback_speed as f64);
+    let gain = playback_effects::master_gain(volume, muted, stage);
+    let _ = player.set_volume((gain * 100.0) as f64);
+    let _ = player.set_mute(muted);
+}
+
+/// Push the loaded (or cleared) custom background into the Slint root.
+fn sync_background_to_ui(
+    ui: &AppWindow,
+    settings: &AppSettings,
+    background: &background::BackgroundState,
+) {
+    let a = &settings.appearance;
+    ui.set_background_image_path(a.background_image.clone().into());
+    ui.set_background_brightness(a.background_brightness);
+    ui.set_background_blur(a.background_blur);
+    ui.set_background_opacity(a.background_opacity);
+    ui.set_background_image_opacity(a.background_opacity);
+    let active = background.is_active();
+    if let Some(image) = background.current_image() {
+        ui.set_background_image(image);
+    } else {
+        ui.set_background_image(Image::default());
+    }
+    ui.set_background_image_enabled(active);
+}
+
 fn main() -> anyhow::Result<()> {
     let dir = app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -273,6 +321,7 @@ fn main() -> anyhow::Result<()> {
     let ui = AppWindow::new()?;
     apply_theme_to_ui(&ui, &settings);
     sync_settings_to_ui(&ui, &settings);
+    localization::apply_slint_language(&settings.content.language);
     ui.set_show_onboarding(settings.general.open_app_time == 1);
     ui.set_volume(volume);
     ui.set_audio_quality(
@@ -416,8 +465,17 @@ fn main() -> anyhow::Result<()> {
         discord_key: String::new(),
         discord_last_attempt: None,
         tray,
+        tray_popup: None,
+        tray_popup_open: false,
+        tray_popup_opened_at: Instant::now() - Duration::from_secs(10),
         _platform_window: platform_window,
         _hotkeys: hotkeys,
+        background: background::BackgroundState::default(),
+        background_dirty_at: None,
+        fade_stage: playback_effects::FadeStage::None,
+        fade_in_started: None,
+        last_filter_signature: String::new(),
+        preloaded_streams: Arc::new(Mutex::new(HashMap::new())),
         muted: false,
         catalog,
         store,
@@ -504,6 +562,7 @@ fn main() -> anyhow::Result<()> {
         island: None,
         island_open: false,
         island_expanded: false,
+        island_shrink_at: None,
         pending_update_url: String::new(),
         pending_restore_path: None,
         track_menu_target: None,
@@ -513,6 +572,20 @@ fn main() -> anyhow::Result<()> {
     install_models(&ui, &state.borrow());
     install_callbacks(&ui, &state, &event_tx);
     setup_island(&ui, &state);
+    setup_tray_popup(&ui, &state);
+    {
+        let mut st = state.borrow_mut();
+        st.reload_background(&ui);
+        // Restore a persisted sleep timer (extension key; old backend lost it on exit).
+        let pb = &st.settings.playback;
+        if pb.sleep_timer_end_of_track {
+            st.sleep_end_of_track = true;
+        } else if pb.sleep_timer_minutes > 0 {
+            st.sleep_deadline =
+                Some(Instant::now() + Duration::from_secs(pb.sleep_timer_minutes as u64 * 60));
+        }
+        st.sync_sleep_timer_ui(&ui);
+    }
     {
         // Restore a saved YouTube Music session into the freshly built catalog (manual cookie
         // or rustypipe's persisted OAuth token).
@@ -911,6 +984,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     };
     ui.set_account_name(account_label.into());
     ui.set_app_language(language_label_from_code(&settings.content.language).into());
+    ui.set_onboarding_language(language_label_from_code(&settings.content.language).into());
     ui.set_content_country(settings.content.location.clone().into());
     ui.set_audio_quality(match settings.playback.audio_quality {
         AudioQuality::High => "high",
@@ -945,8 +1019,13 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_silent_startup(settings.desktop.silent_startup);
     ui.set_preload_count(settings.playback.media_preload_count.to_string().into());
     ui.set_crossfade_enabled(settings.playback.crossfade_enabled);
+    ui.set_automix_enabled(settings.playback.automix_enabled);
+    ui.set_crossfade_dj_mode(settings.playback.crossfade_dj_mode);
+    ui.set_normalize_volume(settings.playback.normalize_volume);
+    ui.set_skip_silent(settings.playback.skip_silent);
+    ui.set_pitch_semitones(settings.playback.pitch_semitones.to_string().into());
     ui.set_crossfade_duration(
-        if settings.playback.crossfade_duration_ms == 0 {
+        if settings.playback.crossfade_duration_ms == 0 || settings.playback.automix_enabled {
             "Auto".to_string()
         } else {
             format!("{}s", settings.playback.crossfade_duration_ms / 1000)
@@ -980,6 +1059,12 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_cat_filler(cats.filler);
     ui.set_backup_downloaded(settings.backup.backup_downloaded);
     ui.set_auto_check_updates(settings.updates.auto_check_for_updates);
+    let appearance = &settings.appearance;
+    ui.set_background_image_path(appearance.background_image.clone().into());
+    ui.set_background_brightness(appearance.background_brightness);
+    ui.set_background_blur(appearance.background_blur);
+    ui.set_background_opacity(appearance.background_opacity);
+    ui.set_background_image_opacity(appearance.background_opacity);
     let eq = &settings.equalizer;
     ui.set_eq_enabled(eq.enabled);
     ui.set_eq_preset(if eq.preset_name.is_empty() {
@@ -2334,16 +2419,11 @@ fn install_callbacks(
             s.saved_volume = v;
             if s.muted {
                 s.muted = false;
-                if let Some(player) = &s.player {
-                    let _ = player.set_mute(false);
-                }
             }
             ui.set_volume(v);
-            if let Some(player) = &s.player {
-                let _ = player.set_volume(v as f64 * 100.0);
-            }
             let _ = s.store.set_setting("volume", &format!("{v:.4}"));
             s.settings.playback.player_volume = v;
+            s.apply_playback_processing();
             let _ = s.settings.save(&s.store);
         });
     }
@@ -2385,6 +2465,39 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 s.handle_setting_changed(&ui, &section, &value);
             }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_background_setting_changed(move |field, value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let v = value.clamp(0.0, 1.0);
+            match field.as_str() {
+                "brightness" => {
+                    s.settings.appearance.background_brightness = 0.25 + v * 1.5;
+                    s.settings.appearance.clamp_background_in_place();
+                    ui.set_background_brightness(s.settings.appearance.background_brightness);
+                    // Reprocessing blur/brightness is debounced to avoid re-blurring on every drag tick.
+                    s.background_dirty_at = Some(Instant::now() + Duration::from_millis(160));
+                }
+                "blur" => {
+                    s.settings.appearance.background_blur = v * 40.0;
+                    s.settings.appearance.clamp_background_in_place();
+                    ui.set_background_blur(s.settings.appearance.background_blur);
+                    s.background_dirty_at = Some(Instant::now() + Duration::from_millis(160));
+                }
+                "opacity" => {
+                    s.settings.appearance.background_opacity = 0.1 + v * 0.9;
+                    s.settings.appearance.clamp_background_in_place();
+                    let op = s.settings.appearance.background_opacity;
+                    ui.set_background_opacity(op);
+                    ui.set_background_image_opacity(op);
+                }
+                _ => return,
+            }
+            let _ = s.settings.save(&s.store);
         });
     }
     {
@@ -2548,6 +2661,8 @@ fn install_callbacks(
                 if !language.trim().is_empty() {
                     s.settings.content.language = language_code_from_label(&language);
                 }
+                localization::apply_slint_language(&s.settings.content.language);
+                ui.set_app_language(language_label_from_code(&s.settings.content.language).into());
                 let _ = s.settings.save(&s.store);
                 ui.set_show_onboarding(false);
             }
@@ -3247,8 +3362,17 @@ struct AppState {
     discord_key: String,
     discord_last_attempt: Option<Instant>,
     tray: Option<platform_win::TrayIcon>,
+    tray_popup: Option<Rc<TrayPopupWindow>>,
+    tray_popup_open: bool,
+    tray_popup_opened_at: Instant,
     _platform_window: Option<platform_win::MessageWindow>,
     _hotkeys: Option<platform_win::HotkeyManager>,
+    background: background::BackgroundState,
+    background_dirty_at: Option<Instant>,
+    fade_stage: playback_effects::FadeStage,
+    fade_in_started: Option<Instant>,
+    last_filter_signature: String,
+    preloaded_streams: Arc<Mutex<HashMap<String, ResolvedMedia>>>,
     muted: bool,
     catalog: Arc<Catalog>,
     store: Store,
@@ -3335,6 +3459,7 @@ struct AppState {
     island: Option<Rc<IslandWindow>>,
     island_open: bool,
     island_expanded: bool,
+    island_shrink_at: Option<Instant>,
     pending_update_url: String,
     pending_restore_path: Option<String>,
     track_menu_target: Option<Track>,
@@ -3385,8 +3510,17 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
         island.on_expand_changed(move |expanded| {
             let mut s = st.borrow_mut();
             s.island_expanded = expanded;
-            if let Some(isl) = s.island.clone() {
-                reposition_island(&isl, expanded);
+            if expanded {
+                // Old MiniPlayerWindow grows the OS window immediately when opening, then shrinks
+                // only after IslandAnimationMs + 80ms; keep the expanded window alive while the
+                // Slint capsule animates shut and shrink in tick_integrations.
+                s.island_shrink_at = None;
+                if let Some(isl) = s.island.clone() {
+                    reposition_island(&isl, true);
+                }
+            } else {
+                s.island_shrink_at =
+                    Some(Instant::now() + Duration::from_millis(400));
             }
         });
     }
@@ -3400,6 +3534,7 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             }
             s.island_open = false;
             s.island_expanded = false;
+            s.island_shrink_at = None;
         });
     }
     {
@@ -3487,14 +3622,9 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             s.saved_volume = v;
             if s.muted {
                 s.muted = false;
-                if let Some(player) = &s.player {
-                    let _ = player.set_mute(false);
-                }
             }
             ui.set_volume(v);
-            if let Some(player) = &s.player {
-                let _ = player.set_volume(v as f64 * 100.0);
-            }
+            s.apply_playback_processing();
             let _ = s.store.set_setting("volume", &format!("{v:.4}"));
             s.settings.playback.player_volume = v;
             let _ = s.settings.save(&s.store);
@@ -3512,6 +3642,44 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     }
     state.borrow_mut().island = Some(Rc::new(island));
     state.borrow_mut().sync_island();
+}
+
+/// Create the custom Slint tray popup window once at startup. It is hidden until the tray icon's
+/// right-click callback asks for it; clicking a row routes through the same `handle_tray_action`
+/// path the native menu used, and also works for the tray's left-click restore.
+fn setup_tray_popup(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let popup = match TrayPopupWindow::new() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[tray] failed to create popup window: {e}");
+            return;
+        }
+    };
+    {
+        let st = state.clone();
+        let w = ui.as_weak();
+        popup.on_chosen(move |choice| {
+            let Some(ui) = w.upgrade() else { return };
+            let action = match choice.as_str() {
+                "open" => platform_win::TrayMenuAction::OpenApp,
+                "play-pause" => platform_win::TrayMenuAction::PlayPause,
+                "previous" => platform_win::TrayMenuAction::Previous,
+                "next" => platform_win::TrayMenuAction::Next,
+                "like" => platform_win::TrayMenuAction::Like,
+                "shuffle" => platform_win::TrayMenuAction::Shuffle,
+                "repeat" => platform_win::TrayMenuAction::Repeat,
+                "mini-player" => platform_win::TrayMenuAction::ToggleMiniPlayer,
+                "quit" => platform_win::TrayMenuAction::Quit,
+                _ => return,
+            };
+            {
+                let mut s = st.borrow_mut();
+                s.hide_tray_popup();
+            }
+            st.borrow_mut().handle_tray_action(&ui, action);
+        });
+    }
+    state.borrow_mut().tray_popup = Some(Rc::new(popup));
 }
 
 /// Main window position/size in Slint's physical units (`Window::size()` / `position()`).
@@ -3625,6 +3793,105 @@ impl AppState {
         island.set_cover(cover);
     }
 
+    fn reload_background(&mut self, ui: &AppWindow) {
+        let previous_error = self.background.error.clone();
+        let _ = self.background.apply(&self.settings.appearance);
+        sync_background_to_ui(ui, &self.settings, &self.background);
+        if self.background.error.is_some() && self.background.error != previous_error {
+            let lang = &self.settings.content.language;
+            let headline = localization::host_text(lang, "background_load_error");
+            ui.set_status_text(
+                format!("{headline}: {}", self.background.error.as_deref().unwrap_or(""))
+                    .into(),
+            );
+        }
+    }
+
+    fn tick_background(&mut self, ui: &AppWindow) {
+        let now = Instant::now();
+        if let Some(at) = self.background_dirty_at {
+            if now >= at {
+                self.background_dirty_at = None;
+                self.reload_background(ui);
+                return;
+            }
+        }
+        if let background::TickResult::Frame(image) = self.background.tick(now) {
+            ui.set_background_image(image);
+        }
+    }
+
+    fn open_tray_popup(&mut self, ui: &AppWindow, cursor: (i32, i32)) {
+        let Some(popup) = self.tray_popup.clone() else {
+            return;
+        };
+        let visible = main_window_native_visible(ui);
+        let labels = localization::tray_menu_labels(&self.settings.content.language);
+        popup.set_window_visible(visible);
+        popup.set_is_playing(self.last_is_playing);
+        popup.set_previous_enabled(self.queue_index.map(|i| i > 0).unwrap_or(false));
+        popup.set_next_enabled(
+            self.queue_index
+                .map(|i| i + 1 < self.queue.len())
+                .unwrap_or(false),
+        );
+        popup.set_mini_player_open(self.island_open);
+        popup.set_liked(
+            self.current_track
+                .as_ref()
+                .map(|t| self.store.is_liked(&t.id))
+                .unwrap_or(false),
+        );
+        popup.set_lbl_open_app(labels.open_app.clone().into());
+        popup.set_lbl_play(labels.play.clone().into());
+        popup.set_lbl_pause(labels.pause.clone().into());
+        popup.set_lbl_previous(labels.previous.clone().into());
+        popup.set_lbl_next(labels.next.clone().into());
+        popup.set_lbl_like(labels.like.clone().into());
+        popup.set_lbl_unlike(labels.unlike.clone().into());
+        popup.set_lbl_shuffle(labels.shuffle.clone().into());
+        popup.set_lbl_repeat(labels.repeat.clone().into());
+        popup.set_lbl_open_mini(labels.open_mini_player.clone().into());
+        popup.set_lbl_close_mini(labels.close_mini_player.clone().into());
+        popup.set_lbl_quit(labels.quit.clone().into());
+        let logical_height = if visible { 311.0 } else { 354.0 };
+        let _ = popup.show();
+        popup
+            .window()
+            .set_size(slint::LogicalSize::new(248.0, logical_height));
+        let scale = popup.window().scale_factor().max(1.0);
+        let pw = (248.0 * scale).round() as i32;
+        let ph = (logical_height * scale).round() as i32;
+        let (x, y) = platform_win::tray_popup_position_at_cursor(cursor, (pw, ph));
+        popup
+            .window()
+            .set_position(slint::WindowPosition::Physical(slint::PhysicalPosition::new(x, y)));
+        platform_win::configure_tray_popup_window(platform_win::TRAY_POPUP_TITLE, x, y, pw, ph);
+        platform_win::focus_window_by_title(platform_win::TRAY_POPUP_TITLE);
+        self.tray_popup_open = true;
+        self.tray_popup_opened_at = Instant::now();
+    }
+
+    fn hide_tray_popup(&mut self) {
+        if let Some(popup) = self.tray_popup.clone() {
+            let _ = popup.hide();
+        }
+        self.tray_popup_open = false;
+    }
+
+    fn tick_tray_popup(&mut self) {
+        if !self.tray_popup_open {
+            return;
+        }
+        // Ignore the first frames while Windows settles activation after ShowWindow.
+        if self.tray_popup_opened_at.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        if !platform_win::is_window_title_foreground(platform_win::TRAY_POPUP_TITLE) {
+            self.hide_tray_popup();
+        }
+    }
+
     /// Persist the main window flags exactly like old `persistMainWindowPrefs`: a maximized
     /// window only stores `maximized=true` and keeps the previous floating rect, a minimized
     /// window never overwrites the saved coordinates.
@@ -3691,27 +3958,35 @@ impl AppState {
     }
 
     fn restore_main_window(&mut self, ui: &AppWindow) {
+        // Ensure Slint's own visibility flag and the native HWND agree before focusing: a hidden
+        // Slint window on Windows is re-shown with SW_SHOW, and minimised windows are restored.
         let _ = ui.show();
         set_main_window_native_visible(ui, true);
         ui.window().set_minimized(false);
         focus_main_window(ui);
+        // Some Windows shells deactivate the foreground lock right after a tray click; retry on
+        // the next UI tick if the first SetForegroundWindow was refused while hidden.
+        if !platform_win::is_window_title_foreground("Aira") {
+            focus_main_window(ui);
+        }
     }
 
     fn toggle_main_window_from_tray(&mut self, ui: &AppWindow) {
         let visible = main_window_native_visible(ui);
         // A single shell click can surface as several notifications (NIN_SELECT followed by a
-        // legacy button-up / double-click). Suppress repeats, and never let a trailing event
-        // from the click that just hid the window immediately re-open it.
+        // legacy button-up / double-click). Suppress repeats within a short window, and never let
+        // a trailing duplicate event from the click that just hid the window re-open it.
         if self.last_tray_toggle.elapsed() < Duration::from_millis(650) {
             return;
         }
         if !visible {
             if let Some(hidden) = self.last_tray_hide {
-                if hidden.elapsed() < Duration::from_millis(1100) {
+                if hidden.elapsed() < Duration::from_millis(250) {
                     return;
                 }
             }
         }
+        self.hide_tray_popup();
         self.last_tray_toggle = Instant::now();
         if visible && !ui.window().is_minimized() {
             self.hide_main_window(ui);
@@ -3729,6 +4004,7 @@ impl AppState {
             island.set_expanded(false);
             self.island_open = false;
             self.island_expanded = false;
+            self.island_shrink_at = None;
         } else {
             self.island_open = true;
             self.island_expanded = false;
@@ -3780,6 +4056,7 @@ impl AppState {
                 let code = language_code_from_label(value);
                 self.settings.content.language = code;
                 ui.set_app_language(value.to_string().into());
+                localization::apply_slint_language(&self.settings.content.language);
             }
             "content-country" => {
                 self.settings.content.location = value.to_string();
@@ -3891,14 +4168,61 @@ impl AppState {
                     self.settings.playback.media_preload_count = v.min(5);
                 }
             }
-            "crossfade-enabled" => self.settings.playback.crossfade_enabled = bool_val,
+            "crossfade-enabled" => {
+                self.settings.playback.crossfade_enabled = bool_val;
+                self.reset_fade_state();
+                self.apply_playback_processing();
+            }
+            "automix-enabled" => {
+                self.settings.playback.automix_enabled = bool_val;
+                if bool_val {
+                    self.settings.playback.crossfade_duration_ms = 0;
+                }
+                self.reset_fade_state();
+                self.apply_playback_processing();
+            }
+            "crossfade-dj-mode" => {
+                self.settings.playback.crossfade_dj_mode = bool_val;
+                self.apply_playback_processing();
+            }
+            "normalize-volume" => {
+                self.settings.playback.normalize_volume = bool_val;
+                self.apply_playback_processing();
+            }
+            "skip-silent" => {
+                self.settings.playback.skip_silent = bool_val;
+                self.apply_playback_processing();
+            }
+            "pitch-semitones" => {
+                if let Ok(v) = value.trim().trim_start_matches('+').parse::<i32>() {
+                    let semis = v.clamp(-12, 12);
+                    self.settings.playback.pitch_semitones = semis;
+                    ui.set_pitch_semitones(semis.to_string().into());
+                }
+                self.apply_playback_processing();
+            }
+            "background-pick" => {
+                let lang = self.settings.content.language.clone();
+                let title = localization::host_text(&lang, "background_pick_title");
+                if let Some(path) = platform_win::pick_image_file(&title) {
+                    self.settings.appearance.background_image = path;
+                    self.settings.appearance.clamp_background_in_place();
+                    self.reload_background(ui);
+                }
+            }
+            "background-clear" => {
+                self.settings.appearance.background_image.clear();
+                self.reload_background(ui);
+            }
             "crossfade-duration" => {
                 let ms = if value.eq_ignore_ascii_case("auto") {
                     0
                 } else {
                     value.trim_end_matches('s').parse::<u32>().unwrap_or(0) * 1000
                 };
-                self.settings.playback.crossfade_duration_ms = ms;
+                self.settings.playback.set_crossfade_duration_ms(ms);
+                self.reset_fade_state();
+                self.apply_playback_processing();
             }
             "lyrics-provider" => {
                 self.settings.lyrics.provider = match value.to_ascii_lowercase().as_str() {
@@ -4408,6 +4732,10 @@ impl AppState {
             });
         }
         self.catalog = new_catalog;
+        // Media resolved with the old locale/cookie/proxy may no longer be valid.
+        if let Ok(mut map) = self.preloaded_streams.lock() {
+            map.clear();
+        }
         Ok(())
     }
 
@@ -5680,6 +6008,7 @@ impl AppState {
                             };
                             match created {
                                 Ok(p) => {
+
                                     self.player = Some(p);
                                     self.player_video_mode = want_video_window;
                                     self.apply_playback_processing();
@@ -5691,6 +6020,14 @@ impl AppState {
                                 }
                             }
                         }
+                        // New stream: reset fade state and enable the incoming fade-in when
+                        // crossfade/AutoMix is active.
+                        self.fade_stage = playback_effects::FadeStage::None;
+                        self.fade_in_started = if playback_effects::effective_crossfade_ms(&self.settings.playback) > 0 {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         let load_result = if let Some(player) = &self.player {
                             if let Some(vu) = video_url.as_deref() {
                                 if video_muxed {
@@ -5709,6 +6046,7 @@ impl AppState {
                             if let Some(player) = &self.player {
                                 let _ = player.stop();
                             }
+
                             self.player = None;
                             match MpvPlayer::new() {
                                 Ok(p) => {
@@ -6032,6 +6370,18 @@ impl AppState {
                 .unwrap_or(false);
         ui.set_detail_is_playing(detail_playing);
         let now = Instant::now();
+        self.tick_tray_popup();
+        self.tick_background(ui);
+        if let Some(at) = self.island_shrink_at {
+            if now >= at {
+                self.island_shrink_at = None;
+                if !self.island_expanded {
+                    if let Some(island) = self.island.clone() {
+                        reposition_island(&island, false);
+                    }
+                }
+            }
+        }
         self.maybe_autosave_window_state(ui);
         if self.pending_search_focus {
             self.pending_search_focus = false;
@@ -6043,6 +6393,11 @@ impl AppState {
                 if let Some(player) = &self.player {
                     let _ = player.set_paused(true);
                 }
+                self.sleep_deadline = None;
+                self.sleep_end_of_track = false;
+                self.settings.playback.sleep_timer_minutes = 0;
+                self.settings.playback.sleep_timer_end_of_track = false;
+                let _ = self.settings.save(&self.store);
                 self.last_is_playing = false;
                 ui.set_is_playing(false);
                 self.sleep_done_dialog(ui);
@@ -6162,39 +6517,34 @@ impl AppState {
                 use platform_win::TrayNotification;
                 match callback.event {
                     TrayNotification::Select
-                    | TrayNotification::KeySelect => {
+                    | TrayNotification::KeySelect
+                    | TrayNotification::DoubleClick => {
+                        // A left click dismisses an open tray popup first. If the popup was open,
+                        // don't also toggle the main window (matches native menu behaviour).
+                        if self.tray_popup_open {
+                            self.hide_tray_popup();
+                            return;
+                        }
                         // Old tray primaryAction: visible & not minimized -> hide to tray;
                         // hidden or minimized -> show, unminimize and bring to foreground.
                         self.toggle_main_window_from_tray(ui);
                     }
                     TrayNotification::ContextMenu => {
-                        let state = platform_win::TrayMenuState {
-                            window_visible: ui.window().is_visible(),
-                            is_playing: self.last_is_playing,
-                            previous_enabled: self.queue_index.map(|i| i > 0).unwrap_or(false),
-                            next_enabled: self
-                                .queue_index
-                                .map(|i| i + 1 < self.queue.len())
-                                .unwrap_or(false),
-                            mini_player_open: self.island_open,
-                            liked: self
-                                .current_track
-                                .as_ref()
-                                .map(|t| self.store.is_liked(&t.id))
-                                .unwrap_or(false),
+                        let cursor = if callback.x != 0 || callback.y != 0 {
+                            (callback.x, callback.y)
+                        } else {
+                            platform_win::cursor_position().unwrap_or((0, 0))
                         };
-                        let labels = platform_win::TrayMenuLabels::default();
-                        let action = self.tray.as_ref().and_then(|tray| {
-                            let (x, y) = if callback.x != 0 || callback.y != 0 {
-                                (callback.x, callback.y)
-                            } else {
-                                platform_win::cursor_position().unwrap_or((0, 0))
-                            };
-                            tray.show_menu(x, y, &state, &labels)
-                        });
-                        if let Some(action) = action {
-                            self.handle_tray_action(ui, action);
+                        // Right-click toggles the custom Slint tray popup (replaces the blocking
+                        // native TrackPopupMenuEx menu, which also risked RefCell re-entrancy).
+                        if self.tray_popup_open {
+                            self.hide_tray_popup();
+                        } else {
+                            self.open_tray_popup(ui, cursor);
                         }
+                    }
+                    TrayNotification::BalloonUserClick => {
+                        self.restore_main_window(ui);
                     }
                     _ => {}
                 }
@@ -6249,18 +6599,12 @@ impl AppState {
                 self.muted = !self.muted;
                 if self.muted {
                     self.saved_volume = self.volume;
-                    if let Some(player) = &self.player {
-                        let _ = player.set_mute(true);
-                    }
                 } else {
                     let v = self.saved_volume.clamp(0.0, 1.0);
                     self.volume = v;
                     ui.set_volume(v);
-                    if let Some(player) = &self.player {
-                        let _ = player.set_mute(false);
-                        let _ = player.set_volume(v as f64 * 100.0);
-                    }
                 }
+                self.apply_playback_processing();
             }
             HotkeyAction::Like => self.toggle_like_current(ui),
             HotkeyAction::Search => {
@@ -6341,10 +6685,11 @@ impl AppState {
         let v = v.clamp(0.0, 1.0);
         self.volume = v;
         self.saved_volume = v;
-        ui.set_volume(v);
-        if let Some(player) = &self.player {
-            let _ = player.set_volume(v as f64 * 100.0);
+        if self.muted && v > 0.0 {
+            self.muted = false;
         }
+        ui.set_volume(v);
+        self.apply_playback_processing();
         self.settings.playback.player_volume = v;
         let _ = self.settings.save(&self.store);
     }
@@ -6522,9 +6867,41 @@ impl AppState {
     }
 
     fn play_track(&mut self, ui: &AppWindow, track: Track, queue: Vec<Track>, index: usize) {
+        // "Play explicit content" off: skip marked tracks (best-effort title/album markers because
+        // the scraper's Track model has no explicit flag), wrapping forward to the next allowed
+        // queue entry instead of starting playback.
+        if !self.settings.content.explicit_content_enabled
+            && playback_effects::looks_explicit(&track.title, track.album.as_deref())
+        {
+            let len = queue.len();
+            let mut replacement = None;
+            if len > 1 {
+                for step in 1..len {
+                    let idx = (index + step) % len;
+                    if !playback_effects::looks_explicit(
+                        &queue[idx].title,
+                        queue[idx].album.as_deref(),
+                    ) {
+                        replacement = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = replacement {
+                let next = queue[idx].clone();
+                return self.play_track(ui, next, queue, idx);
+            }
+            self.last_is_playing = false;
+            ui.set_is_playing(false);
+            let lang = self.settings.content.language.clone();
+            ui.set_status_text(localization::host_text(&lang, "explicit_skipped").into());
+            return;
+        }
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
+        self.fade_stage = playback_effects::FadeStage::None;
+        self.fade_in_started = None;
         self.stream_retry_count = 0;
         let queue_changed = self.queue.len() != queue.len()
             || self.queue.iter().zip(&queue).any(|(a, b)| a.id != b.id);
@@ -6666,6 +7043,83 @@ impl AppState {
                 }),
             });
             return;
+        }
+        // "Tracks to preload": use a resolved media entry prepared for the next queue entry.
+        let preload_key = format!("{}:{}:{}:{}", track.id, quality, video_quality, include_video);
+        let preloaded = self
+            .preloaded_streams
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&preload_key));
+        if let Some(media) = preloaded {
+            let _ = self.event_tx.send(UiEvent::StreamResolved {
+                seq,
+                track,
+                result: Ok(media),
+            });
+            return;
+        }
+        // Kick off prefetch of the upcoming track when the setting is enabled (legacy player
+        // clamped 0..1 effective preload slots).
+        if self.settings.playback.effective_media_preload_count() > 0 && self.queue.len() > 1 {
+            let len = self.queue.len();
+            let cur = index.min(len - 1);
+            let next_idx = if self.shuffle_on && self.shuffle_order.len() == len {
+                self.shuffle_order
+                    .iter()
+                    .position(|&i| i == cur)
+                    .map(|p| self.shuffle_order[(p + 1) % len])
+                    .unwrap_or((cur + 1) % len)
+            } else if cur + 1 < len {
+                cur + 1
+            } else if self.repeat_mode == "all" {
+                0
+            } else {
+                usize::MAX
+            };
+            if next_idx < len && next_idx != cur {
+                let candidate = &self.queue[next_idx];
+                let blocked = !self.settings.content.explicit_content_enabled
+                    && playback_effects::looks_explicit(&candidate.title, candidate.album.as_deref());
+                let downloaded = self
+                    .store
+                    .download_record(&candidate.id)
+                    .ok()
+                    .flatten()
+                    .map(|r| Path::new(&r.file_path).exists())
+                    .unwrap_or(false);
+                if !blocked && !downloaded && candidate.id != track_id {
+                    let key = format!(
+                        "{}:{}:{}:{}",
+                        candidate.id, quality, video_quality, include_video
+                    );
+                    let already = self
+                        .preloaded_streams
+                        .lock()
+                        .map(|m| m.contains_key(&key))
+                        .unwrap_or(false);
+                    if !already {
+                        let pcatalog = self.catalog.clone();
+                        let pquality = quality.clone();
+                        let pvideo_quality = video_quality.clone();
+                        let pid = candidate.id.clone();
+                        let pmap = self.preloaded_streams.clone();
+                        self.runtime.spawn(async move {
+                            if let Ok(media) = pcatalog
+                                .resolve_media(&pid, &pquality, &pvideo_quality, include_video)
+                                .await
+                            {
+                                if let Ok(mut map) = pmap.lock() {
+                                    if map.len() > 8 {
+                                        map.clear();
+                                    }
+                                    map.insert(key, media);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
         }
         self.runtime.spawn(async move {
             let result = catalog
@@ -6827,13 +7281,16 @@ impl AppState {
         }
     }
 
-    fn apply_playback_processing(&self) {
+    fn apply_playback_processing(&mut self) {
         if let Some(player) = &self.player {
-            let eq = &self.settings.equalizer;
-            let _ = player.set_equalizer(eq.enabled, eq.preamp, &eq.band_amps);
-            let _ = player.set_rate(self.settings.playback.playback_speed as f64);
-            let _ = player.set_volume(self.volume as f64 * 100.0);
-            let _ = player.set_mute(self.muted);
+            apply_player_audio(
+                player,
+                &self.settings,
+                self.volume,
+                self.muted,
+                self.fade_stage,
+                &mut self.last_filter_signature,
+            );
         }
     }
 
@@ -6853,6 +7310,9 @@ impl AppState {
     fn sleep_done_dialog(&mut self, ui: &AppWindow) {
         self.sleep_deadline = None;
         self.sleep_end_of_track = false;
+        self.settings.playback.sleep_timer_minutes = 0;
+        self.settings.playback.sleep_timer_end_of_track = false;
+        let _ = self.settings.save(&self.store);
         self.sync_sleep_timer_ui(ui);
         ui.set_dlg_kind("info".into());
         ui.set_dlg_section("sleep-done".into());
@@ -6864,17 +7324,26 @@ impl AppState {
     }
 
     fn set_sleep_timer(&mut self, ui: &AppWindow, minutes: u32) {
+        let lang = self.settings.content.language.clone();
         if minutes == 0 {
             self.sleep_deadline = None;
             self.sleep_end_of_track = false;
+            self.settings.playback.sleep_timer_minutes = 0;
+            self.settings.playback.sleep_timer_end_of_track = false;
+            let _ = self.settings.save(&self.store);
             self.sync_sleep_timer_ui(ui);
-            ui.set_status_text("Sleep Timer".into());
+            ui.set_status_text(localization::host_text(&lang, "sleep_timer_off").into());
             return;
         }
         self.sleep_deadline = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
         self.sleep_end_of_track = false;
+        self.settings.playback.sleep_timer_minutes = minutes;
+        self.settings.playback.sleep_timer_end_of_track = false;
+        let _ = self.settings.save(&self.store);
         self.sync_sleep_timer_ui(ui);
-        ui.set_status_text(format!("Sleep Timer - {minutes} minute(s)").into());
+        ui.set_status_text(
+            format!("{}: {minutes} min", localization::host_text(&lang, "sleep_timer_set")).into(),
+        );
     }
 
     fn set_sleep_timer_value(&mut self, ui: &AppWindow, value: &str) {
@@ -6889,10 +7358,14 @@ impl AppState {
             return;
         }
         if v.eq_ignore_ascii_case("end") {
+            let lang = self.settings.content.language.clone();
             self.sleep_deadline = None;
             self.sleep_end_of_track = true;
+            self.settings.playback.sleep_timer_minutes = 0;
+            self.settings.playback.sleep_timer_end_of_track = true;
+            let _ = self.settings.save(&self.store);
             self.sync_sleep_timer_ui(ui);
-            ui.set_status_text("Sleep Timer - End of song".into());
+            ui.set_status_text(localization::host_text(&lang, "sleep_timer_end_of_track").into());
             ui.set_show_sleep_sheet(false);
             return;
         }
@@ -6905,6 +7378,11 @@ impl AppState {
                 ui.set_status_text("Please set the correct format time".into());
             }
         }
+    }
+
+    fn reset_fade_state(&mut self) {
+        self.fade_stage = playback_effects::FadeStage::None;
+        self.fade_in_started = None;
     }
 
     fn download_track(&mut self, ui: &AppWindow, track: Track) {
@@ -7351,6 +7829,41 @@ impl AppState {
             }
         }
         let dur = self.duration;
+        // ---- Crossfade / AutoMix / DJ fade envelope ----
+        let xf_ms = playback_effects::effective_crossfade_ms(&self.settings.playback);
+        if playing && xf_ms > 0 {
+            let fade_in = self.fade_in_started.and_then(|started| {
+                let progress =
+                    started.elapsed().as_secs_f32() * 1000.0 / playback_effects::CROSSFADE_FADE_IN_MS as f32;
+                (progress < 1.0).then_some(progress)
+            });
+            if fade_in.is_none() {
+                self.fade_in_started = None;
+            }
+            let stage = playback_effects::fade_stage(time, dur, xf_ms, fade_in);
+            if stage != self.fade_stage {
+                self.fade_stage = stage;
+                apply_player_audio(
+                    player,
+                    &self.settings,
+                    self.volume,
+                    self.muted,
+                    stage,
+                    &mut self.last_filter_signature,
+                );
+            }
+        } else if self.fade_stage != playback_effects::FadeStage::None || self.fade_in_started.is_some() {
+            self.fade_stage = playback_effects::FadeStage::None;
+            self.fade_in_started = None;
+            apply_player_audio(
+                player,
+                &self.settings,
+                self.volume,
+                self.muted,
+                playback_effects::FadeStage::None,
+                &mut self.last_filter_signature,
+            );
+        }
         let frac = if dur > 0.5 {
             (time / dur).clamp(0.0, 1.0) as f32
         } else {
@@ -7477,15 +7990,25 @@ impl AppState {
                     || (dur <= 0.5 && time > 0.5)));
         if !self.ended && loaded_long_enough && reached_end {
             self.ended = true;
+            // Sleep timer "end of current track": stop here instead of advancing the queue.
             if self.sleep_end_of_track {
-                if let Some(player) = &self.player {
-                    let _ = player.set_paused(true);
-                }
+                self.sleep_end_of_track = false;
+                self.sleep_deadline = None;
+                self.settings.playback.sleep_timer_minutes = 0;
+                self.settings.playback.sleep_timer_end_of_track = false;
+                let _ = self.settings.save(&self.store);
+                let _ = player.set_paused(true);
+                self.fade_stage = playback_effects::FadeStage::None;
+                self.fade_in_started = None;
                 self.last_is_playing = false;
                 ui.set_is_playing(false);
+                let lang = self.settings.content.language.clone();
+                ui.set_status_text(localization::host_text(&lang, "sleep_timer_finished").into());
                 self.sleep_done_dialog(ui);
                 return;
             }
+            self.fade_stage = playback_effects::FadeStage::None;
+            self.fade_in_started = None;
             if self.repeat_mode == "one" {
                 if let (Some(track), Some(idx)) = (self.current_track.clone(), self.queue_index) {
                     let queue = self.queue.clone();

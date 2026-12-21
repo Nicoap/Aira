@@ -518,6 +518,13 @@ extern "system" {
     ) -> i32;
     fn GetWindowLongPtrW(hwnd: WinHwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: WinHwnd, index: i32, value: isize) -> isize;
+    fn GetForegroundWindow() -> WinHwnd;
+    fn SystemParametersInfoW(
+        action: u32,
+        param: u32,
+        data: *mut std::ffi::c_void,
+        win_ini: u32,
+    ) -> i32;
 }
 
 #[cfg(windows)]
@@ -579,6 +586,18 @@ pub fn pick_open_file(ext: &str, title: &str) -> Option<String> {
     pick_file_dialog("", ext, title, false)
 }
 
+/// Native Windows "Open image" dialog for the custom app background (photo or animated GIF).
+/// Accepts PNG/JPG/JPEG/WebP/GIF/BMP.
+#[cfg(windows)]
+pub fn pick_image_file(title: &str) -> Option<String> {
+    pick_file_dialog("", "image", title, false)
+}
+
+#[cfg(not(windows))]
+pub fn pick_image_file(_title: &str) -> Option<String> {
+    None
+}
+
 #[cfg(windows)]
 fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool) -> Option<String> {
     const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -592,10 +611,14 @@ fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool) -> O
     for (dst, ch) in file.iter_mut().zip(default_name.encode_utf16()) {
         *dst = ch;
     }
-    let filter_text = format!("Aira backup (*.{ext})\0*.{ext}\0All files (*.*)\0*.*\0");
+    let filter_text = if ext == "image" {
+        "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0All files (*.*)\0*.*\0".to_string()
+    } else {
+        format!("Aira backup (*.{ext})\0*.{ext}\0All files (*.*)\0*.*\0")
+    };
     let filter_wide = wide(&filter_text);
     let title_wide = wide(title);
-    let ext_wide = wide(ext);
+    let ext_wide = wide(if ext == "image" { "png" } else { ext });
     let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
     ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
     ofn.hwnd_owner = std::ptr::null_mut();
@@ -2338,6 +2361,168 @@ pub fn configure_island_window(title: &str, x: i32, y: i32, width: i32, height: 
 
 #[cfg(not(windows))]
 pub fn configure_island_window(_title: &str, _x: i32, _y: i32, _width: i32, _height: i32) -> bool {
+    false
+}
+
+/// Window title of the custom Slint tray popup (must match `TrayPopupWindow.title` in app.slint).
+pub const TRAY_POPUP_TITLE: &str = "Aira Tray Menu";
+
+/// Pure placement helper for the custom tray popup: right-align near the cursor, above it when
+/// there is room (Windows notification area sits at the bottom of the screen), clamped to the
+/// monitor work area. `cursor` and `size` are screen pixels; `work` is `(left, top, right, bottom)`.
+pub fn tray_popup_position(
+    cursor: (i32, i32),
+    size: (i32, i32),
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let margin = 8;
+    let (wl, wt, wr, wb) = work;
+    let max_x = (wr - size.0 - margin).max(wl + margin);
+    let max_y = (wb - size.1 - margin).max(wt + margin);
+    let x = (cursor.0 - size.0 + 16).clamp(wl + margin, max_x);
+    let mut y = cursor.1 - size.1 - margin;
+    // If the cursor is near the top (e.g. a vertical taskbar on the left), open below it instead.
+    if y < wt + margin {
+        y = cursor.1 + 16;
+    }
+    let y = y.clamp(wt + margin, max_y);
+    (x, y)
+}
+
+/// Work area of the primary monitor in physical pixels `(left, top, right, bottom)`.
+#[cfg(windows)]
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut Rect).cast(), 0) };
+    if ok != 0 && rect.right > rect.left && rect.bottom > rect.top {
+        (rect.left, rect.top, rect.right, rect.bottom)
+    } else {
+        (0, 0, unsafe { GetSystemMetrics(0) }, unsafe {
+            GetSystemMetrics(1)
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    (0, 0, 1920, 1080)
+}
+
+/// Compute the tray popup position in physical pixels for the current cursor/work area.
+pub fn tray_popup_position_at_cursor(cursor: (i32, i32), size: (i32, i32)) -> (i32, i32) {
+    tray_popup_position(cursor, size, primary_work_area())
+}
+
+/// Configure the Slint tray popup as a tool window (no taskbar entry), always-on-top, at the
+/// requested position. Called after the Slint window is shown so the HWND exists.
+#[cfg(windows)]
+pub fn configure_tray_popup_window(title: &str, x: i32, y: i32, width: i32, height: i32) -> bool {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    let name = wide(title);
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), name.as_ptr()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let ex = (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & !WS_EX_APPWINDOW;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        let pref: u32 = DWMWCP_ROUND;
+        let _ = dwm_set_window_attribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let topmost = (-1isize) as WinHwnd;
+        SetWindowPos(
+            hwnd,
+            topmost,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn configure_tray_popup_window(
+    _title: &str,
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+) -> bool {
+    false
+}
+
+/// Whether the given HWND currently owns the foreground (used to dismiss the tray popup when the
+/// user clicks elsewhere). Returns `true` on non-Windows so the popup is not auto-dismissed.
+#[cfg(windows)]
+pub fn is_foreground_window(hwnd: Hwnd) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { GetForegroundWindow() == hwnd as WinHwnd }
+}
+
+#[cfg(not(windows))]
+pub fn is_foreground_window(_hwnd: Hwnd) -> bool {
+    true
+}
+
+/// True when the top-level window with `title` currently owns the foreground.
+#[cfg(windows)]
+pub fn is_window_title_foreground(title: &str) -> bool {
+    let name = wide(title);
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), name.as_ptr()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_title_foreground(_title: &str) -> bool {
+    true
+}
+
+/// Activate an existing top-level window by title (used by the tray popup to take focus so the
+/// outside-click dismissal check works).
+#[cfg(windows)]
+pub fn focus_window_by_title(title: &str) -> bool {
+    let name = wide(title);
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), name.as_ptr()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        ShowWindow(hwnd, 5);
+        SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn focus_window_by_title(_title: &str) -> bool {
     false
 }
 
@@ -4146,6 +4331,24 @@ pub fn is_window_rect_visible_on_screen(x: i32, y: i32, width: u32, height: u32)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tray_popup_position_anchors_above_bottom_tray_and_clamps_to_work_area() {
+        let work = (0, 0, 1920, 1040);
+        // Cursor in the bottom-right notification area: popup's right edge near cursor, above it.
+        let (x, y) = super::tray_popup_position((1920, 1030), (248, 311), work);
+        assert_eq!(x, 1920 - 248 - 8);
+        assert_eq!(y, 1030 - 311 - 8);
+        // Cursor near the left/top edge: clamped inside margins and opened below the cursor.
+        let (x, y) = super::tray_popup_position((5, 30), (248, 311), work);
+        assert_eq!(x, 8);
+        assert_eq!(y, 46);
+        // Multi-monitor work area with a non-zero origin.
+        let work = (1920, 40, 3840, 1080);
+        let (x, y) = super::tray_popup_position((3800, 1060), (248, 311), work);
+        assert!(x >= 1928 && x <= 3840 - 248 - 8);
+        assert!(y >= 48 && y <= 1080 - 311 - 8);
+    }
+
     use super::*;
 
     fn sample_temp_path(tag: &str) -> PathBuf {

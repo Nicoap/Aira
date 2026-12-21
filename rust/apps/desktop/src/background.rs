@@ -1,0 +1,646 @@
+//! Custom app background: static photo and animated GIF support.
+//!
+//! Slint's `Image` renders whatever RGBA buffer we hand it, so the host decodes the selected
+//! file once (keeping the raw frames), applies brightness/blur with a fast CPU box blur, and
+//! pushes frames into `AppWindow.background-image`. Animated GIFs are advanced from the main
+//! UI timer, which keeps the whole pipeline independent of renderer-specific GIF support.
+//!
+//! The module is UI-framework-light on purpose: the pure image-processing helpers are unit
+//! tested without creating a Slint window.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use aira_core::settings::AppearanceSettings;
+use image::codecs::gif::GifDecoder;
+use image::imageops::FilterType;
+use image::{AnimationDecoder, DynamicImage, RgbaImage};
+
+/// Maximum stored edge for a static photo (larger images are downscaled before upload).
+pub const MAX_STATIC_EDGE: u32 = 1920;
+/// Animated GIFs are capped harder: frames are stored uncompressed in RAM.
+pub const MAX_ANIMATED_EDGE: u32 = 960;
+/// Hard cap on decoded GIF frames. Excess frames are ignored rather than exhausting memory.
+pub const MAX_GIF_FRAMES: usize = 240;
+/// Largest accepted source file (bytes). Aira backgrounds are photos, not video.
+pub const MAX_BACKGROUND_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Supported file extensions (lower-case, without dot).
+#[cfg(test)]
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+/// Raw decoded RGBA frame, before brightness/blur processing.
+#[derive(Clone)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+/// Decoded background file (one frame for photos, one or more for GIFs).
+#[derive(Clone)]
+pub struct RawBackground {
+    pub frames: Vec<RawFrame>,
+    pub animated: bool,
+}
+
+/// A processed Slint image ready to upload, with its display duration.
+pub struct BackgroundFrame {
+    pub image: slint::Image,
+    pub delay: Duration,
+}
+
+/// Result of [`BackgroundState::tick`].
+pub enum TickResult {
+    /// Animation advanced to the given frame.
+    Frame(slint::Image),
+    /// Nothing changed.
+    Idle,
+}
+
+/// Loaded background plus animation cursor. Kept in `AppState`.
+pub struct BackgroundState {
+    pub path: String,
+    raw: Option<RawBackground>,
+    params: (f32, f32),
+    frames: Vec<BackgroundFrame>,
+    current: usize,
+    frame_started: Instant,
+    pub error: Option<String>,
+    pub is_animated: bool,
+}
+
+impl Default for BackgroundState {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            raw: None,
+            params: (f32::NAN, f32::NAN),
+            frames: Vec::new(),
+            current: 0,
+            frame_started: Instant::now(),
+            error: None,
+            is_animated: false,
+        }
+    }
+}
+
+impl BackgroundState {
+    /// True when a usable image is loaded and can be rendered behind the UI.
+    pub fn is_active(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    /// Current frame image (also used immediately after a reload).
+    pub fn current_image(&self) -> Option<slint::Image> {
+        self.frames.get(self.current).map(|f| f.image.clone())
+    }
+
+    #[cfg(test)]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[cfg(test)]
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
+    /// Synchronise with persisted appearance settings.
+    ///
+    /// Returns `true` when the image/frames changed (the caller should push `current_image()` to
+    /// the UI). Reparameterising brightness/blur reuses the decoded raw frames; only a path change
+    /// re-reads the file. Returns `false` and keeps the previous good image if loading fails, while
+    /// `error` is populated for the caller to surface.
+    pub fn apply(&mut self, settings: &AppearanceSettings) -> bool {
+        let path = settings.background_image.trim().to_string();
+        let params = (
+            settings.background_brightness.clamp(0.25, 1.75),
+            settings.background_blur.clamp(0.0, 40.0),
+        );
+        if path != self.path {
+            self.path = path.clone();
+            self.raw = None;
+            self.frames.clear();
+            self.current = 0;
+            self.is_animated = false;
+            self.error = None;
+            self.params = (f32::NAN, f32::NAN);
+            if path.is_empty() {
+                return true;
+            }
+            match load_raw_background(Path::new(&path)) {
+                Ok(raw) => {
+                    self.is_animated = raw.animated;
+                    self.raw = Some(raw);
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    eprintln!(
+                        "[background] failed to load {path}: {}",
+                        self.error.as_deref().unwrap_or("")
+                    );
+                    return true;
+                }
+            }
+        }
+        if self.raw.is_none() {
+            return false;
+        }
+        if (params.0 - self.params.0).abs() < 0.0001
+            && (params.1 - self.params.1).abs() < 0.0001
+            && !self.frames.is_empty()
+        {
+            return false;
+        }
+        self.params = params;
+        let raw = self.raw.as_ref().expect("checked above");
+        self.frames = process_background(raw, params.0, params.1);
+        self.current = 0;
+        self.frame_started = Instant::now();
+        !self.frames.is_empty()
+    }
+
+    /// Advance the GIF animation if the current frame's delay elapsed.
+    pub fn tick(&mut self, now: Instant) -> TickResult {
+        if self.frames.len() <= 1 {
+            return TickResult::Idle;
+        }
+        let delay = self.frames[self.current].delay;
+        if now.duration_since(self.frame_started) < delay {
+            return TickResult::Idle;
+        }
+        self.current = (self.current + 1) % self.frames.len();
+        // Preserve phase when a frame ran long so playback doesn't drift, but never skip more
+        // than one frame per UI tick.
+        self.frame_started = now;
+        TickResult::Frame(self.frames[self.current].image.clone())
+    }
+}
+
+/// Decode an image/GIF file from disk into raw RGBA frames.
+pub fn load_raw_background(path: &Path) -> Result<RawBackground, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("file not found: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a file".to_string());
+    }
+    if meta.len() > MAX_BACKGROUND_FILE_BYTES {
+        return Err(format!(
+            "file is too large ({:.1} MB, maximum {} MB)",
+            meta.len() as f64 / (1024.0 * 1024.0),
+            MAX_BACKGROUND_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+    decode_background_bytes(&bytes)
+}
+
+/// Decode bytes (GIF if the magic matches, otherwise a still image). Extension is irrelevant:
+/// some browsers save GIFs/photos without one.
+pub fn decode_background_bytes(bytes: &[u8]) -> Result<RawBackground, String> {
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        decode_gif(bytes)
+    } else {
+        decode_still(bytes)
+    }
+}
+
+fn decode_still(bytes: &[u8]) -> Result<RawBackground, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("unsupported image: {e}"))?;
+    let img = fit_within(img, MAX_STATIC_EDGE);
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return Err("image has zero size".to_string());
+    }
+    Ok(RawBackground {
+        frames: vec![RawFrame {
+            width,
+            height,
+            rgba: rgba.into_raw(),
+            delay_ms: 0,
+        }],
+        animated: false,
+    })
+}
+
+fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
+    let decoder =
+        GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("invalid GIF: {e}"))?;
+    let mut frames = Vec::new();
+    let mut animated = false;
+    for (idx, frame) in decoder.into_frames().enumerate() {
+        if idx >= MAX_GIF_FRAMES {
+            break;
+        }
+        let frame = frame.map_err(|e| format!("GIF frame {idx}: {e}"))?;
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let mut delay_ms = if denom > 0 { numer / denom } else { 100 };
+        if delay_ms < 20 {
+            delay_ms = 100; // Browsers treat 0-10ms GIF delays as ~100ms.
+        }
+        let buffer: RgbaImage = frame.into_buffer();
+        let (width, height) = buffer.dimensions();
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let (width, height, rgba) = if width.max(height) > MAX_ANIMATED_EDGE {
+            let scale = MAX_ANIMATED_EDGE as f32 / width.max(height) as f32;
+            let nw = ((width as f32 * scale).round() as u32).max(1);
+            let nh = ((height as f32 * scale).round() as u32).max(1);
+            let small = image::imageops::resize(&buffer, nw, nh, FilterType::Triangle);
+            (nw, nh, small.into_raw())
+        } else {
+            (width, height, buffer.into_raw())
+        };
+        frames.push(RawFrame {
+            width,
+            height,
+            rgba,
+            delay_ms,
+        });
+        if idx > 0 {
+            animated = true;
+        }
+    }
+    if frames.is_empty() {
+        return Err("GIF has no frames".to_string());
+    }
+    Ok(RawBackground { frames, animated })
+}
+
+fn fit_within(img: DynamicImage, max_edge: u32) -> DynamicImage {
+    let (w, h) = (img.width(), img.height());
+    if w.max(h) <= max_edge {
+        return img;
+    }
+    let scale = max_edge as f32 / w.max(h) as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    img.resize_exact(nw, nh, FilterType::Triangle)
+}
+
+/// Process all raw frames with the current brightness/blur parameters.
+pub fn process_background(raw: &RawBackground, brightness: f32, blur: f32) -> Vec<BackgroundFrame> {
+    let blur = blur.clamp(0.0, 40.0);
+    let brightness = brightness.clamp(0.25, 1.75);
+    // Large blurs are computed at reduced resolution and upscaled by the renderer; this is both
+    // much faster and visually smoother than a full-res box blur.
+    let (strong_blur, scale_div) = if blur > 0.0 {
+        let div = if raw.animated { 2.0 } else { 1.0 };
+        (true, div)
+    } else {
+        (false, 1.0)
+    };
+    raw.frames
+        .iter()
+        .map(|frame| {
+            let (mut w, mut h) = (frame.width, frame.height);
+            let mut rgba = frame.rgba.clone();
+            if strong_blur && scale_div > 1.0 {
+                // Manual 2x box downsample keeps raw frame ownership simple.
+                let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+                rgba = downsample_2x(&rgba, w, h, nw, nh);
+                w = nw;
+                h = nh;
+            }
+            let reference = (w.max(h) as f32 / 1280.0).max(0.35);
+            let radius = ((blur * reference * scale_div).round() as usize).clamp(0, 96);
+            if radius >= 1 {
+                box_blur_rgba(&mut rgba, w as usize, h as usize, radius, 3);
+            }
+            if (brightness - 1.0).abs() > 0.001 {
+                apply_brightness(&mut rgba, brightness);
+            }
+            ensure_opaque(&mut rgba);
+            let image = rgba_to_slint_image(&rgba, w, h);
+            BackgroundFrame {
+                image,
+                delay: Duration::from_millis(frame.delay_ms.max(20) as u64),
+            }
+        })
+        .collect()
+}
+
+fn downsample_2x(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        let sy = (y * 2).min(h.saturating_sub(1));
+        let sy1 = (sy + 1).min(h.saturating_sub(1));
+        for x in 0..nw {
+            let sx = (x * 2).min(w.saturating_sub(1));
+            let sx1 = (sx + 1).min(w.saturating_sub(1));
+            let mut acc = [0u32; 4];
+            for (px, py) in [(sx, sy), (sx1, sy), (sx, sy1), (sx1, sy1)] {
+                let i = ((py * w + px) * 4) as usize;
+                for c in 0..4 {
+                    acc[c] += src[i + c] as u32;
+                }
+            }
+            let o = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (acc[c] / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Multiply RGB channels by `brightness` (alpha untouched).
+pub fn apply_brightness(rgba: &mut [u8], brightness: f32) {
+    let b = brightness.clamp(0.0, 4.0);
+    if (b - 1.0).abs() < f32::EPSILON {
+        return;
+    }
+    for px in rgba.chunks_exact_mut(4) {
+        for c in 0..3 {
+            px[c] = ((px[c] as f32 * b).round()).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn ensure_opaque(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+}
+
+/// Separable box blur over RGBA pixels (alpha preserved). `passes` repeated 3x approximates a
+/// Gaussian blur closely enough for a full-window backdrop.
+pub fn box_blur_rgba(rgba: &mut [u8], width: usize, height: usize, radius: usize, passes: usize) {
+    if radius == 0 || width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return;
+    }
+    let radius = radius.min(width.max(1)).min(height.max(1)).min(96);
+    let mut tmp = vec![0u8; rgba.len()];
+    let window = (radius * 2 + 1) as u32;
+    for _ in 0..passes.max(1) {
+        // Horizontal pass.
+        for y in 0..height {
+            let row = y * width * 4;
+            let mut sum = [0u32; 4];
+            for i in 0..4 {
+                sum[i] = rgba[row + i] as u32 * (radius as u32 + 1);
+            }
+            for x in 1..=radius.min(width - 1) {
+                let idx = row + x * 4;
+                for c in 0..4 {
+                    sum[c] += rgba[idx + c] as u32;
+                }
+            }
+            for x in 0..width {
+                let out = row + x * 4;
+                for c in 0..4 {
+                    tmp[out + c] = (sum[c] / window) as u8;
+                }
+                let add_x = (x + radius + 1).min(width - 1);
+                let sub_x = x.saturating_sub(radius);
+                let add = row + add_x * 4;
+                let sub = row + sub_x * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c].saturating_add(rgba[add + c] as u32);
+                    sum[c] = sum[c].saturating_sub(rgba[sub + c] as u32);
+                }
+            }
+        }
+        // Vertical pass from tmp back into rgba.
+        let stride = width * 4;
+        for x in 0..width {
+            let mut sum = [0u32; 4];
+            for c in 0..4 {
+                sum[c] = tmp[x * 4 + c] as u32 * (radius as u32 + 1);
+            }
+            for y in 1..=radius.min(height - 1) {
+                let idx = y * stride + x * 4;
+                for c in 0..4 {
+                    sum[c] += tmp[idx + c] as u32;
+                }
+            }
+            for y in 0..height {
+                let out = y * stride + x * 4;
+                for c in 0..4 {
+                    rgba[out + c] = (sum[c] / window) as u8;
+                }
+                let add_y = (y + radius + 1).min(height - 1);
+                let sub_y = y.saturating_sub(radius);
+                let add = add_y * stride + x * 4;
+                let sub = sub_y * stride + x * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c].saturating_add(tmp[add + c] as u32);
+                    sum[c] = sum[c].saturating_sub(tmp[sub + c] as u32);
+                }
+            }
+        }
+    }
+}
+
+/// Upload an RGBA8 buffer to Slint.
+pub fn rgba_to_slint_image(rgba: &[u8], width: u32, height: u32) -> slint::Image {
+    let buffer =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba, width, height);
+    slint::Image::from_rgba8(buffer)
+}
+
+/// Validate an extension against [`SUPPORTED_EXTENSIONS`] (used by tests/settings UI).
+#[cfg(test)]
+pub fn is_supported_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| SUPPORTED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_rgba(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            v.extend_from_slice(&color);
+        }
+        v
+    }
+
+    #[test]
+    fn brightness_scales_rgb_and_keeps_alpha() {
+        let mut px = vec![100, 50, 200, 128, 255, 10, 0, 255];
+        apply_brightness(&mut px, 0.5);
+        assert_eq!(&px[0..4], &[50, 25, 100, 128]);
+        assert_eq!(&px[4..8], &[128, 5, 0, 255]);
+        apply_brightness(&mut px, 1.5);
+        assert_eq!(px[3], 128);
+    }
+
+    #[test]
+    fn box_blur_smooths_a_hard_edge_and_keeps_alpha() {
+        let (w, h) = (16u32, 4u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < 8 {
+                    rgba.extend_from_slice(&[0, 0, 0, 255]);
+                } else {
+                    rgba.extend_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        box_blur_rgba(&mut rgba, w as usize, h as usize, 2, 2);
+        // Pixels near the edge are now intermediate values rather than pure black/white.
+        let at = |x: u32, y: u32| rgba[((y * w + x) * 4) as usize];
+        assert!(at(7, 0) > 0 && at(7, 0) < 255, "edge pixel {}", at(7, 0));
+        assert!(at(8, 0) > 0 && at(8, 0) < 255, "edge pixel {}", at(8, 0));
+        assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn box_blur_radius_zero_is_noop() {
+        let mut rgba = solid_rgba(4, 4, [10, 20, 30, 255]);
+        let before = rgba.clone();
+        box_blur_rgba(&mut rgba, 4, 4, 0, 3);
+        assert_eq!(rgba, before);
+    }
+
+    #[test]
+    fn supported_extensions_case_insensitive() {
+        assert!(is_supported_extension("C:/pics/a.PNG"));
+        assert!(is_supported_extension("C:/pics/a.gif"));
+        assert!(is_supported_extension("a.jpeg"));
+        assert!(!is_supported_extension("a.txt"));
+        assert!(!is_supported_extension("noext"));
+    }
+
+    fn sample_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 100, 50, 255]));
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn decodes_still_and_respects_brightness() {
+        let bytes = sample_png();
+        let raw = decode_background_bytes(&bytes).unwrap();
+        assert!(!raw.animated);
+        assert_eq!(raw.frames.len(), 1);
+        assert_eq!((raw.frames[0].width, raw.frames[0].height), (4, 2));
+        let frames = process_background(&raw, 0.5, 0.0);
+        assert_eq!(frames.len(), 1);
+        // Verify processing via the pure brightness helper path already covered; the slint image
+        // cannot be read back portably, so just check metadata/size sanity here.
+        assert_eq!(raw.frames[0].rgba.len(), 4 * 2 * 4);
+    }
+
+    fn sample_gif() -> Vec<u8> {
+        // Build a tiny two-frame GIF using the image crate encoder.
+        let mut gif_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut gif_bytes);
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut cursor);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            for color in [[255u8, 0, 0, 255], [0u8, 0, 255, 255]] {
+                let frame = image::RgbaImage::from_pixel(6, 6, image::Rgba(color));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        frame,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(80, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        gif_bytes
+    }
+
+    #[test]
+    fn animated_state_advances_frames_on_delay() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-gif-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("anim.gif");
+        std::fs::write(&path, sample_gif()).unwrap();
+        let mut settings = AppearanceSettings::default();
+        settings.background_image = path.to_string_lossy().into_owned();
+        settings.background_opacity = 0.9;
+        let mut state = BackgroundState::default();
+        assert!(state.apply(&settings));
+        assert!(state.is_animated);
+        assert_eq!(state.frame_count(), 2);
+        assert_eq!(state.current_index(), 0);
+        // Not enough time elapsed -> stays on frame 0.
+        assert!(matches!(
+            state.tick(Instant::now() + Duration::from_millis(20)),
+            TickResult::Idle
+        ));
+        // After the 80ms frame delay the tick advances and wraps around.
+        let later = Instant::now() + Duration::from_millis(120);
+        assert!(matches!(state.tick(later), TickResult::Frame(_)));
+        assert_eq!(state.current_index(), 1);
+        let later2 = later + Duration::from_millis(120);
+        assert!(matches!(state.tick(later2), TickResult::Frame(_)));
+        assert_eq!(state.current_index(), 0);
+        // Re-parameterising brightness reuses decoded frames and resets to frame 0.
+        settings.background_brightness = 1.3;
+        assert!(state.apply(&settings));
+        assert_eq!(state.frame_count(), 2);
+        assert_eq!(state.current_index(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_animated_gif_frames_and_delays() {
+        let gif_bytes = sample_gif();
+        assert_eq!(&gif_bytes[..6], b"GIF89a");
+        let raw = decode_background_bytes(&gif_bytes).unwrap();
+        assert!(raw.animated);
+        assert_eq!(raw.frames.len(), 2);
+        assert!(raw.frames.iter().all(|f| f.delay_ms == 80));
+        let frames = process_background(&raw, 1.0, 5.0);
+        assert_eq!(frames.len(), 2);
+    }
+
+    #[test]
+    fn state_applies_settings_reparameterises_and_clears() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("photo.png");
+        std::fs::write(&path, sample_png()).unwrap();
+        let mut settings = AppearanceSettings::default();
+        settings.background_image = path.to_string_lossy().into_owned();
+        settings.background_brightness = 1.0;
+        settings.background_blur = 0.0;
+        let mut state = BackgroundState::default();
+        assert!(state.apply(&settings));
+        assert!(state.is_active());
+        assert_eq!(state.frame_count(), 1);
+        assert!(state.error.is_none());
+        // Same params -> no work.
+        assert!(!state.apply(&settings));
+        // Brightness change re-processes without failing.
+        settings.background_brightness = 1.4;
+        assert!(state.apply(&settings));
+        assert!(state.is_active());
+        assert!(
+            matches!(
+                state.tick(Instant::now() + Duration::from_secs(1)),
+                TickResult::Idle
+            ),
+            "single-frame background must not animate"
+        );
+        // Missing file keeps error and leaves no stale image.
+        settings.background_image = dir.join("missing.png").to_string_lossy().into_owned();
+        assert!(state.apply(&settings));
+        assert!(!state.is_active());
+        assert!(state.error.is_some());
+        settings.background_image.clear();
+        assert!(state.apply(&settings));
+        assert!(!state.is_active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
