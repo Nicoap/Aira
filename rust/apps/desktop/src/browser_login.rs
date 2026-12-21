@@ -544,6 +544,7 @@ fn wait_for_login(
                 if !state.layout() {
                     return Err("browser sign-in window was closed".to_string());
                 }
+                state.ensure_focus();
             }
         }
         for _ in 0..5 {
@@ -551,6 +552,16 @@ fn wait_for_login(
                 return Err("browser sign-in cancelled".to_string());
             }
             std::thread::sleep(Duration::from_millis(50));
+            #[cfg(target_os = "windows")]
+            {
+                embed::pump_thread_messages();
+                if let Some(state) = embedded.as_mut() {
+                    if !state.layout() {
+                        return Err("browser sign-in window was closed".to_string());
+                    }
+                    state.ensure_focus();
+                }
+            }
         }
         let targets: serde_json::Value = match client.get(&list_url).send().and_then(|r| r.json()) {
             Ok(v) => v,
@@ -961,6 +972,19 @@ mod embed {
     }
 
     #[repr(C)]
+    struct GuiThreadInfo {
+        cb_size: u32,
+        flags: u32,
+        hwnd_active: Hwnd,
+        hwnd_focus: Hwnd,
+        hwnd_capture: Hwnd,
+        hwnd_menu_owner: Hwnd,
+        hwnd_move_size: Hwnd,
+        hwnd_caret: Hwnd,
+        rc_caret: Rect,
+    }
+
+    #[repr(C)]
     struct WndClassW {
         style: u32,
         lpfn_wnd_proc: Option<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
@@ -1058,6 +1082,8 @@ mod embed {
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Handle;
         fn GetCurrentThreadId() -> u32;
+        fn SetLastError(code: u32);
+        fn GetLastError() -> u32;
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
         fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
@@ -1120,6 +1146,9 @@ mod embed {
         fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
         fn SetWindowLongW(hwnd: Hwnd, index: i32, value: i32) -> i32;
         fn GetParent(hwnd: Hwnd) -> Hwnd;
+        fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
         fn SetParent(child: Hwnd, parent: Hwnd) -> Hwnd;
         fn SetWindowPos(
             hwnd: Hwnd,
@@ -1147,6 +1176,7 @@ mod embed {
 
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
+    const GA_ROOT: u32 = 2;
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
@@ -1667,11 +1697,13 @@ mod embed {
         }
 
         unsafe {
-            SetParent(browser, inner);
-            if GetParent(browser) != inner {
-                let _ = DestroyWindow(outer);
-                return Err("cannot reparent browser window into Aira".to_string());
-            }
+            // SetParent does not update the window style. GetParent treats a
+            // window without WS_CHILD as top-level and returns NULL even after
+            // a successful SetParent (documented Win32 behavior), so apply the
+            // child style first and verify the resulting parent afterwards.
+            SetLastError(0);
+            let previous_parent = SetParent(browser, inner);
+            let parent_err = GetLastError();
             let style = GetWindowLongW(browser, GWL_STYLE) as u32;
             let style = (style
                 & !(WS_CAPTION
@@ -1692,6 +1724,23 @@ mod embed {
                 0,
                 SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
+            let actual_parent = GetParent(browser);
+            if actual_parent != inner {
+                let verify_err = GetLastError();
+                let code = if parent_err != 0 {
+                    parent_err
+                } else if verify_err != 0 {
+                    verify_err
+                } else {
+                    0
+                };
+                let _ = previous_parent;
+                let _ = DestroyWindow(outer);
+                return Err(format!(
+                    "cannot reparent browser window into Aira (win32 error {code}, parent={:p})",
+                    actual_parent
+                ));
+            }
         }
         pump_thread_messages();
 
@@ -1724,11 +1773,15 @@ mod embed {
         pump_thread_messages();
         state.layout();
 
-        state.links = attach_focus(host, hwnd);
+        state.links = attach_thread_inputs(host, hwnd);
+        // Only focus the browser when Aira is already the foreground window;
+        // do not steal activation if the user switched to another app while
+        // Edge was starting. wait_for_login re-checks this continuously.
+        focus_browser_if_host_foreground(host, hwnd);
         Ok(state)
     }
 
-    fn attach_focus(host: isize, browser: isize) -> Option<FocusLinks> {
+    fn attach_thread_inputs(host: isize, browser: isize) -> Option<FocusLinks> {
         unsafe {
             let worker_tid = GetCurrentThreadId();
             let host_tid = GetWindowThreadProcessId(host as Hwnd, std::ptr::null_mut());
@@ -1738,8 +1791,6 @@ mod embed {
             }
             let a1 = AttachThreadInput(worker_tid, host_tid, 1) != 0;
             let a2 = AttachThreadInput(worker_tid, browser_tid, 1) != 0;
-            SetForegroundWindow(host as Hwnd);
-            let _ = SetFocus(browser as Hwnd);
             if a1 || a2 {
                 Some(FocusLinks {
                     worker_tid,
@@ -1752,7 +1803,51 @@ mod embed {
         }
     }
 
+    fn host_is_foreground(host: isize) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            GetAncestor(fg, GA_ROOT) == GetAncestor(host as Hwnd, GA_ROOT)
+        }
+    }
+
+    fn focus_browser_if_host_foreground(host: isize, browser: isize) {
+        unsafe {
+            if !host_is_foreground(host) {
+                return;
+            }
+            let host_tid = GetWindowThreadProcessId(host as Hwnd, std::ptr::null_mut());
+            let mut info: GuiThreadInfo = std::mem::zeroed();
+            info.cb_size = std::mem::size_of::<GuiThreadInfo>() as u32;
+            if host_tid != 0
+                && GetGUIThreadInfo(host_tid, &mut info) != 0
+                && info.hwnd_focus == browser as Hwnd
+            {
+                return;
+            }
+            let _ = SetFocus(browser as Hwnd);
+        }
+    }
+
     impl EmbedState {
+        /// Keep real OS keyboard focus on the embedded Chromium window while
+        /// the Aira window owns the foreground. Slint/winit restores focus to
+        /// the host HWND on activation (or after the browser window is
+        /// reparented), and without this the mouse focuses Google fields in
+        /// the DOM while typed keys still go to Aira. Never steals focus from
+        /// another foreground application.
+        pub fn ensure_focus(&mut self) {
+            if self.links.is_none() {
+                self.links = attach_thread_inputs(self.host, self.browser);
+            }
+            if self.links.is_none() {
+                return;
+            }
+            focus_browser_if_host_foreground(self.host, self.browser);
+        }
+
         pub fn detach_focus(&self) {
             if let Some(links) = self.links {
                 unsafe {
@@ -1849,6 +1944,7 @@ mod embed {
 
     impl EmbedState {
         pub fn detach_focus(&self) {}
+        pub fn ensure_focus(&mut self) {}
         pub fn layout(&mut self) -> bool {
             true
         }
