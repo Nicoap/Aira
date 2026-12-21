@@ -80,6 +80,62 @@ fn track_rating_flags(store: &Store, track_id: &str) -> (bool, bool) {
     (store.is_liked(track_id), store.is_disliked(track_id))
 }
 
+/// New ordered video ids after moving one track of a local playlist one slot.
+fn reordered_playlist_ids(tracks: &[Track], from: usize, to: usize) -> Option<Vec<String>> {
+    if from >= tracks.len() || to >= tracks.len() || from == to {
+        return None;
+    }
+    let mut ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+    ids.swap(from, to);
+    Some(ids)
+}
+
+/// Local "Suggest" for a local playlist: prefers a seeded local mix and falls back to
+/// liked/recent/downloaded tracks, excluding what is already in the playlist.
+fn suggested_tracks_for_playlist(
+    store: &Store,
+    existing_ids: &HashSet<String>,
+    seed: u64,
+    limit: usize,
+) -> Vec<Track> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = existing_ids.clone();
+    let mut out = Vec::new();
+    let mix_limit = limit
+        .saturating_add(existing_ids.len())
+        .saturating_add(8);
+    for track in generate_local_mix(store, seed, mix_limit) {
+        if out.len() >= limit {
+            break;
+        }
+        if seen.insert(track.id.clone()) {
+            out.push(track);
+        }
+    }
+    if out.len() < limit {
+        let mut fallback = store.liked_tracks(100).unwrap_or_default();
+        fallback.extend(store.recent_tracks(100).unwrap_or_default());
+        fallback.extend(
+            store
+                .downloaded_tracks(100)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|record| record.track),
+        );
+        for track in fallback {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert(track.id.clone()) {
+                out.push(track);
+            }
+        }
+    }
+    out
+}
+
 /// Proxy-aware HTTP client used by `Catalog::http` (TV player JS, ratings, account profile).
 fn build_catalog_http_client(settings: &AppSettings) -> anyhow::Result<reqwest::Client> {
     let builder = network::client_builder(&settings.network)?;
@@ -1503,8 +1559,8 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
-                    if list == "detail" {
-                        let _ = s.move_local_playlist_track(&ui, idx, -1);
+                    if list == "detail" && s.move_local_playlist_track(&ui, idx, -1) {
+                        ui.set_status_text("Track order updated".into());
                     }
                 }
                 s.close_track_menu(&ui);
@@ -1518,8 +1574,8 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
-                    if list == "detail" {
-                        let _ = s.move_local_playlist_track(&ui, idx, 1);
+                    if list == "detail" && s.move_local_playlist_track(&ui, idx, 1) {
+                        ui.set_status_text("Track order updated".into());
                     }
                 }
                 s.close_track_menu(&ui);
@@ -1960,15 +2016,21 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_create_playlist(move || {
             if let Some(ui) = w.upgrade() {
-                let mut s = st.borrow_mut();
-                let n = s.store.local_playlists().map(|v| v.len() + 1).unwrap_or(1);
+                let n = st
+                    .borrow()
+                    .store
+                    .local_playlists()
+                    .map(|v| v.len() + 1)
+                    .unwrap_or(1);
                 let name = format!("Плейлист {n}");
-                if let Ok(id) = s.store.create_playlist(&name) {
-                    s.refresh_local_playlists(&ui);
-                    s.open_local_detail(&ui, id);
-                } else {
-                    ui.set_status_text("Не удалось создать плейлист".into());
-                }
+                ui.set_dlg_kind("text".into());
+                ui.set_dlg_section("playlist-create".into());
+                ui.set_dlg_title("Новый плейлист".into());
+                ui.set_dlg_message("Введите название плейлиста".into());
+                ui.set_dlg_input(name.into());
+                ui.set_dlg_confirm_label("Создать".into());
+                ui.set_dlg_dismiss_label("Отмена".into());
+                ui.set_dlg_visible(true);
             }
         });
     }
@@ -3983,45 +4045,7 @@ impl AppState {
                         ui.set_dlg_visible(true);
                     }
                 }
-                "suggest" => {
-                    if let Some(id) = self.detail_local_id {
-                        let existing: HashSet<String> = self
-                            .store
-                            .local_playlist_tracks(id)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|t| t.id)
-                            .collect();
-                        let mut pool = self.store.recent_tracks(60).unwrap_or_default();
-                        pool.extend(self.store.liked_tracks(60).unwrap_or_default());
-                        let mut added = 0usize;
-                        let mut seen = HashSet::new();
-                        for track in pool {
-                            if added >= 5 {
-                                break;
-                            }
-                            if existing.contains(&track.id) || !seen.insert(track.id.clone()) {
-                                continue;
-                            }
-                            if self
-                                .store
-                                .add_track_to_playlist(id, &track)
-                                .unwrap_or(false)
-                            {
-                                added += 1;
-                            }
-                        }
-                        if added > 0 {
-                            self.apply_local_detail(ui, id);
-                            self.refresh_local_playlists(ui);
-                            ui.set_status_text(
-                                format!("Added {added} suggested tracks").into(),
-                            );
-                        } else {
-                            ui.set_status_text("No suggestions yet".into());
-                        }
-                    }
-                }
+                "suggest" => self.suggest_for_local_playlist(ui),
                 _ => {}
             },
             "local-rename" => {
@@ -4240,7 +4264,30 @@ impl AppState {
             "login" if value == "manual" => {
                 ui.set_show_login(true);
             }
+            "playlist-create" => {
+                let name = value.trim();
+                if name.is_empty() {
+                    ui.set_status_text("Название плейлиста пустое".into());
+                } else {
+                    match self.store.create_playlist(name) {
+                        Ok(id) => {
+                            self.refresh_local_playlists(ui);
+                            self.open_local_detail(ui, id);
+                            ui.set_status_text("Плейлист создан".into());
+                        }
+                        Err(e) => {
+                            ui.set_status_text(format!("Не удалось создать плейлист: {e:#}").into());
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+        if matches!(
+            section,
+            "local" | "local-rename" | "local-delete-confirm" | "playlist-create"
+        ) {
+            return;
         }
         let _ = self.settings.save(&self.store);
         if !matches!(section, "login" | "login-token") {
@@ -4590,11 +4637,43 @@ impl AppState {
         self.apply_track_rating(ui, track, target);
     }
 
+    fn suggest_for_local_playlist(&mut self, ui: &AppWindow) {
+        let Some(id) = self.detail_local_id else {
+            ui.set_status_text("Open a local playlist to suggest tracks".into());
+            return;
+        };
+        let existing = self.store.local_playlist_tracks(id).unwrap_or_default();
+        let existing_ids: HashSet<String> = existing.iter().map(|t| t.id.clone()).collect();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let suggestions = suggested_tracks_for_playlist(&self.store, &existing_ids, seed, 5);
+        if suggestions.is_empty() {
+            ui.set_status_text("No suggestions yet".into());
+            return;
+        }
+        let mut added = 0usize;
+        for track in &suggestions {
+            if let Ok(true) = self.store.add_track_to_playlist(id, track) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.apply_local_detail(ui, id);
+            self.refresh_local_playlists(ui);
+            ui.set_status_text(format!("Added {added} suggested tracks").into());
+        } else {
+            ui.set_status_text("No suggestions yet".into());
+        }
+    }
+
     fn show_track_menu(&mut self, ui: &AppWindow, list: &str, idx: usize) {
         let Some(track) = self.row_track(list, idx) else { return; };
         let liked = self.store.is_liked(&track.id);
         let disliked = self.store.is_disliked(&track.id);
         let in_queue = self.queue.iter().any(|t| t.id == track.id);
+        let local_detail = list == "detail" && self.detail_local_id.is_some();
         self.track_menu_target = Some(track.clone());
         self.track_menu_origin = Some((list.to_string(), idx));
         ui.set_track_menu_title(track.title.clone().into());
@@ -4602,10 +4681,9 @@ impl AppState {
         ui.set_track_menu_liked(liked);
         ui.set_track_menu_disliked(disliked);
         ui.set_track_menu_in_queue(in_queue);
-        let is_local = list == "detail" && self.detail_local_id.is_some();
-        ui.set_track_menu_local(is_local);
-        ui.set_track_menu_can_up(is_local && idx > 0);
-        ui.set_track_menu_can_down(is_local && idx + 1 < self.detail_tracks.entries.len());
+        ui.set_track_menu_local(local_detail);
+        ui.set_track_menu_can_up(local_detail && idx > 0);
+        ui.set_track_menu_can_down(local_detail && idx + 1 < self.detail_tracks.entries.len());
         ui.set_show_track_menu(true);
     }
 
@@ -5031,17 +5109,22 @@ impl AppState {
         let Some(id) = self.detail_local_id else {
             return false;
         };
-        let mut tracks = self.detail_tracks_vec();
-        if idx >= tracks.len() {
+        let tracks = self.detail_tracks_vec();
+        let target = if delta < 0 {
+            idx.checked_sub(delta.unsigned_abs() as usize)
+        } else {
+            idx.checked_add(delta as usize)
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        let Some(ids) = reordered_playlist_ids(&tracks, idx, target) else {
+            return false;
+        };
+        if let Err(e) = self.store.reorder_playlist(id, &ids) {
+            ui.set_status_text(format!("Could not reorder playlist: {e:#}").into());
             return false;
         }
-        let target = idx as i32 + delta;
-        if target < 0 || target as usize >= tracks.len() {
-            return false;
-        }
-        tracks.swap(idx, target as usize);
-        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-        let _ = self.store.reorder_playlist(id, &ids);
         self.apply_local_detail(ui, id);
         self.refresh_local_playlists(ui);
         true
@@ -7468,6 +7551,86 @@ mod tests {
         assert_eq!(track_rating_flags(&store, "v2"), (true, false));
         store.set_rating(&t1, LikeStatus::None).unwrap();
         assert_eq!(track_rating_flags(&store, "v1"), (false, false));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_playlist_reorder_helper_only_swaps_valid_tracks() {
+        let tracks = vec![track("a"), track("b"), track("c")];
+        assert_eq!(
+            reordered_playlist_ids(&tracks, 0, 1),
+            Some(vec!["b".to_string(), "a".to_string(), "c".to_string()])
+        );
+        assert_eq!(
+            reordered_playlist_ids(&tracks, 1, 2),
+            Some(vec!["a".to_string(), "c".to_string(), "b".to_string()])
+        );
+        assert_eq!(reordered_playlist_ids(&tracks, 1, 1), None);
+        assert_eq!(reordered_playlist_ids(&tracks, 0, 3), None);
+        assert_eq!(reordered_playlist_ids(&[], 0, 1), None);
+    }
+
+    #[test]
+    fn local_playlist_management_and_suggestions_use_store_apis() {
+        let (store, dir) = temp_store("local-playlists");
+        assert!(store.create_playlist("   ").is_err());
+        let id = store.create_playlist("Road trip").unwrap();
+        let p1 = track("p1");
+        let p2 = track("p2");
+        let p3 = track("p3");
+        assert!(store.add_track_to_playlist(id, &p1).unwrap());
+        assert!(store.add_track_to_playlist(id, &p2).unwrap());
+        assert!(!store.add_track_to_playlist(id, &p1).unwrap());
+        store.set_rating(&p3, LikeStatus::Like).unwrap();
+
+        let tracks = store.local_playlist_tracks(id).unwrap();
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids, vec!["p1".to_string(), "p2".to_string()]);
+        let reordered = reordered_playlist_ids(&tracks, 0, 1).unwrap();
+        store.reorder_playlist(id, &reordered).unwrap();
+        let ids_after: Vec<String> = store
+            .local_playlist_tracks(id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids_after, vec!["p2".to_string(), "p1".to_string()]);
+
+        let existing: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let suggestions = suggested_tracks_for_playlist(&store, &existing, 42, 5);
+        assert!(suggestions.iter().any(|t| t.id == "p3"));
+        assert!(suggestions.iter().all(|t| !existing.contains(&t.id)));
+        let unique: HashSet<&str> = suggestions.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(unique.len(), suggestions.len());
+        let mut added = 0usize;
+        for suggestion in &suggestions {
+            if store.add_track_to_playlist(id, suggestion).unwrap() {
+                added += 1;
+            }
+        }
+        assert!(added >= 1);
+        assert!(store
+            .local_playlist_tracks(id)
+            .unwrap()
+            .iter()
+            .any(|t| t.id == "p3"));
+
+        store.remove_track_from_playlist(id, "p2").unwrap();
+        let remaining: Vec<String> = store
+            .local_playlist_tracks(id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(!remaining.contains(&"p2".to_string()));
+        assert!(store.rename_playlist(id, "   ").is_err());
+        store.rename_playlist(id, "Renamed").unwrap();
+        assert_eq!(store.local_playlists().unwrap()[0].name, "Renamed");
+        store.delete_playlist(id).unwrap();
+        assert!(store.local_playlists().unwrap().is_empty());
+        assert!(store.local_playlist_tracks(id).unwrap().is_empty());
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
