@@ -775,28 +775,26 @@ impl Catalog {
             .json()
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        let account = value
-            .pointer("/contents/0/accountSectionListRenderer/contents/0/accountItemSectionRenderer/contents/0/accountItem")
+        let mut accounts = ratings::parse_accounts_list_accounts(&value);
+        if accounts.is_empty() {
+            if let Some(info) = ratings::parse_account_menu_info(&value) {
+                accounts.push(info);
+            }
+        }
+        let account = accounts
+            .into_iter()
+            .next()
             .ok_or_else(|| anyhow!("account profile missing in response"))?;
-        let name = account
-            .pointer("/accountName/runs/0/text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if name.is_empty() {
+        if account.name.trim().is_empty() {
             return Err(anyhow!("account name missing in response"));
         }
-        let thumb = account
-            .pointer("/accountPhoto/thumbnails")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.iter().find_map(|t| t.get("url").and_then(|u| u.as_str()).map(str::to_string)));
-        Ok((name, thumb))
+        Ok((account.name, account.thumb))
     }
 
     /// Read the signed-in account header using web cookies (used by browser login,
     /// where TV OAuth profile API is unavailable). Tries WEB_REMIX `account_menu`
-    /// first, then the youtube.com account switcher endpoint as a fallback.
+    /// first, then the youtube.com account switcher endpoint and the signed-in
+    /// home header as fallbacks; a missing avatar is enriched from those sources.
     pub async fn account_profile_cookie(&self, cookie: &str) -> Result<(String, Option<String>)> {
         self.account_profile_cookie_info(cookie)
             .await
@@ -859,6 +857,27 @@ impl Catalog {
                             if profile.page_id.is_none() {
                                 profile.page_id = scope.page_id.clone();
                             }
+                            if profile
+                                .thumb
+                                .as_deref()
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .is_empty()
+                            {
+                                let mut accounts = self
+                                    .fetch_account_switcher_accounts(cookie, &scope)
+                                    .await
+                                    .unwrap_or_default();
+                                let home = self
+                                    .account_profile_home_with_scope(cookie, &scope)
+                                    .await
+                                    .ok();
+                                ratings::resolve_account_profiles(
+                                    &mut profile,
+                                    &mut accounts,
+                                    home.as_ref(),
+                                );
+                            }
                             return Ok(profile);
                         }
                         Some("account name missing in cookie account response".into())
@@ -874,13 +893,36 @@ impl Catalog {
 
         // Fallback: the youtube.com account switcher endpoint (plain signed GET
         // behind Google's XSSI guard), used by the old Kotlin client.
-        if let Some(accounts) = self.fetch_account_switcher_accounts(cookie, &scope).await {
-            if let Some(profile) = accounts.into_iter().next() {
+        if let Some(mut accounts) = self.fetch_account_switcher_accounts(cookie, &scope).await {
+            if !accounts.is_empty() {
+                let mut primary = accounts[0].clone();
+                let home = if primary
+                    .thumb
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    self.account_profile_home_with_scope(cookie, &scope)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                ratings::resolve_account_profiles(&mut primary, &mut accounts, home.as_ref());
+                return Ok(primary);
+            }
+        }
+
+        // Fallback: the signed-in home response embeds the active account strapline
+        // and avatar in its first carousel header (old `HomeRepositoryImpl`).
+        if let Ok(profile) = self.account_profile_home_with_scope(cookie, &scope).await {
+            if !profile.name.trim().is_empty() {
                 return Ok(profile);
             }
         }
         Err(anyhow!(
-            "{}; account switcher fallback failed",
+            "{}; account switcher and home header fallbacks failed",
             menu_error.unwrap_or_else(|| "account profile unavailable".into())
         ))
     }
@@ -922,6 +964,56 @@ impl Catalog {
         }
     }
 
+    async fn account_profile_home_with_scope(
+        &self,
+        cookie: &str,
+        scope: &SessionScope,
+    ) -> Result<ratings::AccountProfileInfo> {
+        let body = serde_json::json!({
+            "context": ratings::build_context(&self.hl, &self.gl, scope),
+            "browseId": "FEmusic_home",
+        });
+        let url = format!("{}/browse?prettyPrint=false", ratings::MUSIC_API_BASE);
+        let response = self
+            .music_web_request(&url, cookie, scope, &body)?
+            .send()
+            .await
+            .map_err(|e| anyhow!("home account header request: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("home account header status: HTTP {status}"));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("home account header response was not JSON: {e}"))?;
+        if let Some(message) = ratings::parse_error_message(&value) {
+            return Err(anyhow!("home account header error: {message}"));
+        }
+        ratings::parse_home_account_profile(&value)
+            .ok_or_else(|| anyhow!("account header missing in home response"))
+    }
+
+    /// Read the active account header from the signed-in home feed using a cookie.
+    pub async fn account_profile_home_cookie(
+        &self,
+        cookie: &str,
+    ) -> Result<ratings::AccountProfileInfo> {
+        let cookie = cookie.trim();
+        if cookie.is_empty() {
+            return Err(anyhow!("no browser cookie"));
+        }
+        let scope = self.ensure_session_scope(cookie).await?;
+        self.account_profile_home_with_scope(cookie, &scope).await
+    }
+
+    /// Read the active account header from the signed-in home feed using the live session.
+    pub async fn account_profile_home(&self) -> Result<ratings::AccountProfileInfo> {
+        let cookie = self
+            .current_auth_cookie()
+            .ok_or_else(|| anyhow!("no browser cookie"))?;
+        self.account_profile_home_cookie(&cookie).await
+    }
+
     /// List every Google account available to the cookie session (old
     /// `getAccountListWithPageId`). Used to seed the multi-account manager after login.
     pub async fn accounts_list_cookie(
@@ -943,9 +1035,17 @@ impl Catalog {
                 auth_user: "0".to_string(),
                 ..SessionScope::default()
             });
-        self.fetch_account_switcher_accounts(cookie, &scope)
-            .await
-            .ok_or_else(|| anyhow!("account switcher returned no accounts"))
+        if let Some(accounts) = self.fetch_account_switcher_accounts(cookie, &scope).await {
+            if !accounts.is_empty() {
+                return Ok(accounts);
+            }
+        }
+        if let Ok(home) = self.account_profile_home_with_scope(cookie, &scope).await {
+            if !home.name.trim().is_empty() {
+                return Ok(vec![home]);
+            }
+        }
+        Err(anyhow!("account switcher returned no accounts"))
     }
 
     pub async fn auth_logout(&self) -> Result<()> {

@@ -34,7 +34,7 @@ use aira_core::lyrics::{
     LyricsProviderId, LyricsService,
 };
 use aira_core::network;
-use aira_core::ratings::AccountProfileInfo;
+use aira_core::ratings::{self, AccountProfileInfo};
 use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
 use aira_core::settings::{
     AudioQuality, AutoBackupFrequency, LocalPlaylistFilter, LyricsProvider, ProxyType,
@@ -470,6 +470,37 @@ fn account_key_from_settings(settings: &AppSettings) -> String {
     "current".to_string()
 }
 
+/// Up to two uppercase initials for the account avatar fallback (first letters of the
+/// first two words of the display name, or the first letter of an email/name).
+fn account_initials(name: &str, email: &str) -> String {
+    let trimmed_name = name.trim();
+    let source = if trimmed_name.is_empty() {
+        email.trim()
+    } else {
+        trimmed_name
+    };
+    if source.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if trimmed_name.is_empty() {
+        if let Some(first) = source.chars().find(|c| c.is_alphanumeric()) {
+            out.extend(first.to_uppercase());
+        }
+        return out;
+    }
+    let mut words = source
+        .split(|c: char| c.is_whitespace() || matches!(c, '.' | '_' | '-' | '@' | '+'))
+        .filter(|w| !w.is_empty());
+    if let Some(first) = words.next().and_then(|w| w.chars().find(|c| c.is_alphanumeric())) {
+        out.extend(first.to_uppercase());
+    }
+    if let Some(second) = words.next().and_then(|w| w.chars().find(|c| c.is_alphanumeric())) {
+        out.extend(second.to_uppercase());
+    }
+    out
+}
+
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -864,6 +895,7 @@ fn main() -> anyhow::Result<()> {
         queue_index: saved_queue.as_ref().and_then(|q| q.index),
         play_seq: 0,
         login_seq: 0,
+        profile_seq: 0,
         rating_status_seq: 0,
         artist_seq: 0,
         song_info_seq: 0,
@@ -1447,6 +1479,17 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
         settings.account.account_name.clone()
     };
     ui.set_account_name(account_label.into());
+    let initials = if settings.account.logged_in {
+        let computed = account_initials(&settings.account.account_name, "");
+        if computed.is_empty() {
+            "YT".to_string()
+        } else {
+            computed
+        }
+    } else {
+        String::new()
+    };
+    ui.set_account_initials(initials.into());
     ui.set_app_language(language_label_from_code(&settings.content.language).into());
     ui.set_onboarding_language(language_label_from_code(&settings.content.language).into());
     ui.set_content_country(settings.content.location.clone().into());
@@ -3570,6 +3613,9 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 s.ensure_account_migrated();
                 s.sync_account_ui(&ui);
+                if s.settings.account.logged_in {
+                    s.spawn_account_profile_refresh(false);
+                }
             }
         });
     }
@@ -3834,6 +3880,9 @@ enum UiEvent {
         height: u32,
         pixels: Vec<u8>,
     },
+    ImageFailed {
+        key: String,
+    },
     SkipSegments {
         seq: u64,
         result: Result<Vec<SkipSegment>, String>,
@@ -3860,7 +3909,10 @@ enum UiEvent {
         result: Result<(), String>,
     },
     SessionRestore(Result<(), String>),
-    AccountProfile(Result<FetchedAccountProfile, String>),
+    AccountProfile {
+        seq: u64,
+        result: Result<FetchedAccountProfile, String>,
+    },
     OpenArtist { seq: u64, result: Result<Option<String>, String> },
     RemoteLibrary {
         started_at: i64,
@@ -3926,48 +3978,66 @@ async fn fetch_account_profile(
     catalog: &Catalog,
     cookie: &str,
 ) -> Result<FetchedAccountProfile, String> {
-    if !cookie.trim().is_empty() {
+    let cookie = cookie.trim();
+    if !cookie.is_empty() {
         match catalog.account_profile_cookie_info(cookie).await {
-            Ok(primary) => {
+            Ok(mut primary) => {
                 let mut accounts = catalog.accounts_list_cookie(cookie).await.unwrap_or_default();
-                if accounts.is_empty() {
-                    accounts.push(primary.clone());
+                let home = if primary
+                    .thumb
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    catalog.account_profile_home_cookie(cookie).await.ok()
                 } else {
-                    let primary_present = accounts.iter().any(|a| {
-                        a.name == primary.name
-                            && ((!primary.email.is_empty() && a.email == primary.email)
-                                || (primary.page_id.is_some() && a.page_id == primary.page_id))
-                    });
-                    if !primary_present {
-                        accounts.insert(0, primary.clone());
-                    }
-                }
+                    None
+                };
+                ratings::resolve_account_profiles(&mut primary, &mut accounts, home.as_ref());
                 return Ok(FetchedAccountProfile { primary, accounts });
             }
             Err(cookie_err) => {
-                let primary = catalog
-                    .account_profile()
-                    .await
-                    .map_err(|e| format!("cookie profile: {cookie_err:#}; TV profile: {e:#}"))?;
-                let info = AccountProfileInfo {
-                    name: primary.0,
-                    email: String::new(),
-                    page_id: None,
-                    thumb: primary.1,
-                };
-                return Ok(FetchedAccountProfile {
-                    accounts: vec![info.clone()],
-                    primary: info,
-                });
+                let cookie_err = format!("{cookie_err:#}");
+                match catalog.account_profile().await {
+                    Ok((name, thumb)) => {
+                        let info = AccountProfileInfo {
+                            name,
+                            email: String::new(),
+                            page_id: None,
+                            thumb: thumb.and_then(|t| ratings::clean_avatar_url(&t)),
+                        };
+                        return Ok(FetchedAccountProfile {
+                            accounts: vec![info.clone()],
+                            primary: info,
+                        });
+                    }
+                    Err(tv_err) => {
+                        if let Ok(info) = catalog.account_profile_home_cookie(cookie).await {
+                            if !info.name.trim().is_empty() {
+                                return Ok(FetchedAccountProfile {
+                                    accounts: vec![info.clone()],
+                                    primary: info,
+                                });
+                            }
+                        }
+                        return Err(format!(
+                            "cookie profile: {cookie_err}; TV profile: {tv_err:#}"
+                        ));
+                    }
+                }
             }
         }
     }
-    let primary = catalog.account_profile().await.map_err(|e| format!("{e:#}"))?;
+    let (name, thumb) = catalog
+        .account_profile()
+        .await
+        .map_err(|e| format!("{e:#}"))?;
     let info = AccountProfileInfo {
-        name: primary.0,
+        name,
         email: String::new(),
         page_id: None,
-        thumb: primary.1,
+        thumb: thumb.and_then(|t| ratings::clean_avatar_url(&t)),
     };
     Ok(FetchedAccountProfile {
         accounts: vec![info.clone()],
@@ -3990,14 +4060,22 @@ fn version_newer(latest: &str, current: &str) -> bool {
 struct ImageJob {
     key: String,
     url: String,
+    fallback_url: Option<String>,
     size: u32,
     blur: bool,
+    avatar: bool,
+    cookie: Option<String>,
 }
 
 #[derive(Default)]
 struct ImageQueue {
     inner: Mutex<VecDeque<ImageJob>>,
     cv: Condvar,
+}
+
+enum ImageRequestKind<'a> {
+    Cover { blur: bool },
+    Avatar { cookie: Option<&'a str> },
 }
 
 impl ImageQueue {
@@ -4033,6 +4111,51 @@ fn build_image_client(proxy_url: Option<&str>) -> Option<reqwest::blocking::Clie
     builder.build().ok()
 }
 
+/// Only send the saved Google cookie to Google/YouTube-owned media hosts.
+fn is_trusted_avatar_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    const SUFFIXES: [&str; 6] = [
+        "googleusercontent.com",
+        "ggpht.com",
+        "google.com",
+        "youtube.com",
+        "ytimg.com",
+        "gstatic.com",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+fn image_request(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    job: &ImageJob,
+) -> reqwest::blocking::RequestBuilder {
+    let mut req = client.get(url);
+    if job.avatar {
+        req = req
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .header("Referer", "https://music.youtube.com/")
+            .header("Origin", "https://music.youtube.com");
+        if let Some(cookie) = job.cookie.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            if is_trusted_avatar_host(url) {
+                req = req.header("Cookie", cookie);
+            }
+        }
+    }
+    req
+}
+
 fn image_worker(
     queue: Arc<ImageQueue>,
     tx: Sender<UiEvent>,
@@ -4049,15 +4172,11 @@ fn image_worker(
             current_proxy = wanted;
         }
         let Some(client) = client.as_ref() else {
+            let _ = tx.send(UiEvent::ImageFailed { key: job.key });
             continue;
         };
-        let result = (|| -> anyhow::Result<UiEvent> {
-            let resp = client
-                .get(&job.url)
-                .send()?
-                .error_for_status()?;
-            let bytes = resp.bytes()?;
-            let img = image::load_from_memory(&bytes)?;
+        let decode = |bytes: &[u8]| -> anyhow::Result<(u32, u32, Vec<u8>)> {
+            let img = image::load_from_memory(bytes)?;
             let rgba = if job.blur {
                 let small = img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle);
                 image::imageops::blur(&small, 3.0)
@@ -4066,17 +4185,48 @@ fn image_worker(
                     .to_rgba8()
             };
             let (width, height) = rgba.dimensions();
-            Ok(UiEvent::Image {
+            Ok((width, height, rgba.into_raw()))
+        };
+        let fetch = |url: &str| -> anyhow::Result<(u32, u32, Vec<u8>)> {
+            let resp = image_request(client, url, &job)
+                .send()?
+                .error_for_status()?;
+            let bytes = resp.bytes()?;
+            decode(&bytes)
+        };
+        let result = match fetch(&job.url) {
+            Ok(decoded) => Ok(decoded),
+            Err(primary_err) => {
+                if let Some(fallback) = job
+                    .fallback_url
+                    .as_deref()
+                    .filter(|fallback| *fallback != job.url)
+                {
+                    fetch(fallback).map_err(|fallback_err| {
+                        anyhow::anyhow!("{primary_err}; fallback: {fallback_err}")
+                    })
+                } else {
+                    Err(primary_err)
+                }
+            }
+        };
+        let event = match result {
+            Ok((width, height, pixels)) => UiEvent::Image {
                 key: job.key,
                 width,
                 height,
-                pixels: rgba.into_raw(),
-            })
-        })();
-        if let Ok(event) = result {
-            if tx.send(event).is_err() {
-                break;
+                pixels,
+            },
+            Err(err) => {
+                eprintln!(
+                    "[image] failed to load {} image: {err:#}",
+                    if job.avatar { "avatar" } else { "artwork" }
+                );
+                UiEvent::ImageFailed { key: job.key }
             }
+        };
+        if tx.send(event).is_err() {
+            break;
         }
     }
 }
@@ -4118,6 +4268,7 @@ impl AccountListState {
                             id: entry.email.clone().into(),
                             name: entry.name.clone().into(),
                             email: entry.email.clone().into(),
+                            initials: account_initials(&entry.name, &entry.email).into(),
                             thumb: image.clone(),
                             is_used: entry.is_used,
                         },
@@ -4343,6 +4494,7 @@ struct AppState {
     queue_index: Option<usize>,
     play_seq: u64,
     login_seq: u64,
+    profile_seq: u64,
     rating_status_seq: u64,
     artist_seq: u64,
     song_info_seq: u64,
@@ -6781,19 +6933,84 @@ impl AppState {
         size: u32,
         blur: bool,
     ) -> (Image, Option<String>) {
-        let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
-            return (Image::default(), None);
+        Self::cover_for_ex(
+            cache,
+            requested,
+            queue,
+            url,
+            size,
+            ImageRequestKind::Cover { blur },
+        )
+    }
+
+    fn cover_for_avatar(
+        cache: &mut HashMap<String, Image>,
+        requested: &mut HashSet<String>,
+        queue: &Arc<ImageQueue>,
+        url: Option<&str>,
+        size: u32,
+        cookie: Option<&str>,
+    ) -> (Image, Option<String>) {
+        Self::cover_for_ex(
+            cache,
+            requested,
+            queue,
+            url,
+            size,
+            ImageRequestKind::Avatar { cookie },
+        )
+    }
+
+    fn cover_for_ex(
+        cache: &mut HashMap<String, Image>,
+        requested: &mut HashSet<String>,
+        queue: &Arc<ImageQueue>,
+        url: Option<&str>,
+        size: u32,
+        kind: ImageRequestKind<'_>,
+    ) -> (Image, Option<String>) {
+        let (avatar, blur, cookie) = match kind {
+            ImageRequestKind::Cover { blur } => (false, blur, None),
+            ImageRequestKind::Avatar { cookie } => (true, false, cookie),
         };
-        let key = format!("{size}:{blur}:{url}");
+        let normalized = match url {
+            Some(raw) if avatar => ratings::clean_avatar_url(raw).unwrap_or_default(),
+            Some(raw) => raw.trim().to_string(),
+            None => String::new(),
+        };
+        if normalized.is_empty() {
+            return (Image::default(), None);
+        }
+        let key = if avatar {
+            format!("avatar:{size}:{normalized}")
+        } else {
+            format!("{size}:{blur}:{normalized}")
+        };
         if let Some(img) = cache.get(&key) {
             return (img.clone(), Some(key));
         }
         if requested.insert(key.clone()) {
+            let primary = sized_url(&normalized, size);
+            let fallback_url = if primary != normalized {
+                Some(normalized.clone())
+            } else {
+                None
+            };
             queue.push(ImageJob {
                 key: key.clone(),
-                url: sized_url(url, size),
+                url: primary,
+                fallback_url,
                 size,
                 blur,
+                avatar,
+                cookie: if avatar {
+                    cookie
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                },
             });
         }
         (Image::default(), Some(key))
@@ -7176,14 +7393,19 @@ impl AppState {
     }
 
     fn request_account_avatar(&mut self, ui: &AppWindow) {
-        let url = self.settings.account.account_thumb_url.trim().to_string();
-        let (image, key) = Self::cover_for(
+        let url = ratings::clean_avatar_url(&self.settings.account.account_thumb_url);
+        let cookie = if self.settings.account.logged_in {
+            Some(self.settings.account.cookie.as_str())
+        } else {
+            None
+        };
+        let (image, key) = Self::cover_for_avatar(
             &mut self.image_cache,
             &mut self.requested_images,
             &self.image_tx,
-            if url.is_empty() { None } else { Some(url.as_str()) },
+            url.as_deref(),
             96,
-            false,
+            cookie,
         );
         self.account_thumb_key = key;
         ui.set_account_thumb(image);
@@ -7194,20 +7416,26 @@ impl AppState {
         let mut items = Vec::with_capacity(accounts.len());
         let mut keys = Vec::with_capacity(accounts.len());
         for acc in &accounts {
-            let url = acc.thumbnail_url.trim();
-            let (thumb, key) = Self::cover_for(
+            let url = ratings::clean_avatar_url(&acc.thumbnail_url);
+            let cookie = if acc.cookie.trim().is_empty() {
+                None
+            } else {
+                Some(acc.cookie.as_str())
+            };
+            let (thumb, key) = Self::cover_for_avatar(
                 &mut self.image_cache,
                 &mut self.requested_images,
                 &self.image_tx,
-                if url.is_empty() { None } else { Some(url) },
+                url.as_deref(),
                 96,
-                false,
+                cookie,
             );
             keys.push(key);
             items.push(AccountItem {
                 id: acc.email.clone().into(),
                 name: acc.name.clone().into(),
                 email: acc.email.clone().into(),
+                initials: account_initials(&acc.name, &acc.email).into(),
                 thumb,
                 is_used: acc.is_used,
             });
@@ -7221,12 +7449,35 @@ impl AppState {
         self.refresh_accounts_ui(ui);
     }
 
+    /// Start an async profile refresh and drop stale responses with a sequence guard.
+    fn spawn_account_profile_refresh(&mut self, apply_cookie_to_catalog: bool) {
+        self.profile_seq = self.profile_seq.wrapping_add(1);
+        let seq = self.profile_seq;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let cookie = self.settings.account.cookie.trim().to_string();
+        self.runtime.spawn(async move {
+            if apply_cookie_to_catalog && !cookie.is_empty() {
+                let _ = catalog.set_auth_cookie(&cookie).await;
+            }
+            let profile = fetch_account_profile(&catalog, &cookie).await;
+            let _ = tx.send(UiEvent::AccountProfile {
+                seq,
+                result: profile,
+            });
+        });
+    }
+
     fn apply_fetched_account_profile(&mut self, ui: &AppWindow, fetched: FetchedAccountProfile) {
         let primary = fetched.primary.clone();
         if !primary.name.trim().is_empty() {
             self.settings.account.account_name = primary.name.clone();
         }
-        if let Some(thumb) = primary.thumb.clone().filter(|t| !t.trim().is_empty()) {
+        if let Some(thumb) = primary
+            .thumb
+            .as_deref()
+            .and_then(ratings::clean_avatar_url)
+        {
             self.settings.account.account_thumb_url = thumb;
         }
         if let Some(page_id) = primary
@@ -7241,6 +7492,13 @@ impl AppState {
         let cookie = self.settings.account.cookie.trim().to_string();
         if self.settings.account.logged_in && !cookie.is_empty() {
             let primary_key = google_account_key(&primary);
+            let existing: HashMap<String, GoogleAccount> = self
+                .store
+                .google_accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|acc| (acc.email.clone(), acc))
+                .collect();
             let fetched_keys: HashSet<String> = fetched
                 .accounts
                 .iter()
@@ -7248,22 +7506,29 @@ impl AppState {
                 .chain(std::iter::once(primary_key.clone()))
                 .collect();
             // Drop a placeholder row created by legacy migration when the real identity differs.
-            if let Ok(existing) = self.store.google_accounts() {
-                for acc in existing {
-                    if acc.email == primary_key || fetched_keys.contains(&acc.email) {
-                        continue;
-                    }
-                    let same_page = primary
-                        .page_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .map(|p| acc.page_id == p)
-                        .unwrap_or(false);
-                    let same_name_cookie = acc.name == primary.name && acc.cookie == cookie;
-                    if same_page || same_name_cookie {
-                        let _ = self.store.remove_google_account(&acc.email);
-                    }
+            for acc in existing.values() {
+                if acc.email == primary_key || fetched_keys.contains(&acc.email) {
+                    continue;
+                }
+                let same_page = primary
+                    .page_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| acc.page_id == p)
+                    .unwrap_or(false);
+                let same_name_cookie = acc.name == primary.name && acc.cookie == cookie;
+                if same_page || same_name_cookie {
+                    let _ = self.store.remove_google_account(&acc.email);
+                }
+            }
+            if self.settings.account.account_thumb_url.trim().is_empty() {
+                if let Some(prev_thumb) = existing
+                    .get(&primary_key)
+                    .map(|acc| acc.thumbnail_url.trim())
+                    .filter(|thumb| !thumb.is_empty())
+                {
+                    self.settings.account.account_thumb_url = prev_thumb.to_string();
                 }
             }
             let mut accounts = fetched.accounts.clone();
@@ -7276,14 +7541,36 @@ impl AppState {
                 if key.is_empty() {
                     continue;
                 }
+                let prev = existing.get(&key);
+                let thumbnail_url = info
+                    .thumb
+                    .as_deref()
+                    .and_then(ratings::clean_avatar_url)
+                    .or_else(|| {
+                        prev.map(|acc| acc.thumbnail_url.trim())
+                            .filter(|thumb| !thumb.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                let name = if info.name.trim().is_empty() {
+                    prev.map(|acc| acc.name.clone()).unwrap_or_default()
+                } else {
+                    info.name.clone()
+                };
+                let page_id = info
+                    .page_id
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .or_else(|| prev.map(|acc| acc.page_id.clone()))
+                    .unwrap_or_default();
                 let account = GoogleAccount {
                     email: key.clone(),
-                    name: info.name.clone(),
-                    thumbnail_url: info.thumb.clone().unwrap_or_default(),
+                    name,
+                    thumbnail_url,
                     cookie: cookie.clone(),
-                    page_id: info.page_id.clone().unwrap_or_default(),
+                    page_id,
                     is_used: key == primary_key,
-                    added_at: now,
+                    added_at: prev.map(|acc| acc.added_at).unwrap_or(now),
                 };
                 if let Err(e) = self.store.save_google_account(&account) {
                     eprintln!("[account] save profile: {e:#}");
@@ -7316,7 +7603,8 @@ impl AppState {
         self.settings.account.cookie = acc.cookie.clone();
         self.settings.account.page_id = acc.page_id.clone();
         self.settings.account.account_name = acc.name.clone();
-        self.settings.account.account_thumb_url = acc.thumbnail_url.clone();
+        self.settings.account.account_thumb_url =
+            ratings::clean_avatar_url(&acc.thumbnail_url).unwrap_or_default();
         let _ = self.settings.save(&self.store);
         self.catalog.prime_auth_cookie(&acc.cookie);
         self.catalog.set_page_id_override(&acc.page_id);
@@ -7330,18 +7618,12 @@ impl AppState {
         if let Some(track) = self.current_track.clone() {
             self.request_remote_rating(&track);
         }
-        let catalog = self.catalog.clone();
-        let tx = self.event_tx.clone();
-        let cookie = acc.cookie.clone();
-        self.runtime.spawn(async move {
-            let _ = catalog.set_auth_cookie(&cookie).await;
-            let profile = fetch_account_profile(&catalog, &cookie).await;
-            let _ = tx.send(UiEvent::AccountProfile(profile));
-        });
+        self.spawn_account_profile_refresh(true);
         ui.set_status_text(format!("Switched account: {}", acc.name).into());
     }
 
     fn switch_to_guest(&mut self, ui: &AppWindow) {
+        self.profile_seq = self.profile_seq.wrapping_add(1);
         let _ = self.store.set_used_google_account(None);
         let _ = self.store.clear_remote_writes(None);
         self.outbox_flushing = false;
@@ -7980,13 +8262,7 @@ impl AppState {
                         self.refresh_library(ui);
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
-                        let catalog = self.catalog.clone();
-                        let tx = self.event_tx.clone();
-                        let cookie_for_profile = self.settings.account.cookie.clone();
-                        self.runtime.spawn(async move {
-                            let profile = fetch_account_profile(&catalog, &cookie_for_profile).await;
-                            let _ = tx.send(UiEvent::AccountProfile(profile));
-                        });
+                        self.spawn_account_profile_refresh(false);
                         if let Some(track) = self.current_track.clone() {
                             self.request_remote_rating(&track);
                         }
@@ -8023,13 +8299,7 @@ impl AppState {
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
                         self.spawn_library_sync();
-                        let catalog = self.catalog.clone();
-                        let tx = self.event_tx.clone();
-                        let cookie_for_profile = self.settings.account.cookie.clone();
-                        self.runtime.spawn(async move {
-                            let profile = fetch_account_profile(&catalog, &cookie_for_profile).await;
-                            let _ = tx.send(UiEvent::AccountProfile(profile));
-                        });
+                        self.spawn_account_profile_refresh(false);
                         if let Some(track) = self.current_track.clone() {
                             self.request_remote_rating(&track);
                         }
@@ -8048,6 +8318,7 @@ impl AppState {
             }
             UiEvent::LogoutDone => {
                 ui.set_login_busy(false);
+                self.profile_seq = self.profile_seq.wrapping_add(1);
                 self.settings.account.logged_in = false;
                 self.settings.account.cookie.clear();
                 self.settings.account.page_id.clear();
@@ -8071,13 +8342,7 @@ impl AppState {
             UiEvent::SessionRestore(result) => {
                 match result {
                     Ok(()) => {
-                        let catalog = self.catalog.clone();
-                        let tx = self.event_tx.clone();
-                        let cookie_for_profile = self.settings.account.cookie.clone();
-                        self.runtime.spawn(async move {
-                            let profile = fetch_account_profile(&catalog, &cookie_for_profile).await;
-                            let _ = tx.send(UiEvent::AccountProfile(profile));
-                        });
+                        self.spawn_account_profile_refresh(false);
                         if !self.settings.account.cookie.trim().is_empty() {
                             self.spawn_library_sync();
                         }
@@ -8091,7 +8356,10 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::AccountProfile(result) => {
+            UiEvent::AccountProfile { seq, result } => {
+                if !is_current_request(self.profile_seq, seq) {
+                    return;
+                }
                 match result {
                     Ok(fetched) => self.apply_fetched_account_profile(ui, fetched),
                     Err(e) => {
@@ -8815,6 +9083,15 @@ impl AppState {
                 }
                 if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
                     ui.set_now_backdrop(image);
+                }
+            }
+            UiEvent::ImageFailed { key } => {
+                // Allow a later sync/settings change to retry the same URL instead of
+                // leaving it stuck in the requested set forever.
+                self.requested_images.remove(&key);
+                if self.account_thumb_key.as_deref() == Some(key.as_str()) {
+                    self.account_thumb_key = None;
+                    ui.set_account_thumb(Image::default());
                 }
             }
             UiEvent::SkipSegments { seq, result } => {
@@ -10484,6 +10761,9 @@ impl AppState {
                 self.reload_background(ui);
                 self.sync_cache_ui(ui);
                 self.sync_account_ui(ui);
+                if self.settings.account.logged_in {
+                    self.profile_seq = self.profile_seq.wrapping_add(1);
+                }
                 apply_dark_titlebar(ui, &self.settings);
                 let _ = platform_win::sync_autostart(
                     self.settings.desktop.launch_at_startup,
@@ -10492,6 +10772,9 @@ impl AppState {
                 let _ = platform_win::register_aira_protocol();
                 if let Err(e) = self.rebuild_catalog() {
                     ui.set_status_text(format!("{}: {e}", self.tr("error_catalog_after_restore")).into());
+                }
+                if self.settings.account.logged_in {
+                    self.spawn_account_profile_refresh(false);
                 }
                 self.refresh_search_history(ui);
                 self.refresh_library(ui);
@@ -12081,6 +12364,53 @@ mod tests {
         assert_eq!(account_key_from_settings(&settings), "Legacy User");
         settings.account.page_id = "page-legacy".into();
         assert_eq!(account_key_from_settings(&settings), "page-legacy");
+    }
+
+    #[test]
+    fn account_initials_fallbacks_use_name_or_email() {
+        assert_eq!(account_initials("Alice Smith", "alice@example.com"), "AS");
+        assert_eq!(account_initials("alice", "alice@example.com"), "A");
+        assert_eq!(account_initials("", "alice@example.com"), "A");
+        assert_eq!(account_initials("  ", "  "), "");
+        assert_eq!(account_initials("YouTube Music account", ""), "YM");
+        assert_eq!(account_initials("Иван Петров", ""), "ИП");
+    }
+
+    #[test]
+    fn avatar_requests_only_send_cookies_to_google_media_hosts() {
+        assert!(is_trusted_avatar_host(
+            "https://lh3.googleusercontent.com/a/x=s96-c"
+        ));
+        assert!(is_trusted_avatar_host(
+            "https://yt3.ggpht.com/avatar=s176-c-k"
+        ));
+        assert!(is_trusted_avatar_host("https://music.youtube.com/"));
+        assert!(!is_trusted_avatar_host(
+            "https://evilgoogleusercontent.com.example/x"
+        ));
+        assert!(!is_trusted_avatar_host("not a url"));
+
+        let queue = Arc::new(ImageQueue::default());
+        let mut cache = HashMap::new();
+        let mut requested = HashSet::new();
+        let (_image, key) = AppState::cover_for_avatar(
+            &mut cache,
+            &mut requested,
+            &queue,
+            Some("//lh3.googleusercontent.com/a/x=s96-c"),
+            96,
+            Some("SAPISID=secret"),
+        );
+        let key = key.expect("avatar key");
+        assert_eq!(key, "avatar:96:https://lh3.googleusercontent.com/a/x=s96-c");
+        let job = queue.pop();
+        assert!(job.avatar);
+        assert_eq!(job.url, "https://lh3.googleusercontent.com/a/x=w96-h96-l90-rj");
+        assert_eq!(
+            job.fallback_url.as_deref(),
+            Some("https://lh3.googleusercontent.com/a/x=s96-c")
+        );
+        assert_eq!(job.cookie.as_deref(), Some("SAPISID=secret"));
     }
 
     #[test]

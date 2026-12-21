@@ -359,15 +359,73 @@ fn rich_text(value: &Value) -> String {
         .to_string()
 }
 
+/// Normalize an avatar/thumbnail URL returned by InnerTube (absolute, protocol-relative,
+/// escaped slashes or HTML-escaped ampersands). Returns `None` for empty/non-HTTP values.
+pub fn clean_avatar_url(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace("\\/", "/").replace("&amp;", "&");
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("//") {
+        s = format!("https://{rest}");
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn thumbnail_url(value: &Value) -> Option<String> {
+    let raw = value
+        .as_str()
+        .or_else(|| value.get("url").and_then(Value::as_str))?;
+    clean_avatar_url(raw)
+}
+
 fn best_thumbnail(photo: Option<&Value>) -> Option<String> {
     let photo = photo?;
-    let list = photo
-        .get("thumbnails")
-        .and_then(|v| v.as_array())
-        .or_else(|| photo.as_array())?;
-    list.iter()
-        .rev()
-        .find_map(|t| t.get("url").and_then(|u| u.as_str()).map(str::to_string))
+    if let Some(url) = thumbnail_url(photo) {
+        return Some(url);
+    }
+    let mut lists: Vec<&[Value]> = Vec::new();
+    for key in ["thumbnails", "thumbnail"] {
+        if let Some(arr) = photo.get(key).and_then(Value::as_array) {
+            lists.push(arr);
+        }
+    }
+    for pointer in [
+        "/thumbnail/thumbnails",
+        "/musicThumbnailRenderer/thumbnail/thumbnails",
+    ] {
+        if let Some(arr) = photo.pointer(pointer).and_then(Value::as_array) {
+            lists.push(arr);
+        }
+    }
+    if let Some(arr) = photo.as_array() {
+        lists.push(arr);
+    }
+    let mut best: Option<(u64, String)> = None;
+    let mut last: Option<String> = None;
+    for list in lists {
+        for thumb in list {
+            let Some(url) = thumbnail_url(thumb) else {
+                continue;
+            };
+            let width = thumb.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let height = thumb.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let area = if width > 0 && height > 0 {
+                width.saturating_mul(height)
+            } else {
+                width.max(height)
+            };
+            if area > 0 && best.as_ref().map(|(a, _)| area >= *a).unwrap_or(true) {
+                best = Some((area, url.clone()));
+            }
+            last = Some(url);
+        }
+    }
+    best.map(|(_, url)| url).or(last)
 }
 
 fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -409,10 +467,9 @@ fn account_item_info(item: &Value) -> Option<AccountProfileInfo> {
         .filter(|s| !s.is_empty())
         .or_else(|| item.get("email").map(rich_text).filter(|s| !s.is_empty()))
         .unwrap_or_default();
-    let thumb = item
-        .get("accountPhoto")
-        .or_else(|| item.get("thumbnail"))
-        .and_then(|p| best_thumbnail(Some(p)));
+    let thumb = ["accountPhoto", "thumbnail", "avatar"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(|p| best_thumbnail(Some(p))));
     let page_id = item
         .get("onBehalfOfParameter")
         .and_then(Value::as_str)
@@ -441,34 +498,151 @@ fn account_item_info(item: &Value) -> Option<AccountProfileInfo> {
     })
 }
 
+fn looks_like_account_item(map: &serde_json::Map<String, Value>) -> bool {
+    map.contains_key("accountName") || map.contains_key("email")
+}
+
+fn find_account_profile(value: &Value) -> Option<AccountProfileInfo> {
+    match value {
+        Value::Object(map) => {
+            if looks_like_account_item(map) {
+                if let Some(info) = account_item_info(value) {
+                    return Some(info);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_account_profile(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_account_profile),
+        _ => None,
+    }
+}
+
+fn profile_dedupe_key(info: &AccountProfileInfo) -> String {
+    let email = info.email.trim().to_ascii_lowercase();
+    if !email.is_empty() {
+        return format!("email:{email}");
+    }
+    if let Some(page_id) = info
+        .page_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("page:{page_id}");
+    }
+    format!("name:{}", info.name.trim().to_lowercase())
+}
+
+fn push_unique_account(out: &mut Vec<AccountProfileInfo>, info: AccountProfileInfo) {
+    let key = profile_dedupe_key(&info);
+    if let Some(existing) = out.iter_mut().find(|a| profile_dedupe_key(a) == key) {
+        if existing
+            .thumb
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            existing.thumb = info.thumb;
+        }
+        if existing.email.trim().is_empty() {
+            existing.email = info.email;
+        }
+        if existing.page_id.is_none() {
+            existing.page_id = info.page_id;
+        }
+        if existing.name.trim().is_empty() {
+            existing.name = info.name;
+        }
+        return;
+    }
+    out.push(info);
+}
+
+fn collect_account_profiles(value: &Value, out: &mut Vec<AccountProfileInfo>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(item) = map.get("accountItem") {
+                if let Some(info) = account_item_info(item) {
+                    push_unique_account(out, info);
+                }
+            }
+            if let Some(header) = map.get("activeAccountHeaderRenderer") {
+                if let Some(info) = account_item_info(header) {
+                    push_unique_account(out, info);
+                }
+            }
+            if looks_like_account_item(map) {
+                if let Some(info) = account_item_info(value) {
+                    push_unique_account(out, info);
+                }
+            }
+            for child in map.values() {
+                collect_account_profiles(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_account_profiles(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_selected_account_profile(value: &Value) -> Option<AccountProfileInfo> {
+    match value {
+        Value::Object(map) => {
+            if map.get("isSelected").and_then(Value::as_bool) == Some(true) {
+                if let Some(info) = account_item_info(value) {
+                    return Some(info);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_selected_account_profile(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_selected_account_profile),
+        _ => None,
+    }
+}
+
 /// Parse `account/account_menu` with the full identity (name, email/handle, thumbnail).
+/// Supports the current `actions[].openPopupAction.popup.multiPageMenuRenderer.header.
+/// activeAccountHeaderRenderer` layout, an outer/top-level `header`, and accountItem/fallback
+/// shapes returned by newer or TV clients.
 pub fn parse_account_menu_info(value: &Value) -> Option<AccountProfileInfo> {
     if let Some(header) = find_key(value, "activeAccountHeaderRenderer") {
         if let Some(info) = account_item_info(header) {
             return Some(info);
         }
     }
-    let account_name = find_key(value, "accountName")?;
-    let name = rich_text(account_name);
-    if name.is_empty() {
-        return None;
+    if let Some(header) = find_key(value, "multiPageMenuRenderer").and_then(|m| m.get("header")) {
+        if let Some(info) = account_item_info(header) {
+            return Some(info);
+        }
     }
-    let thumb = value
-        .pointer("/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer/accountPhoto")
-        .and_then(|p| best_thumbnail(Some(p)));
-    Some(AccountProfileInfo {
-        name,
-        email: String::new(),
-        page_id: None,
-        thumb,
-    })
+    if let Some(item) = find_key(value, "accountItem") {
+        if let Some(info) = account_item_info(item) {
+            return Some(info);
+        }
+    }
+    find_account_profile(value)
 }
 
 /// Parse all accounts returned by the account switcher endpoint (old
-/// `getAccountListWithPageId` / `toListAccountInfo`). Tolerates the older
-/// `contents.accounts` fixture shape as a single-account fallback.
+/// `getAccountListWithPageId` / `toListAccountInfo`). Tolerates older/alternate
+/// `contents.accounts` and arbitrary `accountItem` nesting.
 pub fn parse_account_switcher_accounts(body: &str) -> Vec<AccountProfileInfo> {
-    let trimmed = body.trim_start();
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
     let json_text = trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start();
     let Ok(value) = serde_json::from_str::<Value>(json_text) else {
         return Vec::new();
@@ -482,28 +656,12 @@ pub fn parse_account_switcher_accounts(body: &str) -> Vec<AccountProfileInfo> {
     {
         for entry in items {
             if let Some(info) = entry.get("accountItem").and_then(account_item_info) {
-                out.push(info);
+                push_unique_account(&mut out, info);
             }
         }
     }
     if out.is_empty() {
-        if let Some(info) = find_account_entry(&value) {
-            let name = info.0;
-            let thumb = info.1;
-            // Try to enrich the legacy shape with email/pageId if present nearby.
-            let email = find_key(&value, "channelHandle")
-                .map(rich_text)
-                .unwrap_or_default();
-            let page_id = find_key(&value, "onBehalfOfParameter")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            out.push(AccountProfileInfo {
-                name,
-                email,
-                page_id,
-                thumb,
-            });
-        }
+        collect_account_profiles(&value, &mut out);
     }
     out
 }
@@ -513,44 +671,191 @@ pub fn parse_account_switcher_info(body: &str) -> Option<AccountProfileInfo> {
     parse_account_switcher_accounts(body).into_iter().next()
 }
 
+/// Parse the TV `account/accounts_list` response (or any InnerTube account payload).
+/// Returns every account found, with the selected/active account first when marked.
+pub fn parse_accounts_list_accounts(value: &Value) -> Vec<AccountProfileInfo> {
+    let mut out = Vec::new();
+    collect_account_profiles(value, &mut out);
+    if let Some(selected) = find_selected_account_profile(value) {
+        let key = profile_dedupe_key(&selected);
+        if let Some(pos) = out.iter().position(|a| profile_dedupe_key(a) == key) {
+            let item = out.remove(pos);
+            out.insert(0, item);
+        } else {
+            out.insert(0, selected);
+        }
+    }
+    out
+}
+
+/// Parse the TV `account/accounts_list` response into `(name, avatar)`.
+pub fn parse_accounts_list(value: &Value) -> Option<(String, Option<String>)> {
+    parse_accounts_list_accounts(value)
+        .into_iter()
+        .next()
+        .map(|info| (info.name, info.thumb))
+}
+
+/// Parse the account identity embedded in the signed-in `FEmusic_home` browse response.
+/// Old `HomeRepositoryImpl` read the first carousel header strapline/thumbnail and
+/// upgraded the avatar size (`s88` -> `s352`).
+pub fn parse_home_account_profile(value: &Value) -> Option<AccountProfileInfo> {
+    fn walk(
+        value: &Value,
+        name_only: &mut Option<AccountProfileInfo>,
+    ) -> Option<AccountProfileInfo> {
+        match value {
+            Value::Object(map) => {
+                if let Some(header) = map.get("musicCarouselShelfBasicHeaderRenderer") {
+                    let name = header
+                        .get("strapline")
+                        .map(rich_text)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let thumb = header
+                        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                        .and_then(|v| best_thumbnail(Some(v)))
+                        .or_else(|| {
+                            header
+                                .get("thumbnail")
+                                .and_then(|v| best_thumbnail(Some(v)))
+                        })
+                        .map(|url| url.replace("s88", "s352"));
+                    if !name.is_empty() && thumb.is_some() {
+                        return Some(AccountProfileInfo {
+                            name,
+                            email: String::new(),
+                            page_id: None,
+                            thumb,
+                        });
+                    }
+                    if !name.is_empty() && name_only.is_none() {
+                        *name_only = Some(AccountProfileInfo {
+                            name,
+                            email: String::new(),
+                            page_id: None,
+                            thumb,
+                        });
+                    }
+                }
+                for child in map.values() {
+                    if let Some(found) = walk(child, name_only) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(items) => items.iter().find_map(|item| walk(item, name_only)),
+            _ => None,
+        }
+    }
+    let mut name_only = None;
+    walk(value, &mut name_only).or(name_only)
+}
+
 /// Parse `account/account_menu`: prefers the active account header, falls back
 /// to the first `accountName` richtext in the response.
 pub fn parse_account_menu(value: &Value) -> Option<(String, Option<String>)> {
     parse_account_menu_info(value).map(|info| (info.name, info.thumb))
 }
 
-fn find_account_entry(value: &Value) -> Option<(String, Option<String>)> {
-    match value {
-        Value::Object(map) => {
-            if let Some(account_name) = map.get("accountName") {
-                let name = rich_text(account_name);
-                if !name.is_empty() {
-                    let thumb = map
-                        .get("accountPhoto")
-                        .or_else(|| map.get("thumbnail"))
-                        .and_then(|p| best_thumbnail(Some(p)));
-                    return Some((name, thumb));
-                }
-            }
-            if let Some(email) = map.get("email") {
-                let name = rich_text(email);
-                if !name.is_empty() {
-                    let thumb = map
-                        .get("accountPhoto")
-                        .or_else(|| map.get("thumbnail"))
-                        .and_then(|p| best_thumbnail(Some(p)));
-                    return Some((name, thumb));
-                }
-            }
-            for child in map.values() {
-                if let Some(found) = find_account_entry(child) {
-                    return Some(found);
-                }
-            }
-            None
+/// Whether two account identities refer to the same Google account/channel.
+pub fn account_profiles_match(a: &AccountProfileInfo, b: &AccountProfileInfo) -> bool {
+    let page_a = a
+        .page_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let page_b = b
+        .page_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if page_a.is_some() && page_a == page_b {
+        return true;
+    }
+    let email_a = a.email.trim().to_ascii_lowercase();
+    let email_b = b.email.trim().to_ascii_lowercase();
+    if !email_a.is_empty() && email_a == email_b {
+        return true;
+    }
+    let name_a = a.name.trim().to_lowercase();
+    let name_b = b.name.trim().to_lowercase();
+    !name_a.is_empty() && name_a == name_b
+}
+
+fn normalized_thumb(info: &AccountProfileInfo) -> Option<String> {
+    info.thumb.as_deref().and_then(clean_avatar_url)
+}
+
+/// Merge primary identity, the account switcher list and an optional fallback (home header).
+/// Fills missing avatar/name/email/page_id and propagates the primary avatar to matching rows.
+pub fn resolve_account_profiles(
+    primary: &mut AccountProfileInfo,
+    accounts: &mut Vec<AccountProfileInfo>,
+    fallback: Option<&AccountProfileInfo>,
+) {
+    primary.thumb = normalized_thumb(primary);
+    for account in accounts.iter_mut() {
+        account.thumb = normalized_thumb(account);
+    }
+    if let Some(matched) = accounts
+        .iter()
+        .find(|a| account_profiles_match(a, primary))
+        .cloned()
+    {
+        if primary.name.trim().is_empty() {
+            primary.name = matched.name;
         }
-        Value::Array(items) => items.iter().find_map(find_account_entry),
-        _ => None,
+        if primary.email.trim().is_empty() {
+            primary.email = matched.email;
+        }
+        if primary.page_id.is_none() {
+            primary.page_id = matched.page_id;
+        }
+        if primary.thumb.is_none() {
+            primary.thumb = matched.thumb;
+        }
+    }
+    if let Some(fallback) = fallback {
+        if primary.name.trim().is_empty() && !fallback.name.trim().is_empty() {
+            primary.name = fallback.name.trim().to_string();
+        }
+        if primary.thumb.is_none() {
+            primary.thumb = normalized_thumb(fallback);
+        }
+        if primary.email.trim().is_empty() {
+            primary.email = fallback.email.trim().to_string();
+        }
+        if primary.page_id.is_none() {
+            primary.page_id = fallback.page_id.clone().filter(|p| !p.trim().is_empty());
+        }
+    }
+    if accounts.is_empty() {
+        accounts.push(primary.clone());
+    } else {
+        let mut found = false;
+        for account in accounts.iter_mut() {
+            if account_profiles_match(account, primary) {
+                found = true;
+                if account.name.trim().is_empty() {
+                    account.name = primary.name.clone();
+                }
+                if account.email.trim().is_empty() {
+                    account.email = primary.email.clone();
+                }
+                if account.page_id.is_none() {
+                    account.page_id = primary.page_id.clone();
+                }
+                if account.thumb.is_none() {
+                    account.thumb = primary.thumb.clone();
+                }
+            }
+        }
+        if !found {
+            accounts.insert(0, primary.clone());
+        }
     }
 }
 
@@ -846,5 +1151,218 @@ mod tests {
         let first = parse_account_switcher_info(&body).expect("first");
         assert_eq!(first.name, "Alice");
         assert!(parse_account_switcher_accounts("not json").is_empty());
+    }
+
+    #[test]
+    fn account_menu_parser_handles_outer_header_and_protocol_relative_photo() {
+        let payload = json!({
+            "header": {
+                "activeAccountHeaderRenderer": {
+                    "accountName": { "runs": [{ "text": "Outer User" }] },
+                    "channelHandle": { "runs": [{ "text": "@outer" }] },
+                    "accountPhoto": { "thumbnails": [
+                        { "url": "//lh3.googleusercontent.com/a/outer=s96-c", "width": 96, "height": 96 },
+                        { "url": "https://lh3.googleusercontent.com/a/outer=s176-c", "width": 176, "height": 176 }
+                    ] }
+                }
+            }
+        });
+        let info = parse_account_menu_info(&payload).expect("outer header profile");
+        assert_eq!(info.name, "Outer User");
+        assert_eq!(info.email, "@outer");
+        assert_eq!(
+            info.thumb.as_deref(),
+            Some("https://lh3.googleusercontent.com/a/outer=s176-c")
+        );
+    }
+
+    #[test]
+    fn account_menu_parser_supports_multi_page_header_and_escaped_url() {
+        let payload: Value = serde_json::from_str(
+            r#"{
+                "actions": [{
+                    "openPopupAction": {
+                        "popup": {
+                            "multiPageMenuRenderer": {
+                                "header": {
+                                    "accountName": { "runs": [{ "text": "Header User" }] },
+                                    "channelHandle": { "runs": [{ "text": "@header" }] },
+                                    "accountPhoto": {
+                                        "thumbnails": [{
+                                            "url": "https:\/\/yt3.ggpht.com\/avatar?s=88\u0026v=1",
+                                            "width": 88,
+                                            "height": 88
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let info = parse_account_menu_info(&payload).expect("multi page header");
+        assert_eq!(info.name, "Header User");
+        assert_eq!(info.email, "@header");
+        assert_eq!(
+            info.thumb.as_deref(),
+            Some("https://yt3.ggpht.com/avatar?s=88&v=1")
+        );
+    }
+
+    #[test]
+    fn accounts_list_parser_handles_contents_object_and_prefers_selected() {
+        let payload = json!({
+            "contents": {
+                "accountSectionListRenderer": {
+                    "contents": [{
+                        "accountItemSectionRenderer": {
+                            "contents": [
+                                { "accountItem": {
+                                    "accountName": { "simpleText": "First" },
+                                    "channelHandle": { "simpleText": "first@example.com" },
+                                    "accountPhoto": { "thumbnails": [{ "url": "https://example/first.jpg", "width": 88, "height": 88 }] }
+                                }},
+                                { "accountItem": {
+                                    "accountName": { "simpleText": "Selected" },
+                                    "channelHandle": { "simpleText": "selected@example.com" },
+                                    "accountPhoto": { "thumbnails": [{ "url": "https://example/selected.jpg", "width": 88, "height": 88 }] },
+                                    "isSelected": true
+                                }}
+                            ]
+                        }
+                    }]
+                }
+            }
+        });
+        let accounts = parse_accounts_list_accounts(&payload);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].name, "Selected");
+        assert_eq!(
+            accounts[0].thumb.as_deref(),
+            Some("https://example/selected.jpg")
+        );
+        let (name, thumb) = parse_accounts_list(&payload).expect("primary");
+        assert_eq!(name, "Selected");
+        assert_eq!(thumb.as_deref(), Some("https://example/selected.jpg"));
+    }
+
+    #[test]
+    fn home_account_header_parser_extracts_strapline_and_upgrades_avatar_size() {
+        let payload = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "strapline": { "runs": [{ "text": "Alice" }] },
+                                                    "thumbnail": {
+                                                        "musicThumbnailRenderer": {
+                                                            "thumbnail": {
+                                                                "thumbnails": [{
+                                                                    "url": "https://yt3.ggpht.com/avatar=s88-c-k-c0x00ffffff-no-rj",
+                                                                    "width": 88,
+                                                                    "height": 88
+                                                                }]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let info = parse_home_account_profile(&payload).expect("home profile");
+        assert_eq!(info.name, "Alice");
+        assert_eq!(
+            info.thumb.as_deref(),
+            Some("https://yt3.ggpht.com/avatar=s352-c-k-c0x00ffffff-no-rj")
+        );
+    }
+
+    #[test]
+    fn profile_resolution_merges_avatar_from_accounts_and_home_fallback() {
+        let mut primary = AccountProfileInfo {
+            name: "Alice".into(),
+            email: "@alice".into(),
+            page_id: None,
+            thumb: None,
+        };
+        let mut accounts = vec![
+            AccountProfileInfo {
+                name: "Alice".into(),
+                email: "alice@example.com".into(),
+                page_id: Some("page-a".into()),
+                thumb: None,
+            },
+            AccountProfileInfo {
+                name: "Bob".into(),
+                email: "bob@example.com".into(),
+                page_id: Some("page-b".into()),
+                thumb: Some("https://example/bob.jpg".into()),
+            },
+        ];
+        resolve_account_profiles(&mut primary, &mut accounts, None);
+        assert_eq!(primary.thumb, None);
+        assert_eq!(accounts[0].email, "alice@example.com");
+
+        let mut primary = AccountProfileInfo {
+            name: "Alice".into(),
+            email: "@alice".into(),
+            page_id: None,
+            thumb: None,
+        };
+        let mut accounts = vec![AccountProfileInfo {
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            page_id: Some("page-a".into()),
+            thumb: Some("https://example/alice.jpg".into()),
+        }];
+        resolve_account_profiles(&mut primary, &mut accounts, None);
+        assert_eq!(primary.thumb.as_deref(), Some("https://example/alice.jpg"));
+        assert_eq!(primary.page_id.as_deref(), Some("page-a"));
+
+        let mut primary = AccountProfileInfo {
+            name: "Alice".into(),
+            email: String::new(),
+            page_id: None,
+            thumb: None,
+        };
+        let mut accounts = Vec::new();
+        let fallback = AccountProfileInfo {
+            name: "Alice".into(),
+            email: String::new(),
+            page_id: None,
+            thumb: Some("https://yt3.ggpht.com/home=s352".into()),
+        };
+        resolve_account_profiles(&mut primary, &mut accounts, Some(&fallback));
+        assert_eq!(
+            primary.thumb.as_deref(),
+            Some("https://yt3.ggpht.com/home=s352")
+        );
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(
+            accounts[0].thumb.as_deref(),
+            Some("https://yt3.ggpht.com/home=s352")
+        );
+
+        assert_eq!(
+            clean_avatar_url("//lh3.googleusercontent.com/a/x=s96-c"),
+            Some("https://lh3.googleusercontent.com/a/x=s96-c".into())
+        );
+        assert_eq!(clean_avatar_url("  "), None);
+        assert_eq!(clean_avatar_url("javascript:alert(1)"), None);
     }
 }

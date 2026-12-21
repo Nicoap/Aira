@@ -45,6 +45,7 @@ export struct AccountItem {
     id: string,
     name: string,
     email: string,
+    initials: string,
     thumb: image,
     is-used: bool,
 }
@@ -1273,6 +1274,35 @@ component RailButton inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// Circular account avatar with an initials fallback when no image is available.
+component AccountAvatar inherits Rectangle {
+    in property <length> avatar-size: 36px;
+    in property <image> avatar;
+    in property <string> initials: "";
+    in property <color> bg: Theme.surface-variant;
+    in property <color> fg: Theme.on-surface-variant;
+    width: root.avatar-size;
+    height: root.avatar-size;
+    border-radius: root.avatar-size / 2;
+    background: root.bg;
+    clip: true;
+    if root.initials != "" : Text {
+        x: 0; y: 0; width: 100%; height: 100%;
+        text: root.initials;
+        color: root.fg;
+        font-family: "Poppins";
+        font-size: root.avatar-size * 0.38;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Image {
+        x: 0; y: 0; width: 100%; height: 100%;
+        source: root.avatar;
+        image-fit: cover;
+    }
+}
+
 // Settings row matching old SettingItem: 24dp inset, 16sp bold title,
 // 13sp bodyMedium / 11sp bodySmall subtitle, optional value/glyph/switch right,
 // whole-row grey-out when disabled.
@@ -1291,6 +1321,7 @@ component SettingRow inherits Rectangle {
     in property <string> swatch-text: "";
     in property <bool> show-avatar: false;
     in property <image> avatar;
+    in property <string> avatar-initials: "";
     callback clicked();
     callback toggled(bool);
 
@@ -1328,7 +1359,17 @@ component SettingRow inherits Rectangle {
             border-radius: 18px;
             background: Theme.surface-variant;
             clip: true;
-            Icon { name: "person"; icon-size: 18px; tint: Theme.on-surface-variant; x: 9px; y: 9px; }
+            if root.avatar-initials != "" : Text {
+                x: 0; y: 0; width: 100%; height: 100%;
+                text: root.avatar-initials;
+                color: Theme.on-surface-variant;
+                font-family: "Poppins";
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.avatar-initials == "" : Icon { name: "person"; icon-size: 18px; tint: Theme.on-surface-variant; x: 9px; y: 9px; }
             Image { x: 0; y: 0; width: 100%; height: 100%; source: root.avatar; image-fit: cover; }
         }
 
@@ -3691,6 +3732,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-login: false;
     in-out property <bool> account-logged-in: false;
     in-out property <string> account-name: @tr("YouTube Music account");
+    in-out property <string> account-initials: "";
     in-out property <image> account-thumb;
     in-out property <[AccountItem]> account-items: [];
     in-out property <bool> show-account-dialog: false;
@@ -4193,12 +4235,18 @@ export component AppWindow inherits Window {
                     spacing: 0px;
                     alignment: stretch;
 
-                    // 48 dp surfaceVariant logo circle with 32 dp accent mark.
+                    // 48 dp surfaceVariant logo circle; signed-in users see their account
+                    // avatar (with initials fallback) in the same slot.
                     HorizontalLayout {
                         width: 100%;
                         height: 48px;
                         alignment: center; cross-axis-alignment: center;
-                        Rectangle {
+                        if root.account-logged-in : AccountAvatar {
+                            avatar-size: 48px;
+                            avatar: root.account-thumb;
+                            initials: root.account-initials;
+                        }
+                        if !root.account-logged-in : Rectangle {
                             width: 48px; height: 48px;
                             border-radius: 24px;
                             background: Theme.surface-variant;
@@ -4208,11 +4256,6 @@ export component AppWindow inherits Window {
                                 width: 32px; height: 32px;
                                 tint: Theme.primary;
                                 bg: Theme.surface-variant;
-                            }
-                            if root.account-logged-in : Image {
-                                x: 0; y: 0; width: 100%; height: 100%;
-                                source: root.account-thumb;
-                                image-fit: cover;
                             }
                         }
                     }
@@ -4994,17 +5037,17 @@ export component AppWindow inherits Window {
                                     spacing: 12px;
                                     alignment: stretch;
                                     cross-axis-alignment: center;
-                                    Rectangle {
+                                    if root.account-logged-in : AccountAvatar {
+                                        avatar-size: 30px;
+                                        avatar: root.account-thumb;
+                                        initials: root.account-initials;
+                                    }
+                                    if !root.account-logged-in : Rectangle {
                                         width: 30px; height: 30px;
                                         border-radius: 15px;
                                         background: Theme.surface-variant;
                                         clip: true;
                                         AppLogo { x: 5px; y: 5px; width: 20px; height: 20px; tint: Theme.primary; bg: Theme.surface-variant; }
-                                        if root.account-logged-in : Image {
-                                            x: 0; y: 0; width: 100%; height: 100%;
-                                            source: root.account-thumb;
-                                            image-fit: cover;
-                                        }
                                     }
                                     Text {
                                         horizontal-stretch: 1;
@@ -6339,6 +6382,7 @@ export component AppWindow inherits Window {
                                         subtitle: root.account-logged-in ? @tr("Signed in: {}", root.account-name) : @tr("Manage your YouTube accounts");
                                         show-avatar: true;
                                         avatar: root.account-thumb;
+                                        avatar-initials: root.account-logged-in ? root.account-initials : "";
                                         clicked => {
     root.account-dialog-open();
     root.show-account-dialog = true;
@@ -9257,7 +9301,17 @@ fullscreen => { root.enter-fullscreen(); }
                                     width: 42px; height: 42px; border-radius: 21px;
                                     background: Theme.surface-variant;
                                     clip: true;
-                                    Icon { name: "person"; icon-size: 20px; tint: Theme.on-surface-variant; x: 11px; y: 11px; }
+                                    if item.initials != "" : Text {
+                                        x: 0; y: 0; width: 100%; height: 100%;
+                                        text: item.initials;
+                                        color: Theme.on-surface-variant;
+                                        font-family: "Poppins";
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    if item.initials == "" : Icon { name: "person"; icon-size: 20px; tint: Theme.on-surface-variant; x: 11px; y: 11px; }
                                     Image { x: 0; y: 0; width: 100%; height: 100%; source: item.thumb; image-fit: cover; }
                                 }
                                 VerticalLayout {
