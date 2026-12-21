@@ -10437,7 +10437,10 @@ impl AppState {
         ui.set_stats_heatmap_summary(self.trf("stats_plays", &[&songs.to_string()]).into());
         ui.set_stats_songs_played(songs.to_string().into());
         ui.set_stats_artists_count(artists_set.len().to_string().into());
-        ui.set_stats_total_time(self.trf("stats_seconds", &[&(total_ms / 1000).to_string()]).into());
+        ui.set_stats_total_time(
+            format_listening_time(total_ms / 1000, self.settings.content.language.starts_with("ru"))
+                .into(),
+        );
 
         if let Some((track, _plays)) = analytics.top_tracks.first() {
             let secs = per_track
@@ -10446,11 +10449,15 @@ impl AppState {
                 .unwrap_or(track.duration_secs.unwrap_or(0) as i64);
             ui.set_stats_top_title(track.title.clone().into());
             ui.set_stats_top_artist(track.artists.clone().into());
-            ui.set_stats_top_time(self.trf("stats_seconds", &[&secs.to_string()]).into());
+            ui.set_stats_top_time(
+                format_listening_time(secs, self.settings.content.language.starts_with("ru")).into(),
+            );
         } else {
             ui.set_stats_top_title(self.tr("stats_no_data").into());
             ui.set_stats_top_artist("".into());
-            ui.set_stats_top_time(self.trf("stats_seconds", &["0"]).into());
+            ui.set_stats_top_time(
+                format_listening_time(0, self.settings.content.language.starts_with("ru")).into(),
+            );
         }
 
         let artist_cards: Vec<Card> = analytics
@@ -11686,6 +11693,46 @@ fn clear_now_metadata(ui: &AppWindow) {
     ui.set_now_info_description("".into());
     ui.set_now_author_thumbnail(Image::default());
     ui.set_now_description("".into());
+}
+
+/// Human-readable listening duration for the Statistics screen. The old UI
+/// leaked raw seconds ("7413 seconds"); show hours/minutes/seconds instead.
+fn format_listening_time(total_seconds: i64, russian: bool) -> String {
+    let secs = total_seconds.max(0);
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if russian {
+        if hours > 0 {
+            if minutes > 0 {
+                format!("{hours} ч {minutes} мин")
+            } else {
+                format!("{hours} ч")
+            }
+        } else if minutes > 0 {
+            if seconds > 0 {
+                format!("{minutes} мин {seconds} с")
+            } else {
+                format!("{minutes} мин")
+            }
+        } else {
+            format!("{seconds} с")
+        }
+    } else if hours > 0 {
+        if minutes > 0 {
+            format!("{hours} h {minutes} min")
+        } else {
+            format!("{hours} h")
+        }
+    } else if minutes > 0 {
+        if seconds > 0 {
+            format!("{minutes} min {seconds} s")
+        } else {
+            format!("{minutes} min")
+        }
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 /// Kotlin `formatDuration`: zero-padded minutes ("03:45"), used by mini-player and
@@ -13196,5 +13243,19 @@ mod tests {
         assert_eq!(sleep_timer_remaining_secs(1_000, 1_000), None);
         assert_eq!(sleep_timer_remaining_secs(900, 1_000), None);
         assert_eq!(sleep_timer_remaining_secs(0, 10), None);
+    }
+
+    #[test]
+    fn listening_time_formats_hours_minutes_and_seconds_in_ru_and_en() {
+        assert_eq!(format_listening_time(0, true), "0 с");
+        assert_eq!(format_listening_time(42, true), "42 с");
+        assert_eq!(format_listening_time(185, true), "3 мин 5 с");
+        assert_eq!(format_listening_time(7_380, true), "2 ч 3 мин");
+        assert_eq!(format_listening_time(3_600, true), "1 ч");
+        assert_eq!(format_listening_time(0, false), "0 s");
+        assert_eq!(format_listening_time(185, false), "3 min 5 s");
+        assert_eq!(format_listening_time(7_380, false), "2 h 3 min");
+        assert_eq!(format_listening_time(3_600, false), "1 h");
+        assert_eq!(format_listening_time(-5, false), "0 s");
     }
 }

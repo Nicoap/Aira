@@ -3195,8 +3195,7 @@ component MiniPlayerBar inherits Rectangle {
             IconButton {
                 glyph: "tune";
                 btn-size: 36px; glyph-size: 21px;
-                fg: root.playback-modified ? root.accent : Theme.on-surface-variant;
-                active: root.show-speed-hint;
+                fg: Theme.on-surface-variant;
                 clicked => { root.open-playback-controls(); }
             }
         }
