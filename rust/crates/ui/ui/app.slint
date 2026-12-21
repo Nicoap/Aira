@@ -3016,6 +3016,84 @@ component SleepPresetButton inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// Song info sheet label/value row (old InfoPlayerBottomSheet fields).
+component InfoField inherits HorizontalLayout {
+    in property <string> label: "";
+    in property <string> value: "";
+    width: 100%;
+    spacing: 12px;
+    alignment: start;
+    cross-axis-alignment: start;
+    Text {
+        width: 120px;
+        text: root.label;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins";
+        font-size: 12px;
+        font-weight: 500;
+        horizontal-alignment: left;
+    }
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        text: root.value == "" ? "-" : root.value;
+        color: Theme.on-surface;
+        font-family: "Poppins";
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: left;
+        wrap: word-wrap;
+    }
+}
+
+component LibraryCard inherits Rectangle {
+    in property <string> name: "";
+    in property <string> description: "";
+    in property <string> license: "";
+    width: 100%;
+    height: card-col.preferred-height + 24px;
+    border-radius: 10px;
+    background: Theme.surface-container;
+    border-width: 1px;
+    border-color: Theme.outline-variant;
+    card-col := VerticalLayout {
+        x: 12px; y: 10px;
+        width: parent.width - 24px;
+        spacing: 4px;
+        Text {
+            width: 100%;
+            text: root.name;
+            color: Theme.on-surface;
+            font-family: "Poppins";
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: left;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        Text {
+            width: 100%;
+            text: root.description;
+            color: Theme.on-surface-variant;
+            font-family: "Poppins";
+            font-size: 11px;
+            font-weight: 500;
+            horizontal-alignment: left;
+            wrap: word-wrap;
+        }
+        Text {
+            width: 100%;
+            text: root.license;
+            color: Theme.primary;
+            font-family: "Poppins";
+            font-size: 11px;
+            font-weight: 500;
+            horizontal-alignment: left;
+            wrap: word-wrap;
+        }
+    }
+}
+
 // Search box input: old Ctrl+K/Ctrl+F focuses the field immediately after page switch.
 // A dedicated component keeps the `focus()` call in the same component as the id.
 component SearchInput inherits TextInput {
@@ -5593,11 +5671,7 @@ export component AppWindow inherits Window {
                                     SettingRow {
                                         title: "Third-party libraries";
                                         subtitle: "Description and licenses";
-                                        clicked => {
-    root.dlg-kind = "info"; root.dlg-section = "libraries"; root.dlg-title = "Third-party libraries";
-    root.dlg-message = "Aira is built with Rust, Slint, libmpv, SQLite (rusqlite), reqwest, rustypipe, serde, tokio and other open-source libraries. Full license texts are available in the project repository."; root.dlg-confirm-label = "OK"; root.dlg-dismiss-label = "Cancel";
-    root.dlg-visible = true;
-}
+                                        clicked => { root.show-libraries-sheet = true; }
                                     }
                                     Rectangle {
                                         width: 100%; height: 60px; background: transparent;
@@ -6651,9 +6725,9 @@ fullscreen => { root.enter-fullscreen(); }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-now-menu = false; } }
         Rectangle {
             x: 0;
-            y: parent.height - min(parent.height - 80px, 520px) + (root.show-now-menu ? 0px : min(parent.height - 80px, 520px));
+            y: parent.height - min(parent.height - 80px, 620px) + (root.show-now-menu ? 0px : min(parent.height - 80px, 620px));
             width: 100%;
-            height: min(parent.height - 80px, 520px);
+            height: min(parent.height - 80px, 620px);
             border-radius: 16px;
             background: Theme.surface;
             border-width: 1px;
@@ -6681,7 +6755,7 @@ fullscreen => { root.enter-fullscreen(); }
                     root.show-sleep-sheet = true;
                 } }
                 PopupMenuItem { label: "Equalizer"; glyph: "settings"; clicked => { root.show-now-menu = false; root.settings-page = "equalizer"; root.nav-settings(); } }
-                PopupMenuItem { label: "Song info"; glyph: "info"; clicked => { root.show-now-menu = false; root.np-description-tab = true; root.open-now-playing(); } }
+                PopupMenuItem { label: "Song info"; glyph: "info"; clicked => { root.show-now-menu = false; root.show-info-sheet = true; } }
             }
         }
     }
@@ -6780,6 +6854,149 @@ fullscreen => { root.enter-fullscreen(); }
                                 ? "custom:" + root.sleep-custom-minutes
                                 : (root.sleep-pick == "" ? "5" : root.sleep-pick));
                         }
+                    }
+                }
+            }
+        }
+    }
+    // ---- Song info technical bottom sheet (old InfoPlayerBottomSheet) ----
+    Rectangle {
+        visible: root.show-info-sheet;
+        opacity: root.show-info-sheet ? 1.0 : 0.0;
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #99000000;
+        animate opacity { duration: 180ms; easing: ease-out; }
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-info-sheet = false; } }
+        Rectangle {
+            x: (parent.width - 520px) / 2;
+            y: parent.height - 580px + (root.show-info-sheet ? 0px : 580px);
+            width: 520px; height: 580px;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px; border-color: Theme.outline-variant;
+            animate y { duration: 240ms; easing: ease-out; }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+            VerticalLayout {
+                x: 0; y: 0; width: 100%; height: 100%;
+                padding-left: 20px; padding-right: 20px; padding-top: 10px; padding-bottom: 16px;
+                spacing: 10px;
+                HorizontalLayout {
+                    width: 100%; height: 12px; alignment: center;
+                    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                }
+                HorizontalLayout {
+                    width: 100%; height: 36px; alignment: stretch; cross-axis-alignment: center; spacing: 8px;
+                    Text { horizontal-stretch: 1; text: "Song info"; color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 600; }
+                    IconButton { glyph: "close"; btn-size: 32px; glyph-size: 16px; fg: Theme.on-surface-variant; clicked => { root.show-info-sheet = false; } }
+                }
+                ScrollView {
+                    width: 100%;
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    content-width: self.width;
+                    content-height: info-col.preferred-height;
+                    info-col := VerticalLayout {
+                        width: 100%;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            width: 100%; spacing: 12px; alignment: stretch; cross-axis-alignment: center;
+                            Rectangle {
+                                width: 64px; height: 64px; border-radius: 10px; clip: true;
+                                background: Theme.surface-container-high;
+                                Icon { name: "note"; icon-size: 24px; tint: Theme.primary.with-alpha(0.35); x: 20px; y: 20px; }
+                                Image { source: root.now-cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; min-width: 0px; spacing: 2px; alignment: center; cross-axis-alignment: start;
+                                Text { width: 100%; text: root.now-title; color: Theme.on-surface; font-family: "Poppins"; font-size: 15px; font-weight: 600; overflow: elide; wrap: no-wrap; horizontal-alignment: left; }
+                                Text { width: 100%; text: root.now-subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 12px; font-weight: 500; overflow: elide; wrap: no-wrap; horizontal-alignment: left; }
+                            }
+                        }
+                        Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
+                        InfoField { label: "Title"; value: root.now-title; }
+                        InfoField { label: "Artist"; value: root.now-artist; }
+                        InfoField { label: "Album"; value: root.now-album; }
+                        InfoField { label: "Duration"; value: root.duration-text; }
+                        InfoField { label: "Track ID"; value: root.now-track-id; }
+                        InfoField { label: "Audio quality"; value: root.audio-quality; }
+                        InfoField { label: "Playback mode"; value: root.repeat-mode + " / " + (root.shuffle-on ? "Shuffle" : "Linear"); }
+                        Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
+                        HorizontalLayout {
+                            width: 100%; height: 44px; spacing: 8px; alignment: start; cross-axis-alignment: center;
+                            TextButton { label: root.liked ? "Unlike" : "Like"; width: 120px; clicked => { root.toggle-like(); } }
+                            TextButton { label: "Download"; primary: true; width: 136px; clicked => { root.setting-changed("detail-download", root.now-title); root.show-info-sheet = false; } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Third-party libraries sheet (old SettingScreen AboutLibraries ModalBottomSheet) ----
+    Rectangle {
+        visible: root.show-libraries-sheet;
+        opacity: root.show-libraries-sheet ? 1.0 : 0.0;
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #99000000;
+        animate opacity { duration: 180ms; easing: ease-out; }
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-libraries-sheet = false; } }
+        Rectangle {
+            x: (parent.width - 640px) / 2;
+            y: parent.height - 660px + (root.show-libraries-sheet ? 0px : 660px);
+            width: 640px; height: 660px;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px; border-color: Theme.outline-variant;
+            animate y { duration: 240ms; easing: ease-out; }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+            VerticalLayout {
+                x: 0; y: 0; width: 100%; height: 100%;
+                padding-left: 20px; padding-right: 20px; padding-top: 10px; padding-bottom: 18px;
+                spacing: 10px;
+                HorizontalLayout {
+                    width: 100%; height: 12px; alignment: center;
+                    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                }
+                HorizontalLayout {
+                    width: 100%; height: 40px; alignment: stretch; cross-axis-alignment: center; spacing: 8px;
+                    Text { horizontal-stretch: 1; text: "Third-party libraries"; color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 600; }
+                    IconButton { glyph: "close"; btn-size: 34px; glyph-size: 17px; fg: Theme.on-surface-variant; clicked => { root.show-libraries-sheet = false; } }
+                }
+                Text {
+                    width: 100%;
+                    text: "Aira is built with these open-source libraries. Full license texts are available in the project repository.";
+                    color: Theme.on-surface-variant;
+                    font-family: "Poppins";
+                    font-size: 12px;
+                    font-weight: 500;
+                    horizontal-alignment: left;
+                    wrap: word-wrap;
+                }
+                ScrollView {
+                    width: 100%;
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    content-width: self.width;
+                    content-height: libs-col.preferred-height;
+                    libs-col := VerticalLayout {
+                        width: 100%;
+                        spacing: 8px;
+                        LibraryCard { name: "Slint 1.19.1"; description: "Declarative native UI toolkit (Skia renderer, winit backend)."; license: "GPL-3.0 / Royalty-free"; }
+                        LibraryCard { name: "libmpv / mpv"; description: "Media playback engine (audio decoding, seeking, audio filters)."; license: "GPL-2.0-or-later / LGPL-2.1-or-later"; }
+                        LibraryCard { name: "rustypipe 0.11.4"; description: "YouTube / YouTube Music InnerTube client and stream resolver."; license: "MIT"; }
+                        LibraryCard { name: "rusqlite 0.32"; description: "SQLite bindings for the local library, history, playlists and cache."; license: "MIT"; }
+                        LibraryCard { name: "reqwest 0.12"; description: "HTTP client with rustls TLS for catalog, lyrics and scrobbling."; license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "tokio 1.x"; description: "Async runtime for network, lyrics, downloads and integrations."; license: "MIT"; }
+                        LibraryCard { name: "serde / serde_json 1.x"; description: "Settings, backup and IPC serialization."; license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "image 0.25"; description: "Cover artwork decoding and blur processing."; license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "arboard 3.x"; description: "Clipboard integration (copy code, links and logs)."; license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "raw-window-handle 0.6"; description: "Native Win32 window handle access for title bar and platform integration."; license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "regex 1.x"; description: "Lyrics and text parsing."; license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "libloading 0.8"; description: "Dynamic loading of the libmpv library."; license: "ISC"; }
+                        LibraryCard { name: "Poppins font"; description: "UI and lyrics typeface."; license: "SIL Open Font License 1.1"; }
                     }
                 }
             }

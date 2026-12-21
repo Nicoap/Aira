@@ -3833,7 +3833,7 @@ impl AppState {
                 };
                 open_external_url(&url);
             }
-            "author" | "github" | "issues" | "support" | "libraries" => {
+            "author" | "github" | "issues" | "support" => {
                 let url = match section {
                     "author" | "github" => "https://github.com/Nicoap/Aira",
                     "issues" => "https://github.com/Nicoap/Aira/issues",
@@ -3841,6 +3841,9 @@ impl AppState {
                     _ => "https://github.com/Nicoap/Aira",
                 };
                 open_external_url(url);
+            }
+            "libraries" => {
+                ui.set_show_libraries_sheet(true);
             }
             "home" => match value {
                 "local-mix" => {
