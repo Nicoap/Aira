@@ -3430,6 +3430,22 @@ export component AppWindow inherits Window {
     in-out property <string> login-oauth-code: "";
     in-out property <string> login-oauth-url: "https://www.google.com/device";
     in-out property <string> login-status: "";
+    property <bool> login-retained: false;
+    property <float> login-progress: 0.0;
+    changed show-login => {
+        if (root.show-login) { root.login-retained = true; }
+        else { root.login-progress = 0.0; }
+    }
+    Timer {
+        interval: 220ms;
+        running: !root.show-login && root.login-retained;
+        triggered => { root.login-retained = false; }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.show-login && root.login-busy;
+        triggered => { root.login-progress = Math.mod(root.login-progress + 0.018, 1.0); }
+    }
     in-out property <[CheckOption]> dlg-check-options: [];
     in-out property <bool> onboarding-tutorial: false;
     in-out property <int> onboarding-page: 0;
@@ -8201,7 +8217,7 @@ fullscreen => { root.enter-fullscreen(); }
     }
     // ---- Login overlay (old LogInScreen / DiscordLoginScreen) ----
     Rectangle {
-        visible: root.show-login;
+        visible: root.show-login || root.login-retained;
         opacity: root.show-login ? 1.0 : 0.0;
         x: 0; y: 0;
         width: parent.width; height: parent.height;
@@ -8269,8 +8285,15 @@ fullscreen => { root.enter-fullscreen(); }
                 }
                 if root.login-busy : Rectangle {
                     x: 0; y: parent.height - 3px;
-                    width: 36%; height: 3px;
-                    background: Theme.primary;
+                    width: 100%; height: 3px;
+                    background: Theme.surface-container-high;
+                    clip: true;
+                    Rectangle {
+                        width: parent.width * 0.32;
+                        height: 100%;
+                        x: parent.width * (root.login-progress * 1.32 - 0.32);
+                        background: Theme.primary;
+                    }
                 }
             }
             Rectangle {
@@ -8366,6 +8389,16 @@ fullscreen => { root.enter-fullscreen(); }
                         TextButton {
                             label: @tr("Connect"); primary: true; width: 160px;
                             clicked => { root.setting-changed("login-token", root.manual-token); }
+                        }
+                        if root.login-status != "" : Text {
+                            width: 460px;
+                            text: root.login-status;
+                            color: Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 13px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
                         }
                     }
                 }

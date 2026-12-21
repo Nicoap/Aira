@@ -821,6 +821,7 @@ fn main() -> anyhow::Result<()> {
         queue: saved_queue.as_ref().map(|q| q.queue.clone()).unwrap_or_default(),
         queue_index: saved_queue.as_ref().and_then(|q| q.index),
         play_seq: 0,
+        login_seq: 0,
         rating_status_seq: 0,
         song_info_seq: 0,
         song_info_cache: HashMap::new(),
@@ -3182,9 +3183,14 @@ fn install_callbacks(
     }
     {
         let w = weak.clone();
+        let st = state.clone();
         ui.on_login_close(move || {
             if let Some(ui) = w.upgrade() {
-                browser_login::cancel_browser_login();
+                {
+                    let mut s = st.borrow_mut();
+                    s.login_seq = s.login_seq.wrapping_add(1);
+                    browser_login::set_login_attempt_epoch(s.login_seq);
+                }
                 ui.set_login_busy(false);
                 ui.set_login_status("".into());
                 ui.set_show_login(false);
@@ -3386,12 +3392,19 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_login_browser(move || {
             let Some(ui) = w.upgrade() else { return };
-            if ui.get_login_busy() {
-                return;
-            }
-            let (catalog, runtime, tx) = {
-                let s = st.borrow();
-                (s.catalog.clone(), s.runtime.clone(), s.event_tx.clone())
+            // A repeated click (or clicking browser sign-in again after a
+            // stalled launch) must not be silently swallowed: cancel the old
+            // attempt and start a fresh one with its own sequence token.
+            let (catalog, runtime, tx, seq) = {
+                let mut s = st.borrow_mut();
+                s.login_seq = s.login_seq.wrapping_add(1);
+                browser_login::set_login_attempt_epoch(s.login_seq);
+                (
+                    s.catalog.clone(),
+                    s.runtime.clone(),
+                    s.event_tx.clone(),
+                    s.login_seq,
+                )
             };
             ui.set_login_busy(true);
             ui.set_login_oauth_code("".into());
@@ -3414,6 +3427,7 @@ fn install_callbacks(
                         &profile_dir,
                         Duration::from_secs(600),
                         host_hwnd,
+                        seq,
                     )
                 })
                 .await
@@ -3425,12 +3439,14 @@ fn install_callbacks(
                             .await
                             .map_err(|e| format!("{e:#}"));
                         let _ = tx.send(UiEvent::ManualLogin {
+                            seq,
                             cookie: Some(cookie),
                             result,
                         });
                     }
                     Err(e) => {
                         let _ = tx.send(UiEvent::ManualLogin {
+                            seq,
                             cookie: None,
                             result: Err(e),
                         });
@@ -3477,8 +3493,20 @@ fn install_callbacks(
         });
     }
     {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_login_cancel_browser(move || {
-            browser_login::cancel_browser_login();
+            if let Some(ui) = w.upgrade() {
+                {
+                    let mut s = st.borrow_mut();
+                    s.login_seq = s.login_seq.wrapping_add(1);
+                    browser_login::set_login_attempt_epoch(s.login_seq);
+                }
+                // The cancelled attempt's result will arrive with a stale seq
+                // and be ignored, so clear the busy flag here immediately.
+                ui.set_login_busy(false);
+                ui.set_login_status("".into());
+            }
         });
     }
     {
@@ -3720,6 +3748,7 @@ enum UiEvent {
     LoginCode { user_code: String, url: String },
     LoginDone(Result<(), String>),
     ManualLogin {
+        seq: u64,
         cookie: Option<String>,
         result: Result<(), String>,
     },
@@ -4206,6 +4235,7 @@ struct AppState {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     play_seq: u64,
+    login_seq: u64,
     rating_status_seq: u64,
     song_info_seq: u64,
     song_info_cache: HashMap<String, SongInfo>,
@@ -5600,6 +5630,7 @@ impl AppState {
                             .await
                             .map_err(|e| format!("{e:#}"));
                         let _ = tx.send(UiEvent::ManualLogin {
+                            seq: 0,
                             cookie: Some(token),
                             result,
                         });
@@ -7711,7 +7742,12 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::ManualLogin { cookie, result } => {
+            UiEvent::ManualLogin { seq, cookie, result } => {
+                // Ignore results from a cancelled/superseded browser attempt;
+                // only the latest sequence may touch the login UI/session.
+                if seq != 0 && seq != self.login_seq {
+                    return;
+                }
                 ui.set_login_busy(false);
                 match result {
                     Ok(()) => {
