@@ -1721,56 +1721,64 @@ component SidePane inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                if !root.lyrics-loading && root.lyrics-lines.length > 0 : side-lyrics-list := ListView {
+                // Synced lyrics window: larger type, active line vertically centered so the
+                // previous, current and next lines are visible at the same time like the
+                // original LyricsView (`headlineLarge` + centralize active line).
+                if !root.lyrics-loading && root.lyrics-lines.length > 0 : Rectangle {
                     width: 100%;
                     vertical-stretch: 1;
-                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                    property <int> active-line: root.lyrics-active;
-                    init => {
-                        if (self.active-line >= 0 && self.active-line < root.lyrics-lines.length) {
-                            self.ensure-row-visible(self.active-line, ScrollBehavior.instant);
-                        }
-                    }
-                    changed active-line => {
-                        if (self.active-line >= 0 && self.active-line < root.lyrics-lines.length) {
-                            self.ensure-row-visible(self.active-line, ScrollBehavior.smooth);
-                        }
-                    }
-                    for line[idx] in root.lyrics-lines : Rectangle {
-                        width: 100%;
-                        height: (idx == root.lyrics-active && line.words.length > 0 ? word-flow.preferred-height : line-text.preferred-height) + 18px;
-                        background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.04) : transparent;
-                        line-text := Text {
-                            visible: !(idx == root.lyrics-active && line.words.length > 0);
-                            x: 28px; y: 6px;
-                            width: parent.width - 56px;
-                            text: line.text;
-                            color: root.lyrics-active >= 0 && idx != root.lyrics-active ? Theme.on-surface.with-alpha(0.42) : Theme.on-surface;
-                            font-family: "Poppins";
-                            font-size: 16px;
-                            font-weight: idx == root.lyrics-active || (root.lyrics-active >= 0 && idx < root.lyrics-active) ? 700 : 500;
-                            wrap: word-wrap;
-                            horizontal-alignment: left;
-                            animate color { duration: 220ms; easing: ease-out; }
-                        }
-                        word-flow := FlexboxLayout {
-                            visible: idx == root.lyrics-active && line.words.length > 0;
-                            x: 28px; y: 6px;
-                            width: parent.width - 56px;
-                            spacing: 4px;
-                            for word in line.words : Text {
-                                text: word.text;
-                                color: word.start-ms <= root.lyrics-time-ms ? Theme.on-surface : Theme.on-surface.with-alpha(0.42);
-                                font-family: "Poppins";
-                                font-size: 16px;
-                                font-weight: 700;
-                                animate color { duration: 140ms; easing: ease-out; }
+                    clip: true;
+                    background: transparent;
+                    lyrics-window := VerticalLayout {
+                        x: 0; y: 0;
+                        width: 100%; height: 100%;
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 4px;
+                        alignment: center;
+                        for line[idx] in root.lyrics-lines : Rectangle {
+                            visible: root.lyrics-active >= 0
+                                ? (idx >= root.lyrics-active - 1 && idx <= root.lyrics-active + 1)
+                                : (idx <= 2);
+                            width: 100%;
+                            height: (idx == root.lyrics-active && line.words.length > 0
+                                ? active-word-flow.preferred-height
+                                : center-line-text.preferred-height) + 10px;
+                            border-radius: 8px;
+                            background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
+                            active-word-flow := FlexboxLayout {
+                                visible: idx == root.lyrics-active && line.words.length > 0;
+                                x: 4px; y: 4px;
+                                width: parent.width - 8px;
+                                spacing: 5px;
+                                for word in line.words : Text {
+                                    text: word.text;
+                                    color: word.start-ms <= root.lyrics-time-ms ? Theme.on-surface : Theme.on-surface.with-alpha(0.45);
+                                    font-family: "Poppins";
+                                    font-size: 24px;
+                                    font-weight: 700;
+                                    animate color { duration: 140ms; easing: ease-out; }
+                                }
                             }
-                        }
-                        line-ta := TouchArea {
-                            x: 0; y: 0; width: 100%; height: 100%;
-                            clicked => { root.lyrics-seek(line.time-ms); }
+                            center-line-text := Text {
+                                visible: !(idx == root.lyrics-active && line.words.length > 0);
+                                x: 4px; y: 4px;
+                                width: parent.width - 8px;
+                                text: line.text;
+                                color: idx == root.lyrics-active ? Theme.on-surface : Theme.on-surface.with-alpha(0.58);
+                                font-family: "Poppins";
+                                font-size: idx == root.lyrics-active ? 24px : 21px;
+                                font-weight: idx == root.lyrics-active ? 700 : 500;
+                                wrap: word-wrap;
+                                horizontal-alignment: left;
+                                animate color { duration: 220ms; easing: ease-out; }
+                            }
+                            line-ta := TouchArea {
+                                x: 0; y: 0; width: 100%; height: 100%;
+                                clicked => { root.lyrics-seek(line.time-ms); }
+                            }
                         }
                     }
                 }
@@ -1790,7 +1798,7 @@ component SidePane inherits Rectangle {
                             text: root.lyrics-text;
                             color: Theme.on-surface;
                             font-family: "Poppins";
-                            font-size: 16px;
+                            font-size: 20px;
                             font-weight: 600;
                             wrap: word-wrap;
                             horizontal-alignment: left;

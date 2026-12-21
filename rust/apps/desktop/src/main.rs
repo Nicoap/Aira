@@ -5164,11 +5164,15 @@ impl AppState {
         if !self.tray_popup_open {
             return;
         }
-        // Ignore the first frames while Windows settles activation after ShowWindow.
-        if self.tray_popup_opened_at.elapsed() < Duration::from_millis(120) {
+        // Winit/Windows can move focus between our own windows (the Dynamic Island
+        // and popup) after activation; do not dismiss just because foreground
+        // changed to another Aira window. A real click outside the popup dismisses it.
+        if self.tray_popup_opened_at.elapsed() < Duration::from_millis(220) {
             return;
         }
-        if !platform_win::is_window_title_foreground(platform_win::TRAY_POPUP_TITLE) {
+        if platform_win::any_mouse_button_down()
+            && !platform_win::cursor_over_window_title(platform_win::TRAY_POPUP_TITLE)
+        {
             self.hide_tray_popup();
         }
     }
@@ -9481,7 +9485,17 @@ impl AppState {
             }
             return;
         }
-        let Some(track) = self.current_track.clone() else {
+        // Old player closes RPC while paused and reconnects on resume. Keeping
+        // a paused activity alive leaves the presence hanging indefinitely in
+        // Discord, so clear the activity and drop the IPC connection instead.
+        let Some(track) = self.current_track.clone().filter(|_| !paused) else {
+            if self.discord.is_some() || !self.discord_key.is_empty() {
+                if let Some(mut rpc) = self.discord.take() {
+                    let _ = rpc.clear_activity();
+                    rpc.close();
+                }
+                self.discord_key.clear();
+            }
             return;
         };
         let key = format!(

@@ -412,6 +412,7 @@ extern "system" {
         name: *const u16,
     ) -> WinHandle;
     fn GetModuleHandleW(name: *const u16) -> WinHinstance;
+    fn GetCurrentThreadId() -> u32;
 }
 
 #[cfg(windows)]
@@ -519,6 +520,11 @@ extern "system" {
     fn GetWindowLongPtrW(hwnd: WinHwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: WinHwnd, index: i32, value: isize) -> isize;
     fn GetForegroundWindow() -> WinHwnd;
+    fn GetWindowThreadProcessId(hwnd: WinHwnd, pid: *mut u32) -> u32;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+    fn GetWindowRect(hwnd: WinHwnd, rect: *mut Rect) -> i32;
+    fn GetAsyncKeyState(vk: i32) -> i16;
+    fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
     fn SystemParametersInfoW(
         action: u32,
         param: u32,
@@ -2537,9 +2543,83 @@ pub fn focus_window_by_title(title: &str) -> bool {
     }
     unsafe {
         ShowWindow(hwnd, 5);
+        SetWindowPos(
+            hwnd,
+            (-1isize) as WinHwnd,
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0040, // NOSIZE | NOMOVE | SHOWWINDOW
+        );
+        // A process woken by a shell tray callback may not own the foreground lock.
+        // Attach to the current foreground input queue and nudge the Alt key (the
+        // documented SetForegroundWindow restriction escape hatch) so keyboard and
+        // outside-click dismissal work, while the popup stays visible regardless.
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, &mut fg_pid)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        keybd_event(0x12, 0, 0, 0);
+        keybd_event(0x12, 0, 2, 0);
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
     }
     true
+}
+
+/// True when any mouse button is currently down (used to dismiss a tray popup that could not
+/// take foreground because of the Windows foreground lock).
+#[cfg(windows)]
+pub fn any_mouse_button_down() -> bool {
+    unsafe {
+        let left = GetAsyncKeyState(0x01) as u16 & 0x8000 != 0;
+        let right = GetAsyncKeyState(0x02) as u16 & 0x8000 != 0;
+        left || right
+    }
+}
+
+#[cfg(not(windows))]
+pub fn any_mouse_button_down() -> bool {
+    false
+}
+
+/// True when the cursor is inside the top-level window with `title`.
+#[cfg(windows)]
+pub fn cursor_over_window_title(title: &str) -> bool {
+    let name = wide(title);
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), name.as_ptr()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut pt = Point { x: 0, y: 0 };
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        GetCursorPos(&mut pt);
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+    }
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+#[cfg(not(windows))]
+pub fn cursor_over_window_title(_title: &str) -> bool {
+    false
 }
 
 #[cfg(not(windows))]
