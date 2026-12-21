@@ -49,7 +49,7 @@ use aira_core::{
 use aira_player::MpvPlayer;
 use aira_ui::{
     AccountItem, AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem,
-    TrayPopupWindow,
+    LyricWordItem, TrayPopupWindow,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -220,6 +220,43 @@ fn restored_playback_state(
     } else {
         (false, SettingsRepeatMode::Off)
     }
+}
+
+/// A stream that has never started producing playback is retried as a load stall after 8s.
+/// Once mpv has actually started playing, reaching EOF resets `time-pos` to 0 and makes the
+/// player idle; treating that idle state as an initial load stall would replay the finished
+/// track instead of letting the end-of-track handler advance the queue.
+fn should_retry_initial_load_stall(
+    playback_started: bool,
+    load_elapsed: f64,
+    idle: bool,
+    time: f64,
+    paused: bool,
+) -> bool {
+    !playback_started && load_elapsed > 8.0 && idle && time <= 0.5 && !paused
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LyricDisplayLine {
+    start_ms: u64,
+    end_ms: u64,
+    text: String,
+    words: Vec<(u64, String)>,
+}
+
+/// Whether lyrics are currently visible either in the Now Playing side panel or the fullscreen
+/// overlay. Used to keep requests/refresh logic in sync with both presentation surfaces.
+fn lyrics_requested_for(np_tab: &str, fullscreen_open: bool) -> bool {
+    np_tab == "lyrics" || fullscreen_open
+}
+
+fn lyrics_visible(ui: &AppWindow) -> bool {
+    lyrics_requested_for(&ui.get_np_tab(), ui.get_show_fullscreen_lyrics())
+}
+
+/// Timed lines starting at 0:00 are valid seek targets; only negative sentinel values are ignored.
+fn lyrics_seek_target_secs(ms: i32) -> Option<f64> {
+    (ms >= 0).then_some(ms as f64 / 1000.0)
 }
 
 fn explicit_track_blocked(settings: &AppSettings, track: &Track) -> bool {
@@ -895,6 +932,7 @@ fn main() -> anyhow::Result<()> {
         position_frac: restored_frac,
         seek_hold_until: Instant::now(),
         loaded_at: None,
+        playback_started: false,
         ended: false,
         now_cover_key: None,
         now_backdrop_key: None,
@@ -915,6 +953,7 @@ fn main() -> anyhow::Result<()> {
         lyrics_lines: Vec::new(),
         lyrics_active: -1,
         lyrics_synced: false,
+        lyrics_time_ms: 0,
         radio_seq: 0,
         sponsor_seq: 0,
         skip_segments: Vec::new(),
@@ -2760,6 +2799,12 @@ fn install_callbacks(
                     ui.set_lyrics_loading(false);
                     ui.set_lyrics_text("".into());
                     ui.set_lyrics_meta("".into());
+                    ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
+                    ui.set_lyrics_active(-1);
+                    ui.set_lyrics_time_ms(0);
+                    s.lyrics_lines.clear();
+                    s.lyrics_active = -1;
+                    s.lyrics_time_ms = 0;
                     return;
                 };
                 s.request_lyrics(&ui, track);
@@ -2773,9 +2818,19 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 ui.set_show_fullscreen_lyrics(true);
                 let mut s = st.borrow_mut();
-                if let Some(track) = s.current_track.clone() {
-                    s.request_lyrics(&ui, track);
-                }
+                let Some(track) = s.current_track.clone() else {
+                    ui.set_lyrics_loading(false);
+                    ui.set_lyrics_text("".into());
+                    ui.set_lyrics_meta("".into());
+                    ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
+                    ui.set_lyrics_active(-1);
+                    ui.set_lyrics_time_ms(0);
+                    s.lyrics_lines.clear();
+                    s.lyrics_active = -1;
+                    s.lyrics_time_ms = 0;
+                    return;
+                };
+                s.request_lyrics(&ui, track);
             }
         });
     }
@@ -3376,12 +3431,11 @@ fn install_callbacks(
         let w = weak.clone();
         let st = state.clone();
         ui.on_lyrics_seek(move |ms| {
-            if ms <= 0 {
+            let Some(target) = lyrics_seek_target_secs(ms) else {
                 return;
-            }
+            };
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                let target = ms as f64 / 1000.0;
                 if let Some(player) = &s.player {
                     let _ = player.seek_absolute(target);
                     s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
@@ -3394,6 +3448,13 @@ fn install_callbacks(
                     s.position_frac = frac;
                     ui.set_position(frac);
                     ui.set_position_text(format_duration(target as u32).into());
+                    s.lyrics_time_ms = ms as u64;
+                    ui.set_lyrics_time_ms(ms);
+                    let active = AppState::active_lyric_line(&s.lyrics_lines, ms as u64);
+                    if active != s.lyrics_active {
+                        s.lyrics_active = active;
+                        ui.set_lyrics_active(active);
+                    }
                 }
             }
         });
@@ -4347,6 +4408,7 @@ struct AppState {
     position_frac: f32,
     seek_hold_until: Instant,
     loaded_at: Option<Instant>,
+    playback_started: bool,
     ended: bool,
     now_cover_key: Option<String>,
     now_backdrop_key: Option<String>,
@@ -4364,9 +4426,10 @@ struct AppState {
     detail_entity: Option<Card>,
     detail_playlist_id: Option<String>,
     lyrics_seq: u64,
-    lyrics_lines: Vec<(u64, u64, String)>,
+    lyrics_lines: Vec<LyricDisplayLine>,
     lyrics_active: i32,
     lyrics_synced: bool,
+    lyrics_time_ms: u64,
     radio_seq: u64,
     sponsor_seq: u64,
     skip_segments: Vec<SkipSegment>,
@@ -5193,7 +5256,7 @@ impl AppState {
             }
             "translation-enabled" => {
                 self.settings.lyrics.translation_enabled = bool_val;
-                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                if self.current_track.is_some() && lyrics_visible(ui) {
                     if let Some(track) = self.current_track.clone() {
                         self.request_lyrics(ui, track);
                     }
@@ -5201,7 +5264,7 @@ impl AppState {
             }
             "translation-language" => {
                 self.settings.lyrics.translation_language = value.trim().to_string();
-                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                if self.current_track.is_some() && lyrics_visible(ui) {
                     if let Some(track) = self.current_track.clone() {
                         self.request_lyrics(ui, track);
                     }
@@ -5333,7 +5396,7 @@ impl AppState {
                     "youtube" | "youtube transcript" => LyricsProvider::YouTube,
                     _ => LyricsProvider::Lrclib,
                 };
-                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                if self.current_track.is_some() && lyrics_visible(ui) {
                     if let Some(track) = self.current_track.clone() {
                         self.request_lyrics(ui, track);
                     }
@@ -5341,7 +5404,7 @@ impl AppState {
             }
             "subtitle-language" => {
                 self.settings.lyrics.youtube_subtitle_language = value.trim().to_string();
-                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                if self.current_track.is_some() && lyrics_visible(ui) {
                     if let Some(track) = self.current_track.clone() {
                         self.request_lyrics(ui, track);
                     }
@@ -5863,10 +5926,13 @@ impl AppState {
         Ok(())
     }
 
-    fn apply_lyrics_document(&mut self, ui: &AppWindow, doc: &LyricsDocument, meta: &str) {
+    fn apply_lyrics_document_internal(doc: &LyricsDocument) -> (bool, Vec<LyricDisplayLine>) {
+        let synced = doc.sync_type != "UNSYNCED" && !doc.lines.is_empty();
+        if !synced {
+            return (false, Vec::new());
+        }
         let rich = doc.sync_type == "RICH_SYNCED";
-        self.lyrics_synced = doc.sync_type != "UNSYNCED" && !doc.lines.is_empty();
-        self.lyrics_lines = doc
+        let lines = doc
             .lines
             .iter()
             .filter_map(|line| {
@@ -5874,22 +5940,113 @@ impl AppState {
                 if text.is_empty() {
                     None
                 } else {
-                    Some((line.start_ms, line.end_ms, text))
+                    let words = if rich {
+                        Self::parse_rich_sync_words(&line.words)
+                    } else {
+                        Vec::new()
+                    };
+                    Some(LyricDisplayLine {
+                        start_ms: line.start_ms,
+                        end_ms: line.end_ms,
+                        text,
+                        words,
+                    })
                 }
             })
             .collect();
+        (true, lines)
+    }
+
+    /// Parse `<MM:SS.mm>` / `<MM:SS.mmm>` rich-sync word tags into `(start_ms, word)` pairs.
+    /// Timestamp-less text falls back to the plain line text in the UI.
+    fn parse_rich_sync_words(words: &str) -> Vec<(u64, String)> {
+        let mut result = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel_open) = words[cursor..].find('<') {
+            let open = cursor + rel_open;
+            let Some(rel_close) = words[open + 1..].find('>') else {
+                break;
+            };
+            let close = open + 1 + rel_close;
+            let stamp = &words[open + 1..close];
+            let Some(start_ms) = Self::parse_rich_timestamp_ms(stamp) else {
+                cursor = close + 1;
+                continue;
+            };
+            let text_start = close + 1;
+            let text_end = words[text_start..]
+                .find('<')
+                .map(|rel| text_start + rel)
+                .unwrap_or(words.len());
+            let chunk = words[text_start..text_end].trim();
+            if !chunk.is_empty() {
+                for word in chunk.split_whitespace() {
+                    result.push((start_ms, word.to_string()));
+                }
+            }
+            cursor = text_end;
+        }
+        result
+    }
+
+    fn parse_rich_timestamp_ms(stamp: &str) -> Option<u64> {
+        let (minutes, rest) = stamp.trim().split_once(':')?;
+        let (seconds, fraction) = rest.split_once('.')?;
+        let minutes: u64 = minutes.parse().ok()?;
+        let seconds: u64 = seconds.parse().ok()?;
+        let fraction: u64 = fraction.parse().ok()?;
+        let millis = match fraction.to_string().len() {
+            1 => fraction * 100,
+            2 => fraction * 10,
+            _ => fraction,
+        };
+        Some(minutes * 60_000 + seconds * 1_000 + millis)
+    }
+
+    /// Last timed line whose start is at or before playback time. Time 0 means the track has not
+    /// started yet, matching the old Kotlin LyricsView (`now <= 0 -> -1`).
+    fn active_lyric_line(lines: &[LyricDisplayLine], time_ms: u64) -> i32 {
+        if time_ms == 0 || lines.is_empty() {
+            return -1;
+        }
+        let mut active = -1i32;
+        for (index, line) in lines.iter().enumerate() {
+            if line.start_ms <= time_ms {
+                active = index as i32;
+            } else {
+                break;
+            }
+        }
+        active
+    }
+
+    fn apply_lyrics_document(&mut self, ui: &AppWindow, doc: &LyricsDocument, meta: &str) {
+        let (synced, lines) = Self::apply_lyrics_document_internal(doc);
+        self.lyrics_synced = synced;
+        self.lyrics_lines = lines;
         let items: Vec<LyricLineItem> = self
             .lyrics_lines
             .iter()
-            .map(|(start, _, text)| LyricLineItem {
-                time_ms: (*start).min(i32::MAX as u64) as i32,
-                text: text.clone().into(),
+            .map(|line| LyricLineItem {
+                time_ms: line.start_ms.min(i32::MAX as u64) as i32,
+                text: line.text.clone().into(),
+                words: model_rc(
+                    line.words
+                        .iter()
+                        .map(|(start, text)| LyricWordItem {
+                            start_ms: (*start).min(i32::MAX as u64) as i32,
+                            text: text.clone().into(),
+                        })
+                        .collect::<Vec<_>>(),
+                ),
             })
             .collect();
         ui.set_lyrics_lines(model_rc(items));
         ui.set_lyrics_meta(meta.into());
         self.lyrics_active = -1;
         ui.set_lyrics_active(-1);
+        self.lyrics_time_ms = 0;
+        ui.set_lyrics_time_ms(0);
     }
 
     fn request_lyrics(&mut self, ui: &AppWindow, track: Track) {
@@ -5900,9 +6057,11 @@ impl AppState {
         ui.set_lyrics_meta("".into());
         ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
         ui.set_lyrics_active(-1);
+        ui.set_lyrics_time_ms(0);
         self.lyrics_lines.clear();
         self.lyrics_active = -1;
         self.lyrics_synced = false;
+        self.lyrics_time_ms = 0;
         let provider = match self.settings.lyrics.provider {
             LyricsProvider::Lrclib => LyricsProviderId::Lrclib,
             LyricsProvider::BetterLyrics => LyricsProviderId::BetterLyrics,
@@ -7681,6 +7840,7 @@ impl AppState {
         self.player_video_mode = false;
         self.stalled_since = None;
         self.loaded_at = None;
+        self.playback_started = false;
         self.stream_retry_count = 0;
         self.ended = false;
         self.last_is_playing = false;
@@ -8355,8 +8515,10 @@ impl AppState {
                     ui.set_lyrics_meta(meta.into());
                     ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
                     ui.set_lyrics_active(-1);
+                    ui.set_lyrics_time_ms(0);
                     self.lyrics_lines.clear();
                     self.lyrics_active = -1;
+                    self.lyrics_time_ms = 0;
                 }
                 match result {
                     Ok(lyrics) => {
@@ -8521,6 +8683,7 @@ impl AppState {
                         }
                         self.refresh_library(ui);
                         self.loaded_at = Some(Instant::now());
+                        self.playback_started = false;
                         self.stalled_since = None;
                         self.ended = false;
                         ui.set_is_playing(true);
@@ -9580,9 +9743,13 @@ impl AppState {
             self.seek_hold_until = Instant::now() + Duration::from_millis(1400);
         }
         self.loaded_at = None;
+        self.playback_started = false;
         self.ended = false;
         self.stalled_since = None;
         self.lyrics_synced = false;
+        self.lyrics_lines.clear();
+        self.lyrics_active = -1;
+        self.lyrics_time_ms = 0;
         self.last_position_text = start_text;
         self.last_duration_text = dur_text;
         self.lyrics_seq += 1;
@@ -9592,7 +9759,10 @@ impl AppState {
         ui.set_lyrics_loading(false);
         ui.set_lyrics_text("".into());
         ui.set_lyrics_meta("".into());
-        if ui.get_np_tab() == "lyrics" {
+        ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
+        ui.set_lyrics_active(-1);
+        ui.set_lyrics_time_ms(0);
+        if lyrics_visible(ui) {
             self.request_lyrics(ui, track.clone());
         }
         self.request_now_images(ui);
@@ -10302,8 +10472,10 @@ impl AppState {
                 ui.set_lyrics_meta("".into());
                 ui.set_lyrics_lines(model_rc(Vec::<LyricLineItem>::new()));
                 ui.set_lyrics_active(-1);
+                ui.set_lyrics_time_ms(0);
                 self.lyrics_lines.clear();
                 self.lyrics_active = -1;
+                self.lyrics_time_ms = 0;
                 self.lyrics_seq += 1;
                 self.skip_segments.clear();
                 self.skip_tracker.reset();
@@ -10574,6 +10746,9 @@ impl AppState {
         }
         if playing {
             self.ended = false;
+            if !self.playback_started {
+                self.playback_started = true;
+            }
         }
         let previous_time = self.current_time;
         let mut time = ps.time.max(0.0);
@@ -10591,12 +10766,11 @@ impl AppState {
         self.current_time = time;
         if self.lyrics_synced && !self.lyrics_lines.is_empty() {
             let ms = (time.max(0.0) * 1000.0) as u64;
-            let mut active = -1i32;
-            for (i, (start, _, _)) in self.lyrics_lines.iter().enumerate() {
-                if *start <= ms {
-                    active = i as i32;
-                }
+            if ms != self.lyrics_time_ms {
+                self.lyrics_time_ms = ms;
+                ui.set_lyrics_time_ms(ms.min(i32::MAX as u64) as i32);
             }
+            let active = Self::active_lyric_line(&self.lyrics_lines, ms);
             if active != self.lyrics_active {
                 self.lyrics_active = active;
                 ui.set_lyrics_active(active);
@@ -10694,7 +10868,15 @@ impl AppState {
             .loaded_at
             .map(|t| t.elapsed().as_secs_f64())
             .unwrap_or(0.0);
-        if !self.ended && load_elapsed > 8.0 && ps.idle && time <= 0.5 && !ps.paused {
+        if !self.ended
+            && should_retry_initial_load_stall(
+                self.playback_started,
+                load_elapsed,
+                ps.idle,
+                time,
+                ps.paused,
+            )
+        {
             if self.stream_retry_count < 2 {
                 self.stream_retry_count += 1;
                 let retry = self.stream_retry_count;
@@ -11695,6 +11877,86 @@ mod tests {
         assert_eq!(local_playlist_filter_from_label("Title"), LocalPlaylistFilter::Title);
         assert_eq!(local_playlist_filter_from_label("Newer first"), LocalPlaylistFilter::NewerFirst);
         assert_eq!(local_playlist_filter_label(LocalPlaylistFilter::CustomOrder), "Custom order");
+    }
+
+    #[test]
+    fn finished_track_idle_is_not_retried_as_initial_load_stall() {
+        // Long track reached EOF: mpv is idle at time 0, but playback did start earlier, so this
+        // must fall through to end-of-track queue handling instead of replaying the same track.
+        assert!(!should_retry_initial_load_stall(true, 180.0, true, 0.0, false));
+        // A stream that never started playing is still retried after 8 seconds.
+        assert!(should_retry_initial_load_stall(false, 8.5, true, 0.0, false));
+        // Paused idle or not enough elapsed time is not a load stall.
+        assert!(!should_retry_initial_load_stall(false, 8.5, true, 0.0, true));
+        assert!(!should_retry_initial_load_stall(false, 7.9, true, 0.0, false));
+    }
+
+    #[test]
+    fn synced_lyrics_highlight_follows_timestamps_and_plain_fallback_has_no_lines() {
+        let line = |start_ms: u64, end_ms: u64, text: &str| LyricDisplayLine {
+            start_ms,
+            end_ms,
+            text: text.to_string(),
+            words: Vec::new(),
+        };
+        let lines = vec![
+            line(1_000, 2_000, "one"),
+            line(3_000, 4_000, "two"),
+            line(5_000, 6_000, "three"),
+        ];
+        assert_eq!(AppState::active_lyric_line(&lines, 0), -1);
+        assert_eq!(AppState::active_lyric_line(&lines, 999), -1);
+        assert_eq!(AppState::active_lyric_line(&lines, 1_000), 0);
+        assert_eq!(AppState::active_lyric_line(&lines, 2_999), 0);
+        assert_eq!(AppState::active_lyric_line(&lines, 3_000), 1);
+        assert_eq!(AppState::active_lyric_line(&lines, 99_999), 2);
+
+        let plain = aira_core::lyrics::parse_unsynced_lyrics("Plain line one\nPlain line two");
+        let (synced, ui_lines) = AppState::apply_lyrics_document_internal(&plain);
+        assert!(!synced);
+        assert!(ui_lines.is_empty());
+        let timed = aira_core::lyrics::parse_synced_lyrics("[00:01.00] Hello\n[00:03.00] World");
+        let (synced, ui_lines) = AppState::apply_lyrics_document_internal(&timed);
+        assert!(synced);
+        assert_eq!(ui_lines, vec![
+            line(1_000, 0, "Hello"),
+            line(3_000, 0, "World")
+        ]);
+    }
+
+    #[test]
+    fn lyrics_requests_refresh_in_sidebar_or_open_fullscreen_overlay() {
+        assert!(lyrics_requested_for("lyrics", false));
+        assert!(lyrics_requested_for("queue", true));
+        assert!(lyrics_requested_for("description", true));
+        assert!(!lyrics_requested_for("queue", false));
+        assert!(!lyrics_requested_for("description", false));
+        assert_eq!(lyrics_seek_target_secs(0), Some(0.0));
+        assert_eq!(lyrics_seek_target_secs(1_250), Some(1.25));
+        assert_eq!(lyrics_seek_target_secs(-1), None);
+    }
+
+    #[test]
+    fn rich_sync_words_preserve_word_timings() {
+        let timed = aira_core::lyrics::parse_ttml_lyrics(
+            r#"<p begin="00:01.500" end="00:03.000"><span begin="00:01.500" end="00:02.000">Hello</span><span begin="00:02.000" end="00:03.000">big</span><span begin="00:02.500" end="00:03.000">world</span></p>"#,
+        );
+        assert_eq!(timed.sync_type, "RICH_SYNCED");
+        let (synced, ui_lines) = AppState::apply_lyrics_document_internal(&timed);
+        assert!(synced);
+        assert_eq!(ui_lines[0].text, "Hello big world");
+        assert_eq!(ui_lines[0].words, vec![
+            (1_500, "Hello".to_string()),
+            (2_000, "big".to_string()),
+            (2_500, "world".to_string()),
+        ]);
+
+        let parsed = AppState::parse_rich_sync_words("untimed intro <00:01.25> one  <1:02.345>two");
+        assert_eq!(parsed, vec![
+            (1_250, "one".to_string()),
+            (62_345, "two".to_string()),
+        ]);
+        assert!(AppState::parse_rich_sync_words("no timestamps").is_empty());
     }
 
     #[test]
