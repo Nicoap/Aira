@@ -12264,6 +12264,9 @@ mod tests {
         assert_eq!(island.matches("MarqueeText {").count(), 2);
         assert!(island.contains("text: root.track-title;"));
         assert!(island.contains("text: root.track-subtitle;"));
+    }
+
+    #[test]
     fn play_next_shuffle_insert_places_inserted_track_next_and_keeps_permutation() {
         // Current source index 2, shuffle order has it at position 0.
         let mut order = vec![2, 0, 3, 1];
