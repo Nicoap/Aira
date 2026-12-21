@@ -4167,18 +4167,75 @@ struct AppState {
 }
 
 
-fn reposition_island(island: &IslandWindow, expanded: bool) {
-    let (lw, lh) = if expanded { (424.0f32, 178.0f32) } else { (264.0f32, 36.0f32) };
-    island.window().set_size(slint::LogicalSize::new(lw, lh));
-    let scale = island.window().scale_factor().max(1.0);
+/// Dynamic Island rest and expanded logical sizes (Kotlin IslandCompactSize / IslandExpandedSize).
+const ISLAND_COMPACT_WIDTH: f32 = 264.0;
+const ISLAND_COMPACT_HEIGHT: f32 = 36.0;
+const ISLAND_EXPANDED_WIDTH: f32 = 424.0;
+const ISLAND_EXPANDED_HEIGHT: f32 = 178.0;
+/// Kotlin IslandAnimationMs = 320; MiniPlayerWindow shrinks the OS window after animation + 80 ms.
+const ISLAND_ANIMATION_MS: u64 = 320;
+const ISLAND_SHRINK_GRACE_MS: u64 = 80;
+const ISLAND_SHRINK_DELAY_MS: u64 = ISLAND_ANIMATION_MS + ISLAND_SHRINK_GRACE_MS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IslandPlacement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+fn island_logical_size(expanded: bool) -> (f32, f32) {
+    if expanded {
+        (ISLAND_EXPANDED_WIDTH, ISLAND_EXPANDED_HEIGHT)
+    } else {
+        (ISLAND_COMPACT_WIDTH, ISLAND_COMPACT_HEIGHT)
+    }
+}
+
+/// Kotlin `playing = controller.isPlaying && hasTrack`: the vinyl only spins for a real track.
+fn island_playing(is_playing: bool, has_track: bool) -> bool {
+    is_playing && has_track
+}
+
+/// Top-center placement for the island window, flush with the top screen edge (y = 0).
+fn island_placement(expanded: bool, scale_factor: f32, screen_width: i32) -> IslandPlacement {
+    let (lw, lh) = island_logical_size(expanded);
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
     let pw = (lw * scale).round() as i32;
     let ph = (lh * scale).round() as i32;
-    let screen_w = platform_win::primary_monitor_width().max(pw);
-    let x = (screen_w - pw) / 2;
-    island
-        .window()
-        .set_position(slint::WindowPosition::Physical(slint::PhysicalPosition::new(x, 0)));
-    platform_win::configure_island_window("Aira - Mini Player", x, 0, pw, ph);
+    let screen_w = screen_width.max(pw);
+    IslandPlacement {
+        x: (screen_w - pw) / 2,
+        y: 0,
+        width: pw,
+        height: ph,
+    }
+}
+
+fn reposition_island(island: &IslandWindow, expanded: bool) {
+    let (lw, lh) = island_logical_size(expanded);
+    island.set_window_expanded(expanded);
+    island.window().set_size(slint::LogicalSize::new(lw, lh));
+    let placement = island_placement(
+        expanded,
+        island.window().scale_factor(),
+        platform_win::primary_monitor_width(),
+    );
+    island.window().set_position(slint::WindowPosition::Physical(
+        slint::PhysicalPosition::new(placement.x, placement.y),
+    ));
+    platform_win::configure_island_window(
+        "Aira - Mini Player",
+        placement.x,
+        placement.y,
+        placement.width,
+        placement.height,
+    );
 }
 
 fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
@@ -4211,7 +4268,7 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 }
             } else {
                 s.island_shrink_at =
-                    Some(Instant::now() + Duration::from_millis(400));
+                    Some(Instant::now() + Duration::from_millis(ISLAND_SHRINK_DELAY_MS));
             }
         });
     }
@@ -4222,6 +4279,8 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             if let Some(isl) = s.island.clone() {
                 let _ = isl.hide();
                 isl.set_expanded(false);
+                isl.set_window_expanded(false);
+                isl.set_shown(false);
             }
             s.island_open = false;
             s.island_expanded = false;
@@ -4477,7 +4536,7 @@ impl AppState {
             island.set_liked(false);
             island.set_disliked(false);
         }
-        island.set_is_playing(self.last_is_playing);
+        island.set_is_playing(island_playing(self.last_is_playing, has_track));
         island.set_loading(false);
         island.set_position(self.position_frac);
         island.set_position_text(format_duration_short(self.current_time.max(0.0) as u32).into());
@@ -4701,6 +4760,8 @@ impl AppState {
         if self.island_open {
             let _ = island.hide();
             island.set_expanded(false);
+            island.set_window_expanded(false);
+            island.set_shown(false);
             self.island_open = false;
             self.island_expanded = false;
             self.island_shrink_at = None;
@@ -4708,6 +4769,7 @@ impl AppState {
             self.island_open = true;
             self.island_expanded = false;
             island.set_expanded(false);
+            island.set_shown(true);
             self.sync_island();
             let _ = island.show();
             reposition_island(&island, false);
@@ -8028,6 +8090,7 @@ impl AppState {
                 }
                 if self.now_cover_key.as_deref() == Some(key.as_str()) {
                     ui.set_now_cover(image.clone());
+                    self.sync_island();
                 }
                 if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
                     ui.set_now_backdrop(image);
@@ -11304,5 +11367,105 @@ mod tests {
         assert_eq!(language_label_from_code("bg-BG"), "Български");
         assert_eq!(language_label_from_code("he-IL"), "עברית");
         assert_eq!(language_label_from_code("unknown"), "English");
+    }
+
+    #[test]
+    fn island_window_geometry_matches_kotlin_sizes_top_center_and_shrink_delay() {
+        assert_eq!(island_logical_size(false), (264.0, 36.0));
+        assert_eq!(island_logical_size(true), (424.0, 178.0));
+        // Kotlin MiniPlayerWindow: IslandAnimationMs (320) + 80 ms grace before shrinking.
+        assert_eq!(ISLAND_SHRINK_DELAY_MS, 400);
+
+        let p = island_placement(false, 1.0, 1920);
+        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 36));
+        let p = island_placement(true, 1.0, 1920);
+        assert_eq!((p.x, p.y, p.width, p.height), (748, 0, 424, 178));
+
+        let p = island_placement(false, 1.5, 2560);
+        assert_eq!((p.x, p.y, p.width, p.height), (1082, 0, 396, 54));
+        let p = island_placement(true, 2.0, 1280);
+        assert_eq!((p.x, p.y, p.width, p.height), (216, 0, 848, 356));
+
+        // Narrow monitor: keep the window intact and pin it at the left edge.
+        let p = island_placement(true, 1.0, 300);
+        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 424, 178));
+        // Invalid scale factors fall back to 1.0 instead of collapsing the window.
+        let p = island_placement(false, 0.0, 1920);
+        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 36));
+    }
+
+    #[test]
+    fn island_plays_and_spins_only_for_real_track_playback() {
+        assert!(island_playing(true, true));
+        assert!(!island_playing(true, false));
+        assert!(!island_playing(false, true));
+        assert!(!island_playing(false, false));
+    }
+
+    #[test]
+    fn island_slint_uses_spinning_vinyl_instead_of_bars_or_waveform() {
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        let vinyl_start = src
+            .find("component VinylDisc inherits Rectangle")
+            .expect("VinylDisc component");
+        let island_start = src
+            .find("export component IslandWindow inherits Window")
+            .expect("IslandWindow component");
+        let island_end = src[island_start..]
+            .find("// Custom tray popup")
+            .map(|i| island_start + i)
+            .unwrap_or(src.len());
+        let vinyl = &src[vinyl_start..island_start];
+        let island = &src[island_start..island_end];
+
+        // Vinyl component: disc-sized circle, spinning timer gated by playing, album cover label.
+        assert!(vinyl.contains("Timer {"));
+        assert!(vinyl.contains("interval: 16ms;"));
+        assert!(vinyl.contains("running: root.playing;"));
+        assert!(vinyl.contains("Math.mod(root.spin + 3.2, 360.0)"));
+        assert!(vinyl.contains("transform-rotation: root.spin * 1deg;"));
+        assert!(vinyl.contains("source: root.cover;"));
+        assert!(vinyl.contains("image-fit: ImageFit.cover;"));
+        assert!(vinyl.contains("name: \"note\";"));
+
+        // Compact and expanded both embed the spinning disc in place of static artwork/bars.
+        assert_eq!(island.matches("VinylDisc {").count(), 2);
+        assert!(island.contains("disc-size: 24px;"));
+        assert!(island.contains("disc-size: 64px;"));
+        assert_eq!(
+            island
+                .matches("playing: root.is-playing && root.has-track && !root.loading && root.shown;")
+                .count(),
+            2
+        );
+        assert!(island.contains("property <bool> shown: false;"));
+        assert!(!island.contains("root.phase"));
+        assert!(!island.contains("width: 18px; height: 16px"));
+        assert!(!island.contains("Live waveform"));
+        assert!(!island.contains("Math.mod(root.phase"));
+        // Expanded panel keeps Kotlin layout values and no longer draws a static cover/waveform line.
+        assert!(island.contains("x: 23px; y: 12px;"));
+        assert!(island.contains("width: parent.width - 46px; height: 64px;"));
+        assert!(!island.contains("width: 64px; height: 64px;"));
+        assert!(island.contains("x: 23px; y: 86px;"));
+        assert!(island.contains("x: 0; y: 114px; width: 100%; height: 46px;"));
+
+        // 320 ms FastOutSlowIn morph, flush top edge, 24 dp bottom corners, fades.
+        assert!(island.contains("duration: 320ms;"));
+        assert!(island.contains("easing: cubic-bezier(0.4, 0.0, 0.2, 1.0);"));
+        assert!(island.contains("border-top-left-radius: 0px;"));
+        assert!(island.contains("border-bottom-left-radius: 24px;"));
+        assert!(island.contains("border-bottom-right-radius: 24px;"));
+        assert!(island.contains("property <bool> window-expanded: false;"));
+        assert!(island.contains("1.0 - root.morph * 2.2"));
+        assert!(island.contains("(root.morph - 0.45) / 0.55"));
+        // Hover/click state machine timings from MiniPlayerWindow.kt.
+        assert!(island.contains("interval: 90ms;"));
+        assert!(island.contains("interval: 380ms;"));
+        assert!(island.contains("interval: 1600ms;"));
+        // Hover marquee for title/artist.
+        assert_eq!(island.matches("MarqueeText {").count(), 2);
+        assert!(island.contains("text: root.track-title;"));
+        assert!(island.contains("text: root.track-subtitle;"));
     }
 }

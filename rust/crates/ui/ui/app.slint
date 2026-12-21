@@ -8808,20 +8808,224 @@ fullscreen => { root.enter-fullscreen(); }
 }
 
 
+// Single-line text that stays clipped at rest and scrolls (40 dp/s) only while hovered and
+// overflowing, mirroring Kotlin's hoverMarquee() on the Dynamic Island title/artist.
+component MarqueeText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: #FFFFFF;
+    in property <length> font-size: 15px;
+    in property <int> font-weight: 700;
+
+    property <length> shift: 0px;
+    property <bool> overflowing: main-text.preferred-width > self.width + 0.5px;
+    property <length> gap: max(8px, self.width / 3);
+
+    width: 100%;
+    height: max(self.font-size * 1.5, 18px);
+    background: transparent;
+    clip: true;
+
+    ta := TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+    property <bool> hovered: ta.has-hover;
+
+    // basicMarquee(velocity = 40.dp, spacing = 1/3 container, repeatDelay = 600ms).
+    Timer {
+        interval: 16ms;
+        running: root.hovered && root.overflowing;
+        triggered => {
+            root.shift = root.shift + 0.64px;
+            if (root.shift >= main-text.preferred-width + root.gap) {
+                root.shift = 0px;
+            }
+        }
+    }
+    changed text => { root.shift = 0px; }
+    changed hovered => { if (!root.hovered) { root.shift = 0px; } }
+
+    main-text := Text {
+        x: -root.shift;
+        y: 0;
+        width: max(parent.width, self.preferred-width);
+        height: parent.height;
+        text: root.text;
+        color: root.text-color;
+        font-family: "Poppins";
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    if root.hovered && root.overflowing && root.shift > main-text.preferred-width : Text {
+        x: main-text.preferred-width + root.gap - root.shift;
+        y: 0;
+        width: main-text.width;
+        height: parent.height;
+        text: root.text;
+        color: root.text-color;
+        font-family: "Poppins";
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+}
+
+// Spinning vinyl record used in the compact Dynamic Island in place of the old bar/waveform
+// visualizer. The disc and its album-art label rotate while playback is active and freeze in
+// place on pause (33 1/3 rpm: 3.2 deg per 16 ms tick = 200 deg/s = one turn per 1.8 s).
+component VinylDisc inherits Rectangle {
+    in property <image> cover;
+    in property <bool> playing: false;
+    in property <length> disc-size: 24px;
+    in property <float> label-scale: 0.46;
+    in property <color> accent: Theme.primary;
+    in property <color> label-ink: #0B0A10;
+
+    width: root.disc-size;
+    height: root.disc-size;
+    background: transparent;
+    opacity: root.playing ? 1.0 : 0.78;
+    animate opacity { duration: 220ms; easing: ease-out; }
+
+    property <float> spin: 0.0;
+    Timer {
+        interval: 16ms;
+        running: root.playing;
+        triggered => { root.spin = Math.mod(root.spin + 3.2, 360.0); }
+    }
+
+    Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        border-radius: root.disc-size / 2;
+        clip: true;
+        background: #0B0A10;
+
+        // Rotating record body, concentric grooves, highlight sweep, and album-art label.
+        Rectangle {
+            x: 0; y: 0; width: 100%; height: 100%;
+            background: transparent;
+            transform-origin: { x: self.width / 2, y: self.height / 2 };
+            transform-rotation: root.spin * 1deg;
+
+            Rectangle {
+                x: 0; y: 0; width: 100%; height: 100%;
+                border-radius: root.disc-size / 2;
+                background: @radial-gradient(circle, #3A3846 0%, #1D1C25 26%, #0B0A10 58%, #14131B 100%);
+            }
+            Rectangle {
+                x: parent.width * 0.08; y: parent.height * 0.08;
+                width: parent.width * 0.84; height: parent.height * 0.84;
+                border-radius: self.width / 2;
+                border-width: 0.75px;
+                border-color: #FFFFFF1F;
+                background: transparent;
+            }
+            Rectangle {
+                x: parent.width * 0.16; y: parent.height * 0.16;
+                width: parent.width * 0.68; height: parent.height * 0.68;
+                border-radius: self.width / 2;
+                border-width: 0.75px;
+                border-color: #FFFFFF16;
+                background: transparent;
+            }
+            Rectangle {
+                x: parent.width * 0.24; y: parent.height * 0.24;
+                width: parent.width * 0.52; height: parent.height * 0.52;
+                border-radius: self.width / 2;
+                border-width: 0.75px;
+                border-color: #FFFFFF10;
+                background: transparent;
+            }
+            // Moving sheen: a narrow diagonal glint makes the rotation readable even on a dark
+            // or missing cover.
+            Rectangle {
+                x: 0; y: 0; width: 100%; height: 100%;
+                border-radius: root.disc-size / 2;
+                background: @linear-gradient(118deg, transparent 0%, #FFFFFF2B 24%, transparent 42%, transparent 74%, #FFFFFF14 88%, transparent 100%);
+            }
+
+            // Center label: album artwork when available, themed accent + note otherwise.
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: parent.width * root.label-scale;
+                height: parent.width * root.label-scale;
+                border-radius: self.width / 2;
+                clip: true;
+                background: @radial-gradient(circle, root.accent.with-alpha(0.98) 0%, root.accent.with-alpha(0.62) 100%);
+                border-width: 0.75px;
+                border-color: #FFFFFF59;
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    icon-size: parent.width * 0.62;
+                    name: "note";
+                    tint: root.label-ink;
+                }
+                Image {
+                    source: root.cover;
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    image-fit: ImageFit.cover;
+                }
+            }
+        }
+
+        // Fixed gloss over the grooves (stays put while the record spins underneath).
+        Rectangle {
+            x: 0; y: 0; width: 100%; height: 100%;
+            border-radius: root.disc-size / 2;
+            background: @linear-gradient(135deg, #FFFFFF29 0%, #FFFFFF0A 20%, transparent 40%, transparent 62%, #FFFFFF0D 82%, transparent 100%);
+        }
+        // Spindle hole.
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: max(2px, parent.width * 0.10);
+            height: max(2px, parent.width * 0.10);
+            border-radius: max(1px, parent.width * 0.05);
+            background: #07060A;
+            border-width: 0.5px;
+            border-color: #FFFFFF33;
+        }
+    }
+    // Outer rim highlight.
+    Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        border-radius: root.disc-size / 2;
+        background: transparent;
+        border-width: 1px;
+        border-color: #FFFFFF2E;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic Island (old MiniPlayerWindow): separate floating always-on-top window.
-// Rest 264x36, expanded 424x178. Hover expands after 90 ms / collapses after
-// 380 ms; click mode collapses 1600 ms after the pointer leaves.
+// Flush with the top screen edge (user-approved) at rest 264x36, expanded
+// 424x178. Hover expands after 90 ms / collapses after 380 ms; click mode
+// collapses 1600 ms after the pointer leaves. The 320 ms FastOutSlowIn morph
+// matches Kotlin's IslandAnimationMs and the window stays expanded until
+// IslandAnimationMs + 80 ms after closing. The compact visualizer is a vinyl
+// record spinning only while a track is playing.
 // ---------------------------------------------------------------------------
 export component IslandWindow inherits Window {
     title: "Aira - Mini Player";
     no-frame: true;
     always-on-top: true;
-    width: root.expanded ? 424px : 264px;
-    height: root.expanded ? 178px : 36px;
+    width: root.window-expanded ? 424px : 264px;
+    height: root.window-expanded ? 178px : 36px;
     background: transparent;
 
     in-out property <bool> expanded: false;
+    // Host-controlled OS window footprint: grows immediately on expand and shrinks only after
+    // the closing morph finishes, so the island can animate inside a fixed-size window.
+    in-out property <bool> window-expanded: false;
+    // True only while the host has the island window shown; keeps the vinyl timer idle in the
+    // tray while music keeps playing.
+    in-out property <bool> shown: false;
     in-out property <bool> hover-mode: true;
     in property <color> bg-color: #06050F;
     in property <color> accent-color: #FDC5E2;
@@ -8851,18 +9055,23 @@ export component IslandWindow inherits Window {
     callback set-volume(float);
     callback mode-changed(bool);
 
-    property <int> phase: 0;
+    // Kotlin: animateFloatAsState(tween(320, FastOutSlowInEasing)) driving width, height,
+    // and the compact/expanded cross-fade from one progress value.
+    property <float> morph: root.expanded ? 1.0 : 0.0;
+    animate morph {
+        duration: 320ms;
+        easing: cubic-bezier(0.4, 0.0, 0.2, 1.0);
+    }
+    property <float> compact-alpha: max(0.0, min(1.0, 1.0 - root.morph * 2.2));
+    property <float> expanded-alpha: max(0.0, min(1.0, (root.morph - 0.45) / 0.55));
+    property <length> island-width: 264px + 160px * root.morph;
+    property <length> island-height: 36px + 142px * root.morph;
+
     property <float> last-vol: 0.5;
     property <bool> pointer-inside: hover-ta.has-hover;
 
     changed volume => {
         if (root.volume > 0.001) { root.last-vol = root.volume; }
-    }
-
-    Timer {
-        interval: 32ms;
-        running: root.is-playing;
-        triggered => { root.phase = Math.mod(root.phase + 1, 1000); }
     }
 
     open-timer := Timer {
@@ -8929,342 +9138,323 @@ export component IslandWindow inherits Window {
         }
     }
 
-    // ---- Compact capsule ----
-    if !root.expanded : Rectangle {
-        x: 0; y: 0; width: 100%; height: 100%;
-        background: root.bg-color;
-        border-top-left-radius: 0px;
-        border-top-right-radius: 0px;
-        border-bottom-left-radius: 18px;
-        border-bottom-right-radius: 18px;
-
-        HorizontalLayout {
-            x: 0; y: 0; width: 100%; height: 100%;
-            padding-left: 19px;
-            padding-right: 21px;
-            spacing: 9px;
-            alignment: start;
-            cross-axis-alignment: center;
-
-            Rectangle {
-                width: 22px; height: 22px;
-                border-radius: 6px;
-                clip: true;
-                background: root.accent-color.with-alpha(0.22);
-                Icon { name: "note"; icon-size: 12px; tint: root.accent-color; x: 5px; y: 5px; }
-                Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
-            }
-            Text {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                text: root.track-title;
-                color: root.text-color;
-                font-family: "Poppins";
-                font-size: 12px;
-                font-weight: 600;
-                horizontal-alignment: left;
-                vertical-alignment: center;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-            Rectangle {
-                width: 18px; height: 16px;
-                background: transparent;
-                Rectangle {
-                    x: 0px; width: 3px; border-radius: 1.5px;
-                    y: 16px - self.height;
-                    height: root.is-playing ? (4 + Math.mod(root.phase * 3, 11)) * 1px : 3px;
-                    opacity: root.is-playing ? 1.0 : 0.35;
-                    background: root.accent-color;
-                }
-                Rectangle {
-                    x: 5px; width: 3px; border-radius: 1.5px;
-                    y: 16px - self.height;
-                    height: root.is-playing ? (4 + Math.mod(root.phase * 5 + 4, 11)) * 1px : 3px;
-                    opacity: root.is-playing ? 1.0 : 0.35;
-                    background: root.accent-color;
-                }
-                Rectangle {
-                    x: 10px; width: 3px; border-radius: 1.5px;
-                    y: 16px - self.height;
-                    height: root.is-playing ? (4 + Math.mod(root.phase * 4 + 7, 11)) * 1px : 3px;
-                    opacity: root.is-playing ? 1.0 : 0.35;
-                    background: root.accent-color;
-                }
-                Rectangle {
-                    x: 15px; width: 3px; border-radius: 1.5px;
-                    y: 16px - self.height;
-                    height: root.is-playing ? (4 + Math.mod(root.phase * 6 + 2, 11)) * 1px : 3px;
-                    opacity: root.is-playing ? 1.0 : 0.35;
-                    background: root.accent-color;
-                }
-            }
-        }
-    }
-
-    // ---- Expanded panel ----
-    if root.expanded : Rectangle {
-        x: 0; y: 0; width: 100%; height: 100%;
+    // The island silhouette (flush top edge, 24 dp bottom corners) morphs inside the window.
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: 0;
+        width: root.island-width;
+        height: root.island-height;
         background: root.bg-color;
         border-top-left-radius: 0px;
         border-top-right-radius: 0px;
         border-bottom-left-radius: 24px;
         border-bottom-right-radius: 24px;
+        clip: true;
 
-        // Live waveform / bottom accent line.
-        Rectangle {
-            x: 23px; y: parent.height - 6px;
-            width: parent.width - 46px; height: 2px;
-            border-radius: 1px;
-            background: root.accent-color.with-alpha(root.is-playing ? 0.78 : 0.28);
-        }
-
-        if !root.has-track : Text {
-            x: 0; y: 0; width: 100%; height: 100%;
-            text: @tr("Nothing playing");
-            color: root.secondary-color;
-            font-family: "Poppins";
-            font-size: 13px;
-            font-weight: 500;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        if root.has-track : Rectangle {
-            x: 0; y: 0; width: 100%; height: 100%;
+        // ---- Compact capsule content (fixed 264x36, fades out during the morph) ----
+        if root.morph < 0.46 : Rectangle {
+            x: (parent.width - 264px) / 2;
+            y: 0;
+            width: 264px;
+            height: 36px;
             background: transparent;
+            opacity: root.compact-alpha;
 
-            // Header: cover + title/artist + close/like.
             HorizontalLayout {
-                x: 23px; y: 12px;
-                width: parent.width - 46px; height: 64px;
-                spacing: 12px;
+                x: 0; y: 0; width: 100%; height: 100%;
+                padding-left: 19px;
+                padding-right: 17px;
+                spacing: 9px;
                 alignment: start;
-                cross-axis-alignment: start;
+                cross-axis-alignment: center;
 
                 Rectangle {
-                    width: 64px; height: 64px;
-                    border-radius: 12px;
+                    width: 22px; height: 22px;
+                    border-radius: 6px;
                     clip: true;
-                    background: root.accent-color.with-alpha(0.2);
-                    Icon { name: "note"; icon-size: 26px; tint: root.accent-color; x: 19px; y: 19px; }
+                    background: root.accent-color.with-alpha(0.22);
+                    Icon { name: "note"; icon-size: 12px; tint: root.accent-color; x: 5px; y: 5px; }
                     Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                 }
-                VerticalLayout {
+                Text {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    height: 64px;
-                    alignment: center;
-                    spacing: 2px;
-                    Text {
-                        width: 100%;
-                        text: root.track-title;
-                        color: root.text-color;
-                        font-family: "Poppins";
-                        font-size: 15px;
-                        font-weight: 700;
-                        horizontal-alignment: left;
-                        overflow: elide;
-                        wrap: no-wrap;
-                    }
-                    Text {
-                        width: 100%;
-                        text: root.track-subtitle;
-                        color: root.secondary-color;
-                        font-family: "Poppins";
-                        font-size: 12px;
-                        font-weight: 500;
-                        horizontal-alignment: left;
-                        overflow: elide;
-                        wrap: no-wrap;
-                    }
-                }
-                Rectangle {
-                    width: 60px; height: 64px;
-                    background: transparent;
-                    Rectangle {
-                        x: 0; y: 0; width: 22px; height: 22px;
-                        border-radius: 11px;
-                        background: close-ta.has-hover ? root.text-color.with-alpha(0.10) : transparent;
-                        Icon { name: "close"; icon-size: 14px; tint: root.secondary-color; x: 4px; y: 4px; }
-                        close-ta := TouchArea { clicked => { root.close-island(); } }
-                    }
-                    Rectangle {
-                        x: 0; y: 34px; width: 30px; height: 30px;
-                        border-radius: 15px;
-                        background: like-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                        Icon {
-                            name: root.liked ? "heart" : "heart-o";
-                            icon-size: 20px;
-                            tint: root.liked ? root.accent-color : root.text-color;
-                            x: 5px; y: 5px;
-                        }
-                        like-ta := TouchArea { clicked => { root.toggle-like(); } }
-                    }
-                    Rectangle {
-                        x: 30px; y: 34px; width: 30px; height: 30px;
-                        border-radius: 15px;
-                        background: dislike-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                        Icon {
-                            name: "thumb-down";
-                            icon-size: 17px;
-                            tint: root.disliked ? root.accent-color : root.text-color;
-                            x: 6px; y: 6px;
-                        }
-                        dislike-ta := TouchArea { clicked => { root.toggle-dislike(); } }
-                    }
-                }
-            }
-
-            // Seek row.
-            HorizontalLayout {
-                x: 23px; y: 86px;
-                width: parent.width - 46px; height: 18px;
-                spacing: 6px;
-                alignment: stretch;
-                cross-axis-alignment: center;
-                Text {
-                    width: 28px;
-                    text: root.position-text;
-                    color: root.secondary-color;
+                    text: root.has-track ? root.track-title : "Aira";
+                    color: root.text-color;
                     font-family: "Poppins";
-                    font-size: 10px;
-                    font-weight: 500;
+                    font-size: 12px;
+                    font-weight: 600;
                     horizontal-alignment: left;
                     vertical-alignment: center;
+                    overflow: elide;
+                    wrap: no-wrap;
                 }
-                SeekBar {
-                    horizontal-stretch: 1;
-                    height: 18px;
-                    value: root.position;
-                    active-color: root.accent-color;
-                    active-color2: root.accent-color;
-                    track-color: root.text-color.with-alpha(0.18);
-                    thumb-color: root.accent-color;
-                    thumb-size: 8px;
-                    hover-thumb: true;
-                    track-height: 3px;
-                    changed(v) => { root.seek(v); }
-                }
-                Text {
-                    width: 28px;
-                    text: root.duration-text;
-                    color: root.secondary-color;
-                    font-family: "Poppins";
-                    font-size: 10px;
-                    font-weight: 500;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
+                VinylDisc {
+                    disc-size: 24px;
+                    cover: root.cover;
+                    playing: root.is-playing && root.has-track && !root.loading && root.shown;
+                    accent: root.accent-color;
+                    label-ink: root.bg-color;
                 }
             }
+        }
 
-            // Transport row: mode pill, centered controls, volume.
-            Rectangle {
-                x: 0; y: 114px; width: 100%; height: 46px;
+        // ---- Expanded panel content (fixed 424x178, fades in during the morph) ----
+        if root.morph > 0.45 : Rectangle {
+            x: (parent.width - 424px) / 2;
+            y: 0;
+            width: 424px;
+            height: 178px;
+            background: transparent;
+            opacity: root.expanded-alpha;
+
+            if !root.has-track : Text {
+                x: 0; y: 0; width: 100%; height: 100%;
+                text: @tr("Nothing playing");
+                color: root.secondary-color;
+                font-family: "Poppins";
+                font-size: 13px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            if root.has-track : Rectangle {
+                x: 0; y: 0; width: 100%; height: 100%;
                 background: transparent;
 
-                // Hover / Click mode pill.
-                Rectangle {
-                    x: 23px; y: 13px;
-                    width: 48px; height: 20px;
-                    border-radius: 10px;
-                    background: root.text-color.with-alpha(0.12);
+                // Header: cover + title/artist + close/like.
+                HorizontalLayout {
+                    x: 23px; y: 12px;
+                    width: parent.width - 46px; height: 64px;
+                    spacing: 12px;
+                    alignment: start;
+                    cross-axis-alignment: start;
+
+                    VinylDisc {
+                        disc-size: 64px;
+                        label-scale: 0.5;
+                        cover: root.cover;
+                        playing: root.is-playing && root.has-track && !root.loading && root.shown;
+                        accent: root.accent-color;
+                        label-ink: root.bg-color;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        height: 64px;
+                        alignment: center;
+                        spacing: 2px;
+                        MarqueeText {
+                            text: root.track-title;
+                            text-color: root.text-color;
+                            font-size: 15px;
+                            font-weight: 700;
+                            height: 22px;
+                        }
+                        MarqueeText {
+                            text: root.track-subtitle;
+                            text-color: root.secondary-color;
+                            font-size: 12px;
+                            font-weight: 500;
+                            height: 18px;
+                        }
+                    }
+                    Rectangle {
+                        width: 60px; height: 64px;
+                        background: transparent;
+                        Rectangle {
+                            x: 0; y: 0; width: 22px; height: 22px;
+                            border-radius: 11px;
+                            background: close-ta.has-hover ? root.text-color.with-alpha(0.10) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon { name: "close"; icon-size: 14px; tint: root.secondary-color; x: 4px; y: 4px; }
+                            close-ta := TouchArea { clicked => { root.close-island(); } }
+                        }
+                        Rectangle {
+                            x: 0; y: 34px; width: 30px; height: 30px;
+                            border-radius: 15px;
+                            background: like-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon {
+                                name: root.liked ? "heart" : "heart-o";
+                                icon-size: 20px;
+                                tint: root.liked ? root.accent-color : root.text-color;
+                                x: 5px; y: 5px;
+                            }
+                            like-ta := TouchArea { enabled: !root.loading; clicked => { root.toggle-like(); } }
+                        }
+                        Rectangle {
+                            x: 30px; y: 34px; width: 30px; height: 30px;
+                            border-radius: 15px;
+                            background: dislike-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon {
+                                name: "thumb-down";
+                                icon-size: 17px;
+                                tint: root.disliked ? root.accent-color : root.text-color;
+                                x: 6px; y: 6px;
+                            }
+                            dislike-ta := TouchArea { enabled: !root.loading; clicked => { root.toggle-dislike(); } }
+                        }
+                    }
+                }
+
+                // Seek row.
+                HorizontalLayout {
+                    x: 23px; y: 86px;
+                    width: parent.width - 46px; height: 18px;
+                    spacing: 6px;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
                     Text {
-                        width: 100%; height: 100%;
-                        text: root.hover-mode ? @tr("Hover") : @tr("Click");
+                        width: 28px;
+                        text: root.position-text;
                         color: root.secondary-color;
                         font-family: "Poppins";
                         font-size: 10px;
                         font-weight: 500;
-                        horizontal-alignment: center;
+                        horizontal-alignment: left;
                         vertical-alignment: center;
                     }
-                    mode-ta := TouchArea {
-                        clicked => {
-                            root.hover-mode = !root.hover-mode;
-                            open-timer.running = false;
-                            close-timer.running = false;
-                            click-close-timer.running = false;
-                            root.mode-changed(root.hover-mode);
-                            if (root.hover-mode && !root.pointer-inside) {
-                                root.expanded = false;
-                                root.expand-changed(false);
-                            }
-                        }
+                    SeekBar {
+                        horizontal-stretch: 1;
+                        height: 18px;
+                        value: root.position;
+                        active-color: root.accent-color;
+                        active-color2: root.accent-color;
+                        track-color: root.text-color.with-alpha(0.18);
+                        thumb-color: root.accent-color;
+                        thumb-size: 8px;
+                        hover-thumb: true;
+                        track-height: 3px;
+                        changed(v) => { root.seek(v); }
+                    }
+                    Text {
+                        width: 28px;
+                        text: root.duration-text;
+                        color: root.secondary-color;
+                        font-family: "Poppins";
+                        font-size: 10px;
+                        font-weight: 500;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
                     }
                 }
 
-                // Center transport.
-                HorizontalLayout {
-                    x: 0; y: 0; width: 100%; height: 100%;
-                    alignment: center;
-                    cross-axis-alignment: center;
-                    spacing: 12px;
-
-                    Rectangle {
-                        width: 36px; height: 36px;
-                        border-radius: 18px;
-                        background: prev-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                        Icon { name: "prev"; icon-size: 24px; tint: root.text-color; x: 6px; y: 6px; }
-                        prev-ta := TouchArea { clicked => { root.prev-track(); } }
-                    }
-                    Rectangle {
-                        width: 42px; height: 42px;
-                        border-radius: 21px;
-                        background: root.text-color;
-                        if root.loading : Spinner { x: 9px; y: 9px; size: 24px; tint: root.bg-color; }
-                        if !root.loading : Icon {
-                            name: root.is-playing ? "pause" : "play";
-                            icon-size: 26px;
-                            tint: root.bg-color;
-                            x: 8px; y: 8px;
-                        }
-                        play-ta := TouchArea { clicked => { root.toggle-play(); } }
-                    }
-                    Rectangle {
-                        width: 36px; height: 36px;
-                        border-radius: 18px;
-                        background: next-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                        Icon { name: "next"; icon-size: 24px; tint: root.text-color; x: 6px; y: 6px; }
-                        next-ta := TouchArea { clicked => { root.next-track(); } }
-                    }
-                }
-
-                // Volume.
+                // Transport row: mode pill, centered controls, volume.
                 Rectangle {
-                    x: parent.width - 23px - 82px; y: 13px;
-                    width: 82px; height: 20px;
+                    x: 0; y: 114px; width: 100%; height: 46px;
                     background: transparent;
-                    HorizontalLayout {
-                        x: 0; y: 0; width: 100%; height: 100%;
-                        spacing: 6px;
-                        alignment: start;
-                        cross-axis-alignment: center;
-                        Rectangle {
-                            width: 18px; height: 18px;
-                            background: vol-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                            Icon {
-                                name: root.volume <= 0.001 ? "volume-off" : "volume";
-                                icon-size: 18px;
-                                tint: root.secondary-color;
-                            }
-                            vol-ta := TouchArea {
-                                clicked => {
-                                    if (root.volume > 0.001) { root.set-volume(0); } else { root.set-volume(root.last-vol); }
+
+                    // Hover / Click mode pill (fits longer localized labels such as "Наведение").
+                    Rectangle {
+                        x: 23px; y: 13px;
+                        width: max(48px, mode-text.preferred-width + 16px);
+                        height: 20px;
+                        border-radius: 10px;
+                        background: root.text-color.with-alpha(0.12);
+                        animate background { duration: 140ms; easing: ease-out; }
+                        mode-text := Text {
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            text: root.hover-mode ? @tr("Hover") : @tr("Click");
+                            color: root.secondary-color;
+                            font-family: "Poppins";
+                            font-size: 10px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        mode-ta := TouchArea {
+                            clicked => {
+                                root.hover-mode = !root.hover-mode;
+                                open-timer.running = false;
+                                close-timer.running = false;
+                                click-close-timer.running = false;
+                                root.mode-changed(root.hover-mode);
+                                if (root.hover-mode && !root.pointer-inside) {
+                                    root.expanded = false;
+                                    root.expand-changed(false);
                                 }
                             }
                         }
-                        SeekBar {
-                            width: 58px; height: 18px;
-                            value: root.volume;
-                            active-color: root.text-color;
-                            active-color2: root.text-color;
-                            track-color: root.text-color.with-alpha(0.18);
-                            thumb-color: root.accent-color;
-                            thumb-size: 8px;
-                            hover-thumb: true;
-                            track-height: 3px;
-                            changed(v) => { root.set-volume(v); }
+                    }
+
+                    // Center transport.
+                    HorizontalLayout {
+                        x: 0; y: 0; width: 100%; height: 100%;
+                        alignment: center;
+                        cross-axis-alignment: center;
+                        spacing: 12px;
+
+                        Rectangle {
+                            width: 36px; height: 36px;
+                            border-radius: 18px;
+                            background: prev-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon { name: "prev"; icon-size: 24px; tint: root.text-color; x: 6px; y: 6px; }
+                            prev-ta := TouchArea { clicked => { root.prev-track(); } }
+                        }
+                        Rectangle {
+                            width: 42px; height: 42px;
+                            border-radius: 21px;
+                            background: root.text-color;
+                            if root.loading : Spinner { x: 9px; y: 9px; size: 24px; tint: root.bg-color; }
+                            if !root.loading : Icon {
+                                name: root.is-playing ? "pause" : "play";
+                                icon-size: 26px;
+                                tint: root.bg-color;
+                                x: 8px; y: 8px;
+                            }
+                            play-ta := TouchArea { clicked => { root.toggle-play(); } }
+                        }
+                        Rectangle {
+                            width: 36px; height: 36px;
+                            border-radius: 18px;
+                            background: next-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon { name: "next"; icon-size: 24px; tint: root.text-color; x: 6px; y: 6px; }
+                            next-ta := TouchArea { clicked => { root.next-track(); } }
+                        }
+                    }
+
+                    // Volume.
+                    Rectangle {
+                        x: parent.width - 23px - 82px; y: 13px;
+                        width: 82px; height: 20px;
+                        background: transparent;
+                        HorizontalLayout {
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            spacing: 6px;
+                            alignment: start;
+                            cross-axis-alignment: center;
+                            Rectangle {
+                                width: 18px; height: 18px;
+                                background: vol-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                                animate background { duration: 140ms; easing: ease-out; }
+                                Icon {
+                                    name: root.volume <= 0.001 ? "volume-off" : "volume";
+                                    icon-size: 18px;
+                                    tint: root.secondary-color;
+                                }
+                                vol-ta := TouchArea {
+                                    clicked => {
+                                        if (root.volume > 0.001) { root.set-volume(0); } else { root.set-volume(root.last-vol); }
+                                    }
+                                }
+                            }
+                            SeekBar {
+                                width: 58px; height: 18px;
+                                value: root.volume;
+                                active-color: root.text-color;
+                                active-color2: root.text-color;
+                                track-color: root.text-color.with-alpha(0.18);
+                                thumb-color: root.accent-color;
+                                thumb-size: 8px;
+                                hover-thumb: true;
+                                track-height: 3px;
+                                changed(v) => { root.set-volume(v); }
+                            }
                         }
                     }
                 }
