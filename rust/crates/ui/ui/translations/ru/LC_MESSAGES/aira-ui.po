@@ -1723,6 +1723,12 @@ msgstr "© 2026 Aira v1.0.5 · Nicoap"
 msgid "© 2026 Aira · Nicoap"
 msgstr "© 2026 Aira · Nicoap"
 
+msgid "Combine local and YouTube likes"
+msgstr "Объединять локальные лайки и лайки YouTube"
+
+msgid "Keep local likes alongside YouTube liked songs when syncing. Turn off to replace local likes with YouTube liked songs."
+msgstr "Сохранять локальные лайки вместе с понравившимися треками YouTube Music при синхронизации. Выключите, чтобы заменить локальные лайки лайками YouTube."
+
 msgid "Connect directly to the stream URL (no local proxy)"
 msgstr "Подключаться напрямую к URL потока (без локального прокси)"
 

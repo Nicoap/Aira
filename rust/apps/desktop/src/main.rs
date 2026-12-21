@@ -1355,6 +1355,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_send_listening_data(settings.privacy.send_back_to_google);
     ui.set_explicit_enabled(settings.content.explicit_content_enabled);
     ui.set_keep_playlist_offline(settings.content.keep_youtube_playlist_offline);
+    ui.set_combine_local_youtube_liked(settings.content.combine_local_and_youtube_liked);
     ui.set_local_tracking(settings.privacy.local_tracking_enabled);
     ui.set_proxy_enabled(settings.network.using_proxy);
     ui.set_proxy_type(match settings.network.proxy_type {
@@ -4884,6 +4885,11 @@ impl AppState {
             "explicit-enabled" => self.settings.content.explicit_content_enabled = bool_val,
             "keep-playlist-offline" => {
                 self.settings.content.keep_youtube_playlist_offline = bool_val
+            }
+            "combine-local-youtube-liked" => {
+                self.settings
+                    .content
+                    .set_combine_local_and_youtube_liked(bool_val);
             }
             "local-tracking" => self.settings.privacy.local_tracking_enabled = bool_val,
             "proxy-enabled" => self.settings.network.using_proxy = bool_val,
@@ -10386,10 +10392,10 @@ fn sized_url(url: &str, size: u32) -> String {
 ///
 /// * Remote likes are applied unless the track has a pending outbox write or
 ///   was rated locally while the sync request was in flight.
-/// * When the remote snapshot is complete and "combine local and YouTube liked"
-///   is off, stale local LIKE rows are removed; local DISLIKE rows are kept
-///   (the remote liked list carries no dislike information), pending writes and
-///   fresh local changes are preserved.
+/// * When the remote snapshot is complete and "combine local and YouTube likes"
+///   is off (an explicit user choice in Settings), stale local LIKE rows are removed;
+///   local DISLIKE rows are kept (the remote liked list carries no dislike information),
+///   pending writes and fresh local changes are preserved.
 /// * A remote LIKE replaces a stale local DISLIKE once no local write is pending.
 fn reconcile_remote_likes(
     store: &Store,
@@ -11104,7 +11110,8 @@ mod tests {
         assert!(store.is_liked("inflight"));
         assert!(store.is_disliked("disliked"));
 
-        // Complete snapshot removes stale likes unless combine_local is enabled.
+        // Explicitly turning off "Combine local and YouTube likes" allows a complete
+        // remote snapshot to remove stale local likes (with pending/fresh rows preserved).
         let remote2 = vec![
             remote_track,
             conflict_track,
@@ -11121,6 +11128,46 @@ mod tests {
         assert!(store.is_disliked("disliked"));
         assert!(store.is_liked("remote"));
         assert!(store.has_pending_remote_write(RemoteTargetKind::Video, "pending-like"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_likes_sync_mode_preserves_local_likes_until_explicitly_disabled() {
+        let (store, dir) = temp_store("reconcile-likes-default");
+        let started = 5_000i64;
+        let local = track("local-only");
+        let remote = track("remote");
+        store
+            .set_rating_at(&local, LikeStatus::Like, started - 10)
+            .unwrap();
+        let mut settings = AppSettings::default();
+        assert!(settings.content.combine_local_and_youtube_liked);
+
+        // Fresh/legacy-migrated settings preserve local-only likes on a complete snapshot.
+        reconcile_remote_likes(
+            &store,
+            std::slice::from_ref(&remote),
+            true,
+            started,
+            settings.content.combine_local_and_youtube_liked,
+        );
+        assert!(store.is_liked("local-only"));
+        assert!(store.is_liked("remote"));
+
+        // Only an explicit choice to replace local likes with YouTube liked songs removes them.
+        settings.content.set_combine_local_and_youtube_liked(false);
+        assert!(settings.content.combine_local_and_youtube_liked_configured);
+        reconcile_remote_likes(
+            &store,
+            std::slice::from_ref(&remote),
+            true,
+            started,
+            settings.content.combine_local_and_youtube_liked,
+        );
+        assert!(!store.is_liked("local-only"));
+        assert!(store.is_liked("remote"));
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

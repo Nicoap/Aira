@@ -3355,6 +3355,7 @@ export component AppWindow inherits Window {
     in-out property <bool> send-listening-data: false;
     in-out property <bool> explicit-enabled: true;
     in-out property <bool> keep-playlist-offline: false;
+    in-out property <bool> combine-local-youtube-liked: true;
     in-out property <bool> local-tracking: true;
     in-out property <bool> proxy-enabled: false;
     in-out property <string> proxy-type: "HTTP";
@@ -5916,6 +5917,14 @@ export component AppWindow inherits Window {
                                         enabled: false;
                                         show-switch: true;
                                         checked <=> root.keep-playlist-offline;
+                                    }
+                                    SettingRow {
+                                        title: @tr("Combine local and YouTube likes");
+                                        subtitle: @tr("Keep local likes alongside YouTube liked songs when syncing. Turn off to replace local likes with YouTube liked songs.");
+                                        small-subtitle: true;
+                                        show-switch: true;
+                                        checked <=> root.combine-local-youtube-liked;
+                                        toggled(v) => { root.setting-changed("combine-local-youtube-liked", v ? "true" : "false"); }
                                     }
                                     SettingRow {
                                         title: @tr("Local tracking");

@@ -447,8 +447,17 @@ pub struct ContentSettings {
     pub local_playlist_filter: LocalPlaylistFilter,
     /// old `keep_youtube_playlist_offline` (default `false`).
     pub keep_youtube_playlist_offline: bool,
-    /// old `combine_local_and_youtube_liked` (default `false`).
+    /// old `combine_local_and_youtube_liked` (default `true`).
+    ///
+    /// `true` keeps local likes alongside YouTube Music liked songs during sync; `false`
+    /// replaces them with the remote liked snapshot. Older builds persisted `false` without
+    /// exposing any UI control, so [`Self::migrate_legacy_likes_sync_mode`] treats that value
+    /// as "not chosen yet" until the user toggles the setting explicitly.
     pub combine_local_and_youtube_liked: bool,
+    /// Whether the user explicitly chose a value for
+    /// `combine_local_and_youtube_liked` in Settings. Older settings JSON lacks this field;
+    /// the first load migrates it to the safe "combine" mode instead of deleting local likes.
+    pub combine_local_and_youtube_liked_configured: bool,
     /// old `explicit_content_enabled` (default `true`; when `false`, explicit tracks are skipped).
     pub explicit_content_enabled: bool,
 }
@@ -463,9 +472,27 @@ impl Default for ContentSettings {
             home_genre_chip_titles: Vec::new(),
             local_playlist_filter: LocalPlaylistFilter::OlderFirst,
             keep_youtube_playlist_offline: false,
-            combine_local_and_youtube_liked: false,
+            combine_local_and_youtube_liked: true,
+            combine_local_and_youtube_liked_configured: false,
             explicit_content_enabled: true,
         }
+    }
+}
+
+impl ContentSettings {
+    /// Before the Settings toggle existed, the legacy default `false` was never an explicit
+    /// user choice. Treat it as "combine local and YouTube likes" on load so the first full
+    /// remote sync cannot silently delete local-only likes.
+    pub fn migrate_legacy_likes_sync_mode(&mut self) {
+        if !self.combine_local_and_youtube_liked_configured {
+            self.combine_local_and_youtube_liked = true;
+        }
+    }
+
+    /// Persist an explicit user choice for "Combine local and YouTube likes".
+    pub fn set_combine_local_and_youtube_liked(&mut self, enabled: bool) {
+        self.combine_local_and_youtube_liked = enabled;
+        self.combine_local_and_youtube_liked_configured = true;
     }
 }
 
@@ -1610,6 +1637,7 @@ impl AppSettings {
     /// Parses and normalizes a settings JSON string.
     pub fn from_json(raw: &str) -> anyhow::Result<Self> {
         let mut settings: Self = serde_json::from_str(raw)?;
+        settings.content.migrate_legacy_likes_sync_mode();
         settings.clamp_in_place();
         Ok(settings)
     }
@@ -1649,6 +1677,7 @@ impl AppSettings {
             }
         }
         let mut settings: Self = serde_json::from_value(candidate)?;
+        settings.content.migrate_legacy_likes_sync_mode();
         settings.clamp_in_place();
         Ok((settings, dropped_fields))
     }
@@ -1876,7 +1905,10 @@ mod tests {
             LocalPlaylistFilter::OlderFirst
         );
         assert!(!s.content.keep_youtube_playlist_offline);
-        assert!(!s.content.combine_local_and_youtube_liked);
+        // Safety deviation from the old default (`false`): local likes are combined with
+        // YouTube liked songs until the user explicitly opts into replacing them in Settings.
+        assert!(s.content.combine_local_and_youtube_liked);
+        assert!(!s.content.combine_local_and_youtube_liked_configured);
         assert!(s.content.explicit_content_enabled);
 
         assert_eq!(s.playback.audio_quality, AudioQuality::High);
@@ -2511,6 +2543,49 @@ mod tests {
         let loaded = AppSettings::load_checked(&store).unwrap().unwrap();
         assert_eq!(loaded.content.language, "en-US");
         assert_eq!(loaded.content.location, "US");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_likes_mode_migrates_and_explicit_combine_choice_persists() {
+        let (store, dir) = temp_store();
+        // Settings written before the Settings row existed stored the legacy default `false`
+        // without any explicit choice marker.
+        let legacy = r#"{"content":{"combine_local_and_youtube_liked":false}}"#;
+        store.set_setting(SETTINGS_JSON_KEY, legacy).unwrap();
+        let loaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert!(
+            loaded.content.combine_local_and_youtube_liked,
+            "legacy false without UI choice must migrate to preserve local likes"
+        );
+        assert!(!loaded.content.combine_local_and_youtube_liked_configured);
+
+        // Explicitly turning the setting off in Settings persists and is honored on reload.
+        let mut chosen = loaded.clone();
+        chosen.content.set_combine_local_and_youtube_liked(false);
+        chosen.save(&store).unwrap();
+        let reloaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert!(!reloaded.content.combine_local_and_youtube_liked);
+        assert!(reloaded.content.combine_local_and_youtube_liked_configured);
+
+        // Explicitly turning it back on also round-trips.
+        let mut back_on = reloaded.clone();
+        back_on.content.set_combine_local_and_youtube_liked(true);
+        back_on.save(&store).unwrap();
+        let reloaded_on = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert!(reloaded_on.content.combine_local_and_youtube_liked);
+        assert!(
+            reloaded_on
+                .content
+                .combine_local_and_youtube_liked_configured
+        );
+
+        // Missing field entirely (older JSON) also migrates to combining.
+        let missing = r#"{"content":{"language":"ru-RU"}}"#;
+        let parsed = AppSettings::from_json(missing).unwrap();
+        assert!(parsed.content.combine_local_and_youtube_liked);
+
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
