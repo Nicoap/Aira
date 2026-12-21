@@ -29,7 +29,8 @@ use aira_core::lyrics::{
 use aira_core::network;
 use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
 use aira_core::settings::{
-    AudioQuality, LyricsProvider, ProxyType, RepeatMode as SettingsRepeatMode, VideoQuality,
+    AudioQuality, LyricsProvider, ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus,
+    VideoQuality,
 };
 use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
 use aira_core::{
@@ -82,9 +83,16 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     let store = Store::open(&dir.join("music.db"))?;
-    let mut settings = AppSettings::load(&store);
+    let loaded_settings = AppSettings::load_with_recovery(&store);
+    let settings_missing = matches!(loaded_settings.status, SettingsLoadStatus::Missing);
+    let settings_can_persist = loaded_settings.can_persist();
+    let settings_load_warning = loaded_settings.warning();
+    let mut settings = loaded_settings.settings;
+    if let Some(warning) = &settings_load_warning {
+        eprintln!("[settings] {warning}");
+    }
     // Migrate values written by early Rust builds before the typed settings store existed.
-    if store.get_setting(AppSettings::STORE_KEY).is_none() {
+    if settings_missing {
         if let Some(v) = store
             .get_setting("volume")
             .and_then(|v| v.parse::<f32>().ok())
@@ -109,7 +117,7 @@ fn main() -> anyhow::Result<()> {
     // Old AppViewModel: reset the counter when the app version changes, then
     // openApp() increments it. First launch after install/update is 1 -> onboarding.
     let current_app_version = "1.0.5";
-    let had_saved_settings = store.get_setting(AppSettings::STORE_KEY).is_some();
+    let had_saved_settings = !settings_missing;
     if settings.general.app_version != current_app_version {
         if had_saved_settings && settings.general.app_version.is_empty() {
             // Existing early Rust install: adopt the current version without replaying onboarding.
@@ -119,11 +127,15 @@ fn main() -> anyhow::Result<()> {
         settings.general.app_version = current_app_version.to_string();
     }
     settings.general.open_app_time = settings.general.open_app_time.saturating_add(1);
-    let _ = settings.save(&store);
+    if settings_can_persist {
+        let _ = settings.save(&store);
+    }
     let normalized_language = language_code_from_label(&settings.content.language);
     if normalized_language != settings.content.language {
         settings.content.language = normalized_language;
-        let _ = settings.save(&store);
+        if settings_can_persist {
+            let _ = settings.save(&store);
+        }
     }
     let _ = platform_win::register_aira_protocol();
     let _ = platform_win::sync_autostart(
@@ -173,6 +185,9 @@ fn main() -> anyhow::Result<()> {
     ui.set_shuffle_on(shuffle_on);
     ui.set_active_page("home".into());
     ui.set_is_loading(true);
+    if let Some(warning) = settings_load_warning {
+        ui.set_status_text(warning.into());
+    }
 
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
     let image_queue = Arc::new(ImageQueue::default());

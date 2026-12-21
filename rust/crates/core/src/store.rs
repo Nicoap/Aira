@@ -316,6 +316,28 @@ impl Store {
         Ok(())
     }
 
+    /// Preserves a corrupt setting's exact raw value in a durable sibling row
+    /// (`<key>.corrupt.<timestamp>`) before it can be rewritten. Reuses an existing backup row
+    /// with identical content so repeated loads do not multiply copies. Returns the backup key.
+    pub fn backup_corrupt_setting(&self, key: &str, raw: &str) -> Result<String> {
+        let prefix = format!("{key}.corrupt.");
+        for existing in self.setting_keys()? {
+            if existing.starts_with(&prefix) && self.get_setting(&existing).as_deref() == Some(raw)
+            {
+                return Ok(existing);
+            }
+        }
+        let ts = now();
+        let mut candidate = format!("{prefix}{ts}");
+        let mut suffix = 0u32;
+        while self.get_setting(&candidate).is_some() {
+            suffix += 1;
+            candidate = format!("{prefix}{ts}.{suffix}");
+        }
+        self.set_setting(&candidate, raw)?;
+        Ok(candidate)
+    }
+
     pub fn create_playlist(&self, name: &str) -> Result<i64> {
         let name = name.trim();
         if name.is_empty() {

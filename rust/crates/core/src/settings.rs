@@ -11,8 +11,9 @@
 //! - string-backed enums deserialize unknown values to their old default (see `str_enum!`), so a
 //!   downgrade or a value written by a newer build never breaks loading;
 //! - [`AppSettings::load`] never fails (invalid JSON falls back to defaults); use
-//!   [`AppSettings::load_checked`] when the caller wants to distinguish "not saved yet" from
-//!   "corrupt JSON".
+//!   [`AppSettings::load_with_recovery`] to salvage valid fields and preserve a corrupt
+//!   `settings_json` row under `settings_json.corrupt.<timestamp>` before any rewrite, or
+//!   [`AppSettings::load_checked`] to distinguish "not saved yet" from "corrupt JSON".
 //!
 //! The mapping to the old Kotlin `DataStoreManagerImpl` preference keys is documented per field.
 //! Secret fields (cookies, session keys, tokens, proxy/TIDAL credentials) are intentionally kept
@@ -1374,14 +1375,191 @@ pub struct AppSettings {
     pub legacy_removed: LegacyRemovedSettings,
 }
 
+/// Outcome of [`AppSettings::load_with_recovery`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsLoadStatus {
+    /// No settings row has been stored yet.
+    Missing,
+    /// Stored JSON parsed cleanly.
+    Loaded,
+    /// Stored JSON needed repair; valid fields were kept and the original was backed up.
+    Salvaged {
+        backup_key: String,
+        dropped_fields: Vec<String>,
+    },
+    /// Stored JSON could not be parsed/salvaged; defaults are in use and must not be
+    /// auto-persisted so the original row stays intact.
+    Corrupt {
+        backup_key: Option<String>,
+        error: String,
+    },
+}
+
+/// Result of loading settings with corrupt-data preservation.
+#[derive(Clone, Debug)]
+pub struct SettingsLoadResult {
+    pub settings: AppSettings,
+    pub status: SettingsLoadStatus,
+}
+
+impl SettingsLoadResult {
+    /// Whether the loaded value may be saved back safely. Only unrecoverable corruption is
+    /// blocked; a successful salvage already has its raw original backed up.
+    pub fn can_persist(&self) -> bool {
+        !matches!(self.status, SettingsLoadStatus::Corrupt { .. })
+    }
+
+    /// User-facing warning when recovery or corruption was involved.
+    pub fn warning(&self) -> Option<String> {
+        match &self.status {
+            SettingsLoadStatus::Salvaged {
+                backup_key,
+                dropped_fields,
+            } => {
+                if dropped_fields.is_empty() {
+                    Some(format!(
+                        "Settings data was repaired; the original was preserved as {backup_key}"
+                    ))
+                } else {
+                    Some(format!(
+                        "Settings data was partially corrupt; invalid fields were reset ({}) and the original was preserved as {backup_key}",
+                        dropped_fields.join(", ")
+                    ))
+                }
+            }
+            SettingsLoadStatus::Corrupt { backup_key, error } => {
+                let preserved = backup_key
+                    .as_deref()
+                    .map(|key| format!("original preserved as {key}"))
+                    .unwrap_or_else(|| "original row left untouched".to_string());
+                Some(format!(
+                    "Settings JSON is corrupt ({error}); defaults are in use, {preserved}"
+                ))
+            }
+            SettingsLoadStatus::Missing | SettingsLoadStatus::Loaded => None,
+        }
+    }
+
+    pub fn backup_key(&self) -> Option<&str> {
+        match &self.status {
+            SettingsLoadStatus::Salvaged { backup_key, .. } => Some(backup_key),
+            SettingsLoadStatus::Corrupt { backup_key, .. } => backup_key.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn collect_salvage_leaves(
+    template: &serde_json::Value,
+    raw: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, serde_json::Value)>,
+) {
+    let (serde_json::Value::Object(template_obj), serde_json::Value::Object(raw_obj)) =
+        (template, raw)
+    else {
+        return;
+    };
+    for (key, raw_value) in raw_obj {
+        let Some(template_value) = template_obj.get(key) else {
+            continue; // unknown field: serde ignores it as well
+        };
+        path.push(key.clone());
+        if template_value.is_object() && raw_value.is_object() {
+            collect_salvage_leaves(template_value, raw_value, path, out);
+        } else {
+            out.push((path.clone(), raw_value.clone()));
+        }
+        path.pop();
+    }
+}
+
+fn json_parent_mut<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[String],
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let (last, parents) = path.split_last()?;
+    let mut current = value;
+    for segment in parents {
+        current = current.as_object_mut()?.get_mut(segment)?;
+    }
+    let map = current.as_object_mut()?;
+    map.contains_key(last).then_some(map)
+}
+
 impl AppSettings {
     /// SQLite key in the `settings` table (`settings_json`).
     pub const STORE_KEY: &'static str = SETTINGS_JSON_KEY;
 
     /// Loads settings from the store. Missing key or invalid JSON falls back to defaults; valid
     /// JSON is parsed leniently (missing fields/enum aliases) and clamped.
+    ///
+    /// This read-only helper never modifies stored data. Startup should call
+    /// [`Self::load_with_recovery`] so corrupt JSON is backed up and valid fields are salvaged.
     pub fn load(store: &crate::Store) -> Self {
         Self::load_checked(store).ok().flatten().unwrap_or_default()
+    }
+
+    /// Loads settings while preserving corrupt data and salvaging every valid field it can.
+    ///
+    /// * missing row -> defaults (`Missing`)
+    /// * valid row -> parsed settings (`Loaded`)
+    /// * valid JSON with invalid field(s) -> valid leaves are kept, invalid ones fall back to
+    ///   defaults, the original raw row is copied to `settings_json.corrupt.<ts>` and the healed
+    ///   value may be persisted (`Salvaged`)
+    /// * malformed JSON (or a non-object root / failed backup) -> defaults (`Corrupt`) with the
+    ///   original raw row left untouched and copied to a backup key when possible; callers must
+    ///   not overwrite `settings_json` based on this result (`can_persist() == false`)
+    pub fn load_with_recovery(store: &crate::Store) -> SettingsLoadResult {
+        let Some(raw) = store.get_setting(Self::STORE_KEY) else {
+            return SettingsLoadResult {
+                settings: Self::default(),
+                status: SettingsLoadStatus::Missing,
+            };
+        };
+        match Self::from_json(&raw) {
+            Ok(settings) => SettingsLoadResult {
+                settings,
+                status: SettingsLoadStatus::Loaded,
+            },
+            Err(strict_err) => {
+                // Back up the exact raw text before any caller can rewrite the row.
+                let backup = store.backup_corrupt_setting(Self::STORE_KEY, &raw);
+                let backup_key = backup.as_ref().ok().cloned();
+                match Self::salvage_from_json(&raw) {
+                    Ok((settings, dropped_fields)) => {
+                        if let Some(backup_key) = backup_key {
+                            SettingsLoadResult {
+                                settings,
+                                status: SettingsLoadStatus::Salvaged {
+                                    backup_key,
+                                    dropped_fields,
+                                },
+                            }
+                        } else {
+                            let backup_err =
+                                backup.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                            SettingsLoadResult {
+                                settings: Self::default(),
+                                status: SettingsLoadStatus::Corrupt {
+                                    backup_key: None,
+                                    error: format!(
+                                        "{strict_err:#}; could not preserve corrupt settings ({backup_err})"
+                                    ),
+                                },
+                            }
+                        }
+                    }
+                    Err(salvage_err) => SettingsLoadResult {
+                        settings: Self::default(),
+                        status: SettingsLoadStatus::Corrupt {
+                            backup_key,
+                            error: format!("{strict_err:#}; salvage failed: {salvage_err:#}"),
+                        },
+                    },
+                }
+            }
+        }
     }
 
     /// Like [`Self::load`], but distinguishes "not stored yet" (`Ok(None)`) from corrupt JSON
@@ -1404,6 +1582,45 @@ impl AppSettings {
         Ok(settings)
     }
 
+    /// Salvages valid leaf fields from a settings JSON document that failed strict
+    /// deserialization (for example one broken numeric/boolean field). Unknown keys are ignored
+    /// and invalid values are dropped back to their defaults.
+    fn salvage_from_json(raw: &str) -> anyhow::Result<(Self, Vec<String>)> {
+        let raw_value: serde_json::Value = serde_json::from_str(raw)?;
+        if !raw_value.is_object() {
+            anyhow::bail!("settings JSON root is not an object");
+        }
+        let template = serde_json::to_value(Self::default())?;
+        let mut candidate = template.clone();
+        let mut leaves = Vec::new();
+        collect_salvage_leaves(&template, &raw_value, &mut Vec::new(), &mut leaves);
+        let mut dropped_fields = Vec::new();
+        for (path, value) in leaves {
+            let Some(key) = path.last().cloned() else {
+                continue;
+            };
+            let old = {
+                let Some(parent) = json_parent_mut(&mut candidate, &path) else {
+                    continue;
+                };
+                let old = parent.get(&key).cloned();
+                parent.insert(key.clone(), value);
+                old
+            };
+            if serde_json::from_value::<Self>(candidate.clone()).is_err() {
+                if let Some(old) = old {
+                    if let Some(parent) = json_parent_mut(&mut candidate, &path) {
+                        parent.insert(key, old);
+                    }
+                }
+                dropped_fields.push(path.join("."));
+            }
+        }
+        let mut settings: Self = serde_json::from_value(candidate)?;
+        settings.clamp_in_place();
+        Ok((settings, dropped_fields))
+    }
+
     /// Serializes to compact JSON after normalizing ranges. Secrets are serialized in plain text
     /// until the credential store lands.
     pub fn to_json(&self) -> anyhow::Result<String> {
@@ -1413,7 +1630,17 @@ impl AppSettings {
     }
 
     /// Persists the whole struct as JSON in a single `settings_json` row.
+    ///
+    /// If the existing row is corrupt, it is copied to a `settings_json.corrupt.<timestamp>`
+    /// backup row before being replaced; if that backup fails, the save is aborted so the only
+    /// copy of the corrupt data is never destroyed. Use [`Self::load_with_recovery`] at startup
+    /// and do not call `save` with defaults when recovery reports unrecoverable corruption.
     pub fn save(&self, store: &crate::Store) -> anyhow::Result<()> {
+        if let Some(existing) = store.get_setting(Self::STORE_KEY) {
+            if Self::from_json(&existing).is_err() {
+                store.backup_corrupt_setting(Self::STORE_KEY, &existing)?;
+            }
+        }
         let json = self.to_json()?;
         store.set_setting(Self::STORE_KEY, &json)
     }
@@ -2056,6 +2283,141 @@ mod tests {
         store.set_setting(SETTINGS_JSON_KEY, "{ not json").unwrap();
         assert_eq!(AppSettings::load(&store), AppSettings::default());
         assert!(AppSettings::load_checked(&store).is_err());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_and_never_clobbered_by_load() {
+        let (store, dir) = temp_store();
+        let raw = r#"{"playback":{"player_volume":"loud"},"account":{"logged_in":true"#;
+        store.set_setting(SETTINGS_JSON_KEY, raw).unwrap();
+
+        let result = AppSettings::load_with_recovery(&store);
+        assert_eq!(result.settings, AppSettings::default());
+        assert!(!result.can_persist());
+        let warning = result.warning().expect("warning surfaced");
+        assert!(warning.contains("corrupt"), "warning: {warning}");
+        let backup_key = result.backup_key().expect("backup key").to_string();
+        assert!(backup_key.starts_with("settings_json.corrupt."));
+        // Original active row must still hold the exact corrupt bytes and a backup copy must
+        // exist; loading alone never rewrites either row.
+        assert_eq!(store.get_setting(SETTINGS_JSON_KEY).as_deref(), Some(raw));
+        assert_eq!(store.get_setting(&backup_key).as_deref(), Some(raw));
+        let backup_rows = store
+            .setting_keys()
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.starts_with("settings_json.corrupt."))
+            .count();
+        assert_eq!(backup_rows, 1);
+        // Repeated loads reuse the identical backup instead of multiplying copies.
+        let again = AppSettings::load_with_recovery(&store);
+        assert_eq!(again.backup_key(), Some(backup_key.as_str()));
+        assert_eq!(
+            store
+                .setting_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|k| k.starts_with("settings_json.corrupt."))
+                .count(),
+            1
+        );
+
+        // An explicit later save must preserve the corrupt original before overwriting.
+        let mut changed = AppSettings::default();
+        changed.playback.crossfade_enabled = true;
+        changed.save(&store).expect("save after corrupt");
+        assert_eq!(store.get_setting(&backup_key).as_deref(), Some(raw));
+        let loaded = AppSettings::load_checked(&store)
+            .unwrap()
+            .expect("valid now");
+        assert!(loaded.playback.crossfade_enabled);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_preserves_corrupt_row_before_overwriting() {
+        let (store, dir) = temp_store();
+        let raw = "not json at all {{{";
+        store.set_setting(SETTINGS_JSON_KEY, raw).unwrap();
+        let mut settings = AppSettings::default();
+        settings.account.logged_in = true;
+        settings.account.cookie = "SAPISID=abc".into();
+        settings.save(&store).expect("save");
+        let keys = store.setting_keys().unwrap();
+        let backup_key = keys
+            .into_iter()
+            .find(|k| k.starts_with("settings_json.corrupt."))
+            .expect("backup key created on save");
+        assert_eq!(store.get_setting(&backup_key).as_deref(), Some(raw));
+        // The new settings are persisted intact.
+        assert_eq!(
+            AppSettings::load_checked(&store).unwrap().unwrap(),
+            settings
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partially_invalid_settings_salvage_valid_fields_and_back_up_original() {
+        let (store, dir) = temp_store();
+        let raw = r##"{
+            "playback": {"player_volume": 0.42, "media_preload_count": "oops"},
+            "appearance": {"primary_color": 123, "liquid_glass": true},
+            "account": {"logged_in": true, "cookie": "SAPISID=secret"},
+            "desktop": {"mini_player": {"background_color": "#102030", "island_expand_on_hover": false}},
+            "scrobbling": {"last_fm": {"username": "listener", "session_key": 7}},
+            "unknown_future_section": {"x": 1}
+        }"##;
+        store.set_setting(SETTINGS_JSON_KEY, raw).unwrap();
+        assert!(AppSettings::load_checked(&store).is_err());
+
+        let result = AppSettings::load_with_recovery(&store);
+        assert!(result.can_persist(), "salvaged data may be persisted");
+        let backup_key = result.backup_key().expect("backup key").to_string();
+        assert_eq!(store.get_setting(&backup_key).as_deref(), Some(raw));
+        let saved = &result.settings;
+        assert_eq!(saved.playback.player_volume, 0.42);
+        assert_eq!(saved.playback.media_preload_count, 2);
+        assert!(saved.appearance.liquid_glass);
+        assert_eq!(saved.appearance.primary_color, "#FDC5E2");
+        assert!(saved.account.logged_in);
+        assert_eq!(saved.account.cookie, "SAPISID=secret");
+        assert_eq!(saved.desktop.mini_player.background_color, "#102030");
+        assert!(!saved.desktop.mini_player.island_expand_on_hover);
+        assert_eq!(saved.scrobbling.last_fm.username, "listener");
+        assert_eq!(saved.scrobbling.last_fm.session_key, "");
+        let status = match &result.status {
+            SettingsLoadStatus::Salvaged { dropped_fields, .. } => dropped_fields.clone(),
+            other => panic!("unexpected status: {other:?}"),
+        };
+        assert!(status.iter().any(|f| f == "playback.media_preload_count"));
+        assert!(status.iter().any(|f| f == "appearance.primary_color"));
+        assert!(status.iter().any(|f| f == "scrobbling.last_fm.session_key"));
+        assert!(!status.iter().any(|f| f.contains("player_volume")));
+
+        // Saving the salvaged value keeps the backup and upgrades the active row to valid JSON.
+        result.settings.save(&store).expect("persist salvaged");
+        assert_eq!(store.get_setting(&backup_key).as_deref(), Some(raw));
+        let reloaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert_eq!(reloaded, result.settings);
+        // Second load no longer sees corruption and creates no new backup.
+        let clean = AppSettings::load_with_recovery(&store);
+        assert!(clean.warning().is_none());
+        assert_eq!(
+            store
+                .setting_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|k| k.starts_with("settings_json.corrupt."))
+                .count(),
+            1
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
