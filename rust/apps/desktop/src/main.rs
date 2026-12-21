@@ -2612,6 +2612,7 @@ enum UiEvent {
         result: Result<(), String>,
     },
     SessionRestore(Result<(), String>),
+    AccountProfile(Result<(String, Option<String>), String>),
     LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
 }
@@ -4512,6 +4513,12 @@ impl AppState {
                         self.refresh_library(ui);
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
+                        let catalog = self.catalog.clone();
+                        let tx = self.event_tx.clone();
+                        self.runtime.spawn(async move {
+                            let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(UiEvent::AccountProfile(profile));
+                        });
                     }
                     Err(e) => {
                         ui.set_login_status(format!("Sign-in failed: {e}").into());
@@ -4556,8 +4563,26 @@ impl AppState {
                 self.refresh_library(ui);
             }
             UiEvent::SessionRestore(result) => {
-                if let Err(e) = result {
-                    eprintln!("[auth] saved session could not be applied: {e}");
+                match result {
+                    Ok(()) => {
+                        let catalog = self.catalog.clone();
+                        let tx = self.event_tx.clone();
+                        self.runtime.spawn(async move {
+                            let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(UiEvent::AccountProfile(profile));
+                        });
+                    }
+                    Err(e) => eprintln!("[auth] saved session could not be applied: {e}"),
+                }
+            }
+            UiEvent::AccountProfile(result) => {
+                if let Ok((name, thumb)) = result {
+                    self.settings.account.account_name = name;
+                    if let Some(url) = thumb {
+                        self.settings.account.account_thumb_url = url;
+                    }
+                    let _ = self.settings.save(&self.store);
+                    sync_settings_to_ui(ui, &self.settings);
                 }
             }
             UiEvent::GenrePage { seq, result } => {

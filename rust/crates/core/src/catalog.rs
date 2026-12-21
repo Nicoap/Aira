@@ -463,6 +463,56 @@ impl Catalog {
         self.rp.user_auth_check_login().await.map_err(|e| anyhow!("{e}"))
     }
 
+    /// Resolve the signed-in YouTube channel name and avatar through the InnerTube
+    /// accounts list endpoint using the OAuth bearer token.
+    pub async fn account_profile(&self) -> Result<(String, Option<String>)> {
+        let token = self
+            .rp
+            .user_auth_access_token()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let client = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NativeTVAds Safari/538.1")
+            .build()?;
+        let body = serde_json::json!({
+            "context": { "client": {
+                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "clientVersion": "2.0", "hl": "en", "gl": "US"
+            }}
+        });
+        let value: serde_json::Value = client
+            .post("https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false")
+            .bearer_auth(token)
+            .header("X-Goog-Api-Format-Version", "2")
+            .header("Origin", "https://www.youtube.com")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .error_for_status()
+            .map_err(|e| anyhow!("{e}"))?
+            .json()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let account = value
+            .pointer("/contents/0/accountSectionListRenderer/contents/0/accountItemSectionRenderer/contents/0/accountItem")
+            .ok_or_else(|| anyhow!("account profile missing in response"))?;
+        let name = account
+            .pointer("/accountName/runs/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err(anyhow!("account name missing in response"));
+        }
+        let thumb = account
+            .pointer("/accountPhoto/thumbnails")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.iter().find_map(|t| t.get("url").and_then(|u| u.as_str()).map(str::to_string)));
+        Ok((name, thumb))
+    }
+
     pub async fn auth_logout(&self) -> Result<()> {
         self.rp.user_auth_logout().await.map_err(|e| anyhow!("{e}"))
     }
