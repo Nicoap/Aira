@@ -6917,6 +6917,7 @@ impl AppState {
                         self.page_stack.clear();
                         self.back_page = "home".into();
                         self.current_page = "detail".into();
+                        self.detail_request = None;
                         ui.set_active_page("detail".into());
                         ui.set_detail_kind("genre".into());
                         ui.set_detail_title(page.title.clone().into());
