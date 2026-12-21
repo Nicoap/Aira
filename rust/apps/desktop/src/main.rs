@@ -2470,9 +2470,10 @@ fn install_callbacks(
     }
     {
         let w = weak.clone();
-        ui.on_open_now_playing_menu(move || {
+        let st = state.clone();
+        ui.on_sleep_timer_set(move |value| {
             if let Some(ui) = w.upgrade() {
-                ui.set_show_now_menu(true);
+                st.borrow_mut().set_sleep_timer_value(&ui, value.as_str());
             }
         });
     }
@@ -3811,17 +3812,7 @@ impl AppState {
                 }
             }
             "sleep-timer" => {
-                let minutes = if value.eq_ignore_ascii_case("off") {
-                    0
-                } else {
-                    value
-                        .chars()
-                        .filter(|c| c.is_ascii_digit())
-                        .collect::<String>()
-                        .parse::<u32>()
-                        .unwrap_or(0)
-                };
-                self.set_sleep_timer(ui, minutes);
+                self.set_sleep_timer_value(ui, value);
             }
             "eq-enabled" => {
                 self.settings.equalizer.enabled = bool_val;
@@ -5532,10 +5523,9 @@ impl AppState {
                 if let Some(player) = &self.player {
                     let _ = player.set_paused(true);
                 }
-                self.sleep_deadline = None;
-                self.sleep_end_of_track = false;
+                self.last_is_playing = false;
                 ui.set_is_playing(false);
-                ui.set_status_text("Таймер сна: воспроизведение приостановлено".into());
+                self.sleep_done_dialog(ui);
             }
         }
         if self.last_is_playing
@@ -6293,16 +6283,74 @@ impl AppState {
         }
     }
 
+    fn sync_sleep_timer_ui(&self, ui: &AppWindow) {
+        ui.set_sleep_timer_on(self.sleep_end_of_track || self.sleep_deadline.is_some());
+        ui.set_sleep_timer_end_of_song(self.sleep_end_of_track);
+        let value = self
+            .sleep_deadline
+            .map(|deadline| {
+                let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+                (secs / 60).max(1).to_string()
+            })
+            .unwrap_or_default();
+        ui.set_sleep_timer_value(value.into());
+    }
+
+    fn sleep_done_dialog(&mut self, ui: &AppWindow) {
+        self.sleep_deadline = None;
+        self.sleep_end_of_track = false;
+        self.sync_sleep_timer_ui(ui);
+        ui.set_dlg_kind("info".into());
+        ui.set_dlg_section("sleep-done".into());
+        ui.set_dlg_title("Good night".into());
+        ui.set_dlg_message("Sleep timer finished. Playback paused.".into());
+        ui.set_dlg_confirm_label("OK".into());
+        ui.set_dlg_dismiss_label("".into());
+        ui.set_dlg_visible(true);
+    }
+
     fn set_sleep_timer(&mut self, ui: &AppWindow, minutes: u32) {
         if minutes == 0 {
             self.sleep_deadline = None;
             self.sleep_end_of_track = false;
-            ui.set_status_text("Таймер сна отключён".into());
+            self.sync_sleep_timer_ui(ui);
+            ui.set_status_text("Sleep Timer".into());
             return;
         }
         self.sleep_deadline = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
         self.sleep_end_of_track = false;
-        ui.set_status_text(format!("Таймер сна: {minutes} мин").into());
+        self.sync_sleep_timer_ui(ui);
+        ui.set_status_text(format!("Sleep Timer - {minutes} minute(s)").into());
+    }
+
+    fn set_sleep_timer_value(&mut self, ui: &AppWindow, value: &str) {
+        let v = value.trim();
+        if v.is_empty() {
+            ui.set_status_text("Please set the correct format time".into());
+            return;
+        }
+        if v.eq_ignore_ascii_case("off") {
+            self.set_sleep_timer(ui, 0);
+            ui.set_show_sleep_sheet(false);
+            return;
+        }
+        if v.eq_ignore_ascii_case("end") {
+            self.sleep_deadline = None;
+            self.sleep_end_of_track = true;
+            self.sync_sleep_timer_ui(ui);
+            ui.set_status_text("Sleep Timer - End of song".into());
+            ui.set_show_sleep_sheet(false);
+            return;
+        }
+        match v.parse::<u32>() {
+            Ok(minutes) if minutes > 0 && minutes <= 24 * 60 => {
+                self.set_sleep_timer(ui, minutes);
+                ui.set_show_sleep_sheet(false);
+            }
+            _ => {
+                ui.set_status_text("Please set the correct format time".into());
+            }
+        }
     }
 
     fn download_track(&mut self, ui: &AppWindow, track: Track) {
@@ -6774,6 +6822,15 @@ impl AppState {
             && (ps.eof || (ps.idle && !ps.paused && time > 0.5))
         {
             self.ended = true;
+            if self.sleep_end_of_track {
+                if let Some(player) = &self.player {
+                    let _ = player.set_paused(true);
+                }
+                self.last_is_playing = false;
+                ui.set_is_playing(false);
+                self.sleep_done_dialog(ui);
+                return;
+            }
             if self.repeat_mode == "one" {
                 if let (Some(track), Some(idx)) = (self.current_track.clone(), self.queue_index) {
                     let queue = self.queue.clone();

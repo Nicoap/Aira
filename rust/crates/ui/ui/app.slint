@@ -2985,7 +2985,33 @@ component PopupMenuItem inherits Rectangle {
         alignment: start;
         cross-axis-alignment: center;
         Icon { name: root.glyph; icon-size: 22px; tint: Theme.on-surface-variant; }
-        Text { text: root.label; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 500; horizontal-alignment: left; }
+        Text { horizontal-stretch: 1; text: root.label; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Old SleepTimerBottomSheet preset pill: weight-1 outlined button, 12 dp radius.
+component SleepPresetButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> selected: false;
+    callback clicked();
+    height: 40px;
+    border-radius: 12px;
+    background: root.selected ? Theme.primary.with-alpha(0.15) : (ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent);
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected ? Theme.primary : Theme.outline-variant;
+    animate background { duration: 140ms; easing: ease-out; }
+    Text {
+        x: 4px; y: 0; width: parent.width - 8px; height: 100%;
+        text: root.label;
+        color: root.selected ? Theme.primary : Theme.on-surface-variant;
+        font-family: "Poppins";
+        font-size: 12px;
+        font-weight: root.selected ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
     }
     ta := TouchArea { clicked => { root.clicked(); } }
 }
@@ -3182,6 +3208,7 @@ export component AppWindow inherits Window {
     in-out property <bool> sleep-timer-on: false;
     in-out property <bool> sleep-timer-end-of-song: false;
     in-out property <string> sleep-timer-value: "";
+    in-out property <string> sleep-pick: "";
     in-out property <string> sleep-custom-minutes: "25";
     in-out property <string> app-language: "English";
     in-out property <string> content-country: "United States";
@@ -6502,10 +6529,8 @@ fullscreen => { root.enter-fullscreen(); }
                 PopupMenuItem { label: "Download track"; glyph: "download"; clicked => { root.setting-changed("detail-download", root.now-title); root.show-now-menu = false; } }
                 PopupMenuItem { label: "Sleep timer"; glyph: "history"; clicked => {
                     root.show-now-menu = false;
-                    root.dlg-kind = "select"; root.dlg-section = "sleep-timer"; root.dlg-title = "Sleep timer";
-                    root.dlg-message = ""; root.dlg-selected = "Off"; root.dlg-confirm-label = "OK"; root.dlg-dismiss-label = "Cancel";
-                    root.dlg-options = [{ label: "Off", value: "Off" }, { label: "5 minutes", value: "5" }, { label: "15 minutes", value: "15" }, { label: "30 minutes", value: "30" }, { label: "60 minutes", value: "60" }];
-                    root.dlg-visible = true;
+                    root.sleep-pick = root.sleep-timer-end-of-song ? "end" : (root.sleep-timer-on ? root.sleep-timer-value : "");
+                    root.show-sleep-sheet = true;
                 } }
                 PopupMenuItem { label: "Equalizer"; glyph: "settings"; clicked => { root.show-now-menu = false; root.settings-page = "equalizer"; root.nav-settings(); } }
                 PopupMenuItem { label: "Song info"; glyph: "info"; clicked => { root.show-now-menu = false; root.np-description-tab = true; root.open-now-playing(); } }
@@ -6513,6 +6538,105 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
 
+    // ---- Sleep timer sheet (old SleepTimerBottomSheet: presets, end of song, custom minutes) ----
+    Rectangle {
+        visible: root.show-sleep-sheet;
+        opacity: root.show-sleep-sheet ? 1.0 : 0.0;
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #80000000;
+        animate opacity { duration: 160ms; easing: ease-out; }
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-sleep-sheet = false; } }
+        Rectangle {
+            x: (parent.width - 460px) / 2;
+            y: parent.height - 436px + (root.show-sleep-sheet ? 0px : 436px);
+            width: 460px; height: 436px;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px; border-color: Theme.outline-variant;
+            animate y { duration: 220ms; easing: ease-out; }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+            VerticalLayout {
+                x: 0; y: 0; width: 100%; height: 100%;
+                padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 16px;
+                spacing: 10px;
+                HorizontalLayout {
+                    width: 100%; height: 12px; alignment: center;
+                    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                }
+                HorizontalLayout {
+                    width: 100%; height: 36px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                    Icon { name: "history"; icon-size: 20px; tint: Theme.primary; }
+                    Text { horizontal-stretch: 1; text: "Sleep Timer"; color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 600; }
+                    IconButton { glyph: "close"; btn-size: 32px; glyph-size: 16px; fg: Theme.on-surface-variant; clicked => { root.show-sleep-sheet = false; } }
+                }
+                Text {
+                    width: 100%;
+                    text: root.sleep-timer-on ? (root.sleep-timer-end-of-song ? "Active: End of song" : "Active: " + root.sleep-timer-value + " min") : "Off";
+                    color: Theme.on-surface-variant;
+                    font-family: "Poppins";
+                    font-size: 11px;
+                    font-weight: 500;
+                    horizontal-alignment: left;
+                }
+                HorizontalLayout {
+                    width: 100%; spacing: 8px;
+                    SleepPresetButton { horizontal-stretch: 1; label: "5 min"; selected: root.sleep-pick == "5"; clicked => { root.sleep-pick = "5"; } }
+                    SleepPresetButton { horizontal-stretch: 1; label: "10 min"; selected: root.sleep-pick == "10"; clicked => { root.sleep-pick = "10"; } }
+                    SleepPresetButton { horizontal-stretch: 1; label: "15 min"; selected: root.sleep-pick == "15"; clicked => { root.sleep-pick = "15"; } }
+                }
+                HorizontalLayout {
+                    width: 100%; spacing: 8px;
+                    SleepPresetButton { horizontal-stretch: 1; label: "30 min"; selected: root.sleep-pick == "30"; clicked => { root.sleep-pick = "30"; } }
+                    SleepPresetButton { horizontal-stretch: 1; label: "45 min"; selected: root.sleep-pick == "45"; clicked => { root.sleep-pick = "45"; } }
+                    SleepPresetButton { horizontal-stretch: 1; label: "1 hour"; selected: root.sleep-pick == "60"; clicked => { root.sleep-pick = "60"; } }
+                }
+                HorizontalLayout {
+                    width: 100%; spacing: 8px;
+                    SleepPresetButton { horizontal-stretch: 1; label: "End of song"; selected: root.sleep-pick == "end"; clicked => { root.sleep-pick = "end"; } }
+                    SleepPresetButton { horizontal-stretch: 1; label: "Custom"; selected: root.sleep-pick == "custom"; clicked => { root.sleep-pick = "custom"; } }
+                }
+                if root.sleep-pick == "custom" : Rectangle {
+                    width: 100%; height: 44px;
+                    border-radius: 8px;
+                    background: Theme.surface-container;
+                    border-width: 1px; border-color: Theme.outline-variant;
+                    TextInput {
+                        x: 12px; y: 4px; width: parent.width - 64px; height: 36px;
+                        text <=> root.sleep-custom-minutes;
+                        color: Theme.on-surface;
+                        font-family: "Poppins";
+                        font-size: 14px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        x: parent.width - 52px; y: 0; width: 36px; height: 100%;
+                        text: "min";
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 12px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { vertical-stretch: 1; background: transparent; }
+                HorizontalLayout {
+                    width: 100%; height: 44px; spacing: 8px; alignment: end; cross-axis-alignment: center;
+                    if root.sleep-timer-on : TextButton { label: "Turn off"; width: 110px; clicked => { root.sleep-timer-set("off"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    TextButton {
+                        label: "Set"; primary: true; width: 104px;
+                        clicked => {
+                            root.sleep-timer-set(root.sleep-pick == "custom"
+                                ? "custom:" + root.sleep-custom-minutes
+                                : (root.sleep-pick == "" ? "5" : root.sleep-pick));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // ---- Theme preset selection dialog ----
     if root.show-theme-dialog : Rectangle {
         x: 0; y: 0;
@@ -7151,7 +7275,7 @@ fullscreen => { root.enter-fullscreen(); }
 
         TouchArea {
             x: 0; y: 0; width: parent.width; height: parent.height;
-            clicked => { root.dlg-visible = false; }
+            clicked => { if (root.dlg-section != "sleep-done") { root.dlg-visible = false; } }
         }
 
         Rectangle {
@@ -7302,7 +7426,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%; height: 44px;
                     alignment: end;
                     spacing: 8px;
-                    TextButton {
+                    if root.dlg-dismiss-label != "" : TextButton {
                         label: root.dlg-dismiss-label;
                         width: 104px;
                         clicked => { root.dlg-visible = false; }
