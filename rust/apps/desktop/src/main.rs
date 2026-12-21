@@ -283,6 +283,8 @@ fn main() -> anyhow::Result<()> {
         last_saved_floating: Some(restored_floating),
         pending_search_focus: false,
         library_refresh_at: None,
+        resume_candidate: restored_track.as_ref().filter(|_| restored_time > 0.5).map(|t| (t.id.clone(), restored_time)),
+        pending_seek_secs: None,
         last_tray_toggle: Instant::now() - Duration::from_secs(10),
         last_tray_hide: None,
         scrobble,
@@ -2873,6 +2875,8 @@ struct AppState {
     last_saved_floating: Option<platform_win::WindowState>,
     pending_search_focus: bool,
     library_refresh_at: Option<Instant>,
+    resume_candidate: Option<(String, f64)>,
+    pending_seek_secs: Option<f64>,
     last_tray_toggle: Instant,
     last_tray_hide: Option<Instant>,
 }
@@ -5464,19 +5468,32 @@ impl AppState {
         ui.set_now_description(now_desc.into());
         let liked = self.store.is_liked(&track.id);
         ui.set_liked(liked);
-        ui.set_is_loading(true);
-        ui.set_is_playing(false);
-        ui.set_position(0.0);
-        ui.set_position_text("0:00".into());
         let dur_secs = track.duration_secs.unwrap_or(0);
         let dur_text = format_duration(dur_secs);
+        let resume_pos = self
+            .resume_candidate
+            .take()
+            .filter(|(id, pos)| id == &track.id && *pos > 0.5)
+            .map(|(_, pos)| pos)
+            .map(|pos| if dur_secs > 0 { pos.clamp(0.0, dur_secs as f64) } else { pos });
+        self.pending_seek_secs = resume_pos;
+        let start_time = resume_pos.unwrap_or(0.0);
+        let start_frac = if dur_secs > 0 { (start_time / dur_secs as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let start_text = format_duration(start_time as u32);
+        ui.set_is_loading(true);
+        ui.set_is_playing(false);
+        ui.set_position(start_frac);
+        ui.set_position_text(start_text.clone().into());
         ui.set_duration_text(dur_text.clone().into());
-        self.position_frac = 0.0;
-        self.current_time = 0.0;
+        self.position_frac = start_frac;
+        self.current_time = start_time;
         self.duration = dur_secs as f64;
+        if resume_pos.is_some() {
+            self.seek_hold_until = Instant::now() + Duration::from_millis(1400);
+        }
         self.loaded_at = None;
         self.ended = false;
-        self.last_position_text = "0:00".into();
+        self.last_position_text = start_text;
         self.last_duration_text = dur_text;
         self.lyrics_seq += 1;
         self.skip_segments.clear();
@@ -6083,7 +6100,18 @@ impl AppState {
         if playing {
             self.ended = false;
         }
-        let time = ps.time.max(0.0);
+        let mut time = ps.time.max(0.0);
+        if let Some(target) = self.pending_seek_secs {
+            let ready = self.loaded_at.map(|t| t.elapsed() >= Duration::from_millis(120)).unwrap_or(false);
+            if ready && ps.duration > 0.5 {
+                let _ = player.seek_absolute(target);
+                self.pending_seek_secs = None;
+                self.seek_hold_until = Instant::now() + Duration::from_millis(1400);
+                time = target;
+            } else {
+                time = self.current_time;
+            }
+        }
         self.current_time = time;
         if !self.lyrics_lines.is_empty() {
             let ms = (time.max(0.0) * 1000.0) as u64;

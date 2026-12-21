@@ -2362,12 +2362,13 @@ component NowPlayingPanel inherits Rectangle {
 component Spinner inherits Rectangle {
     in property <color> tint: Theme.primary;
     in property <length> size: 28px;
+    in property <bool> running: true;
     width: root.size; height: root.size;
     background: transparent;
     property <int> spin: 0;
     Timer {
         interval: 16ms;
-        running: true;
+        running: root.running;
         triggered => { root.spin = Math.mod(root.spin + 6, 360); }
     }
     Rectangle {
@@ -2388,7 +2389,7 @@ component RefreshIndicator inherits Rectangle {
     border-width: 1px;
     border-color: Theme.outline-variant;
     clip: false;
-    Spinner { x: 9px; y: 9px; size: 24px; tint: Theme.primary; }
+    Spinner { x: 9px; y: 9px; size: 24px; tint: Theme.primary; running: root.refreshing; }
 }
 
 component MiniPlayerBar inherits Rectangle {
@@ -2570,7 +2571,7 @@ component MiniPlayerBar inherits Rectangle {
                         value: root.position;
                         active-color: root.accent;
                         active-color2: Theme.accent-gradient-end;
-                        track-color: transparent;
+                        track-color: Theme.on-surface.with-alpha(0.32);
                         thumb-color: root.accent;
                         thumb-size: 8px;
                         changed(v) => { root.seek(v); }

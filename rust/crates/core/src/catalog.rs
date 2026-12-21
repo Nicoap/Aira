@@ -2,7 +2,7 @@ use std::time::Duration;
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
-use rustypipe::client::RustyPipe;
+use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model::richtext::ToPlaintext;
 use rustypipe::model::{
     AlbumItem, AlbumType, ArtistItem, AudioFormat, MusicItem, MusicPlaylistItem, Thumbnail,
@@ -131,6 +131,72 @@ impl Catalog {
     /// section `home_limit` values without mutating the catalog.
     pub async fn home_with_preferences(&self, chart_key: &str, home_limit: u32) -> Result<HomeFeed> {
         let rp = &self.rp;
+        // Signed-in Home: pull the user's own YouTube Music data (history, likes, saved
+        // albums/artists/playlists) so recommendations/listen-again reflect the actual account.
+        let auth_query = self.rp.query();
+        let authenticated = auth_query.auth_enabled(ClientType::Desktop)
+            || auth_query.auth_enabled(ClientType::DesktopMusic)
+            || auth_query.auth_enabled(ClientType::Tv);
+        let mut personal_sections: Vec<HomeSection> = Vec::new();
+        let mut personal_picks: Vec<Card> = Vec::new();
+        if authenticated {
+            let qh = self.rp.query();
+            let ql = self.rp.query();
+            let qa = self.rp.query();
+            let qr = self.rp.query();
+            let qp = self.rp.query();
+            let (hist_res, liked_res, albums_res, artists_res, playlists_res) = tokio::join!(
+                qh.music_history(),
+                ql.music_liked_tracks(),
+                qa.music_saved_albums(),
+                qr.music_saved_artists(),
+                qp.music_saved_playlists()
+            );
+            let mut history_tracks: Vec<Track> = Vec::new();
+            if let Ok(p) = hist_res {
+                for h in p.items {
+                    history_tracks.push(track_from_item(&h.item));
+                }
+            }
+            let mut liked_tracks: Vec<Track> = Vec::new();
+            if let Ok(p) = liked_res {
+                liked_tracks = p.tracks.items.iter().map(track_from_item).collect();
+            }
+            if !history_tracks.is_empty() {
+                personal_picks = history_tracks.iter().take(12).cloned().map(card_from_track).collect();
+                personal_sections.push(HomeSection {
+                    title: "Listen again".into(),
+                    cards: history_tracks.iter().take(18).cloned().map(card_from_track).collect(),
+                });
+            }
+            if !liked_tracks.is_empty() {
+                if personal_picks.is_empty() {
+                    personal_picks = liked_tracks.iter().take(12).cloned().map(card_from_track).collect();
+                }
+                personal_sections.push(HomeSection {
+                    title: "Liked songs".into(),
+                    cards: liked_tracks.iter().take(18).cloned().map(card_from_track).collect(),
+                });
+            }
+            if let Ok(p) = albums_res {
+                let cards: Vec<Card> = p.items.iter().take(18).map(album_card).collect();
+                if !cards.is_empty() {
+                    personal_sections.push(HomeSection { title: "Your albums".into(), cards });
+                }
+            }
+            if let Ok(p) = artists_res {
+                let cards: Vec<Card> = p.items.iter().take(18).map(artist_card).collect();
+                if !cards.is_empty() {
+                    personal_sections.push(HomeSection { title: "Your artists".into(), cards });
+                }
+            }
+            if let Ok(p) = playlists_res {
+                let cards: Vec<Card> = p.items.iter().take(18).map(playlist_card).collect();
+                if !cards.is_empty() {
+                    personal_sections.push(HomeSection { title: "Your playlists".into(), cards });
+                }
+            }
+        }
         let chart_country = chart_country_for_key(chart_key, self.country);
         let charts_fut = async {
             match rp.query().music_charts(Some(chart_country)).await {
@@ -221,6 +287,13 @@ impl Catalog {
             }
         }
 
+        if !personal_sections.is_empty() {
+            personal_sections.append(&mut sections);
+            sections = personal_sections;
+        }
+        if !personal_picks.is_empty() {
+            quick_picks = personal_picks;
+        }
         if sections.is_empty() {
             return Err(anyhow!("Не удалось загрузить главную страницу: {}", errors.join("; ")));
         }
