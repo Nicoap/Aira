@@ -2464,9 +2464,24 @@ fn install_callbacks(
             ui.set_login_oauth_code("".into());
             ui.set_login_status("Waiting for sign-in in the browser window...".into());
             let profile_dir = app_data_dir().join("browser-login-profile");
+            let host_hwnd = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                ui.window()
+                    .window_handle()
+                    .window_handle()
+                    .ok()
+                    .and_then(|h| match h.as_raw() {
+                        RawWindowHandle::Win32(w) => Some(w.hwnd.get() as isize),
+                        _ => None,
+                    })
+            };
             runtime.spawn(async move {
                 let cookie = tokio::task::spawn_blocking(move || {
-                    browser_login::run_browser_login(&profile_dir, Duration::from_secs(600))
+                    browser_login::run_browser_login(
+                        &profile_dir,
+                        Duration::from_secs(600),
+                        host_hwnd,
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("browser sign-in task failed: {e}")));

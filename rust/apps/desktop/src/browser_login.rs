@@ -93,7 +93,11 @@ fn free_loopback_port() -> Result<u16, String> {
 /// Launch the browser, wait for the user to sign in to YouTube Music and
 /// return the Cookie header for youtube.com. The browser profile is private to
 /// this sign-in attempt and is removed afterwards.
-pub fn run_browser_login(profile_dir: &Path, timeout: Duration) -> Result<String, String> {
+pub fn run_browser_login(
+    profile_dir: &Path,
+    timeout: Duration,
+    host_hwnd: Option<isize>,
+) -> Result<String, String> {
     let browser = find_browser().ok_or_else(|| {
         "Microsoft Edge or Google Chrome was not found. Install one of them or set AIRA_BROWSER.".to_string()
     })?;
@@ -126,12 +130,66 @@ pub fn run_browser_login(profile_dir: &Path, timeout: Duration) -> Result<String
         .spawn()
         .map_err(|e| format!("cannot start browser: {e}"))?;
 
-    let result = wait_for_login(port, &mut child, timeout);
-    cleanup_browser(&mut child, profile_dir);
+    let mut embedded = None;
+    let mut browser_pid = None;
+    if let Some(host) = host_hwnd {
+        if host != 0 && cfg!(target_os = "windows") {
+            let seen = embed::visible_browser_windows();
+            if let Some(edge_hwnd) =
+                wait_for_browser_window(child.id(), &seen, Duration::from_secs(15))
+            {
+                browser_pid = Some(embed::window_pid(edge_hwnd));
+                if embed::embed_browser_window(edge_hwnd, host) {
+                    embedded = Some(edge_hwnd);
+                }
+            }
+        }
+    }
+    let result = wait_for_login(port, &mut child, timeout, host_hwnd, embedded);
+    cleanup_browser(
+        &mut child,
+        profile_dir,
+        embedded,
+        host_hwnd,
+        browser_pid,
+    );
     result
 }
 
-fn wait_for_login(port: u16, child: &mut Child, timeout: Duration) -> Result<String, String> {
+#[cfg(target_os = "windows")]
+fn wait_for_browser_window(
+    pid: u32,
+    seen: &std::collections::HashSet<isize>,
+    timeout: Duration,
+) -> Option<isize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(hwnd) = embed::find_window_for_pid(pid, seen) {
+            return Some(hwnd);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_browser_window(
+    _pid: u32,
+    _seen: &std::collections::HashSet<isize>,
+    _timeout: Duration,
+) -> Option<isize> {
+    None
+}
+
+fn wait_for_login(
+    port: u16,
+    child: &mut Child,
+    timeout: Duration,
+    host_hwnd: Option<isize>,
+    embedded: Option<isize>,
+) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3))
         .no_proxy()
@@ -149,7 +207,12 @@ fn wait_for_login(port: u16, child: &mut Child, timeout: Duration) -> Result<Str
         if Instant::now() >= deadline {
             return Err("timed out waiting for sign-in in the browser".to_string());
         }
-        std::thread::sleep(Duration::from_millis(400));
+        if let (Some(host), Some(edge_hwnd)) = (host_hwnd, embedded) {
+            if !embed::resize_browser_window(edge_hwnd, host) {
+                return Err("browser sign-in window was closed".to_string());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(260));
         let targets: serde_json::Value = match client.get(&list_url).send().and_then(|r| r.json()) {
             Ok(v) => v,
             Err(_) => continue,
@@ -191,15 +254,29 @@ fn find_music_page(targets: &serde_json::Value) -> Option<&serde_json::Value> {
     })
 }
 
-fn cleanup_browser(child: &mut Child, profile_dir: &Path) {
+fn cleanup_browser(
+    child: &mut Child,
+    profile_dir: &Path,
+    embedded: Option<isize>,
+    host_hwnd: Option<isize>,
+    browser_pid: Option<u32>,
+) {
     // If Browser.close already shut it down this returns immediately.
     let _ = child.kill();
+    if let Some(pid) = browser_pid {
+        embed::terminate_process(pid);
+    }
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => break,
             Ok(None) if start.elapsed() > Duration::from_secs(2) => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    if embedded.is_some() {
+        if let Some(host) = host_hwnd {
+            embed::focus_host(host);
         }
     }
     // Give Chromium's helper processes a moment to release profile files.
@@ -491,6 +568,285 @@ impl WsClient {
             return Ok(value);
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+mod embed {
+    use std::ffi::c_void;
+    type Hwnd = *mut c_void;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
+        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: Hwnd, index: i32, value: i32) -> i32;
+        fn SetParent(child: Hwnd, parent: Hwnd) -> Hwnd;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    }
+
+    const GWL_STYLE: i32 = -16;
+    const WS_CHILD: i32 = 0x4000_0000;
+    const WS_VISIBLE: i32 = 0x1000_0000;
+    const WS_BORDER: i32 = 0x0080_0000;
+    const WS_DLGFRAME: i32 = 0x0040_0000;
+    const WS_CAPTION: i32 = WS_BORDER | WS_DLGFRAME;
+    const WS_THICKFRAME: i32 = 0x0004_0000;
+    const WS_MINIMIZEBOX: i32 = 0x0002_0000;
+    const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
+    const WS_SYSMENU: i32 = 0x0008_0000;
+    const WS_POPUP: i32 = 0x8000_0000u32 as i32;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SW_SHOW: i32 = 5;
+
+    struct EnumCtx<'a> {
+        pid: u32,
+        seen: &'a std::collections::HashSet<isize>,
+        best: isize,
+        best_area: i64,
+        best_other: isize,
+        best_other_area: i64,
+        collect_all: bool,
+        windows: std::collections::HashSet<isize>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut EnumCtx);
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut class_buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if n <= 0 {
+            return 1;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..n as usize]);
+        if class_name != "Chrome_WidgetWin_1" && class_name != "Chrome_WidgetWin_0" {
+            return 1;
+        }
+        let hwnd_i = hwnd as isize;
+        if ctx.collect_all {
+            ctx.windows.insert(hwnd_i);
+            return 1;
+        }
+        if ctx.seen.contains(&hwnd_i) {
+            return 1;
+        }
+        let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(hwnd, &mut rect);
+        let area = ((rect.right - rect.left).max(0) as i64)
+            * ((rect.bottom - rect.top).max(0) as i64);
+        if area <= 40_000 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.pid && area > ctx.best_area {
+            ctx.best_area = area;
+            ctx.best = hwnd_i;
+        }
+        // Edge/Chrome may hand the visible app window to another browser
+        // process than the launcher PID; a window that did not exist before the
+        // dedicated browser launch belongs to this sign-in session.
+        if area > ctx.best_other_area {
+            ctx.best_other_area = area;
+            ctx.best_other = hwnd_i;
+        }
+        1
+    }
+
+    pub fn visible_browser_windows() -> std::collections::HashSet<isize> {
+        let empty = std::collections::HashSet::new();
+        let mut ctx = EnumCtx {
+            pid: 0,
+            seen: &empty,
+            best: 0,
+            best_area: 0,
+            best_other: 0,
+            best_other_area: 0,
+            collect_all: true,
+            windows: std::collections::HashSet::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as isize);
+        }
+        ctx.windows
+    }
+
+    pub fn find_window_for_pid(
+        pid: u32,
+        seen: &std::collections::HashSet<isize>,
+    ) -> Option<isize> {
+        let mut ctx = EnumCtx {
+            pid,
+            seen,
+            best: 0,
+            best_area: 0,
+            best_other: 0,
+            best_other_area: 0,
+            collect_all: false,
+            windows: std::collections::HashSet::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as isize);
+        }
+        if ctx.best != 0 {
+            Some(ctx.best)
+        } else if ctx.best_other != 0 {
+            Some(ctx.best_other)
+        } else {
+            None
+        }
+    }
+
+    pub fn window_pid(hwnd: isize) -> u32 {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd as Hwnd, &mut pid);
+        }
+        pid
+    }
+
+    pub fn terminate_process(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            let handle = OpenProcess(0x0001, 0, pid);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    pub fn embed_browser_window(edge_hwnd: isize, host_hwnd: isize) -> bool {
+        let child = edge_hwnd as Hwnd;
+        let host = host_hwnd as Hwnd;
+        unsafe {
+            if IsWindow(child) == 0 || IsWindow(host) == 0 {
+                return false;
+            }
+            if SetParent(child, host).is_null() {
+                return false;
+            }
+            let style = GetWindowLongW(child, GWL_STYLE) as u32;
+            let style = (style
+                & !(WS_CAPTION as u32
+                    | WS_THICKFRAME as u32
+                    | WS_MINIMIZEBOX as u32
+                    | WS_MAXIMIZEBOX as u32
+                    | WS_SYSMENU as u32
+                    | WS_POPUP as u32))
+                | WS_CHILD as u32
+                | WS_VISIBLE as u32;
+            SetWindowLongW(child, GWL_STYLE, style as i32);
+            SetWindowPos(
+                child,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+            resize_browser_window(edge_hwnd, host_hwnd)
+        }
+    }
+
+    pub fn resize_browser_window(edge_hwnd: isize, host_hwnd: isize) -> bool {
+        let child = edge_hwnd as Hwnd;
+        let host = host_hwnd as Hwnd;
+        unsafe {
+            if IsWindow(child) == 0 || IsWindow(host) == 0 {
+                return false;
+            }
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(host, &mut rect) == 0 {
+                return false;
+            }
+            let w = (rect.right - rect.left).max(1);
+            let h = (rect.bottom - rect.top).max(1);
+            SetWindowPos(
+                child,
+                std::ptr::null_mut(),
+                0,
+                0,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            true
+        }
+    }
+
+    pub fn focus_host(host_hwnd: isize) {
+        let host = host_hwnd as Hwnd;
+        unsafe {
+            if IsWindow(host) != 0 {
+                ShowWindow(host, SW_SHOW);
+                SetForegroundWindow(host);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod embed {
+    pub fn visible_browser_windows() -> std::collections::HashSet<isize> {
+        std::collections::HashSet::new()
+    }
+    pub fn resize_browser_window(_edge_hwnd: isize, _host_hwnd: isize) -> bool {
+        true
+    }
+    pub fn focus_host(_host_hwnd: isize) {}
+    pub fn window_pid(_hwnd: isize) -> u32 {
+        0
+    }
+    pub fn terminate_process(_pid: u32) {}
 }
 
 #[cfg(test)]
