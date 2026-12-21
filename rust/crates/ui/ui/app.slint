@@ -1590,7 +1590,7 @@ component SidePane inherits Rectangle {
                     cross-axis-alignment: center;
                     Text {
                         horizontal-stretch: 1;
-                        text: root.lyrics-meta == "" ? "Lyrics" : root.lyrics-meta;
+                        text: root.lyrics-meta == "" ? @tr("Lyrics") : root.lyrics-meta;
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 11px;
@@ -1860,7 +1860,7 @@ component SidePane inherits Rectangle {
                     }
                     if root.view-count != "" : Text {
                         width: 100%;
-                        text: root.view-count + " views";
+                        text: @tr("{} views", root.view-count);
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -1870,7 +1870,7 @@ component SidePane inherits Rectangle {
                     }
                     if root.like-count != "" || root.dislike-count != "" : Text {
                         width: 100%;
-                        text: (root.like-count == "" ? "0" : root.like-count) + " like(s), " + (root.dislike-count == "" ? "0" : root.dislike-count) + " dislike(s)";
+                        text: @tr("{} like(s), {} dislike(s)", root.like-count == "" ? "0" : root.like-count, root.dislike-count == "" ? "0" : root.dislike-count);
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -2033,7 +2033,7 @@ component NowPlayingPanel inherits Rectangle {
     in property <string> duration-text: "0:00";
     in property <string> title: @tr("Select a track");
     in property <string> subtitle: "";
-    in property <string> context: "Queue";
+    in property <string> context: @tr("Queue");
     in property <string> description: "";
     in property <string> author: "";
     in property <string> author-subs: "";
@@ -3239,7 +3239,7 @@ export component AppWindow inherits Window {
     in property <float> volume: 0.48;
     in property <string> position-text: "0:00";
     in property <string> duration-text: "0:00";
-    in property <string> now-title: "Select a track";
+    in property <string> now-title: @tr("Select a track");
     in property <string> now-subtitle: "Aira";
     in property <string> now-description: "";
     in property <image> now-cover;
@@ -3317,7 +3317,7 @@ export component AppWindow inherits Window {
     in property <[CardItem]> queue-items;
 
     // ---- Additional UI state (host-settable) ----
-    in-out property <string> home-greeting: "Good evening";
+    in-out property <string> home-greeting: @tr("Good evening");
     in-out property <string> home-chip: "All";
     in-out property <string> library-tab: "your";
     in-out property <bool> now-maximized: false;
@@ -3335,7 +3335,7 @@ export component AppWindow inherits Window {
     in-out property <string> sleep-pick: "";
     in-out property <string> sleep-custom-minutes: "25";
     in-out property <string> app-language: "English";
-    in-out property <string> content-country: "United States";
+    in-out property <string> content-country: @tr("United States");
     in-out property <string> download-quality: "High";
     in-out property <string> video-quality: "1080p";
     in-out property <string> video-download-quality: "1080p";
@@ -3379,10 +3379,10 @@ export component AppWindow inherits Window {
     in-out property <bool> blur-fullscreen-lyrics: true;
     in-out property <bool> discord-enabled: false;
     in-out property <bool> sponsorblock-enabled: false;
-    in-out property <string> sponsorblock-categories: "Sponsor, Self Promo, Intro";
+    in-out property <string> sponsorblock-categories: @tr("Sponsor, Self Promo, Intro");
     in-out property <bool> backup-downloaded: false;
     in-out property <bool> auto-check-updates: true;
-    in-out property <string> update-status: "You're up to date";
+    in-out property <string> update-status: @tr("You're up to date");
     in-out property <bool> eq-enabled: false;
     in-out property <string> eq-preset: "Flat";
     in-out property <float> eq-preamp: 0.5;
@@ -3406,7 +3406,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-onboarding: false;
     in-out property <bool> show-login: false;
     in-out property <bool> account-logged-in: false;
-    in-out property <string> account-name: "YouTube Music account";
+    in-out property <string> account-name: @tr("YouTube Music account");
     in-out property <image> account-thumb;
     in-out property <[AccountItem]> account-items: [];
     in-out property <bool> show-account-dialog: false;
@@ -3425,12 +3425,12 @@ export component AppWindow inherits Window {
     // Generic AlertDialog state (old SettingAlertState / AlertDialog).
     in-out property <string> stats-top-title: "";
     in-out property <string> stats-top-artist: "";
-    in-out property <string> stats-top-time: "0 seconds";
+    in-out property <string> stats-top-time: @tr("0 seconds");
     in-out property <string> stats-songs-played: "0";
     in-out property <string> stats-artists-count: "0";
-    in-out property <string> stats-total-time: "0 seconds";
-    in-out property <string> stats-heatmap-summary: "0 plays";
-    in-out property <string> stats-range-label: "Last 30 days";
+    in-out property <string> stats-total-time: @tr("0 seconds");
+    in-out property <string> stats-heatmap-summary: @tr("0 plays");
+    in-out property <string> stats-range-label: "30";
     in-out property <[int]> stats-heatmap: [];
     in-out property <[CardItem]> stats-artists;
     in-out property <[CardItem]> stats-albums;
@@ -3456,7 +3456,7 @@ export component AppWindow inherits Window {
     in-out property <string> dlg-dismiss-label: "Cancel";
     in-out property <[DialogOption]> dlg-options: [];
     in-out property <string> proxy-username-value: "";
-    in-out property <string> discord-button-1-label: "Listen on Aira";
+    in-out property <string> discord-button-1-label: @tr("Listen on Aira");
     in-out property <string> discord-button-1-url: "https://aira.app";
     in-out property <string> discord-button-2-label: "";
     in-out property <string> discord-button-2-url: "";
@@ -3636,7 +3636,7 @@ export component AppWindow inherits Window {
     changed theme-accent-gradient-end => { Theme.accent-gradient-end = root.theme-accent-gradient-end; }
 
     // Derived UI state.
-    property <string> theme-label: root.theme-preset == "midnight" ? "Midnight" : root.theme-preset == "nord" ? "Nord" : root.theme-preset == "sepia" ? "Sepia" : root.theme-preset == "paper" ? "Paper" : root.theme-preset == "custom" ? "Custom" : "Graphite";
+    property <string> theme-label: root.theme-preset == "midnight" ? @tr("Midnight") : root.theme-preset == "nord" ? @tr("Nord") : root.theme-preset == "sepia" ? @tr("Sepia") : root.theme-preset == "paper" ? @tr("Paper") : root.theme-preset == "custom" ? @tr("Custom") : @tr("Graphite");
     property <length> dlg-height: root.dlg-kind == "select" ? min(root.height - 100px, 132px + min(root.dlg-options.length, 7) * 48px + 64px) : root.dlg-kind == "multi" ? min(root.height - 100px, 600px) : root.dlg-kind == "chips" ? min(root.height - 100px, 560px) : root.dlg-kind == "color" ? 236px : (root.dlg-kind == "text" ? 232px : 224px);
     property <color> dlg-color-preview: root.dlg-section == "primary" ? Theme.primary : root.dlg-section == "background" ? Theme.background : root.dlg-section == "surface" ? Theme.surface : root.dlg-section == "text" ? Theme.on-surface : root.dlg-section == "secondary-text" ? Theme.on-surface-variant : root.dlg-section == "mini-background" ? root.mini-player-background : root.mini-player-accent;
     property <bool> compact-panel: root.now-visible && !root.now-maximized;
@@ -4066,7 +4066,7 @@ export component AppWindow inherits Window {
 
                                     // First home shelf (old "Listen again" / HomeShelf horizontal carousel).
                                     if root.quick-items.length > 0 : CardRow {
-                                        heading: "Listen again";
+                                        heading: @tr("Listen again");
                                         items: root.quick-items;
                                         card-clicked(idx) => { root.play-quick(idx); }
                                     }
@@ -4698,28 +4698,28 @@ export component AppWindow inherits Window {
                                             TilingCard {
                                                 x: 0; y: 0; width: (parent.width - 10px) / 2; height: 78px;
                                                 label: @tr("Favorite"); glyph: "heart-o";
-                                                meta: root.liked-items.length > 0 ? "" + root.liked-items.length + " tracks" : "Liked songs";
+                                                meta: root.liked-items.length > 0 ? @tr("{} tracks", root.liked-items.length) : @tr("Liked songs");
                                                 clicked => { root.library-tab = "liked"; }
                                             }
                                             TilingCard {
                                                 x: (parent.width + 10px) / 2; y: 0; width: (parent.width - 10px) / 2; height: 78px;
-                                                label: @tr("Followed"); glyph: "person"; meta: "Artists you follow";
+                                                label: @tr("Followed"); glyph: "person"; meta: @tr("Artists you follow");
                                                 clicked => { root.library-tab = "followed"; }
                                             }
                                             TilingCard {
                                                 x: 0; y: 88px; width: (parent.width - 10px) / 2; height: 78px;
-                                                label: @tr("Most Played"); glyph: "insights"; meta: "Your top tracks";
+                                                label: @tr("Most Played"); glyph: "insights"; meta: @tr("Your top tracks");
                                                 clicked => { root.library-tab = "most"; }
                                             }
                                             TilingCard {
                                                 x: (parent.width + 10px) / 2; y: 88px; width: (parent.width - 10px) / 2; height: 78px;
-                                                label: @tr("Downloaded"); glyph: "download"; meta: "Offline music";
+                                                label: @tr("Downloaded"); glyph: "download"; meta: @tr("Offline music");
                                                 clicked => { root.library-tab = "downloaded"; }
                                             }
                                             TilingCard {
                                                 x: 0; y: 176px; width: (parent.width - 10px) / 2; height: 78px;
                                                 label: @tr("Disliked"); glyph: "thumb-down";
-                                                meta: root.disliked-items.length > 0 ? "" + root.disliked-items.length + " tracks" : @tr("Disliked songs");
+                                                meta: root.disliked-items.length > 0 ? @tr("{} tracks", root.disliked-items.length) : @tr("Disliked songs");
                                                 clicked => { root.library-tab = "disliked"; }
                                             }
                                         }
@@ -5052,7 +5052,7 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { height: 4px; }
                                     Text {
-                                        text: root.detail-kind == "artist" ? "Artist" : root.detail-kind == "local" ? "Your playlist" : root.detail-kind == "playlist" ? "Playlist" : root.detail-kind == "album" ? "Album" : "";
+                                        text: root.detail-kind == "artist" ? @tr("Artist") : root.detail-kind == "local" ? @tr("Your playlist") : root.detail-kind == "playlist" ? @tr("Playlist") : root.detail-kind == "album" ? @tr("Album") : "";
                                         color: Theme.on-surface-variant;
                                         font-family: "Poppins";
                                         font-size: 13px;
@@ -5145,7 +5145,7 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { height: 8px; }
                                     if (root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local") && root.detail-tracks.length > 0 : Text {
-                                        text: root.detail-tracks.length == 1 ? "1 track" : "" + root.detail-tracks.length + " tracks";
+                                        text: root.detail-tracks.length == 1 ? @tr("1 track") : @tr("{} tracks", root.detail-tracks.length);
                                         color: Theme.on-surface-variant;
                                         font-family: "Poppins";
                                         font-size: 13px;
@@ -5328,7 +5328,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Background image or animated GIF");
-                                        subtitle: root.background-image-path == "" ? "None - theme color only" : root.background-image-path;
+                                        subtitle: root.background-image-path == "" ? @tr("None - theme color only") : root.background-image-path;
                                         small-subtitle: root.background-image-path != "";
                                         glyph: "sparkle";
                                         clicked => { root.setting-changed("background-pick", "pick"); }
@@ -5408,7 +5408,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Custom mini player theme");
-                                        subtitle: root.mini-theme-enabled ? "Override colors of the mini player" : "Use app theme colors for the mini player";
+                                        subtitle: root.mini-theme-enabled ? @tr("Override colors of the mini player") : @tr("Use app theme colors for the mini player");
                                         show-switch: true;
                                         checked <=> root.mini-theme-enabled;
                                         toggled(v) => { root.setting-changed("mini-theme-enabled", v ? "true" : "false"); }
@@ -5449,7 +5449,7 @@ export component AppWindow inherits Window {
                                     SectionHeader { label: @tr("Content"); }
                                     SettingRow {
                                         title: @tr("YouTube account");
-                                        subtitle: root.account-logged-in ? ("Signed in: " + root.account-name) : "Manage your YouTube accounts";
+                                        subtitle: root.account-logged-in ? @tr("Signed in: {}", root.account-name) : @tr("Manage your YouTube accounts");
                                         show-avatar: true;
                                         avatar: root.account-thumb;
                                         clicked => {
@@ -5477,7 +5477,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Quality");
-                                        subtitle: root.audio-quality == "high" ? "High - 256kps (YT Premium)" : (root.audio-quality == "low" ? "Low - 66kps" : "Medium - 129kps");
+                                        subtitle: root.audio-quality == "high" ? @tr("High - 256kps (YT Premium)") : (root.audio-quality == "low" ? @tr("Low - 66kps") : @tr("Medium - 129kps"));
                                         small-subtitle: true;
                                         clicked => {
     root.dlg-kind = "select"; root.dlg-section = "quality"; root.dlg-title = @tr("Quality");
@@ -5487,7 +5487,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Download quality");
-                                        subtitle: root.download-quality;
+                                        subtitle: root.download-quality == "Low - 66kps" ? @tr("Low - 66kps") : (root.download-quality == "Medium - 129kps" ? @tr("Medium - 129kps") : @tr("High - 256kps (YT Premium)"));
                                         small-subtitle: true;
                                         clicked => {
     root.dlg-kind = "select"; root.dlg-section = "download-quality"; root.dlg-title = @tr("Download quality");
@@ -5662,7 +5662,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Direct stream");
-                                        subtitle: root.direct-stream ? "Connect directly to the stream URL (no local proxy)" : "Route streams through the local chunk/range proxy";
+                                        subtitle: root.direct-stream ? @tr("Connect directly to the stream URL (no local proxy)") : @tr("Route streams through the local chunk/range proxy");
                                         show-switch: true;
                                         checked <=> root.direct-stream;
                                         toggled(v) => { root.setting-changed("direct-stream", v ? "true" : "false"); }
@@ -5707,7 +5707,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Pitch shift");
-                                        subtitle: root.pitch-semitones + " semitones";
+                                        subtitle: @tr("{} semitones", root.pitch-semitones);
                                         clicked => {
     root.dlg-kind = "text"; root.dlg-section = "pitch-semitones"; root.dlg-title = @tr("Pitch shift");
     root.dlg-message = @tr("Enter semitones from -12 to +12 (0 = original pitch)."); root.dlg-input = root.pitch-semitones; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
@@ -5734,7 +5734,7 @@ export component AppWindow inherits Window {
                                     }
                                     if root.crossfade-enabled || root.automix-enabled : SettingRow {
                                         title: @tr("Crossfade duration");
-                                        subtitle: root.crossfade-duration;
+                                        subtitle: root.crossfade-duration == "Auto" ? @tr("Auto") : root.crossfade-duration;
                                         clicked => {
     root.dlg-kind = "select"; root.dlg-section = "crossfade-duration"; root.dlg-title = @tr("Crossfade duration");
     root.dlg-message = ""; root.dlg-selected = root.crossfade-duration; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
@@ -5754,7 +5754,7 @@ export component AppWindow inherits Window {
                                     SectionHeader { label: @tr("Lyrics"); }
                                     SettingRow {
                                         title: @tr("Main lyrics provider");
-                                        subtitle: root.lyrics-provider;
+                                        subtitle: root.lyrics-provider == "YouTube transcript" ? @tr("YouTube transcript") : root.lyrics-provider;
                                         clicked => {
     root.dlg-kind = "select"; root.dlg-section = "lyrics-provider"; root.dlg-title = @tr("Main lyrics provider");
     root.dlg-message = ""; root.dlg-selected = root.lyrics-provider; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
@@ -5869,7 +5869,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Categories");
-                                        subtitle: root.sponsorblock-categories != "" ? root.sponsorblock-categories : "What segments will be skipped";
+                                        subtitle: root.sponsorblock-categories != "" ? root.sponsorblock-categories : @tr("What segments will be skipped");
                                         enabled: root.sponsorblock-enabled;
                                         clicked => {
                                             root.dlg-kind = "multi"; root.dlg-section = "sponsorblock-categories";
@@ -6468,7 +6468,7 @@ export component AppWindow inherits Window {
                             duration-text: root.duration-text;
                             title: root.now-title;
                             subtitle: root.now-subtitle;
-                            context: root.now-subtitle == "" ? "Queue" : root.now-subtitle;
+                            context: root.now-subtitle == "" ? @tr("Queue") : root.now-subtitle;
                             description: root.now-description;
                             author: root.now-author;
                             author-subs: root.now-author-subs;
@@ -6545,7 +6545,7 @@ export component AppWindow inherits Window {
                         duration-text: root.duration-text;
                         title: root.now-title;
                         subtitle: root.now-subtitle;
-                        context: root.now-subtitle == "" ? "Queue" : root.now-subtitle;
+                        context: root.now-subtitle == "" ? @tr("Queue") : root.now-subtitle;
                         description: root.now-description;
                         author: root.now-author;
                         author-subs: root.now-author-subs;
@@ -6604,7 +6604,7 @@ fullscreen => { root.enter-fullscreen(); }
         }
 
         // ---- Bottom MiniPlayer bar: 84 dp, full window width ----
-        if root.now-title != "" && root.now-title != "Select a track" && !root.app-fullscreen : MiniPlayerBar {
+        if root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen : MiniPlayerBar {
             width: 100%;
             height: 84px;
             bar-bg: root.mini-player-background;
@@ -6646,7 +6646,7 @@ fullscreen => { root.enter-fullscreen(); }
             width: min(parent.width - 80px, 560px);
             height: 46px;
             x: (parent.width - self.width) / 2;
-            y: parent.height - (root.now-title != "" && root.now-title != "Select a track" ? 100px : 24px) - 46px + ((root.toast-running && root.status-text != "") ? 0px : 14px);
+            y: parent.height - (root.now-title != "" && root.now-track-id != "" ? 100px : 24px) - 46px + ((root.toast-running && root.status-text != "") ? 0px : 14px);
             animate y { duration: 200ms; easing: ease-out; }
             border-radius: 23px;
             background: Theme.surface-container-highest;
@@ -6692,7 +6692,7 @@ fullscreen => { root.enter-fullscreen(); }
             duration-text: root.duration-text;
             title: root.now-title;
             subtitle: root.now-subtitle;
-            context: root.now-subtitle == "" ? "Queue" : root.now-subtitle;
+            context: root.now-subtitle == "" ? @tr("Queue") : root.now-subtitle;
             description: root.now-description;
             author: root.now-author;
             author-subs: root.now-author-subs;
@@ -7027,7 +7027,7 @@ fullscreen => { root.enter-fullscreen(); }
             }
             Text {
                 width: 100%; height: 24px;
-                text: root.lyrics-meta == "" ? "Lyrics" : root.lyrics-meta;
+                text: root.lyrics-meta == "" ? @tr("Lyrics") : root.lyrics-meta;
                 color: #ffffff8C; font-family: "Poppins"; font-size: 11px; font-weight: 500;
                 horizontal-alignment: center; vertical-alignment: center;
             }
@@ -7061,7 +7061,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Text { text: root.track-menu-title; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 700; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
                 Text { text: root.track-menu-subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
                 Rectangle { height: 6px; background: transparent; }
-                PopupMenuItem { label: root.track-menu-liked ? "Unlike" : "Like"; glyph: "heart-o"; clicked => { root.track-menu-like(); } }
+                PopupMenuItem { label: root.track-menu-liked ? @tr("Unlike") : @tr("Like"); glyph: "heart-o"; clicked => { root.track-menu-like(); } }
                 PopupMenuItem { label: root.track-menu-disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "thumb-down"; clicked => { root.track-menu-dislike(); } }
                 PopupMenuItem { label: @tr("Play next"); glyph: "play"; clicked => { root.track-menu-play-next(); } }
                 PopupMenuItem { label: @tr("Add to queue"); glyph: "playlist-add"; clicked => { root.track-menu-add-queue(); } }
@@ -7104,7 +7104,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Text { text: root.now-title; color: Theme.on-surface; font-family: "Poppins"; font-size: 15px; font-weight: 600; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
                 Rectangle { height: 4px; }
                 PopupMenuItem { label: @tr("Add to playlist"); glyph: "playlist-add"; clicked => { root.show-now-menu = false; root.open-playlist-picker(); } }
-                PopupMenuItem { label: root.liked ? "Unlike" : "Like"; glyph: "heart-o"; clicked => { root.toggle-like(); root.show-now-menu = false; } }
+                PopupMenuItem { label: root.liked ? @tr("Unlike") : @tr("Like"); glyph: "heart-o"; clicked => { root.toggle-like(); root.show-now-menu = false; } }
                 PopupMenuItem { label: root.disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "thumb-down"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
                 PopupMenuItem { label: @tr("Start radio"); glyph: "sensors"; clicked => { root.show-now-menu = false; root.start-radio(); } }
                 PopupMenuItem { label: @tr("Download track"); glyph: "download"; clicked => { root.setting-changed("detail-download", root.now-title); root.show-now-menu = false; } }
@@ -7153,7 +7153,7 @@ fullscreen => { root.enter-fullscreen(); }
                 }
                 Text {
                     width: 100%;
-                    text: root.sleep-timer-on ? (root.sleep-timer-end-of-song ? "Active: End of song" : "Active: " + root.sleep-timer-value + " min") : "Off";
+                    text: root.sleep-timer-on ? (root.sleep-timer-end-of-song ? @tr("Active: End of song") : @tr("Active: {} min", root.sleep-timer-value)) : @tr("Off");
                     color: Theme.on-surface-variant;
                     font-family: "Poppins";
                     font-size: 11px;
@@ -7279,12 +7279,12 @@ fullscreen => { root.enter-fullscreen(); }
                         InfoField { label: @tr("Album"); value: root.now-album; }
                         InfoField { label: @tr("Duration"); value: root.duration-text; }
                         InfoField { label: @tr("Track ID"); value: root.now-track-id; }
-                        InfoField { label: @tr("Audio quality"); value: root.audio-quality; }
-                        InfoField { label: @tr("Playback mode"); value: root.repeat-mode + " / " + (root.shuffle-on ? "Shuffle" : "Linear"); }
+                        InfoField { label: @tr("Audio quality"); value: root.audio-quality == "high" ? @tr("High") : (root.audio-quality == "low" ? @tr("Low") : @tr("Medium")); }
+                        InfoField { label: @tr("Playback mode"); value: (root.repeat-mode == "one" ? @tr("Repeat one") : (root.repeat-mode == "all" ? @tr("Repeat all") : @tr("Repeat off"))) + " / " + (root.shuffle-on ? @tr("Shuffle") : @tr("Linear")); }
                         Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
                         HorizontalLayout {
                             width: 100%; height: 44px; spacing: 8px; alignment: start; cross-axis-alignment: center;
-                            TextButton { label: root.liked ? "Unlike" : "Like"; width: 120px; clicked => { root.toggle-like(); } }
+                            TextButton { label: root.liked ? @tr("Unlike") : @tr("Like"); width: 120px; clicked => { root.toggle-like(); } }
                             TextButton { label: @tr("Download"); primary: true; width: 136px; clicked => { root.setting-changed("detail-download", root.now-title); root.show-info-sheet = false; } }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -7344,19 +7344,19 @@ fullscreen => { root.enter-fullscreen(); }
                     libs-col := VerticalLayout {
                         width: 100%;
                         spacing: 8px;
-                        LibraryCard { name: "Slint 1.19.1"; description: "Declarative native UI toolkit (Skia renderer, winit backend)."; license: "GPL-3.0 / Royalty-free"; }
-                        LibraryCard { name: "libmpv / mpv"; description: "Media playback engine (audio decoding, seeking, audio filters)."; license: "GPL-2.0-or-later / LGPL-2.1-or-later"; }
-                        LibraryCard { name: "rustypipe 0.11.4"; description: "YouTube / YouTube Music InnerTube client and stream resolver."; license: "MIT"; }
-                        LibraryCard { name: "rusqlite 0.32"; description: "SQLite bindings for the local library, history, playlists and cache."; license: "MIT"; }
-                        LibraryCard { name: "reqwest 0.12"; description: "HTTP client with rustls TLS for catalog, lyrics and scrobbling."; license: "MIT / Apache-2.0"; }
-                        LibraryCard { name: "tokio 1.x"; description: "Async runtime for network, lyrics, downloads and integrations."; license: "MIT"; }
-                        LibraryCard { name: "serde / serde_json 1.x"; description: "Settings, backup and IPC serialization."; license: "MIT / Apache-2.0"; }
-                        LibraryCard { name: "image 0.25"; description: "Cover artwork decoding and blur processing."; license: "MIT / Apache-2.0"; }
-                        LibraryCard { name: "arboard 3.x"; description: "Clipboard integration (copy code, links and logs)."; license: "MIT / Apache-2.0"; }
-                        LibraryCard { name: "raw-window-handle 0.6"; description: "Native Win32 window handle access for title bar and platform integration."; license: "MIT / Apache-2.0"; }
-                        LibraryCard { name: "regex 1.x"; description: "Lyrics and text parsing."; license: "MIT / Apache-2.0"; }
-                        LibraryCard { name: "libloading 0.8"; description: "Dynamic loading of the libmpv library."; license: "ISC"; }
-                        LibraryCard { name: "Poppins font"; description: "UI and lyrics typeface."; license: "SIL Open Font License 1.1"; }
+                        LibraryCard { name: "Slint 1.19.1"; description: @tr("Declarative native UI toolkit (Skia renderer, winit backend)."); license: "GPL-3.0 / Royalty-free"; }
+                        LibraryCard { name: "libmpv / mpv"; description: @tr("Media playback engine (audio decoding, seeking, audio filters)."); license: "GPL-2.0-or-later / LGPL-2.1-or-later"; }
+                        LibraryCard { name: "rustypipe 0.11.4"; description: @tr("YouTube / YouTube Music InnerTube client and stream resolver."); license: "MIT"; }
+                        LibraryCard { name: "rusqlite 0.32"; description: @tr("SQLite bindings for the local library, history, playlists and cache."); license: "MIT"; }
+                        LibraryCard { name: "reqwest 0.12"; description: @tr("HTTP client with rustls TLS for catalog, lyrics and scrobbling."); license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "tokio 1.x"; description: @tr("Async runtime for network, lyrics, downloads and integrations."); license: "MIT"; }
+                        LibraryCard { name: "serde / serde_json 1.x"; description: @tr("Settings, backup and IPC serialization."); license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "image 0.25"; description: @tr("Cover artwork decoding and blur processing."); license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "arboard 3.x"; description: @tr("Clipboard integration (copy code, links and logs)."); license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "raw-window-handle 0.6"; description: @tr("Native Win32 window handle access for title bar and platform integration."); license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "regex 1.x"; description: @tr("Lyrics and text parsing."); license: "MIT / Apache-2.0"; }
+                        LibraryCard { name: "libloading 0.8"; description: @tr("Dynamic loading of the libmpv library."); license: "ISC"; }
+                        LibraryCard { name: "Poppins font"; description: @tr("UI and lyrics typeface."); license: "SIL Open Font License 1.1"; }
                     }
                 }
             }
@@ -7673,7 +7673,7 @@ fullscreen => { root.enter-fullscreen(); }
                 }
                 TextButton {
                     x: parent.width - 196px; y: 11px;
-                    label: root.login-manual ? "Use browser sign-in" : "Enter manually";
+                    label: root.login-manual ? @tr("Use browser sign-in") : @tr("Enter manually");
                     small: true; width: 180px;
                     clicked => {
                         root.login-manual = !root.login-manual;
@@ -7893,7 +7893,7 @@ fullscreen => { root.enter-fullscreen(); }
                         }
                         lang-ta := TouchArea {
                             x: 0; y: 0; width: 100%; height: 100%;
-                            clicked => { root.onboarding-language = lang; }
+                            clicked => { root.onboarding-language = lang; root.setting-changed("language", lang); }
                         }
                     }
                 }
@@ -8270,7 +8270,7 @@ fullscreen => { root.enter-fullscreen(); }
                     if root.dlg-input == "" : Text {
                         x: root.dlg-kind == "color" ? 48px : 14px;
                         y: 0; height: 100%;
-                        text: root.dlg-kind == "color" ? "#RRGGBB" : "Enter value";
+                        text: root.dlg-kind == "color" ? "#RRGGBB" : @tr("Enter value");
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 14px;
