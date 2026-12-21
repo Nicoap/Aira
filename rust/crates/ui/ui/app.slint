@@ -1725,7 +1725,7 @@ component SidePane inherits Rectangle {
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     property <int> active-line: root.lyrics-active;
                     init => {
                         if (self.active-line >= 0 && self.active-line < root.lyrics-lines.length) {
@@ -1778,7 +1778,7 @@ component SidePane inherits Rectangle {
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: lyrics-col.preferred-height;
                     lyrics-col := VerticalLayout {
@@ -1851,7 +1851,7 @@ component SidePane inherits Rectangle {
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: queue-col.preferred-height;
                     queue-col := VerticalLayout {
@@ -1876,7 +1876,7 @@ component SidePane inherits Rectangle {
             if root.tab == "description" : ScrollView {
                 x: 0; y: 0; width: 100%; height: 100%;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.width;
                 content-height: desc-col.preferred-height;
                 desc-col := VerticalLayout {
@@ -4380,7 +4380,7 @@ export component AppWindow inherits Window {
                             // page background so the app header follows Settings > Surface color.
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 112px;
-                                background: Theme.surface;
+                                background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0;
                                     width: 100%; height: 64px;
@@ -4454,7 +4454,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 112px;
                                 width: 100%; height: parent.height - 112px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: home-col.preferred-height;
                                 home-col := VerticalLayout {
@@ -4653,7 +4653,7 @@ export component AppWindow inherits Window {
                                 Rectangle {
                                     width: 100%;
                                     height: 66px;
-                                    background: Theme.surface;
+                                    background: transparent;
                                     HorizontalLayout {
                                         width: 100%;
                                         height: 100%;
@@ -4757,7 +4757,7 @@ export component AppWindow inherits Window {
                                     if root.search-field-active && root.search-text != "" : ScrollView {
                                         x: 0; y: 0; width: 100%; height: 100%;
                                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                         content-width: self.width;
                                         content-height: suggest-col.preferred-height;
                                         suggest-col := VerticalLayout {
@@ -4854,7 +4854,7 @@ export component AppWindow inherits Window {
                                     if root.search-field-active && root.search-text == "" : ScrollView {
                                         x: 0; y: 0; width: 100%; height: 100%;
                                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                         content-width: self.width;
                                         content-height: history-col.preferred-height;
                                         history-col := VerticalLayout {
@@ -4984,7 +4984,7 @@ export component AppWindow inherits Window {
                                     if !root.is-loading && !root.search-field-active && root.search-has-results : ScrollView {
                                         x: 0; y: 0; width: 100%; height: 100%;
                                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                         content-width: self.width;
                                         content-height: search-results.preferred-height;
                                         search-results := VerticalLayout {
@@ -5101,7 +5101,7 @@ export component AppWindow inherits Window {
                             // Header + chips row
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 104px;
-                                background: Theme.surface;
+                                background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0;
                                     width: 100%; height: 56px;
@@ -5163,7 +5163,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 104px;
                                 width: 100%; height: parent.height - 104px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: library-col.preferred-height;
                                 library-col := VerticalLayout {
@@ -5569,7 +5569,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 64px;
-                                background: Theme.surface;
+                                background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0; width: 100%; height: 64px;
                                     padding-left: 10px; padding-right: 12px;
@@ -5628,7 +5628,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 64px;
                                 width: 100%; height: parent.height - 64px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: local-mix-list.preferred-height;
                                 local-mix-list := VerticalLayout {
@@ -5663,7 +5663,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 64px;
-                                background: Theme.surface;
+                                background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0; width: 100%; height: 64px;
                                     padding-left: 10px; padding-right: 12px;
@@ -5717,7 +5717,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 64px;
                                 width: 100%; height: parent.height - 64px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: recently-list.preferred-height;
                                 recently-list := VerticalLayout {
@@ -5762,7 +5762,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 64px;
-                                background: Theme.surface;
+                                background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0; width: 100%; height: 64px;
                                     padding-left: 10px; padding-right: 12px;
@@ -5808,7 +5808,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 64px;
                                 width: 100%; height: parent.height - 64px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: max(self.height, more-albums-grid.preferred-height + 48px);
                                 more-albums-grid := CardGrid {
@@ -5828,7 +5828,7 @@ export component AppWindow inherits Window {
                             opacity: root.page-enter;
                             x: 0; y: 0; width: 100%; height: 100%;
                             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                            vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                             content-width: self.width;
                             content-height: detail-col.preferred-height;
                             detail-col := VerticalLayout {
@@ -6135,7 +6135,7 @@ export component AppWindow inherits Window {
                             // Top bar
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 56px;
-                                background: Theme.surface;
+                                background: transparent;
                                 if root.settings-page != "" : IconButton {
                                     x: 12px; y: 8px;
                                     glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px;
@@ -6160,7 +6160,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 56px;
                                 width: 100%; height: parent.height - 56px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: settings-col.preferred-height;
                                 settings-col := VerticalLayout {
@@ -7064,7 +7064,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 56px;
                                 width: 100%; height: parent.height - 56px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: eq-col.preferred-height;
                                 eq-col := VerticalLayout {
@@ -7184,7 +7184,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 56px;
                                 width: 100%; height: parent.height - 56px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: scrob-col.preferred-height;
                                 scrob-col := VerticalLayout {
@@ -7244,7 +7244,7 @@ export component AppWindow inherits Window {
                                 x: 0; y: 56px;
                                 width: 100%; height: parent.height - 56px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: about-col.preferred-height;
                                 about-col := VerticalLayout {
@@ -7292,7 +7292,7 @@ export component AppWindow inherits Window {
                             ScrollView {
                                 x: 0; y: 0; width: 100%; height: 100%;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: stats-col.preferred-height;
                                 stats-col := VerticalLayout {
@@ -8106,7 +8106,7 @@ fullscreen => { root.enter-fullscreen(); }
                 if !root.lyrics-loading && root.lyrics-lines.length > 0 : fs-lyrics-list := ListView {
                     x: 0; y: 0; width: 100%; height: 100%;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     property <int> active-line: root.lyrics-active;
                     init => {
                         if (self.active-line >= 0 && self.active-line < root.lyrics-lines.length) {
@@ -8159,7 +8159,7 @@ fullscreen => { root.enter-fullscreen(); }
                 if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text != "" : ScrollView {
                     x: 0; y: 0; width: 100%; height: 100%;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: fs-lyrics-col2.preferred-height;
                     fs-lyrics-col2 := VerticalLayout {
@@ -8520,7 +8520,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: info-col.preferred-height;
                     info-col := VerticalLayout {
@@ -8605,7 +8605,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: libs-col.preferred-height;
                     libs-col := VerticalLayout {
@@ -8839,7 +8839,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: picker-content.preferred-height;
                     picker-content := VerticalLayout {
@@ -9152,7 +9152,7 @@ fullscreen => { root.enter-fullscreen(); }
                 width: 100%;
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.width;
                 content-height: lang-list.preferred-height;
                 lang-list := VerticalLayout {
@@ -9358,7 +9358,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: account-list.preferred-height;
                     account-list := VerticalLayout {
@@ -9475,7 +9475,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: dlg-select-col.preferred-height;
                     dlg-select-col := VerticalLayout {
@@ -9493,7 +9493,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: dlg-multi-col.preferred-height;
                     dlg-multi-col := VerticalLayout {
@@ -9517,7 +9517,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
                     content-height: dlg-chips-col.preferred-height;
                     dlg-chips-col := VerticalLayout {

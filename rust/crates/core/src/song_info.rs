@@ -333,16 +333,67 @@ pub fn normalize_upload_date(raw: &str) -> Option<String> {
 }
 
 fn upscale_author_thumbnail(url: &str) -> String {
-    // Old client requested the 48px owner avatar and replaced `s48` with
-    // `s960` before loading it into the artist card.
-    if url.contains("s48") {
-        url.replace("s48", "s960")
-    } else {
-        url.to_string()
+    // Old client requested the 48px owner avatar and replaced the size
+    // parameter with `s960` before loading it into the artist card. YouTube
+    // currently sends `s88` avatars and exposes collaborators in a list.
+    if let Some(idx) = url.rfind("=s") {
+        let rest = &url[idx + 2..];
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && (rest.len() == digits || rest[digits..].starts_with('-')) {
+            return format!("{}=s960{}", &url[..idx], &rest[digits..]);
+        }
     }
+    url.to_string()
+}
+
+fn clean_visible_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect();
+    non_empty_owned(&cleaned)
+}
+
+fn collaborator_item(owner: &Value) -> Option<&Value> {
+    let runs = owner
+        .pointer("/attributedTitle/commandRuns")
+        .and_then(Value::as_array)?;
+    runs.iter().find_map(|run| {
+        run.pointer("/onTap/innertubeCommand/showDialogCommand/panelLoadingStrategy/inlineContent/dialogViewModel/customContent/listViewModel/listItems/0/listItemViewModel")
+    })
+}
+
+fn pick_avatar_stack_thumbnail(owner: &Value) -> Option<String> {
+    let avatars = owner
+        .pointer("/avatarStack/avatarStackViewModel/avatars")
+        .and_then(Value::as_array)?;
+    for avatar in avatars {
+        let sources = avatar
+            .pointer("/avatarViewModel/image/sources")
+            .and_then(Value::as_array)?;
+        if let Some(url) = sources
+            .iter()
+            .filter_map(|s| s.get("url").and_then(Value::as_str))
+            .find_map(non_empty_owned)
+        {
+            return Some(upscale_author_thumbnail(&url));
+        }
+    }
+    None
 }
 
 fn pick_author_thumbnail(owner: &Value) -> Option<String> {
+    if let Some(url) = pick_avatar_stack_thumbnail(owner) {
+        return Some(url);
+    }
     let thumbs = owner
         .pointer("/thumbnail/thumbnails")
         .and_then(Value::as_array)?;
@@ -417,6 +468,64 @@ fn parse_primary_into(info: &mut SongInfo, primary: &Value) {
 fn parse_secondary_into(info: &mut SongInfo, secondary: &Value) {
     let owner = secondary.pointer("/owner/videoOwnerRenderer");
     if let Some(owner) = owner {
+        // Current WEB `next` responses expose collaborators in a dialog list
+        // under `attributedTitle.commandRuns[0]` and use `avatarStack` for
+        // avatars. Older responses have `title` / `subscriberCountText` /
+        // `thumbnail.thumbnails` directly on the renderer.
+        let collaborator = collaborator_item(owner);
+        if let Some(item) = collaborator {
+            if info.author.is_none() {
+                info.author = item
+                    .pointer("/title/content")
+                    .and_then(Value::as_str)
+                    .and_then(clean_visible_text);
+                if info.author.is_none() {
+                    info.author = item
+                        .get("title")
+                        .and_then(rich_text)
+                        .and_then(|name| clean_visible_text(&name));
+                }
+            }
+            if info.author_id.is_none() {
+                info.author_id = item
+                    .get("title")
+                    .and_then(|title| find_key(title, "browseEndpoint"))
+                    .and_then(|endpoint| endpoint.get("browseId"))
+                    .and_then(Value::as_str)
+                    .and_then(non_empty_owned);
+            }
+            if info.subscribers.is_none() {
+                let subtitle = item
+                    .pointer("/subtitle/content")
+                    .and_then(Value::as_str)
+                    .and_then(clean_visible_text);
+                if let Some(subtitle) = subtitle {
+                    let parts: Vec<&str> = subtitle
+                        .split(['•', '·'])
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    // The subscriber label is localized ("477K subscribers",
+                    // "477 тыс. подписчиков", ...), so use the bullet-separated
+                    // second segment instead of matching English text.
+                    if parts.len() > 1 {
+                        info.subscribers = non_empty_owned(parts[parts.len() - 1]);
+                    } else if parts
+                        .first()
+                        .map(|part| part.to_ascii_lowercase().contains("subscriber"))
+                        .unwrap_or(false)
+                    {
+                        info.subscribers = non_empty_owned(parts[0]);
+                    }
+                    if info.author.is_none() {
+                        info.author = parts
+                            .first()
+                            .map(|part| part.trim_start_matches('@'))
+                            .and_then(non_empty_owned);
+                    }
+                }
+            }
+        }
         if info.author.is_none() {
             info.author = owner
                 .get("title")
@@ -629,6 +738,65 @@ mod tests {
         assert_eq!(ui.description, "Official video description\nline two");
         assert_eq!(ui.like_count, "");
         assert_eq!(ui.dislike_count, "");
+    }
+
+    #[test]
+    fn parses_collaborator_owner_fields_from_current_web_next() {
+        let item = json!({
+            "listItemViewModel": {
+                "title": {
+                    "content": "Aiobahn",
+                    "commandRuns": [{ "onTap": { "innertubeCommand": {
+                        "browseEndpoint": { "browseId": "UC3XZCxTQ55JkT35W27Jtbyg" }
+                    } } }]
+                },
+                "subtitle": { "content": "\u{200e}\u{2068}@Aiobahn\u{2069} • \u{2068}477K subscribers\u{2069}" }
+            }
+        });
+        let dialog = json!({ "inlineContent": { "dialogViewModel": {
+            "customContent": { "listViewModel": { "listItems": [item] } }
+        } } });
+        let command = json!({ "showDialogCommand": {
+            "panelLoadingStrategy": dialog
+        } });
+        let run = json!({ "onTap": { "innertubeCommand": command } });
+        let owner = json!({
+            "attributedTitle": {
+                "content": "Aiobahn and 2 more",
+                "commandRuns": [run]
+            },
+            "avatarStack": { "avatarStackViewModel": { "avatars": [
+                { "avatarViewModel": { "image": { "sources": [
+                    { "url": "https://yt3.ggpht.com/avatar=s88-c-k-c0x00ffffff-no-rj" }
+                ] } } },
+                { "avatarViewModel": { "image": { "sources": [
+                    { "url": "https://yt3.ggpht.com/second=s88-c-k-c0x00ffffff-no-rj" }
+                ] } } }
+            ] } }
+        });
+        let secondary = json!({
+            "owner": { "videoOwnerRenderer": owner },
+            "attributedDescription": { "content": "Description" }
+        });
+        let payload = json!({
+            "contents": {
+                "twoColumnWatchNextResults": { "results": { "results": { "contents": [
+                    { "videoSecondaryInfoRenderer": secondary }
+                ] } } }
+            }
+        });
+        let info = parse_web_next(&payload);
+        assert_eq!(info.author.as_deref(), Some("Aiobahn"));
+        assert_eq!(info.author_id.as_deref(), Some("UC3XZCxTQ55JkT35W27Jtbyg"));
+        assert_eq!(info.subscribers.as_deref(), Some("477K subscribers"));
+        assert_eq!(
+            info.author_thumbnail.as_deref(),
+            Some("https://yt3.ggpht.com/avatar=s960-c-k-c0x00ffffff-no-rj")
+        );
+        let ui = info.ui_fields();
+        assert_eq!(ui.author, "Aiobahn");
+        assert_eq!(ui.author_subs, "477K subscribers");
+        assert!(ui.author_thumbnail.is_some());
     }
 
     #[test]
