@@ -440,6 +440,16 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn unix_now_secs() -> u64 {
+    unix_now_ms() / 1000
+}
+
+fn sleep_timer_remaining_secs(deadline_epoch: u64, now_epoch: u64) -> Option<u64> {
+    deadline_epoch
+        .checked_sub(now_epoch)
+        .filter(|remaining| *remaining > 0)
+}
+
 /// Push the combined effects (EQ/normalise/skip-silent/pitch/DJ/fade gain) to libmpv.
 fn apply_player_audio(
     player: &MpvPlayer,
@@ -936,12 +946,26 @@ fn main() -> anyhow::Result<()> {
         let mut st = state.borrow_mut();
         st.reload_background(&ui);
         // Restore a persisted sleep timer (extension key; old backend lost it on exit).
+        // An absolute deadline preserves the remaining time across restarts.
         let pb = &st.settings.playback;
         if pb.sleep_timer_end_of_track {
             st.sleep_end_of_track = true;
+        } else if let Some(deadline_epoch) = pb.sleep_timer_deadline_epoch {
+            let now_epoch = unix_now_secs();
+            if let Some(remaining) = sleep_timer_remaining_secs(deadline_epoch, now_epoch) {
+                st.sleep_deadline = Some(Instant::now() + Duration::from_secs(remaining));
+            } else {
+                st.sleep_deadline = None;
+                st.sleep_end_of_track = false;
+                st.settings.playback.sleep_timer_minutes = 0;
+                st.settings.playback.sleep_timer_deadline_epoch = None;
+                let _ = st.settings.save(&st.store);
+            }
         } else if pb.sleep_timer_minutes > 0 {
-            st.sleep_deadline =
-                Some(Instant::now() + Duration::from_secs(pb.sleep_timer_minutes as u64 * 60));
+            let seconds = pb.sleep_timer_minutes as u64 * 60;
+            st.sleep_deadline = Some(Instant::now() + Duration::from_secs(seconds));
+            st.settings.playback.sleep_timer_deadline_epoch = Some(unix_now_secs() + seconds);
+            let _ = st.settings.save(&st.store);
         }
         st.sync_sleep_timer_ui(&ui);
         st.sync_cache_ui(&ui);
@@ -4103,6 +4127,54 @@ fn append_shuffle_index(order: &mut Vec<usize>, old_len: usize, new_index: usize
     } else {
         false
     }
+}
+
+/// Upcoming source indices in actual playback order (shuffle order when active,
+/// sequential otherwise), wrapping only for repeat-all and never returning the
+/// current entry or duplicates.
+fn upcoming_queue_indices(
+    queue_len: usize,
+    current_index: usize,
+    shuffle_order: Option<&[usize]>,
+    repeat_all: bool,
+    count: usize,
+) -> Vec<usize> {
+    if queue_len <= 1 || count == 0 || current_index >= queue_len {
+        return Vec::new();
+    }
+    let sequential: Vec<usize>;
+    let order: &[usize] = match shuffle_order {
+        Some(order) if order.len() == queue_len => order,
+        _ => {
+            sequential = (0..queue_len).collect();
+            &sequential
+        }
+    };
+    let Some(pos) = order.iter().position(|&index| index == current_index) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let limit = if repeat_all {
+        count.saturating_add(queue_len)
+    } else {
+        order.len().saturating_sub(pos + 1)
+    };
+    let mut step = 1usize;
+    while result.len() < count && step <= limit {
+        let position = pos + step;
+        let index = if position < order.len() {
+            order[position]
+        } else if repeat_all {
+            order[position % order.len()]
+        } else {
+            break;
+        };
+        if index != current_index && index < queue_len && !result.contains(&index) {
+            result.push(index);
+        }
+        step += 1;
+    }
+    result
 }
 
 struct AppState {
@@ -8715,6 +8787,7 @@ impl AppState {
                 self.sleep_deadline = None;
                 self.sleep_end_of_track = false;
                 self.settings.playback.sleep_timer_minutes = 0;
+                self.settings.playback.sleep_timer_deadline_epoch = None;
                 self.settings.playback.sleep_timer_end_of_track = false;
                 let _ = self.settings.save(&self.store);
                 self.last_is_playing = false;
@@ -9522,25 +9595,24 @@ impl AppState {
             });
             return;
         }
-        // Kick off prefetch of the upcoming track when the setting is enabled (legacy player
-        // clamped 0..1 effective preload slots).
-        if self.settings.playback.effective_media_preload_count() > 0 && self.queue.len() > 1 {
+        // Kick off prefetch of the requested number of upcoming tracks in playback order.
+        let preload_count = self.settings.playback.effective_media_preload_count() as usize;
+        if preload_count > 0 && self.queue.len() > 1 {
             let len = self.queue.len();
             let cur = index.min(len - 1);
-            let next_idx = if self.shuffle_on && self.shuffle_order.len() == len {
-                self.shuffle_order
-                    .iter()
-                    .position(|&i| i == cur)
-                    .map(|p| self.shuffle_order[(p + 1) % len])
-                    .unwrap_or((cur + 1) % len)
-            } else if cur + 1 < len {
-                cur + 1
-            } else if self.repeat_mode == "all" {
-                0
+            let shuffle_order = if self.shuffle_on && self.shuffle_order.len() == len {
+                Some(self.shuffle_order.as_slice())
             } else {
-                usize::MAX
+                None
             };
-            if next_idx < len && next_idx != cur {
+            let upcoming = upcoming_queue_indices(
+                len,
+                cur,
+                shuffle_order,
+                self.repeat_mode == "all",
+                preload_count,
+            );
+            for next_idx in upcoming {
                 let candidate = &self.queue[next_idx];
                 let blocked = explicit_track_blocked(&self.settings, candidate);
                 let downloaded = self
@@ -9550,41 +9622,43 @@ impl AppState {
                     .flatten()
                     .map(|r| Path::new(&r.file_path).exists())
                     .unwrap_or(false);
-                if !blocked && !downloaded && candidate.id != track_id {
-                    let key = format!(
-                        "{}:{}:{}:{}:{}",
-                        candidate.id,
-                        quality,
-                        video_quality,
-                        include_video,
-                        self.settings.network.direct_stream_enabled
-                    );
-                    let already = self
-                        .preloaded_streams
-                        .lock()
-                        .map(|m| m.contains_key(&key))
-                        .unwrap_or(false);
-                    if !already {
-                        let pcatalog = self.catalog.clone();
-                        let pquality = quality.clone();
-                        let pvideo_quality = video_quality.clone();
-                        let pid = candidate.id.clone();
-                        let pmap = self.preloaded_streams.clone();
-                        self.runtime.spawn(async move {
-                            if let Ok(media) = pcatalog
-                                .resolve_media(&pid, &pquality, &pvideo_quality, include_video)
-                                .await
-                            {
-                                if let Ok(mut map) = pmap.lock() {
-                                    if map.len() > 8 {
-                                        map.clear();
-                                    }
-                                    map.insert(key, media);
-                                }
-                            }
-                        });
-                    }
+                if blocked || downloaded || candidate.id == track_id {
+                    continue;
                 }
+                let key = format!(
+                    "{}:{}:{}:{}:{}",
+                    candidate.id,
+                    quality,
+                    video_quality,
+                    include_video,
+                    self.settings.network.direct_stream_enabled
+                );
+                let already = self
+                    .preloaded_streams
+                    .lock()
+                    .map(|m| m.contains_key(&key))
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                let pcatalog = self.catalog.clone();
+                let pquality = quality.clone();
+                let pvideo_quality = video_quality.clone();
+                let pid = candidate.id.clone();
+                let pmap = self.preloaded_streams.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(media) = pcatalog
+                        .resolve_media(&pid, &pquality, &pvideo_quality, include_video)
+                        .await
+                    {
+                        if let Ok(mut map) = pmap.lock() {
+                            if map.len() > 8 {
+                                map.clear();
+                            }
+                            map.insert(key, media);
+                        }
+                    }
+                });
             }
         }
         self.runtime.spawn(async move {
@@ -9839,6 +9913,7 @@ impl AppState {
         self.sleep_deadline = None;
         self.sleep_end_of_track = false;
         self.settings.playback.sleep_timer_minutes = 0;
+        self.settings.playback.sleep_timer_deadline_epoch = None;
         self.settings.playback.sleep_timer_end_of_track = false;
         let _ = self.settings.save(&self.store);
         self.sync_sleep_timer_ui(ui);
@@ -9856,15 +9931,18 @@ impl AppState {
             self.sleep_deadline = None;
             self.sleep_end_of_track = false;
             self.settings.playback.sleep_timer_minutes = 0;
+            self.settings.playback.sleep_timer_deadline_epoch = None;
             self.settings.playback.sleep_timer_end_of_track = false;
             let _ = self.settings.save(&self.store);
             self.sync_sleep_timer_ui(ui);
             ui.set_status_text(self.tr("sleep_timer_off").into());
             return;
         }
-        self.sleep_deadline = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
+        let seconds = minutes as u64 * 60;
+        self.sleep_deadline = Some(Instant::now() + Duration::from_secs(seconds));
         self.sleep_end_of_track = false;
         self.settings.playback.sleep_timer_minutes = minutes;
+        self.settings.playback.sleep_timer_deadline_epoch = Some(unix_now_secs() + seconds);
         self.settings.playback.sleep_timer_end_of_track = false;
         let _ = self.settings.save(&self.store);
         self.sync_sleep_timer_ui(ui);
@@ -9888,6 +9966,7 @@ impl AppState {
             self.sleep_deadline = None;
             self.sleep_end_of_track = true;
             self.settings.playback.sleep_timer_minutes = 0;
+            self.settings.playback.sleep_timer_deadline_epoch = None;
             self.settings.playback.sleep_timer_end_of_track = true;
             let _ = self.settings.save(&self.store);
             self.sync_sleep_timer_ui(ui);
@@ -10588,6 +10667,7 @@ impl AppState {
                 self.sleep_end_of_track = false;
                 self.sleep_deadline = None;
                 self.settings.playback.sleep_timer_minutes = 0;
+                self.settings.playback.sleep_timer_deadline_epoch = None;
                 self.settings.playback.sleep_timer_end_of_track = false;
                 let _ = self.settings.save(&self.store);
                 let _ = player.set_paused(true);
@@ -12144,5 +12224,46 @@ mod tests {
         assert!(should_preload_queue_continuation(2, 0));
         assert!(should_preload_queue_continuation(1, 0));
         assert!(!should_preload_queue_continuation(0, 0));
+    }
+
+    #[test]
+    fn upcoming_preload_indices_follow_playback_order_and_repeat_mode() {
+        assert_eq!(
+            upcoming_queue_indices(5, 0, None, false, 3),
+            vec![1, 2, 3]
+        );
+        assert_eq!(upcoming_queue_indices(5, 3, None, false, 4), vec![4]);
+        assert!(upcoming_queue_indices(5, 4, None, false, 3).is_empty());
+        assert_eq!(
+            upcoming_queue_indices(5, 4, None, true, 3),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            upcoming_queue_indices(3, 2, None, true, 5),
+            vec![0, 1]
+        );
+        let shuffle = [2, 0, 4, 1, 3];
+        assert_eq!(
+            upcoming_queue_indices(5, 2, Some(&shuffle), false, 2),
+            vec![0, 4]
+        );
+        assert!(upcoming_queue_indices(5, 3, Some(&shuffle), false, 2).is_empty());
+        assert_eq!(
+            upcoming_queue_indices(5, 3, Some(&shuffle), true, 2),
+            vec![2, 0]
+        );
+        // Invalid shuffle order falls back to sequential source order.
+        assert_eq!(
+            upcoming_queue_indices(4, 0, Some(&[0, 1]), false, 2),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn sleep_timer_restore_uses_remaining_deadline_seconds() {
+        assert_eq!(sleep_timer_remaining_secs(1_060, 1_000), Some(60));
+        assert_eq!(sleep_timer_remaining_secs(1_000, 1_000), None);
+        assert_eq!(sleep_timer_remaining_secs(900, 1_000), None);
+        assert_eq!(sleep_timer_remaining_secs(0, 10), None);
     }
 }

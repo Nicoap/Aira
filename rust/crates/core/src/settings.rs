@@ -526,13 +526,16 @@ pub struct PlaybackSettings {
     /// old `crossfade_dj_mode` (default `true` in DataStore; old VLC adapter field started `false`
     /// until the flow emitted).
     pub crossfade_dj_mode: bool,
-    /// old `media_preload_count` (Int 0..5, default `2`). Legacy VLC clamped the effective value to
-    /// 0..1 (see [`PlaybackSettings::effective_media_preload_count`]).
+    /// old `media_preload_count` (Int 0..5, default `2`). Effective value is clamped to 0..5
+    /// so the requested number of upcoming tracks is actually prefetched.
     pub media_preload_count: u8,
     /// Sleep timer duration in minutes (0 = off). Old backend had **no persisted key**; the timer
     /// lived only in `JvmMediaPlayerHandlerImpl` and was lost on exit. Persisted here as a requested
     /// parity extension for the new client.
     pub sleep_timer_minutes: u32,
+    /// Absolute Unix-epoch deadline (seconds) for the sleep timer, so a restart resumes the
+    /// remaining time instead of starting the full interval again.
+    pub sleep_timer_deadline_epoch: Option<u64>,
     /// Sleep timer "end of current track" mode (old `Int.MAX_VALUE` sentinel in `sleepStart`).
     /// Also a requested runtime-persistence extension; not persisted in the old backend.
     pub sleep_timer_end_of_track: bool,
@@ -578,6 +581,7 @@ impl Default for PlaybackSettings {
             crossfade_dj_mode: true,
             media_preload_count: 2,
             sleep_timer_minutes: 0,
+            sleep_timer_deadline_epoch: None,
             sleep_timer_end_of_track: false,
             save_state_of_playback: true,
             save_recent_song_and_queue: true,
@@ -614,9 +618,10 @@ impl PlaybackSettings {
         self.automix_enabled = ms == CROSSFADE_DURATION_AUTO_MS;
     }
 
-    /// Legacy VLC adapter coerced the 0..5 DataStore setting down to 0..1 player precache slots.
+    /// Legacy VLC adapter coerced the 0..5 DataStore setting down to 0..1 player precache slots;
+    /// the Rust backend prefetches all requested upcoming tracks (clamped to 0..5).
     pub fn effective_media_preload_count(&self) -> u8 {
-        self.media_preload_count.min(1)
+        self.media_preload_count.min(5)
     }
 
     pub fn set_player_volume(&mut self, volume: f32) {
@@ -1931,8 +1936,9 @@ mod tests {
         assert_eq!(s.playback.effective_crossfade_duration_ms(), 5000);
         assert!(s.playback.crossfade_dj_mode);
         assert_eq!(s.playback.media_preload_count, 2);
-        assert_eq!(s.playback.effective_media_preload_count(), 1);
+        assert_eq!(s.playback.effective_media_preload_count(), 2);
         assert_eq!(s.playback.sleep_timer_minutes, 0);
+        assert_eq!(s.playback.sleep_timer_deadline_epoch, None);
         assert!(!s.playback.sleep_timer_end_of_track);
         assert!(s.playback.save_state_of_playback);
         assert!(s.playback.save_recent_song_and_queue);
@@ -2065,6 +2071,7 @@ mod tests {
         original.playback.repeat_mode = RepeatMode::One;
         original.playback.player_volume = 0.42;
         original.playback.sleep_timer_minutes = 30;
+        original.playback.sleep_timer_deadline_epoch = Some(1_900_000_000);
         original.playback.sleep_timer_end_of_track = true;
         original.equalizer.enabled = true;
         assert!(original.equalizer.apply_preset("Bass Boost"));
