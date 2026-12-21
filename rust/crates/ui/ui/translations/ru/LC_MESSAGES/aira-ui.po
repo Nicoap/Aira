@@ -1710,3 +1710,150 @@ msgstr "Подключаться напрямую к URL потока (без л
 
 msgid "Route streams through the local chunk/range proxy"
 msgstr "Проводить потоки через локальный прокси с поддержкой chunk/range"
+
+msgid "1024 MB"
+msgstr "1024 МБ"
+
+msgid "128 MB"
+msgstr "128 МБ"
+
+msgid "256 MB"
+msgstr "256 МБ"
+
+msgid "512 MB"
+msgstr "512 МБ"
+
+msgid "64 MB"
+msgstr "64 МБ"
+
+msgid "Add an account"
+msgstr "Добавить аккаунт"
+
+msgid "Allow explicit content to be played (off skips tracks with explicit markers in title/album)"
+msgstr "Разрешить воспроизведение явного контента (выкл. пропускает треки с пометкой explicit в названии/альбоме)"
+
+msgid "Automatic backup"
+msgstr "Автоматическое резервное копирование"
+
+msgid "Backup frequency"
+msgstr "Частота резервного копирования"
+
+msgid "Blur fullscreen lyrics"
+msgstr "Размывать фон полноэкранных текстов"
+
+msgid "Blur player background"
+msgstr "Размывать фон плеера"
+
+msgid "Cache size limit"
+msgstr "Лимит размера кэша"
+
+msgid "Cached data"
+msgstr "Кэшированные данные"
+
+msgid "Clear cache"
+msgstr "Очистить кэш"
+
+msgid "Custom order"
+msgstr "Свой порядок"
+
+msgid "Daily"
+msgstr "Ежедневно"
+
+msgid "Desktop updates are published on GitHub Releases; F-Droid and Nightly are Android-only."
+msgstr "Обновления для ПК публикуются в GitHub Releases; F-Droid и Nightly доступны только на Android."
+
+msgid "Enter a 2-letter target language code (e.g. en, ru, de)."
+msgstr "Введите двухбуквенный код языка перевода (например, en, ru, de)."
+
+msgid "F-Droid (Android only)"
+msgstr "F-Droid (только Android)"
+
+msgid "GitHub Releases"
+msgstr "GitHub Releases"
+
+msgid "Guest"
+msgstr "Гость"
+
+msgid "Keep 10 backups"
+msgstr "Хранить 10 копий"
+
+msgid "Keep 15 backups"
+msgstr "Хранить 15 копий"
+
+msgid "Keep 3 backups"
+msgstr "Хранить 3 копии"
+
+msgid "Keep 5 backups"
+msgstr "Хранить 5 копий"
+
+msgid "Keep backups"
+msgstr "Хранить резервные копии"
+
+msgid "Last backup"
+msgstr "Последняя копия"
+
+msgid "Local playlist order"
+msgstr "Порядок локальных плейлистов"
+
+msgid "Log out"
+msgstr "Выйти"
+
+msgid "Maximum size of the local lyrics and artwork cache."
+msgstr "Максимальный размер локального кэша текстов и обложек."
+
+msgid "Monthly"
+msgstr "Ежемесячно"
+
+msgid "Newer first"
+msgstr "Сначала новые"
+
+msgid "Nightly (Android only)"
+msgstr "Nightly (только Android)"
+
+msgid "Not supported in this build — YouTube playlists are not downloaded automatically"
+msgstr "Не поддерживается в этой сборке — плейлисты YouTube не скачиваются автоматически"
+
+msgid "Not supported in this build — listening history is not uploaded to YouTube"
+msgstr "Не поддерживается в этой сборке — история прослушивания не загружается в YouTube"
+
+msgid "Older first"
+msgstr "Сначала старые"
+
+msgid "Remove all saved accounts and sign out of YouTube Music?"
+msgstr "Удалить все сохранённые аккаунты и выйти из YouTube Music?"
+
+msgid "Remove cached lyrics and artwork"
+msgstr "Удалить кэш текстов и обложек"
+
+msgid "Save a backup automatically on schedule"
+msgstr "Автоматически сохранять резервную копию по расписанию"
+
+msgid "Show a blurred cover backdrop behind Now Playing"
+msgstr "Показывать размытую обложку на фоне раздела «Сейчас играет»"
+
+msgid "Show blurred cover art behind fullscreen lyrics"
+msgstr "Показывать размытую обложку на фоне полноэкранных текстов"
+
+msgid "Signed in"
+msgstr "Выполнен вход"
+
+msgid "Storage"
+msgstr "Хранилище"
+
+msgid "Translate YouTube subtitles"
+msgstr "Переводить субтитры YouTube"
+
+msgid "Translation language"
+msgstr "Язык перевода"
+
+msgid "Unlimited"
+msgstr "Без ограничений"
+
+msgid "Update channel"
+msgstr "Канал обновлений"
+
+msgid "Use YouTube timedtext machine translation for captions"
+msgstr "Использовать машинный перевод YouTube timedtext для субтитров"
+
+msgid "Weekly"
+msgstr "Еженедельно"
