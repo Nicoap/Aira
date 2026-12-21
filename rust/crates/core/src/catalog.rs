@@ -16,6 +16,7 @@ use crate::models::{
     Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus, LyricsData, SearchResults, SearchSuggestion, Track,
 };
 use crate::ratings::{self, SessionScope};
+use crate::yt_media::{self, CaptionTrack, ResolvedMedia};
 use crate::yt_tv::{self, TvPlayerJs};
 
 pub struct Catalog {
@@ -29,8 +30,10 @@ pub struct Catalog {
     storage_dir: PathBuf,
     http: reqwest::Client,
     tv_player: Mutex<Option<TvPlayerJs>>,
+    web_player: Mutex<Option<TvPlayerJs>>,
     auth_cookie: Mutex<Option<String>>,
     session_scope: Mutex<Option<(String, SessionScope)>>,
+    stream_proxy: tokio::sync::Mutex<Option<crate::stream_proxy::StreamProxy>>,
 }
 
 impl Catalog {
@@ -56,8 +59,10 @@ impl Catalog {
             storage_dir: storage_dir.to_path_buf(),
             http: reqwest::Client::new(),
             tv_player: Mutex::new(None),
+            web_player: Mutex::new(None),
             auth_cookie: Mutex::new(None),
             session_scope: Mutex::new(None),
+            stream_proxy: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -99,8 +104,10 @@ impl Catalog {
             storage_dir: storage_dir.to_path_buf(),
             http: reqwest::Client::new(),
             tv_player: Mutex::new(None),
+            web_player: Mutex::new(None),
             auth_cookie: Mutex::new(None),
             session_scope: Mutex::new(None),
+            stream_proxy: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -138,14 +145,37 @@ impl Catalog {
         Ok(player)
     }
 
-    async fn resolve_stream_tv(&self, video_id: &str) -> Result<String> {
+    async fn web_player(&self, video_id: &str) -> Result<TvPlayerJs> {
+        if let Ok(guard) = self.web_player.lock() {
+            if let Some(player) = guard.as_ref() {
+                return Ok(player.clone());
+            }
+        }
+        let player = yt_tv::fetch_web_player_js(&self.http, video_id).await?;
+        if let Ok(mut guard) = self.web_player.lock() {
+            *guard = Some(player.clone());
+        }
+        Ok(player)
+    }
+
+    async fn stream_proxy(&self) -> Result<crate::stream_proxy::StreamProxy> {
+        let mut guard = self.stream_proxy.lock().await;
+        if let Some(proxy) = guard.as_ref() {
+            return Ok(proxy.clone());
+        }
+        let proxy = crate::stream_proxy::StreamProxy::start(self.http.clone()).await?;
+        *guard = Some(proxy.clone());
+        Ok(proxy)
+    }
+
+    async fn resolve_stream_tv_info(&self, video_id: &str) -> Result<(String, Option<u64>)> {
         let token = self
             .rp
             .user_auth_access_token()
             .await
             .map_err(|e| anyhow!("YouTube login token unavailable: {e}"))?;
         let player = self.tv_player().await?;
-        yt_tv::resolve_stream(
+        yt_tv::resolve_stream_with_len(
             &self.http,
             &self.storage_dir,
             &token,
@@ -166,28 +196,47 @@ impl Catalog {
     }
 
     pub async fn caption_url(&self, video_id: &str, preferred_lang: &str) -> Result<Option<String>> {
-        let player = self
-            .rp
-            .query()
-            .player(video_id)
-            .await
-            .map_err(|e| anyhow!("Не удалось получить субтитры: {e}"))?;
-        let lang = preferred_lang.trim().to_lowercase();
-        let matches_lang = |candidate: &str| {
-            if lang.is_empty() {
-                return false;
+        let cookie = self.current_auth_cookie().unwrap_or_default();
+        let mut captions: Vec<CaptionTrack> = Vec::new();
+        let mut direct_ok = false;
+        if let Ok(root) =
+            yt_media::web_remix_response(&self.http, video_id, &self.hl, &self.gl, &cookie, None)
+                .await
+        {
+            if let Ok(payload) = yt_media::parse_player_payload(&root) {
+                direct_ok = true;
+                captions = payload.captions;
             }
-            let c = candidate.to_lowercase();
-            c == lang || c.starts_with(&format!("{lang}-")) || c.starts_with(&format!("{lang}_"))
-        };
-        let selected = player
-            .subtitles
-            .iter()
-            .find(|s| matches_lang(&s.lang) && !s.auto_generated)
-            .or_else(|| player.subtitles.iter().find(|s| matches_lang(&s.lang)))
-            .or_else(|| player.subtitles.iter().find(|s| !s.auto_generated))
-            .or_else(|| player.subtitles.first());
-        Ok(selected.map(|s| s.url.clone()))
+        }
+        if captions.is_empty() && !direct_ok {
+            if let Ok(root) =
+                yt_media::visionos_response(&self.http, video_id, &self.hl, &self.gl).await
+            {
+                if let Ok(payload) = yt_media::parse_player_payload(&root) {
+                    direct_ok = true;
+                    captions = payload.captions;
+                }
+            }
+        }
+        if captions.is_empty() && !direct_ok {
+            let player = self
+                .rp
+                .query()
+                .player(video_id)
+                .await
+                .map_err(|e| anyhow!("Не удалось получить субтитры: {e}"))?;
+            captions = player
+                .subtitles
+                .iter()
+                .map(|s| CaptionTrack {
+                    lang: s.lang.clone(),
+                    name: s.lang_name.clone(),
+                    url: s.url.clone(),
+                    auto_generated: s.auto_generated,
+                })
+                .collect();
+        }
+        Ok(yt_media::select_caption_url(&captions, preferred_lang).map(str::to_string))
     }
 
     pub async fn home(&self) -> Result<HomeFeed> {
@@ -991,39 +1040,219 @@ impl Catalog {
         })
     }
 
+    /// Resolve the playable audio URL for `video_id` at `quality` ("low"/"medium"/"high").
     pub async fn resolve_stream(&self, video_id: &str, quality: &str) -> Result<String> {
-        let tv_err = match self.resolve_stream_tv(video_id).await {
-            Ok(url) => return Ok(url),
-            Err(e) => e,
-        };
+        Ok(self
+            .resolve_media(video_id, quality, "720p", false)
+            .await?
+            .audio_url)
+    }
+
+    /// Resolve audio (and optionally video) for `video_id` using the client cascade:
+    /// VISIONOS direct adaptive -> WEB_REMIX + EJS cipher -> TVHTML5 OAuth -> legacy.
+    pub async fn resolve_media(
+        &self,
+        video_id: &str,
+        audio_quality: &str,
+        video_quality: &str,
+        include_video: bool,
+    ) -> Result<ResolvedMedia> {
+        let mut errors: Vec<String> = Vec::new();
+
+        match yt_media::resolve_visionos_media(
+            &self.http,
+            video_id,
+            &self.hl,
+            &self.gl,
+            audio_quality,
+            video_quality,
+            include_video,
+        )
+        .await
+        {
+            Ok(media) => match yt_media::probe_media_url(&self.http, &media.audio_url).await {
+                Ok(()) => return Ok(media),
+                Err(e) => errors.push(format!("VISIONOS URL rejected: {e}")),
+            },
+            Err(e) => errors.push(format!("VISIONOS: {e}")),
+        }
+
+        let cookie = self.current_auth_cookie().unwrap_or_default();
+        match self.web_player(video_id).await {
+            Ok(player) => match yt_media::resolve_web_remix_media(
+                &self.http,
+                &self.storage_dir,
+                &player,
+                video_id,
+                &self.hl,
+                &self.gl,
+                &cookie,
+                audio_quality,
+                video_quality,
+                include_video,
+            )
+            .await
+            {
+                Ok(mut media) => {
+                    let proxy = self.stream_proxy().await?;
+                    // WEB_REMIX adaptive video URLs are often 403 on non-cookie sessions;
+                    // when video playback is requested, fall back to the muxed TV HTML5
+                    // 360p stream (itag 18, OAuth) for video tracks.
+                    if include_video && media.is_video_track && media.video_url.is_none() {
+                        if let Ok((url, len)) = self.resolve_stream_tv_info(video_id).await {
+                            if yt_media::probe_media_url_full(&self.http, &url, len)
+                                .await
+                                .is_ok()
+                            {
+                                media.video_url =
+                                    Some(proxy.register(&url, len, "video/mp4"));
+                                media.video_content_length = len;
+                                media.video_muxed = true;
+                                media.video_itag = Some(18);
+                                media.video_height = Some(360);
+                                media.video_mime = Some("video/mp4".into());
+                            }
+                        }
+                    }
+                    // WEB_REMIX googlevideo URLs only serve bounded Range chunks without a
+                    // browser session; route them through the local chunking proxy so mpv
+                    // gets a normal seekable HTTP stream.
+                    media.audio_url = proxy.register(
+                        &media.audio_url,
+                        media.audio_content_length,
+                        &media.audio_mime,
+                    );
+                    // A muxed progressive fallback (itag 18) also carries the 360p video
+                    // track; reuse it as the video stream for video-mode playback.
+                    if include_video
+                        && media.is_video_track
+                        && media.video_url.is_none()
+                        && media.audio_mime.to_ascii_lowercase().starts_with("video/")
+                    {
+                        media.video_url = Some(media.audio_url.clone());
+                        media.video_muxed = true;
+                        media.video_itag = Some(media.audio_itag);
+                        media.video_height = Some(360);
+                        media.video_mime = Some(media.audio_mime.clone());
+                    }
+                    if !media.video_muxed {
+                        if let Some(video) = media.video_url.clone() {
+                            let mime = media
+                                .video_mime
+                                .clone()
+                                .unwrap_or_else(|| "video/mp4".into());
+                            media.video_url = Some(proxy.register(
+                                &video,
+                                media.video_content_length,
+                                &mime,
+                            ));
+                        }
+                    }
+                    return Ok(media);
+                }
+                Err(e) => errors.push(format!("WEB_REMIX: {e}")),
+            },
+            Err(e) => errors.push(format!("WEB_REMIX player JS: {e}")),
+        }
+
+        match self.resolve_stream_tv_info(video_id).await {
+            Ok((url, content_length)) => match yt_media::probe_media_url_full(&self.http, &url, content_length).await {
+                Ok(()) => {
+                    let proxy_url = match self.stream_proxy().await {
+                        Ok(proxy) => proxy.register(&url, content_length, "video/mp4"),
+                        Err(_) => url,
+                    };
+                    return Ok(ResolvedMedia {
+                        video_id: video_id.to_string(),
+                        audio_url: proxy_url.clone(),
+                        audio_mime: "video/mp4".into(),
+                        audio_content_length: content_length,
+                        audio_itag: 18,
+                        audio_bitrate: 0,
+                        video_url: if include_video {
+                            Some(proxy_url)
+                        } else {
+                            None
+                        },
+                        video_mime: Some("video/mp4".into()),
+                        video_content_length: content_length,
+                        video_muxed: true,
+                        video_itag: Some(18),
+                        video_height: Some(360),
+                        hls_url: None,
+                        is_video_track: include_video,
+                        source: "tv".into(),
+                        captions: Vec::new(),
+                    })
+                }
+                Err(e) => errors.push(format!("TV URL rejected: {e}")),
+            },
+            Err(e) => errors.push(format!("TV: {e}")),
+        }
+
+        match self.resolve_stream_legacy(video_id, audio_quality).await {
+            Ok(mut media) => {
+                if let Ok(proxy) = self.stream_proxy().await {
+                    media.audio_url = proxy.register(
+                        &media.audio_url,
+                        media.audio_content_length,
+                        &media.audio_mime,
+                    );
+                }
+                return Ok(media);
+            }
+            Err(e) => errors.push(format!("legacy: {e}")),
+        }
+
+        Err(anyhow!("Не удалось получить поток: {}", errors.join("; ")))
+    }
+
+    async fn resolve_stream_legacy(&self, video_id: &str, quality: &str) -> Result<ResolvedMedia> {
         let preferred = if quality == "high" {
             StreamFilter::new().audio_max_bitrate(320_000)
         } else if quality == "low" {
-            StreamFilter::new().audio_max_bitrate(128_000).audio_formats(vec![AudioFormat::M4a])
+            StreamFilter::new()
+                .audio_max_bitrate(128_000)
+                .audio_formats(vec![AudioFormat::M4a])
         } else {
-            StreamFilter::new().audio_max_bitrate(192_000).audio_formats(vec![AudioFormat::M4a])
+            StreamFilter::new()
+                .audio_max_bitrate(192_000)
+                .audio_formats(vec![AudioFormat::M4a])
         };
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..3u64 {
             match self.rp.query().player(video_id).await {
                 Ok(player) => {
-                    if let Some(stream) = player.select_audio_stream(&preferred) {
-                        return Ok(stream.url.clone());
-                    }
                     let m4a = StreamFilter::new()
                         .audio_max_bitrate(192_000)
                         .audio_formats(vec![AudioFormat::M4a]);
-                    if let Some(stream) = player.select_audio_stream(&m4a) {
-                        return Ok(stream.url.clone());
-                    }
                     let any = StreamFilter::new()
                         .audio_max_bitrate(256_000)
                         .audio_formats(vec![AudioFormat::M4a, AudioFormat::Webm]);
-                    if let Some(stream) = player.select_audio_stream(&any) {
-                        return Ok(stream.url.clone());
-                    }
-                    if let Some(stream) = player.audio_streams.iter().max_by_key(|s| s.bitrate) {
-                        return Ok(stream.url.clone());
+                    let selected = player
+                        .select_audio_stream(&preferred)
+                        .or_else(|| player.select_audio_stream(&m4a))
+                        .or_else(|| player.select_audio_stream(&any))
+                        .or_else(|| player.audio_streams.iter().max_by_key(|s| s.bitrate));
+                    if let Some(stream) = selected {
+                        return Ok(ResolvedMedia {
+                            video_id: video_id.to_string(),
+                            audio_url: stream.url.clone(),
+                            audio_mime: stream.mime.clone(),
+                            audio_content_length: Some(stream.size),
+                            audio_itag: stream.itag,
+                            audio_bitrate: stream.bitrate,
+                            video_url: None,
+                            video_mime: None,
+                            video_content_length: None,
+                            video_muxed: false,
+                            video_itag: None,
+                            video_height: None,
+                            hls_url: None,
+                            is_video_track: false,
+                            source: "legacy".into(),
+                            captions: Vec::new(),
+                        });
                     }
                     last_err = Some(anyhow!("В треке нет доступного аудиопотока"));
                 }
@@ -1035,10 +1264,7 @@ impl Catalog {
                 tokio::time::sleep(Duration::from_millis(350 * (attempt + 1))).await;
             }
         }
-        Err(match last_err {
-            Some(e) => anyhow!("TV player failed: {tv_err:#}; legacy player failed: {e:#}"),
-            None => tv_err,
-        })
+        Err(last_err.unwrap_or_else(|| anyhow!("legacy player failed")))
     }
 
     pub async fn album_details(&self, album_id: &str) -> Result<DetailPage> {

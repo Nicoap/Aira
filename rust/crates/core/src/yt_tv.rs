@@ -91,6 +91,29 @@ pub async fn resolve_stream(
     gl: &str,
     player_js: &TvPlayerJs,
 ) -> Result<String> {
+    Ok(resolve_stream_with_len(
+        http,
+        storage_dir,
+        access_token,
+        video_id,
+        hl,
+        gl,
+        player_js,
+    )
+    .await?
+    .0)
+}
+
+/// Same as [`resolve_stream`], also returning the format's `contentLength` when present.
+pub async fn resolve_stream_with_len(
+    http: &reqwest::Client,
+    storage_dir: &Path,
+    access_token: &str,
+    video_id: &str,
+    hl: &str,
+    gl: &str,
+    player_js: &TvPlayerJs,
+) -> Result<(String, Option<u64>)> {
     let body = json!({
         "context": {
             "client": {
@@ -150,9 +173,15 @@ pub async fn resolve_stream(
         .iter()
         .max_by_key(|f| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0))
         .ok_or_else(|| anyhow!("TV player returned no usable formats"))?;
+    let content_length = format
+        .get("contentLength")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
     if let Some(url) = format.get("url").and_then(Value::as_str) {
         if !url.is_empty() {
-            return Ok(url.to_string());
+            return Ok((url.to_string(), content_length));
         }
     }
     let cipher = format
@@ -223,6 +252,194 @@ pub async fn resolve_stream(
         None => None,
     };
 
+    let mut sig_replaced = false;
+    for (key, value) in pairs.iter_mut() {
+        if *key == sig_param {
+            *value = sig_solved.clone();
+            sig_replaced = true;
+        } else if key == "n" {
+            if let Some(n) = &n_solved {
+                *value = n.clone();
+            }
+        }
+    }
+    if !sig_replaced {
+        pairs.push((sig_param, sig_solved));
+    }
+    let encoded_query = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    Ok((format!("{base}?{encoded_query}"), content_length))
+}
+
+/// Discover the WEB/WEB_REMIX player JS from the music watch page (with iframe_api
+/// fallback) and its signatureTimestamp. Used for solving `signatureCipher` on adaptive
+/// WEB_REMIX formats when the VISIONOS client is bot-gated and TV only returns format 18.
+pub async fn fetch_web_player_js(
+    http: &reqwest::Client,
+    video_id: &str,
+) -> Result<TvPlayerJs> {
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut candidates: Vec<String> = Vec::new();
+    let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
+    match http
+        .get(&watch_url)
+        .header(reqwest::header::USER_AGENT, CHROME_UA)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => match response.text().await {
+            Ok(html) => {
+                if let Ok(re) =
+                    regex::Regex::new(r#"/s/player/([A-Za-z0-9_-]{8})/(player_es6[^"'\\\s<>]*/base\.js)"#)
+                {
+                    if let Some(caps) = re.captures(&html) {
+                        candidates.push(format!(
+                            "https://www.youtube.com/s/player/{}/{}",
+                            &caps[1], &caps[2]
+                        ));
+                    }
+                }
+            }
+            Err(e) => last_err = Some(anyhow!("failed to read music watch page: {e}")),
+        },
+        Ok(response) => {
+            last_err = Some(anyhow!("music watch page returned HTTP {}", response.status()));
+        }
+        Err(e) => last_err = Some(anyhow!("music watch page request failed: {e}")),
+    }
+    if let Ok(response) = http
+        .get(IFRAME_API_URL)
+        .header(reqwest::header::USER_AGENT, CHROME_UA)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        if let Ok(text) = response.text().await {
+            if let Ok(hash_re) = regex::Regex::new(r"player[/\\]+([A-Za-z0-9_-]{8})[/\\]+") {
+                if let Some(hash) = hash_re.captures(&text).and_then(|c| c.get(1)) {
+                    let hash = hash.as_str();
+                    candidates.push(format!(
+                        "https://www.youtube.com/s/player/{hash}/player_es6.vflset/en_US/base.js"
+                    ));
+                    candidates.push(format!(
+                        "https://www.youtube.com/s/player/{hash}/player_es6_tcl.vflset/en_US/base.js"
+                    ));
+                }
+            }
+        }
+    }
+    for js_url in candidates {
+        match http
+            .get(&js_url)
+            .header(reqwest::header::USER_AGENT, CHROME_UA)
+            .timeout(Duration::from_secs(40))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => match response.text().await {
+                Ok(js) if js.len() > 10_000 => {
+                    let sts_re =
+                        regex::Regex::new(r#"(?:signatureTimestamp|sts)\s*[:=]\s*["']?(\d{5,8})"#)?;
+                    if let Some(signature_timestamp) = sts_re
+                        .captures(&js)
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| m.as_str().parse::<u64>().ok())
+                    {
+                        return Ok(TvPlayerJs {
+                            js,
+                            signature_timestamp,
+                        });
+                    }
+                    last_err = Some(anyhow!("player JS has no signatureTimestamp: {js_url}"));
+                }
+                Ok(_) => last_err = Some(anyhow!("player JS response too short: {js_url}")),
+                Err(e) => last_err = Some(anyhow!("failed to read player JS {js_url}: {e}")),
+            },
+            Ok(response) => {
+                last_err = Some(anyhow!(
+                    "player JS returned HTTP {}: {js_url}",
+                    response.status()
+                ));
+            }
+            Err(e) => last_err = Some(anyhow!("player JS request failed: {js_url}: {e}")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("could not locate web player JS")))
+}
+
+/// Parse a `signatureCipher` (s/sp/url), solve the `sig` and `n` challenges with EJS, and
+/// rebuild the playable googlevideo URL.
+pub async fn resolve_signature_cipher(
+    storage_dir: &Path,
+    player_js: &TvPlayerJs,
+    signature_cipher: &str,
+) -> Result<String> {
+    let mut cipher_s: Option<String> = None;
+    let mut cipher_url: Option<String> = None;
+    let mut sig_param = String::from("sig");
+    for part in signature_cipher.split('&') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        match key {
+            "s" => cipher_s = Some(percent_decode(value)),
+            "url" => cipher_url = Some(percent_decode(value)),
+            "sp" => {
+                let decoded = percent_decode(value);
+                if !decoded.is_empty() {
+                    sig_param = decoded;
+                }
+            }
+            _ => {}
+        }
+    }
+    let cipher_s = cipher_s.ok_or_else(|| anyhow!("signatureCipher has no s parameter"))?;
+    let cipher_url = cipher_url.ok_or_else(|| anyhow!("signatureCipher has no url parameter"))?;
+    let (base, query) = cipher_url
+        .split_once('?')
+        .map(|(b, q)| (b.to_string(), q.to_string()))
+        .unwrap_or((cipher_url.clone(), String::new()));
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|part| {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect();
+    let n_challenge = pairs
+        .iter()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.clone());
+
+    let storage = storage_dir.to_path_buf();
+    let player_source = player_js.js.clone();
+    let sig_challenge = cipher_s.clone();
+    let n_for_task = n_challenge.clone();
+    let solved = tokio::task::spawn_blocking(move || {
+        solve_challenges(&storage, &player_source, &sig_challenge, n_for_task.as_deref())
+    })
+    .await
+    .context("EJS solver task panicked")??;
+
+    let sig_solved = solved
+        .get(&cipher_s)
+        .cloned()
+        .ok_or_else(|| anyhow!("EJS solver returned no signature"))?;
+    let n_solved = match &n_challenge {
+        Some(n) => Some(
+            solved
+                .get(n)
+                .cloned()
+                .ok_or_else(|| anyhow!("EJS solver returned no n parameter"))?,
+        ),
+        None => None,
+    };
     let mut sig_replaced = false;
     for (key, value) in pairs.iter_mut() {
         if *key == sig_param {

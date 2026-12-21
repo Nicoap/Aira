@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -34,8 +35,9 @@ use aira_core::settings::{
 };
 use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
 use aira_core::{
-    app_data_dir, create_backup_with_queue_and_downloads, download_to_file, generate_local_mix, restore_backup,
-    AppSettings, Card, CardKind, Catalog, HomeFeed, LikeStatus, Store, Track,
+    app_data_dir, create_backup_with_queue_and_downloads, download_to_file_cancellable,
+    generate_local_mix, is_cancel_error, restore_backup, AppSettings, Card, CardKind, Catalog,
+    HomeFeed, LikeStatus, ResolvedMedia, Store, Track,
 };
 use aira_player::MpvPlayer;
 use aira_ui::{AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem};
@@ -482,11 +484,15 @@ fn main() -> anyhow::Result<()> {
         lyrics_seq: 0,
         lyrics_lines: Vec::new(),
         lyrics_active: -1,
+        lyrics_synced: false,
         radio_seq: 0,
         sponsor_seq: 0,
         skip_segments: Vec::new(),
         skip_tracker: SkipTracker::new(),
         downloading: HashSet::new(),
+        download_cancels: HashMap::new(),
+        player_video_mode: false,
+        stalled_since: None,
         sleep_deadline: None,
         sleep_end_of_track: false,
         saved_volume: volume,
@@ -2960,7 +2966,7 @@ enum UiEvent {
     StreamResolved {
         seq: u64,
         track: Track,
-        result: Result<String, String>,
+        result: Result<ResolvedMedia, String>,
     },
     Image {
         key: String,
@@ -2973,6 +2979,12 @@ enum UiEvent {
         result: Result<Vec<SkipSegment>, String>,
     },
     Platform(platform_win::WindowEvent),
+    DownloadProgress {
+        track_id: String,
+        title: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
     DownloadDone {
         track: Track,
         file_path: String,
@@ -3303,11 +3315,15 @@ struct AppState {
     lyrics_seq: u64,
     lyrics_lines: Vec<(u64, u64, String)>,
     lyrics_active: i32,
+    lyrics_synced: bool,
     radio_seq: u64,
     sponsor_seq: u64,
     skip_segments: Vec<SkipSegment>,
     skip_tracker: SkipTracker,
     downloading: HashSet<String>,
+    download_cancels: HashMap<String, Arc<AtomicBool>>,
+    player_video_mode: bool,
+    stalled_since: Option<Instant>,
     sleep_deadline: Option<Instant>,
     sleep_end_of_track: bool,
     saved_volume: f32,
@@ -4397,6 +4413,7 @@ impl AppState {
 
     fn apply_lyrics_document(&mut self, ui: &AppWindow, doc: &LyricsDocument, meta: &str) {
         let rich = doc.sync_type == "RICH_SYNCED";
+        self.lyrics_synced = doc.sync_type != "UNSYNCED" && !doc.lines.is_empty();
         self.lyrics_lines = doc
             .lines
             .iter()
@@ -4433,6 +4450,7 @@ impl AppState {
         ui.set_lyrics_active(-1);
         self.lyrics_lines.clear();
         self.lyrics_active = -1;
+        self.lyrics_synced = false;
         let provider = match self.settings.lyrics.provider {
             LyricsProvider::Lrclib => LyricsProviderId::Lrclib,
             LyricsProvider::BetterLyrics => LyricsProviderId::BetterLyrics,
@@ -5190,6 +5208,8 @@ impl AppState {
             let _ = player.stop();
         }
         self.player = None;
+        self.player_video_mode = false;
+        self.stalled_since = None;
         self.loaded_at = None;
         self.stream_retry_count = 0;
         self.ended = false;
@@ -5633,35 +5653,103 @@ impl AppState {
                 }
                 ui.set_is_loading(false);
                 match result {
-                    Ok(url) => {
-                        if self.player.is_none() {
-                            match MpvPlayer::new() {
+                    Ok(media) => {
+                        let want_video = self.settings.playback.watch_video_instead_of_playing_audio
+                            && media.is_video_track
+                            && (media.video_url.is_some() || media.hls_url.is_some());
+                        let (video_url, video_muxed) = if want_video {
+                            match (media.video_url.clone(), &media.hls_url) {
+                                (Some(v), _) if media.video_muxed => (Some(v), true),
+                                (Some(v), _) => (Some(v), false),
+                                (None, Some(hls)) => (Some(hls.clone()), true),
+                                (None, None) => (None, false),
+                            }
+                        } else {
+                            (None, false)
+                        };
+                        let want_video_window = video_url.is_some();
+                        if self.player.is_none() || self.player_video_mode != want_video_window {
+                            if let Some(p) = &self.player {
+                                let _ = p.stop();
+                            }
+                            self.player = None;
+                            let created = if want_video_window {
+                                MpvPlayer::new_video()
+                            } else {
+                                MpvPlayer::new()
+                            };
+                            match created {
                                 Ok(p) => {
-                                    let _ = p.set_volume(self.volume as f64 * 100.0);
-                                    let eq = &self.settings.equalizer;
-                                    let _ = p.set_equalizer(eq.enabled, eq.preamp, &eq.band_amps);
-                                    let _ = p.set_rate(self.settings.playback.playback_speed as f64);
                                     self.player = Some(p);
+                                    self.player_video_mode = want_video_window;
+                                    self.apply_playback_processing();
                                 }
                                 Err(e) => {
-                                    self.fail_playback(
-                                        ui,
-                                        "Ошибка: libmpv не найден",
-                                    );
+                                    self.fail_playback(ui, "Ошибка: libmpv не найден");
                                     eprintln!("[player] {e:#}");
                                     return;
                                 }
                             }
                         }
-                        let Some(player) = &self.player else { return };
-                        if let Err(e) = player.load(&url) {
-                            let _ = player.stop();
+                        let load_result = if let Some(player) = &self.player {
+                            if let Some(vu) = video_url.as_deref() {
+                                if video_muxed {
+                                    player.load(vu)
+                                } else {
+                                    player.load_with_audio(vu, Some(&media.audio_url))
+                                }
+                            } else {
+                                player.load(&media.audio_url)
+                            }
+                        } else {
+                            return;
+                        };
+                        let mut load_result = load_result;
+                        if load_result.is_err() && want_video_window {
+                            if let Some(player) = &self.player {
+                                let _ = player.stop();
+                            }
                             self.player = None;
+                            match MpvPlayer::new() {
+                                Ok(p) => {
+                                    self.player = Some(p);
+                                    self.player_video_mode = false;
+                                    self.apply_playback_processing();
+                                    if let Some(player) = &self.player {
+                                        load_result = player.load(&media.audio_url);
+                                    }
+                                }
+                                Err(e) => {
+                                    self.fail_playback(ui, "Ошибка: libmpv не найден");
+                                    eprintln!("[player] {e:#}");
+                                    return;
+                                }
+                            }
+                        }
+                        if let Err(e) = load_result {
+                            if let Some(player) = &self.player {
+                                let _ = player.stop();
+                            }
+                            self.player = None;
+                            self.player_video_mode = false;
                             self.fail_playback(ui, "Ошибка воспроизведения");
                             eprintln!("[player] {e:#}");
                             return;
                         }
-                        let _ = player.set_paused(false);
+                        if let Some(player) = &self.player {
+                            let _ = player.set_paused(false);
+                        }
+                        eprintln!(
+                            "[stream] resolved track={} source={} audio_itag={} audio_bitrate={} audio_ext={} video_itag={:?} video_height={:?} video={}",
+                            track.id,
+                            media.source,
+                            media.audio_itag,
+                            media.audio_bitrate,
+                            media.audio_extension(),
+                            media.video_itag,
+                            media.video_height,
+                            want_video_window
+                        );
                         if self.settings.privacy.local_tracking_enabled {
                             let _ = self.store.record_play(&track, 0);
                         } else {
@@ -5669,6 +5757,7 @@ impl AppState {
                         }
                         self.refresh_library(ui);
                         self.loaded_at = Some(Instant::now());
+                        self.stalled_since = None;
                         self.ended = false;
                         ui.set_is_playing(true);
                         self.discord_key.clear();
@@ -5685,6 +5774,7 @@ impl AppState {
                             let _ = player.stop();
                         }
                         self.player = None;
+                        self.player_video_mode = false;
                         self.fail_playback(ui, "Не удалось получить поток");
                         eprintln!("[stream] {e}");
                     }
@@ -5754,6 +5844,31 @@ impl AppState {
                     }
                 }
             }
+            UiEvent::DownloadProgress {
+                track_id,
+                title,
+                downloaded,
+                total,
+            } => {
+                if !self.downloading.contains(&track_id) {
+                    return;
+                }
+                let mb = downloaded as f64 / 1_048_576.0;
+                let text = match total.filter(|t| *t > 0) {
+                    Some(total) => {
+                        let pct = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
+                        format!(
+                            "Загрузка: {} — {}% ({:.1}/{:.1} МБ)",
+                            title,
+                            pct,
+                            mb,
+                            total as f64 / 1_048_576.0
+                        )
+                    }
+                    None => format!("Загрузка: {} — {:.1} МБ", title, mb),
+                };
+                ui.set_status_text(text.into());
+            }
             UiEvent::DownloadDone {
                 track,
                 file_path,
@@ -5761,6 +5876,7 @@ impl AppState {
                 result,
             } => {
                 self.downloading.remove(&track.id);
+                self.download_cancels.remove(&track.id);
                 match result {
                     Ok(bytes) => {
                         let now = std::time::SystemTime::now()
@@ -5786,8 +5902,12 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        ui.set_status_text(format!("Ошибка загрузки: {e}").into());
-                        eprintln!("[download] {}: {e}", track.id);
+                        if is_cancel_error(&e) {
+                            ui.set_status_text("Загрузка отменена".into());
+                        } else {
+                            ui.set_status_text(format!("Ошибка загрузки: {e}").into());
+                            eprintln!("[download] {}: {e}", track.id);
+                        }
                     }
                 }
             }
@@ -6455,6 +6575,8 @@ impl AppState {
         }
         self.loaded_at = None;
         self.ended = false;
+        self.stalled_since = None;
+        self.lyrics_synced = false;
         self.last_position_text = start_text;
         self.last_duration_text = dur_text;
         self.lyrics_seq += 1;
@@ -6473,6 +6595,8 @@ impl AppState {
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let quality = self.audio_quality.clone();
+        let video_quality = self.settings.playback.video_quality.as_str().to_string();
+        let include_video = self.settings.playback.watch_video_instead_of_playing_audio;
         let track_id = track.id.clone();
         if self.settings.sponsor_block.enabled {
             let categories: Vec<String> = self
@@ -6508,16 +6632,44 @@ impl AppState {
             .flatten()
             .filter(|r| Path::new(&r.file_path).exists())
         {
+            let file_path = record.file_path;
+            let audio_mime = if Path::new(&file_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4"))
+                .unwrap_or(false)
+            {
+                "audio/mp4"
+            } else {
+                "audio/webm"
+            };
             let _ = self.event_tx.send(UiEvent::StreamResolved {
                 seq,
                 track,
-                result: Ok(record.file_path),
+                result: Ok(ResolvedMedia {
+                    video_id: record.track.id.clone(),
+                    audio_url: file_path,
+                    audio_mime: audio_mime.into(),
+                    audio_content_length: None,
+                    audio_itag: 0,
+                    audio_bitrate: 0,
+                    video_url: None,
+                    video_mime: None,
+                    video_content_length: None,
+                    video_muxed: false,
+                    video_itag: None,
+                    video_height: None,
+                    hls_url: None,
+                    is_video_track: false,
+                    source: "download".into(),
+                    captions: Vec::new(),
+                }),
             });
             return;
         }
         self.runtime.spawn(async move {
             let result = catalog
-                .resolve_stream(&track_id, &quality)
+                .resolve_media(&track_id, &quality, &video_quality, include_video)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiEvent::StreamResolved { seq, track, result });
@@ -6757,7 +6909,12 @@ impl AppState {
 
     fn download_track(&mut self, ui: &AppWindow, track: Track) {
         if self.downloading.contains(&track.id) {
-            ui.set_status_text("Эта песня уже скачивается".into());
+            if let Some(flag) = self.download_cancels.get(&track.id) {
+                flag.store(true, Ordering::Relaxed);
+                ui.set_status_text("Отмена загрузки…".into());
+            } else {
+                ui.set_status_text("Эта песня уже скачивается".into());
+            }
             return;
         }
         if self.store.is_downloaded(&track.id) {
@@ -6781,32 +6938,76 @@ impl AppState {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        let dest = folder.join(format!("{safe_id}.webm"));
         self.downloading.insert(track.id.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download_cancels.insert(track.id.clone(), cancel.clone());
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let quality = self.settings.downloads.audio_quality.as_str().to_string();
+        let video_quality = self.settings.downloads.video_quality.as_str().to_string();
         let network_settings = self.settings.network.clone();
         let track_for_task = track.clone();
-        let dest_for_task = dest.clone();
+        ui.set_status_text(format!("Подготовка загрузки: {}…", track.title).into());
         self.runtime.spawn(async move {
-            let result = async {
-                let url = catalog
-                    .resolve_stream(&track_for_task.id, &quality)
+            let outcome: (Result<u64, String>, String) = async {
+                let media = match catalog
+                    .resolve_media(&track_for_task.id, &quality, &video_quality, false)
                     .await
-                    .map_err(|e| format!("{e:#}"))?;
-                let builder = network::client_builder(&network_settings).map_err(|e| format!("{e:#}"))?;
-                let client = builder.build().map_err(|e| format!("{e:#}"))?;
-                download_to_file(&client, &url, &dest_for_task, |_| {})
-                    .await
-                    .map_err(|e| format!("{e:#}"))
+                {
+                    Ok(media) => media,
+                    Err(e) => return (Err(format!("{e:#}")), String::new()),
+                };
+                let dest_for_task = folder.join(format!("{}.{}", safe_id, media.audio_extension()));
+                let builder = match network::client_builder(&network_settings) {
+                    Ok(builder) => builder,
+                    Err(e) => return (Err(format!("{e:#}")), dest_for_task.to_string_lossy().into_owned()),
+                };
+                let client = match builder.build() {
+                    Ok(client) => client,
+                    Err(e) => return (Err(format!("{e:#}")), dest_for_task.to_string_lossy().into_owned()),
+                };
+                let track_id = track_for_task.id.clone();
+                let title = track_for_task.title.clone();
+                let tx_progress = tx.clone();
+                let mut last_emit: Option<Instant> = None;
+                let mut last_pct: i64 = -2;
+                let result = download_to_file_cancellable(
+                    &client,
+                    &media.audio_url,
+                    &dest_for_task,
+                    |progress| {
+                        let now = Instant::now();
+                        let pct = progress
+                            .total
+                            .filter(|t| *t > 0)
+                            .map(|t| ((progress.downloaded.min(t) as f64 / t as f64) * 100.0) as i64)
+                            .unwrap_or(-1);
+                        let due = last_emit
+                            .map(|t| now.duration_since(t) >= Duration::from_millis(300))
+                            .unwrap_or(true);
+                        if due || pct != last_pct {
+                            last_emit = Some(now);
+                            last_pct = pct;
+                            let _ = tx_progress.send(UiEvent::DownloadProgress {
+                                track_id: track_id.clone(),
+                                title: title.clone(),
+                                downloaded: progress.downloaded,
+                                total: progress.total,
+                            });
+                        }
+                    },
+                    Some(cancel.as_ref()),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+                (result, dest_for_task.to_string_lossy().into_owned())
             }
             .await;
             let _ = tx.send(UiEvent::DownloadDone {
                 track: track_for_task,
-                file_path: dest_for_task.to_string_lossy().into_owned(),
+                file_path: outcome.1,
                 quality,
-                result,
+                result: outcome.0,
             });
         });
     }
@@ -7034,8 +7235,13 @@ impl AppState {
 
     fn stop_queue_end(&mut self, ui: &AppWindow) {
         self.ended = true;
+        self.stalled_since = None;
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
         self.last_is_playing = false;
         ui.set_is_playing(false);
+        ui.set_is_loading(false);
     }
 
     fn step_track(&mut self, ui: &AppWindow, delta: i32) -> bool {
@@ -7117,6 +7323,7 @@ impl AppState {
         if playing {
             self.ended = false;
         }
+        let previous_time = self.current_time;
         let mut time = ps.time.max(0.0);
         if let Some(target) = self.pending_seek_secs {
             let ready = self.loaded_at.map(|t| t.elapsed() >= Duration::from_millis(120)).unwrap_or(false);
@@ -7130,11 +7337,11 @@ impl AppState {
             }
         }
         self.current_time = time;
-        if !self.lyrics_lines.is_empty() {
+        if self.lyrics_synced && !self.lyrics_lines.is_empty() {
             let ms = (time.max(0.0) * 1000.0) as u64;
             let mut active = -1i32;
             for (i, (start, _, _)) in self.lyrics_lines.iter().enumerate() {
-                if *start > 0 && *start <= ms {
+                if *start <= ms {
                     active = i as i32;
                 }
             }
@@ -7219,12 +7426,56 @@ impl AppState {
         }
 
         let loaded_long_enough = load_elapsed >= 1.5;
-        // `core-idle` is true when playback is merely paused; only treat idle
-        // as end-of-track when the player is not paused.
-        if !self.ended
+        let dur = self.duration;
+        let near_end = dur <= 0.5 || time >= dur - 2.0;
+        let stalled_mid_stream = !self.ended
             && loaded_long_enough
-            && (ps.eof || (ps.idle && !ps.paused && time > 0.5))
-        {
+            && ps.idle
+            && !ps.paused
+            && !ps.eof
+            && dur > 0.5
+            && time > 0.5
+            && !near_end;
+        if stalled_mid_stream {
+            let since = *self.stalled_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(1200) {
+                self.stalled_since = None;
+                if self.stream_retry_count < 2 {
+                    self.stream_retry_count += 1;
+                    let retry = self.stream_retry_count;
+                    if let (Some(track), Some(idx)) =
+                        (self.current_track.clone(), self.queue_index)
+                    {
+                        let queue = self.queue.clone();
+                        self.play_track(ui, track, queue, idx);
+                        self.stream_retry_count = retry;
+                    }
+                    return;
+                }
+                self.ended = true;
+                if let Some(player) = &self.player {
+                    let _ = player.stop();
+                }
+                self.player = None;
+                self.player_video_mode = false;
+                ui.set_is_playing(false);
+                ui.set_is_loading(false);
+                ui.set_status_text("Failed to play track".into());
+                return;
+            }
+        } else {
+            self.stalled_since = None;
+        }
+        // `core-idle` is true when playback is merely paused; only treat idle
+        // as end-of-track when the player is not paused and playback reached the end.
+        let reached_end = ps.eof
+            || (ps.idle
+                && !ps.paused
+                && ((dur > 0.5
+                    && (time >= dur - 2.0
+                        || (time <= 0.5 && previous_time >= dur - 2.0)))
+                    || (dur <= 0.5 && time > 0.5)));
+        if !self.ended && loaded_long_enough && reached_end {
             self.ended = true;
             if self.sleep_end_of_track {
                 if let Some(player) = &self.player {

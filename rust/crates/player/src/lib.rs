@@ -42,7 +42,17 @@ pub struct MpvPlayer {
 
 // The player is only used from the UI thread. Keeping the marker explicit documents that.
 impl MpvPlayer {
+    /// Creates an audio-only player (`vo=null`, video track disabled).
     pub fn new() -> Result<Self> {
+        Self::new_with_video(false)
+    }
+
+    /// Creates a player that renders video in its own mpv window.
+    pub fn new_video() -> Result<Self> {
+        Self::new_with_video(true)
+    }
+
+    fn new_with_video(video: bool) -> Result<Self> {
         let path = find_libmpv().context(
             "libmpv-2.dll не найден. Запустите rust/scripts/fetch-mpv.ps1 или задайте AIRA_MPV_DLL",
         )?;
@@ -83,10 +93,8 @@ impl MpvPlayer {
                 ("osc", "no"),
                 ("load-scripts", "no"),
                 ("ytdl", "no"),
-                ("vo", "null"),
-                ("vid", "no"),
+                ("osd-level", "0"),
                 ("audio-display", "no"),
-                ("force-window", "no"),
                 ("idle", "yes"),
                 ("keep-open", "no"),
                 ("cache", "yes"),
@@ -94,13 +102,25 @@ impl MpvPlayer {
                 ("demuxer-max-back-bytes", "8MiB"),
                 ("audio-client-name", "Aira"),
                 ("hwdec", "no"),
-                // Googlevideo rejects missing or open-ended Range ("bytes=0-") with HTTP 403.
-                // A finite initial chunk is accepted (HTTP 206); use 1 MiB for the first request.
-                ("http-header-fields", "Range: bytes=0-1048575"),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+            if video {
+                opts.push(("vo".into(), "gpu".into()));
+                opts.push(("vid".into(), "auto".into()));
+                opts.push(("force-window".into(), "yes".into()));
+                opts.push(("title".into(), "Aira Video".into()));
+                opts.push(("geometry".into(), "960x540".into()));
+                opts.push(("keepaspect".into(), "yes".into()));
+            } else {
+                opts.push(("vo".into(), "null".into()));
+                opts.push(("vid".into(), "no".into()));
+                opts.push(("force-window".into(), "no".into()));
+                // Older googlevideo responses reject missing/open-ended Range with HTTP 403.
+                // Format-local URLs are fetched through mpv's own seekable curl stream; the
+                // resolver appends `range=0-<clen>` where the API format exposes a length.
+            }
 
             // Opt-in diagnostic logging: AIRA_MPV_LOG=<path> makes libmpv write its log there.
             if let Ok(path) = std::env::var("AIRA_MPV_LOG") {
@@ -206,6 +226,52 @@ impl MpvPlayer {
         self.command(&["loadfile", url, "replace"])
     }
 
+    /// Loads a URL with an optional finite `Range: bytes=0-<end>` header. Some googlevideo
+    /// WEB_REMIX URLs reject requests without a finite Range header (HTTP 403).
+    pub fn load_with_range(&self, url: &str, range_end: Option<u64>) -> Result<()> {
+        let options = range_end.map(|end| format!("http-header-fields=Range: bytes=0-{end}"));
+        match options.as_deref() {
+            Some(opts) => self.command(&["loadfile", url, "replace", "-1", opts]),
+            None => self.load(url),
+        }
+    }
+
+    /// Loads a video URL together with a separate audio-only URL (YouTube adaptive DASH
+    /// formats). When `audio_url` is `None` or equals `video_url`, only the video file
+    /// (already muxed) is loaded.
+    pub fn load_with_audio(&self, video_url: &str, audio_url: Option<&str>) -> Result<()> {
+        self.load_with_audio_range(video_url, None, audio_url, None)
+    }
+
+    pub fn load_with_audio_range(
+        &self,
+        video_url: &str,
+        video_range_end: Option<u64>,
+        audio_url: Option<&str>,
+        audio_range_end: Option<u64>,
+    ) -> Result<()> {
+        let external_audio = audio_url.filter(|a| !a.is_empty() && *a != video_url);
+        let range_end = match (video_range_end, audio_range_end) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mut options: Vec<String> = Vec::new();
+        if let Some(end) = range_end {
+            options.push(format!("http-header-fields=Range: bytes=0-{end}"));
+        }
+        if let Some(audio) = external_audio {
+            let escaped = audio.replace('\\', "\\\\").replace(',', "\\,");
+            options.push(format!("audio-file={escaped}"));
+        }
+        if options.is_empty() {
+            return self.load(video_url);
+        }
+        let joined = options.join(",");
+        self.command(&["loadfile", video_url, "replace", "-1", &joined])
+    }
+
     pub fn stop(&self) -> Result<()> {
         let _ = self.command(&["stop"]);
         Ok(())
@@ -248,7 +314,9 @@ impl MpvPlayer {
 
     /// Apply a 10-band graphic equalizer with preamp using mpv's libavfilter graph.
     pub fn set_equalizer(&self, enabled: bool, preamp_db: f32, bands: &[f32; 10]) -> Result<()> {
-        const FREQS: [f32; 10] = [31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+        const FREQS: [f32; 10] = [
+            31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+        ];
         if !enabled || (preamp_db.abs() < 0.01 && bands.iter().all(|g| g.abs() < 0.01)) {
             return self.clear_audio_filter();
         }
@@ -258,7 +326,10 @@ impl MpvPlayer {
         }
         for (i, gain) in bands.iter().enumerate() {
             if gain.abs() > 0.01 {
-                filters.push(format!("equalizer=f={:.2}:t=q:w=1.0:g={:.2}", FREQS[i], gain));
+                filters.push(format!(
+                    "equalizer=f={:.2}:t=q:w=1.0:g={:.2}",
+                    FREQS[i], gain
+                ));
             }
         }
         if filters.is_empty() {

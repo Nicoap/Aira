@@ -11,7 +11,9 @@ pub mod scrobble;
 pub mod settings;
 pub mod sponsorblock;
 pub mod store;
+pub mod stream_proxy;
 pub mod theme;
+pub mod yt_media;
 pub mod yt_tv;
 
 pub use backup::{
@@ -21,13 +23,17 @@ pub use backup::{
 pub use catalog::Catalog;
 pub use discovery::{generate_genre_mix, generate_local_mix, listening_analytics, ListeningAnalytics};
 pub use discord::{DiscordActivity, DiscordRpc, DiscordRpcSettings};
-pub use downloads::{download_to_file, DownloadProgress};
+pub use downloads::{
+    download_to_file, download_to_file_cancellable, is_cancel_error, is_download_cancelled,
+    DownloadProgress,
+};
 pub use lyrics::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
 pub use models::{Card, CardKind, HomeFeed, HomeSection, LikeStatus, Track};
 pub use scrobble::{ScrobbleManager, ScrobbleSettings};
 pub use settings::AppSettings;
 pub use sponsorblock::{SkipSegment, SkipTracker, SponsorBlockClient};
 pub use store::Store;
+pub use yt_media::{CaptionTrack, ResolvedMedia};
 pub use theme::{
     find_theme_preset, Rgba, Theme, ThemeColors, ThemeInput, WavoraPalette, WavoraThemePreset,
     WAVORA_THEME_PRESETS,

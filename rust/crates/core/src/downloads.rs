@@ -1,9 +1,22 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 use reqwest::header::{CONTENT_RANGE, RANGE};
+
+/// Optional cooperative cancellation flag for [`download_to_file_cancellable`].
+pub fn is_download_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel
+        .map(|flag| flag.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// Returns true when an error string produced by the downloader represents cancellation.
+pub fn is_cancel_error(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("cancelled")
+}
 
 /// Aira downloads large remote media in bounded HTTP Range chunks.
 ///
@@ -52,11 +65,29 @@ pub async fn download_to_file<F>(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<u64>
 where
     F: FnMut(DownloadProgress),
 {
+    download_to_file_cancellable(client, url, dest, on_progress, None).await
+}
+
+/// Same as [`download_to_file`], with an optional cooperative cancel flag. On cancellation
+/// the partial `.part` file is removed and an error containing "cancelled" is returned.
+pub async fn download_to_file_cancellable<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    mut on_progress: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<u64>
+where
+    F: FnMut(DownloadProgress),
+{
+    if is_download_cancelled(cancel) {
+        bail!("download cancelled");
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating download directory {}", parent.display()))?;
@@ -67,7 +98,7 @@ where
     let mut file = File::create(&temp_path)
         .with_context(|| format!("creating {}", temp_path.display()))?;
 
-    let result = download_chunks(client, url, &mut file, &mut on_progress).await;
+    let result = download_chunks(client, url, &mut file, &mut on_progress, cancel).await;
     let downloaded = match result {
         Ok(downloaded) => downloaded,
         Err(err) => {
@@ -120,6 +151,7 @@ async fn download_chunks<F>(
     url: &str,
     file: &mut File,
     on_progress: &mut F,
+    cancel: Option<&AtomicBool>,
 ) -> Result<u64>
 where
     F: FnMut(DownloadProgress),
@@ -129,6 +161,9 @@ where
     let mut total: Option<u64> = None;
 
     loop {
+        if is_download_cancelled(cancel) {
+            bail!("download cancelled");
+        }
         let end = start.saturating_add(DOWNLOAD_CHUNK_BYTES - 1);
         let mut response = client
             .get(url)
@@ -194,6 +229,9 @@ where
                 total = response.content_length();
             }
             while let Some(chunk) = response.chunk().await.context("reading download body")? {
+                if is_download_cancelled(cancel) {
+                    bail!("download cancelled");
+                }
                 file.write_all(&chunk)
                     .context("writing downloaded data")?;
                 downloaded += chunk.len() as u64;
@@ -205,12 +243,18 @@ where
                     }
                 }
                 on_progress(DownloadProgress { downloaded, total });
+                if is_download_cancelled(cancel) {
+                    bail!("download cancelled");
+                }
             }
             break;
         }
 
         let mut received_this_chunk = 0u64;
         while let Some(chunk) = response.chunk().await.context("reading download chunk")? {
+            if is_download_cancelled(cancel) {
+                bail!("download cancelled");
+            }
             file.write_all(&chunk)
                 .context("writing downloaded chunk")?;
             let len = chunk.len() as u64;
@@ -224,6 +268,9 @@ where
                 }
             }
             on_progress(DownloadProgress { downloaded, total });
+            if is_download_cancelled(cancel) {
+                bail!("download cancelled");
+            }
         }
 
         if received_this_chunk == 0 {
@@ -516,6 +563,33 @@ mod tests {
             .unwrap();
         assert_eq!(downloaded, 4);
         assert_eq!(std::fs::read(&dest).unwrap(), b"wxyz");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancellation_cleans_partial_file_and_reports_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let server = MockHttp::start(|_| response("200 OK", "", b"abcdef"));
+        let client = reqwest::Client::new();
+        let (dir, dest) = temp_download_path("cancel");
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_cb = flag.clone();
+        let error = download_to_file_cancellable(
+            &client,
+            &server.url("/full"),
+            &dest,
+            |_| {
+                flag_for_cb.store(true, Ordering::SeqCst);
+            },
+            Some(flag.as_ref()),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_cancel_error(&format!("{error:#}")), "{error:#}");
+        assert!(!dest.exists());
+        assert!(!dest.with_file_name("track.bin.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
