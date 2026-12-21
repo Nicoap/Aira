@@ -9,3 +9,6 @@ slint.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
+
+[dev-dependencies]
+i-slint-backend-testing = { version = "1.19.1", features = ["renderer-skia"] }

@@ -865,6 +865,7 @@ fn main() -> anyhow::Result<()> {
         play_seq: 0,
         login_seq: 0,
         rating_status_seq: 0,
+        artist_seq: 0,
         song_info_seq: 0,
         song_info_cache: HashMap::new(),
         image_cache: HashMap::new(),
@@ -2273,16 +2274,18 @@ fn install_callbacks(
                 return;
             }
             let name = name.to_string();
-            let s = st.borrow_mut();
-            let catalog = s.catalog.clone();
-            let tx = s.event_tx.clone();
-            s.runtime.spawn(async move {
+            let (seq, catalog, tx, runtime) = {
+                let mut s = st.borrow_mut();
+                s.artist_seq = next_request_seq(&mut s.artist_seq);
+                (s.artist_seq, s.catalog.clone(), s.event_tx.clone(), s.runtime.clone())
+            };
+            runtime.spawn(async move {
                 let result = catalog
                     .find_artist(&name)
                     .await
                     .map(|o| o.map(|c| c.id))
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(UiEvent::OpenArtist(result));
+                let _ = tx.send(UiEvent::OpenArtist { seq, result });
             });
         });
     }
@@ -3858,7 +3861,7 @@ enum UiEvent {
     },
     SessionRestore(Result<(), String>),
     AccountProfile(Result<FetchedAccountProfile, String>),
-    OpenArtist(Result<Option<String>, String>),
+    OpenArtist { seq: u64, result: Result<Option<String>, String> },
     RemoteLibrary {
         started_at: i64,
         liked: Result<RemoteCollection<Track>, String>,
@@ -4341,6 +4344,7 @@ struct AppState {
     play_seq: u64,
     login_seq: u64,
     rating_status_seq: u64,
+    artist_seq: u64,
     song_info_seq: u64,
     song_info_cache: HashMap<String, SongInfo>,
     image_cache: HashMap<String, Image>,
@@ -6134,6 +6138,11 @@ impl AppState {
 
     fn row_card_list_mut(&mut self, list: &str) -> Option<&mut CardList> {
         match list {
+            "home-quick" => Some(&mut self.quick),
+            "home-row1" => Some(&mut self.rows[0]),
+            "home-row2" => Some(&mut self.rows[1]),
+            "home-row3" => Some(&mut self.rows[2]),
+            "home-row4" => Some(&mut self.rows[3]),
             "search" => Some(&mut self.search),
             "search-videos" => Some(&mut self.search_videos),
             "detail" => Some(&mut self.detail_tracks),
@@ -6153,6 +6162,11 @@ impl AppState {
 
     fn row_track(&self, list: &str, idx: usize) -> Option<Track> {
         let cl = match list {
+            "home-quick" => &self.quick,
+            "home-row1" => &self.rows[0],
+            "home-row2" => &self.rows[1],
+            "home-row3" => &self.rows[2],
+            "home-row4" => &self.rows[3],
             "search" => &self.search,
             "search-videos" => &self.search_videos,
             "detail" => &self.detail_tracks,
@@ -6785,6 +6799,26 @@ impl AppState {
         (Image::default(), Some(key))
     }
 
+    /// Artist text that is clickable on a card subtitle. Track cards carry the real artists string;
+    /// album cards show "Artist" or "Artist • Year" in the subtitle, so strip metadata suffixes and
+    /// ignore generic type labels. Playlists and artist cards do not display an author line.
+    fn card_artist_text(card: &Card) -> String {
+        if let Some(track) = &card.track {
+            return track.artists.trim().to_string();
+        }
+        if card.kind == CardKind::Album {
+            let head = card.subtitle.split(" • ").next().unwrap_or("").trim();
+            if !head.is_empty()
+                && !head.starts_with('•')
+                && !head.eq_ignore_ascii_case("album")
+                && head != "Альбом"
+            {
+                return head.to_string();
+            }
+        }
+        String::new()
+    }
+
     fn build_cards(&mut self, cards: &[Card], size: u32) -> (Vec<CardItem>, Vec<Option<String>>) {
         let mut items = Vec::with_capacity(cards.len());
         let mut keys = Vec::with_capacity(cards.len());
@@ -6807,12 +6841,7 @@ impl AppState {
                 id: card.key.clone().into(),
                 title: card.title.clone().into(),
                 subtitle: card.subtitle.clone().into(),
-                artists: card
-                    .track
-                    .as_ref()
-                    .map(|t| t.artists.clone())
-                    .unwrap_or_default()
-                    .into(),
+                artists: Self::card_artist_text(card).into(),
                 cover,
                 is_round: card.round,
                 liked,
@@ -8070,17 +8099,23 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::OpenArtist(result) => match result {
-                Ok(Some(id)) => {
-                    self.open_detail(ui, CardKind::Artist, id);
+            UiEvent::OpenArtist { seq, result } => {
+                // A newer artist click supersedes older in-flight lookups.
+                if !is_current_request(self.artist_seq, seq) {
+                    return;
                 }
-                Ok(None) => {
-                    ui.set_status_text(self.tr("artist_not_found").into());
+                match result {
+                    Ok(Some(id)) => {
+                        self.open_detail(ui, CardKind::Artist, id);
+                    }
+                    Ok(None) => {
+                        ui.set_status_text(self.tr("artist_not_found").into());
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_artist")).into());
+                    }
                 }
-                Err(e) => {
-                    ui.set_status_text(format!("{}: {e}", self.tr("error_artist")).into());
-                }
-            },
+            }
             UiEvent::RemoteLibrary {
                 started_at,
                 liked,
@@ -11591,6 +11626,55 @@ mod tests {
             duration_secs: Some(180),
             thumbnail: None,
         }
+    }
+
+    #[test]
+    fn card_artist_text_covers_tracks_albums_and_generic_labels() {
+        let mut track = track("t1");
+        track.artists = "Artist A, Artist B".into();
+        let track_card = Card {
+            key: "track:t1".into(),
+            kind: CardKind::Track,
+            id: "t1".into(),
+            title: "Song".into(),
+            subtitle: track.subtitle(),
+            thumbnail: None,
+            round: false,
+            track: Some(track),
+        };
+        assert_eq!(AppState::card_artist_text(&track_card), "Artist A, Artist B");
+
+        let album_card = Card {
+            key: "album:a1".into(),
+            kind: CardKind::Album,
+            id: "a1".into(),
+            title: "Record".into(),
+            subtitle: "Artist A • 2024".into(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        };
+        assert_eq!(AppState::card_artist_text(&album_card), "Artist A");
+
+        for subtitle in ["Album", "Альбом", "• 2024"] {
+            let generic = Card {
+                subtitle: subtitle.into(),
+                ..album_card.clone()
+            };
+            assert_eq!(AppState::card_artist_text(&generic), "", "subtitle={subtitle}");
+        }
+
+        let playlist_card = Card {
+            key: "playlist:p1".into(),
+            kind: CardKind::Playlist,
+            id: "p1".into(),
+            title: "Mix".into(),
+            subtitle: "Artist A • 12 tracks".into(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        };
+        assert_eq!(AppState::card_artist_text(&playlist_card), "");
     }
 
     #[test]

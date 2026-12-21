@@ -614,20 +614,40 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Resolve a free-form artist name (from a track row) to an artist card via search.
+    /// Resolve a free-form artist credit (from a track/card row) to an artist card via search.
+    /// Track substrings are joined as "A, B" and videos may use "A feat. B"; split those credits'
+    /// search candidates first so the first credited artist is opened instead of an unrelated first
+    /// search hit for the whole combined string.
     pub async fn find_artist(&self, name: &str) -> Result<Option<Card>> {
         let query = name.trim();
         if query.is_empty() {
             return Ok(None);
         }
-        let r = self.rp.query().music_search_artists(query).await.map_err(|e| anyhow!("{e}"))?;
-        let cards: Vec<Card> = r.items.items.iter().map(artist_card).collect();
-        let needle = query.to_lowercase();
-        Ok(cards
-            .iter()
-            .find(|c| c.title.to_lowercase() == needle)
-            .or_else(|| cards.first())
-            .cloned())
+        let candidates = artist_credit_candidates(query);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        for (index, candidate) in candidates.iter().enumerate() {
+            let r = self
+                .rp
+                .query()
+                .music_search_artists(candidate)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let cards: Vec<Card> = r.items.items.iter().map(artist_card).collect();
+            let needle = candidate.to_lowercase();
+            if let Some(exact) = cards.iter().find(|c| c.title.trim().to_lowercase() == needle) {
+                return Ok(Some(exact.clone()));
+            }
+            // Preserve the legacy single-name fallback for slightly different display names, but
+            // only for the first clean credit candidate (never for the raw combined string).
+            if index == 0 {
+                if let Some(first) = cards.first() {
+                    return Ok(Some(first.clone()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub async fn suggestions(&self, query: &str) -> Result<SearchSuggestion> {
@@ -2212,6 +2232,46 @@ fn playlist_card(item: &MusicPlaylistItem) -> Card {
     }
 }
 
+/// Split an artist credit line into search candidates in priority order.
+/// Handles comma/semicolon/ampersand/slash lists and common "feat." markers while preserving the
+/// original spelling. Duplicates are removed case-insensitively.
+fn artist_credit_candidates(name: &str) -> Vec<String> {
+    fn ascii_lower(s: &str) -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c })
+            .collect()
+    }
+    fn push_unique(out: &mut Vec<String>, raw: &str) {
+        let value = raw.trim();
+        if !value.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(value)) {
+            out.push(value.to_string());
+        }
+    }
+    const FEAT_MARKERS: [&str; 6] = [" featuring ", " feat. ", " feat ", " ft. ", " ft ", " with "];
+    let mut out = Vec::new();
+    for chunk in name.split([',', ';', '&', '/']) {
+        let mut rest = chunk;
+        loop {
+            let lower = ascii_lower(rest);
+            let marker = FEAT_MARKERS
+                .iter()
+                .filter_map(|m| lower.find(m).map(|idx| (idx, m.len())))
+                .min_by_key(|(idx, _)| *idx);
+            match marker {
+                Some((idx, len)) => {
+                    push_unique(&mut out, &rest[..idx]);
+                    rest = &rest[idx + len..];
+                }
+                None => {
+                    push_unique(&mut out, rest);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn album_type_label(album_type: AlbumType) -> &'static str {
     match album_type {
         AlbumType::Single => "Single",
@@ -2263,6 +2323,24 @@ fn compact_number(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn artist_credit_candidates_split_lists_and_feat_markers() {
+        assert_eq!(
+            artist_credit_candidates("Artist A, Artist B"),
+            vec!["Artist A", "Artist B"]
+        );
+        assert_eq!(
+            artist_credit_candidates("Artist A feat. Artist B & Artist C"),
+            vec!["Artist A", "Artist B", "Artist C"]
+        );
+        assert_eq!(
+            artist_credit_candidates("Artist A FT Artist B / Artist C; artist a"),
+            vec!["Artist A", "Artist B", "Artist C"]
+        );
+        assert_eq!(artist_credit_candidates("Solo Artist"), vec!["Solo Artist"]);
+        assert!(artist_credit_candidates("  , ;  ").is_empty());
+    }
+
     #[test]
     fn track_subtitle_for_test() {
         let t = Track {

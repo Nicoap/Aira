@@ -674,11 +674,24 @@ component MediaCard inherits Rectangle {
     in property <CardItem> item;
     in property <length> art-size: 156px;
     callback clicked();
+    callback artist-clicked(string);
+    callback context-menu();
 
     width: 176px;
     height: root.art-size + 76px;
     background: transparent;
 
+    // Track/card hit layer declared before content so the artist touch area above it wins,
+    // matching TrackRow; right-click opens the shared track context menu.
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        clicked => { root.clicked(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu();
+            }
+        }
+    }
     Rectangle {
         x: 10px; y: ta.has-hover ? 6px : 10px;
         width: root.art-size; height: root.art-size;
@@ -725,21 +738,32 @@ component MediaCard inherits Rectangle {
         horizontal-alignment: left;
         animate color { duration: 170ms; easing: ease-out; }
     }
-    Text {
+    Rectangle {
         x: 10px; y: root.art-size + 42px;
-        width: root.art-size;
-        text: root.item.subtitle;
-        color: Theme.on-surface-variant;
-        font-family: "Poppins";
-        font-size: 11px;
-        font-weight: 500;
-        overflow: elide;
-        wrap: no-wrap;
-        horizontal-alignment: left;
-    }
-    ta := TouchArea {
-        x: 0; y: 0; width: 100%; height: 100%;
-        clicked => { root.clicked(); }
+        width: root.art-size; height: 16px;
+        background: transparent;
+        Text {
+            width: 100%; height: 100%;
+            text: root.item.subtitle;
+            color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
+            font-family: "Poppins";
+            font-size: 11px;
+            font-weight: 500;
+            overflow: elide;
+            wrap: no-wrap;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+        }
+        artist-ta := TouchArea {
+            width: 100%; height: 100%;
+            visible: root.item.artists != "";
+            clicked => { root.artist-clicked(root.item.artists); }
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.context-menu();
+                }
+            }
+        }
     }
 }
 
@@ -842,6 +866,11 @@ component TrackRow inherits Rectangle {
                 artist-ta := TouchArea {
                     width: 100%; height: 100%;
                     clicked => { if (root.item.artists != "") { root.artist-clicked(); } }
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            root.context-menu();
+                        }
+                    }
                 }
             }
         }
@@ -971,6 +1000,11 @@ component QueueRow inherits Rectangle {
                 artist-ta := TouchArea {
                     width: 100%; height: 100%;
                     clicked => { if (root.item.artists != "") { root.artist-clicked(); } }
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            root.context-menu();
+                        }
+                    }
                 }
             }
         }
@@ -1002,6 +1036,8 @@ component CardRow inherits VerticalLayout {
     in property <string> heading;
     in property <[CardItem]> items;
     callback card-clicked(int);
+    callback artist-clicked(string);
+    callback context-menu(int);
 
     spacing: 8px;
     HorizontalLayout {
@@ -1041,6 +1077,8 @@ component CardRow inherits VerticalLayout {
                 for item[idx] in root.items : MediaCard {
                     item: item;
                     clicked => { root.card-clicked(idx); }
+                    artist-clicked(name) => { root.artist-clicked(name); }
+                    context-menu => { root.context-menu(idx); }
                 }
             }
         }
@@ -1079,6 +1117,8 @@ component CardGrid inherits Rectangle {
     in property <length> cell-width: 176px;
     in property <length> cell-height: 240px;
     callback card-clicked(int);
+    callback artist-clicked(string);
+    callback context-menu(int);
 
     property <float> cols: max(1, Math.floor(self.width / (root.cell-width + 8px)));
     width: 100%;
@@ -1090,6 +1130,8 @@ component CardGrid inherits Rectangle {
         y: Math.floor(idx / root.cols) * root.cell-height;
         item: item;
         clicked => { root.card-clicked(idx); }
+        artist-clicked(name) => { root.artist-clicked(name); }
+        context-menu => { root.context-menu(idx); }
     }
 }
 
@@ -2283,16 +2325,25 @@ component NowPlayingPanel inherits Rectangle {
                         overflow: elide;
                         wrap: no-wrap;
                     }
-                    Text {
-                        width: 100%;
-                        text: root.subtitle;
-                        color: Theme.on-surface-variant;
-                        font-family: "Poppins";
-                        font-size: 17px;
-                        font-weight: 500;
-                        horizontal-alignment: left;
-                        overflow: elide;
-                        wrap: no-wrap;
+                    Rectangle {
+                        width: 100%; height: 26px; background: transparent;
+                        Text {
+                            width: 100%; height: 100%;
+                            text: root.subtitle;
+                            color: np-compact-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 17px;
+                            font-weight: 500;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                        np-compact-artist-ta := TouchArea {
+                            width: 100%; height: 100%;
+                            visible: root.subtitle != "" && root.current-id != "";
+                            clicked => { root.open-artist(root.subtitle); }
+                        }
                     }
                 }
                 IconButton {
@@ -2438,17 +2489,25 @@ component NowPlayingPanel inherits Rectangle {
                             overflow: elide;
                             wrap: no-wrap;
                         }
-                        Text {
-                            width: 100%;
-                            min-width: 0px;
-                            text: root.subtitle == "" ? " " : root.subtitle;
-                            color: Theme.on-surface-variant;
-                            font-family: "Poppins";
-                            font-size: 18px;
-                            font-weight: 500;
-                            horizontal-alignment: left;
-                            overflow: elide;
-                            wrap: no-wrap;
+                        Rectangle {
+                            width: 100%; height: 28px; background: transparent;
+                            Text {
+                                width: 100%; height: 100%;
+                                text: root.subtitle == "" ? " " : root.subtitle;
+                                color: np-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
+                                font-family: "Poppins";
+                                font-size: 18px;
+                                font-weight: 500;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                wrap: no-wrap;
+                            }
+                            np-artist-ta := TouchArea {
+                                width: 100%; height: 100%;
+                                visible: root.subtitle != "" && root.current-id != "";
+                                clicked => { root.open-artist(root.subtitle); }
+                            }
                         }
                     }
                     Rectangle { width: 12px; }
@@ -2700,6 +2759,7 @@ component MiniPlayerBar inherits Rectangle {
     in property <color> accent: Theme.primary;
 
     callback open-now-playing();
+    callback open-artist(string);
     callback toggle-play();
     callback prev-track();
     callback next-track();
@@ -2774,17 +2834,25 @@ component MiniPlayerBar inherits Rectangle {
                     overflow: elide;
                     wrap: no-wrap;
                 }
-                Text {
-                    text: root.subtitle;
-                    width: 100%;
-                    min-width: 0px;
-                    color: Theme.on-surface-variant;
-                    font-family: "Poppins";
-                    font-size: 11px;
-                    font-weight: 500;
-                    horizontal-alignment: left;
-                    overflow: elide;
-                    wrap: no-wrap;
+                Rectangle {
+                    width: 100%; height: 17px; background: transparent;
+                    Text {
+                        text: root.subtitle;
+                        width: 100%; height: 100%;
+                        color: mini-artist-ta.has-hover && root.subtitle != "" ? Theme.primary : Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 11px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        wrap: no-wrap;
+                    }
+                    mini-artist-ta := TouchArea {
+                        width: 100%; height: 100%;
+                        visible: root.subtitle != "";
+                        clicked => { root.open-artist(root.subtitle); }
+                    }
                 }
             }
         }
@@ -2979,6 +3047,7 @@ component DialogCheckBox inherits Rectangle {
 component StatsFive inherits Rectangle {
     in property <[CardItem]> items;
     in property <bool> round: true;
+    callback artist-clicked(string);
     width: 100%;
     height: 160px;
     background: transparent;
@@ -3002,7 +3071,22 @@ component StatsFive inherits Rectangle {
                 Image { source: item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
             }
             Text { width: 100%; text: item.title; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; overflow: elide; wrap: no-wrap; }
-            Text { width: 100%; text: item.subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: center; overflow: elide; wrap: no-wrap; }
+            Rectangle {
+                width: 100%; height: 16px; background: transparent;
+                Text {
+                    width: 100%; height: 100%;
+                    text: item.subtitle;
+                    color: stats-artist-ta.has-hover && item.artists != "" ? Theme.primary : Theme.on-surface-variant;
+                    font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    overflow: elide; wrap: no-wrap;
+                }
+                stats-artist-ta := TouchArea {
+                    width: 100%; height: 100%;
+                    visible: item.artists != "";
+                    clicked => { root.artist-clicked(item.artists); }
+                }
+            }
         }
     }
 }
@@ -3011,8 +3095,19 @@ component StatsTrackRow inherits Rectangle {
     in property <CardItem> item;
     in property <string> extra: "";
     callback clicked();
+    callback artist-clicked();
+    callback context-menu();
     width: 100%; height: 62px;
     background: ta.has-hover ? Theme.on-surface.with-alpha(0.04) : transparent;
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        clicked => { root.clicked(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu();
+            }
+        }
+    }
     HorizontalLayout {
         x: 0; y: 0; width: 100%; height: 100%;
         padding-left: 24px; padding-right: 24px;
@@ -3025,11 +3120,30 @@ component StatsTrackRow inherits Rectangle {
         }
         VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center; cross-axis-alignment: start; spacing: 1px;
             Text { width: 100%; text: root.item.title; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 700; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
-            Text { width: 100%; text: root.item.subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
+            Rectangle {
+                width: 100%; height: 16px; background: transparent;
+                Text {
+                    width: 100%; height: 100%;
+                    text: root.item.subtitle;
+                    color: stats-artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
+                    font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                    horizontal-alignment: left; vertical-alignment: center;
+                    overflow: elide; wrap: no-wrap;
+                }
+                stats-artist-ta := TouchArea {
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    visible: root.item.artists != "";
+                    clicked => { root.artist-clicked(); }
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            root.context-menu();
+                        }
+                    }
+                }
+            }
         }
         if root.extra != "" : Text { width: 150px; text: root.extra; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; overflow: elide; wrap: no-wrap; }
     }
-    ta := TouchArea { clicked => { root.clicked(); } }
 }
 
 component PopupMenuItem inherits Rectangle {
@@ -3250,7 +3364,10 @@ export component AppWindow inherits Window {
     min-width: 1191px;
     min-height: 779px;
     icon: @image-url("../assets/aira_logo.png");
-    background: Theme.bg-active ? #00000000 : Theme.background;
+    // The OS window is created with per-pixel alpha by the winit backend, so an opaque clear color
+    // is required while Zen is active; otherwise the desktop/other windows can show through
+    // translucent compositing layers in the fullscreen player.
+    background: root.app-fullscreen ? #000000 : (Theme.bg-active ? #00000000 : Theme.background);
     forward-focus: keys-scope;
 
     // ---- Theme API (host-settable) ----
@@ -3796,6 +3913,7 @@ export component AppWindow inherits Window {
     property <length> compact-art-size: max(120px, min((root.height - 84px - 64px - 32px) * 0.4, (root.width - 80px) * 0.345 - 32px));
     property <float> grid-cols-f: max(2, Math.floor((page-host.width - 32px) / 184px));
     property <bool> home-is-empty: !root.is-loading && root.quick-items.length == 0 && root.row1-items.length == 0 && root.row2-items.length == 0 && root.row3-items.length == 0 && root.row4-items.length == 0;
+    property <bool> detail-artist-clickable: (root.detail-kind == "album" || root.detail-kind == "playlist") && root.detail-subtitle != "" && root.detail-subtitle != "Artist" && root.detail-subtitle != "Playlist";
     property <bool> search-has-results:
         (root.search-tab == "tracks" || root.search-tab == "songs") ? root.search-items.length > 0
         : root.search-tab == "videos" ? root.search-videos.length > 0
@@ -3867,6 +3985,40 @@ export component AppWindow inherits Window {
         root.detail-desc-expanded = false;
     }
 
+    // Zen fullscreen player: controls auto-hide after 3 s (old FullscreenPlayer 3000 ms),
+    // double-tap indicators and idle timers.
+    out property <bool> zen-controls-visible: true;
+    property <bool> zen-backward-flash: false;
+    property <bool> zen-forward-flash: false;
+    zen-hide-timer := Timer {
+        interval: 3s;
+        running: false;
+        triggered => { root.zen-controls-visible = false; }
+    }
+    zen-backward-flash-timer := Timer {
+        interval: 800ms;
+        running: false;
+        triggered => { root.zen-backward-flash = false; }
+    }
+    zen-forward-flash-timer := Timer {
+        interval: 800ms;
+        running: false;
+        triggered => { root.zen-forward-flash = false; }
+    }
+    changed app-fullscreen => {
+        root.zen-controls-visible = true;
+        root.zen-backward-flash = false;
+        root.zen-forward-flash = false;
+        zen-backward-flash-timer.stop();
+        zen-forward-flash-timer.stop();
+        if (root.app-fullscreen) {
+            zen-hide-timer.stop();
+            zen-hide-timer.start();
+        } else {
+            zen-hide-timer.stop();
+        }
+    }
+
     in-out property <float> page-enter: 1.0;
     page-timer := Timer {
         interval: 16ms;
@@ -3893,7 +4045,7 @@ export component AppWindow inherits Window {
     // Main window column: shell (rail + content) + 84 dp mini player bar
     // =======================================================================
     // ---- Custom background photo / animated GIF layer (behind the whole app shell) ----
-    if root.background-image-enabled : BackgroundPhoto {
+    if root.background-image-enabled && !root.app-fullscreen : BackgroundPhoto {
         x: 0; y: 0; width: 100%; height: 100%;
         photo: root.background-image;
         photo-aspect: root.background-image-aspect;
@@ -3913,6 +4065,11 @@ export component AppWindow inherits Window {
         width: 100%; height: 100%;
 
         capture-key-pressed(event) => {
+            // Esc exits Zen/fullscreen even while controls are hidden.
+            if (root.app-fullscreen && event.text == Key.Escape) {
+                root.exit-fullscreen();
+                return accept;
+            }
             // Keyboard-layout independent letters: physical K/F map to Cyrillic л/а on RU layout.
             if (!root.show-onboarding && !root.show-login && !root.dlg-visible
                 && event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
@@ -3969,6 +4126,7 @@ export component AppWindow inherits Window {
     VerticalLayout {
         x: 0; y: 0;
         width: 100%; height: 100%;
+        visible: !root.app-fullscreen;
         spacing: 0px;
 
         HorizontalLayout {
@@ -4219,17 +4377,23 @@ export component AppWindow inherits Window {
                                         heading: @tr("Listen again");
                                         items: root.quick-items;
                                         card-clicked(idx) => { root.play-quick(idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
+                                        context-menu(idx) => { root.row-context("home-quick", idx); }
                                     }
 
                                     if root.row1-items.length > 0 : CardRow {
                                         heading: root.row1-title;
                                         items: root.row1-items;
                                         card-clicked(idx) => { root.play-row(1, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
+                                        context-menu(idx) => { root.row-context("home-row1", idx); }
                                     }
                                     if root.row2-items.length > 0 : CardRow {
                                         heading: root.row2-title;
                                         items: root.row2-items;
                                         card-clicked(idx) => { root.play-row(2, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
+                                        context-menu(idx) => { root.row-context("home-row2", idx); }
                                     }
 
                                     // Moods & moments (old 3-row horizontal grid, 160x50 tiles)
@@ -4300,11 +4464,15 @@ export component AppWindow inherits Window {
                                         heading: root.row3-title;
                                         items: root.row3-items;
                                         card-clicked(idx) => { root.play-row(3, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
+                                        context-menu(idx) => { root.row-context("home-row3", idx); }
                                     }
                                     if root.row4-items.length > 0 : CardRow {
                                         heading: root.row4-title;
                                         items: root.row4-items;
                                         card-clicked(idx) => { root.play-row(4, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
+                                        context-menu(idx) => { root.row-context("home-row4", idx); }
                                     }
                                 }
                             }
@@ -4722,6 +4890,7 @@ export component AppWindow inherits Window {
                                                 CardGrid {
                                                     items: root.search-albums;
                                                     card-clicked(idx) => { root.open-search-album(idx); }
+                                                    artist-clicked(name) => { root.open-artist(name); }
                                                 }
                                             }
                                             if (root.search-tab == "artists" || root.search-tab == "all") && root.search-artists.length > 0 : VerticalLayout {
@@ -4737,6 +4906,7 @@ export component AppWindow inherits Window {
                                                 CardGrid {
                                                     items: root.search-artists;
                                                     card-clicked(idx) => { root.open-search-artist(idx); }
+                                                    artist-clicked(name) => { root.open-artist(name); }
                                                 }
                                             }
                                             if (root.search-tab == "playlists" || root.search-tab == "all" || root.search-tab == "featured" || root.search-tab == "podcasts") && root.search-playlists.length > 0 : VerticalLayout {
@@ -4752,6 +4922,7 @@ export component AppWindow inherits Window {
                                                 CardGrid {
                                                     items: root.search-playlists;
                                                     card-clicked(idx) => { root.open-search-playlist(idx); }
+                                                    artist-clicked(name) => { root.open-artist(name); }
                                                 }
                                             }
                                         }
@@ -5164,6 +5335,7 @@ export component AppWindow inherits Window {
                                                 y: Math.floor((idx + 1) / root.grid-cols-f) * 240px;
                                                 item: item;
                                                 clicked => { root.open-local-playlist(idx); }
+                                                artist-clicked(name) => { root.open-artist(name); }
                                             }
                                         }
                                     }
@@ -5181,6 +5353,7 @@ export component AppWindow inherits Window {
                                         if root.saved-albums.length > 0 : CardGrid {
                                             items: root.saved-albums;
                                             card-clicked(idx) => { root.open-saved-album(idx); }
+                                            artist-clicked(name) => { root.open-artist(name); }
                                         }
                                         if root.saved-albums.length == 0 : Text { text: @tr("No saved albums"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                         Rectangle { height: 8px; }
@@ -5484,6 +5657,7 @@ export component AppWindow inherits Window {
                                     width: parent.width - 32px;
                                     items: root.more-albums-items;
                                     card-clicked(idx) => { root.open-more-album(idx); }
+                                    artist-clicked(name) => { root.open-artist(name); }
                                 }
                             }
                         }
@@ -5551,15 +5725,25 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                     Rectangle { height: 8px; }
-                                    Text {
-                                        text: root.detail-subtitle;
-                                        color: Theme.on-background;
-                                        font-family: "Poppins";
-                                        font-size: 13px;
-                                        font-weight: 700;
-                                        horizontal-alignment: left;
-                                        overflow: elide;
-                                        wrap: no-wrap;
+                                    Rectangle {
+                                        width: 100%; height: 22px; background: transparent;
+                                        Text {
+                                            width: 100%; height: 100%;
+                                            text: root.detail-subtitle;
+                                            color: detail-artist-ta.has-hover && root.detail-artist-clickable ? Theme.primary : Theme.on-background;
+                                            font-family: "Poppins";
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            horizontal-alignment: left;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            wrap: no-wrap;
+                                        }
+                                        detail-artist-ta := TouchArea {
+                                            width: 100%; height: 100%;
+                                            visible: root.detail-artist-clickable;
+                                            clicked => { root.open-artist(root.detail-subtitle); }
+                                        }
                                     }
                                     Rectangle { height: 4px; }
                                     Text {
@@ -5763,16 +5947,19 @@ export component AppWindow inherits Window {
                                         heading: root.detail-title-a;
                                         items: root.detail-cards-a;
                                         card-clicked(idx) => { root.open-detail-card(0, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
                                     }
                                     if root.detail-cards-b.length > 0 : CardRow {
                                         heading: root.detail-title-b;
                                         items: root.detail-cards-b;
                                         card-clicked(idx) => { root.open-detail-card(1, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
                                     }
                                     if root.detail-cards-c.length > 0 : CardRow {
                                         heading: root.detail-title-c;
                                         items: root.detail-cards-c;
                                         card-clicked(idx) => { root.open-detail-card(2, idx); }
+                                        artist-clicked(name) => { root.open-artist(name); }
                                     }
                                 }
                             }
@@ -7047,7 +7234,7 @@ export component AppWindow inherits Window {
                                             alignment: stretch; cross-axis-alignment: center;
                                             Text { horizontal-stretch: 1; text: @tr("Your top artists"); color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
                                         }
-                                        StatsFive { items: root.stats-artists; round: true; }
+                                        StatsFive { items: root.stats-artists; round: true; artist-clicked(name) => { root.open-artist(name); } }
                                     }
 
                                     // Top albums
@@ -7058,7 +7245,7 @@ export component AppWindow inherits Window {
                                             alignment: stretch; cross-axis-alignment: center;
                                             Text { horizontal-stretch: 1; text: @tr("Your top albums"); color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
                                         }
-                                        StatsFive { items: root.stats-albums; round: false; }
+                                        StatsFive { items: root.stats-albums; round: false; artist-clicked(name) => { root.open-artist(name); } }
                                     }
 
                                     // Top tracks
@@ -7069,7 +7256,7 @@ export component AppWindow inherits Window {
                                             alignment: stretch; cross-axis-alignment: center;
                                             Text { horizontal-stretch: 1; text: @tr("Your top tracks"); color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
                                         }
-                                        for item[idx] in root.stats-tracks : StatsTrackRow { item: item; clicked => { root.play-stats-track(idx); } }
+                                        for item[idx] in root.stats-tracks : StatsTrackRow { item: item; clicked => { root.play-stats-track(idx); } artist-clicked => { root.open-artist(item.artists); } context-menu => { root.row-context("stats-tracks", idx); } }
                                     }
 
                                     // Listening activity heatmap
@@ -7295,6 +7482,7 @@ fullscreen => { root.enter-fullscreen(); }
             subtitle: root.now-subtitle;
             cover: root.now-cover;
             open-now-playing => { root.open-now-playing(); }
+            open-artist(name) => { root.open-artist(name); }
             toggle-play => { root.toggle-play(); }
             prev-track => { root.prev-track(); }
             next-track => { root.next-track(); }
@@ -7343,7 +7531,7 @@ fullscreen => { root.enter-fullscreen(); }
 
     // Maximized Now Playing overlay: full window, blocks pointer events underneath.
     Rectangle {
-        visible: root.now-visible && root.now-maximized;
+        visible: root.now-visible && root.now-maximized && !root.app-fullscreen;
         x: 0; y: 0; width: 100%; height: 100%;
         background: Theme.bg-active ? #00000000 : Theme.background;
         opacity: root.now-visible && root.now-maximized ? 1.0 : 0.0;
@@ -7426,6 +7614,9 @@ fullscreen => { root.enter-fullscreen(); }
         x: 0; y: 0; width: 100%; height: 100%;
         background: #000000;
         clip: true;
+        // Solid opaque black base + full-window blocker: the shell and custom photo layer are
+        // hidden while fullscreen, so no settings/desktop pixels can show through the artwork.
+        Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #000000; }
         Image {
             x: 0; y: 0; width: 100%; height: 100%;
             source: root.now-cover;
@@ -7436,23 +7627,86 @@ fullscreen => { root.enter-fullscreen(); }
             x: 0; y: 0; width: 100%; height: 100%;
             background: @linear-gradient(180deg, #000000E0 0%, #00000080 35%, #00000099 65%, #000000F0 100%);
         }
+        // Gesture surfaces: fill the empty Zen areas, block click-through to the hidden shell,
+        // toggle controls on tap and seek ±5 s on double-tap (old FullscreenPlayer).
+        zen-left-ta := TouchArea {
+            x: 0; y: 0; width: 50%; height: 100%;
+            clicked => {
+                root.zen-controls-visible = !root.zen-controls-visible;
+                if (root.zen-controls-visible) { zen-hide-timer.stop(); zen-hide-timer.start(); } else { zen-hide-timer.stop(); }
+            }
+            double-clicked => {
+                root.seek-backward-5();
+                root.zen-backward-flash = true;
+                zen-backward-flash-timer.stop(); zen-backward-flash-timer.start();
+            }
+        }
+        zen-right-ta := TouchArea {
+            x: 0.5 * parent.width; y: 0; width: 50%; height: 100%;
+            clicked => {
+                root.zen-controls-visible = !root.zen-controls-visible;
+                if (root.zen-controls-visible) { zen-hide-timer.stop(); zen-hide-timer.start(); } else { zen-hide-timer.stop(); }
+            }
+            double-clicked => {
+                root.seek-forward-5();
+                root.zen-forward-flash = true;
+                zen-forward-flash-timer.stop(); zen-forward-flash-timer.start();
+            }
+        }
+        if root.zen-backward-flash : Rectangle {
+            x: 0.18 * parent.width; y: 0.44 * parent.height; width: 140px; height: 56px; border-radius: 28px;
+            background: #000000A6;
+            Text {
+                width: 100%; height: 100%; text: @tr("-5");
+                color: #ffffff; font-family: "Poppins"; font-size: 18px; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        if root.zen-forward-flash : Rectangle {
+            x: parent.width - 0.18 * parent.width - 140px; y: 0.44 * parent.height; width: 140px; height: 56px; border-radius: 28px;
+            background: #000000A6;
+            Text {
+                width: 100%; height: 100%; text: @tr("+5");
+                color: #ffffff; font-family: "Poppins"; font-size: 18px; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
         VerticalLayout {
             x: 0; y: 0; width: 100%; height: 100%;
             padding-left: 24px; padding-right: 24px; padding-top: 12px; padding-bottom: 18px;
             spacing: 0px;
-            HorizontalLayout {
-                width: 100%; height: 52px;
+            if root.zen-controls-visible : HorizontalLayout {
+                width: 100%; height: 56px;
                 spacing: 8px; alignment: stretch; cross-axis-alignment: center;
                 IconButton {
                     glyph: "fullscreen-exit"; btn-size: 40px; glyph-size: 22px;
                     fg: #ffffff;
                     clicked => { root.exit-fullscreen(); }
                 }
-                Text {
-                    horizontal-stretch: 1; text: root.now-title;
-                    color: #ffffff; font-family: "Poppins"; font-size: 17px; font-weight: 600;
-                    horizontal-alignment: left; vertical-alignment: center;
-                    overflow: elide; wrap: no-wrap;
+                VerticalLayout {
+                    horizontal-stretch: 1; min-width: 0px;
+                    alignment: center; cross-axis-alignment: start;
+                    spacing: 0px;
+                    Text {
+                        width: 100%; text: root.now-title;
+                        color: #ffffff; font-family: "Poppins"; font-size: 16px; font-weight: 600;
+                        horizontal-alignment: left; overflow: elide; wrap: no-wrap;
+                    }
+                    Rectangle {
+                        width: 100%; height: 19px; background: transparent;
+                        Text {
+                            width: 100%; height: 100%; text: root.now-subtitle;
+                            color: zen-header-artist-ta.has-hover && root.now-subtitle != "" && root.now-subtitle != "Aira" ? Theme.primary : #ffffffB8;
+                            font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                            horizontal-alignment: left; vertical-alignment: center;
+                            overflow: elide; wrap: no-wrap;
+                        }
+                        zen-header-artist-ta := TouchArea {
+                            width: 100%; height: 100%;
+                            visible: root.now-subtitle != "" && root.now-subtitle != "Aira";
+                            clicked => { root.open-artist(root.now-subtitle); }
+                        }
+                    }
                 }
                 IconButton {
                     glyph: root.liked ? "heart" : "heart-o"; btn-size: 40px; glyph-size: 20px;
@@ -7490,12 +7744,22 @@ fullscreen => { root.enter-fullscreen(); }
                     color: #ffffff; font-family: "Poppins"; font-size: 26px; font-weight: 700;
                     horizontal-alignment: center; overflow: elide; wrap: no-wrap;
                 }
-                Text {
-                    width: 80%; text: root.now-subtitle;
-                    color: #ffffffB8; font-family: "Poppins"; font-size: 16px; font-weight: 500;
-                    horizontal-alignment: center; overflow: elide; wrap: no-wrap;
+                Rectangle {
+                    width: 80%; height: 24px; background: transparent;
+                    Text {
+                        width: 100%; height: 100%; text: root.now-subtitle;
+                        color: zen-artist-ta.has-hover && root.now-subtitle != "" && root.now-subtitle != "Aira" ? Theme.primary : #ffffffB8;
+                        font-family: "Poppins"; font-size: 16px; font-weight: 500;
+                        horizontal-alignment: center; vertical-alignment: center;
+                        overflow: elide; wrap: no-wrap;
+                    }
+                    zen-artist-ta := TouchArea {
+                        width: 100%; height: 100%;
+                        visible: root.now-subtitle != "" && root.now-subtitle != "Aira";
+                        clicked => { root.open-artist(root.now-subtitle); }
+                    }
                 }
-                HorizontalLayout {
+                if root.zen-controls-visible : HorizontalLayout {
                     spacing: 26px; alignment: center; cross-axis-alignment: center;
                     IconButton {
                         glyph: "prev"; btn-size: 48px; glyph-size: 32px; fg: #ffffff;
@@ -7537,7 +7801,7 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                 }
             }
-            VerticalLayout {
+            if root.zen-controls-visible : VerticalLayout {
                 width: 100%;
                 padding-left: 28px; padding-right: 28px;
                 padding-bottom: 8px;
