@@ -11,6 +11,7 @@ export struct CardItem {
     cover: image,
     is-round: bool,
     liked: bool,
+    disliked: bool,
 }
 
 export struct DialogOption {
@@ -732,6 +733,7 @@ component TrackRow inherits Rectangle {
     in property <int> index: 0;
     in property <bool> show-index: false;
     in property <bool> liked: false;
+    in property <bool> disliked: false;
     callback clicked();
     callback like();
     callback more();
@@ -831,9 +833,9 @@ component TrackRow inherits Rectangle {
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: root.liked ? "heart" : "heart-o";
+                name: root.liked ? "heart" : (root.disliked ? "thumb-down" : "heart-o");
                 icon-size: 18px;
-                tint: root.liked ? Theme.primary : Theme.on-surface-variant;
+                tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
             like-ta := TouchArea { clicked => { root.like(); } }
@@ -856,6 +858,7 @@ component QueueRow inherits Rectangle {
     in property <CardItem> item;
     in property <bool> current: false;
     in property <bool> liked: false;
+    in property <bool> disliked: false;
     callback clicked();
     callback like();
     callback more();
@@ -959,8 +962,8 @@ component QueueRow inherits Rectangle {
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: root.liked ? "heart" : "heart-o"; icon-size: 18px;
-                tint: root.liked ? Theme.primary : Theme.on-surface-variant;
+                name: root.liked ? "heart" : (root.disliked ? "thumb-down" : "heart-o"); icon-size: 18px;
+                tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
             like-ta := TouchArea { clicked => { root.like(); } }
@@ -1728,7 +1731,8 @@ component SidePane inherits Rectangle {
                         for item[idx] in root.queue-items : QueueRow {
                             item: item;
                             current: item.id == root.current-id;
-                            liked: root.current-liked && item.id == root.current-id;
+                            liked: item.liked;
+                            disliked: item.disliked;
                             clicked => { root.play-queue(idx); }
                             like => { root.like-queue(idx); }
                             more => { root.queue-menu = idx; }
@@ -3266,6 +3270,7 @@ export component AppWindow inherits Window {
     in property <[CardItem]> row4-items;
     in property <[CardItem]> search-items;
     in property <[CardItem]> liked-items;
+    in property <[CardItem]> disliked-items;
     in property <[CardItem]> recent-items;
     in property <[CardItem]> followed-artists;
     in property <[CardItem]> library-downloaded;
@@ -3421,6 +3426,7 @@ export component AppWindow inherits Window {
     callback play-search(int);
     callback play-search-video(int);
     callback play-liked(int);
+    callback play-disliked(int);
     callback play-stats-track(int);
     callback play-recent(int);
     callback play-downloaded-track(int);
@@ -4424,6 +4430,7 @@ export component AppWindow inherits Window {
                                                 for item[idx] in root.search-items : TrackRow {
                                                     item: item;
                                                     liked: item.liked;
+                                                    disliked: item.disliked;
                                                     clicked => { root.play-search(idx); }
                                                     like => { root.row-like("search", idx); }
                                                     more => { root.row-more("search", idx); }
@@ -4444,6 +4451,7 @@ export component AppWindow inherits Window {
                                                 for item[idx] in root.search-videos : TrackRow {
                                                     item: item;
                                                     liked: item.liked;
+                                                    disliked: item.disliked;
                                                     clicked => { root.play-search-video(idx); }
                                                     like => { root.row-like("search-videos", idx); }
                                                     more => { root.row-more("search-videos", idx); }
@@ -4549,7 +4557,7 @@ export component AppWindow inherits Window {
                                         x: 15px; y: 4px;
                                         spacing: 4px;
                                         alignment: start;
-                                        FilterChip { label: "Your library"; selected: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed"; clicked => { root.library-tab = "your"; } }
+                                        FilterChip { label: "Your library"; selected: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "disliked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed"; clicked => { root.library-tab = "your"; } }
                                         FilterChip { label: "Mixes for you"; selected: root.library-tab == "mixes"; clicked => { root.library-tab = "mixes"; } }
                                         FilterChip { label: "Your local playlists"; selected: root.library-tab == "local"; clicked => { root.library-tab = "local"; } }
                                         FilterChip { label: "Favorite playlists"; selected: root.library-tab == "favorite"; clicked => { root.library-tab = "favorite"; } }
@@ -4584,7 +4592,7 @@ export component AppWindow inherits Window {
                                         spacing: 18px;
                                         Rectangle {
                                             width: 100%;
-                                            height: 166px;
+                                            height: 254px;
                                             background: transparent;
                                             TilingCard {
                                                 x: 0; y: 0; width: (parent.width - 10px) / 2; height: 78px;
@@ -4606,6 +4614,12 @@ export component AppWindow inherits Window {
                                                 x: (parent.width + 10px) / 2; y: 88px; width: (parent.width - 10px) / 2; height: 78px;
                                                 label: "Downloaded"; glyph: "download"; meta: "Offline music";
                                                 clicked => { root.library-tab = "downloaded"; }
+                                            }
+                                            TilingCard {
+                                                x: 0; y: 176px; width: (parent.width - 10px) / 2; height: 78px;
+                                                label: "Disliked"; glyph: "thumb-down";
+                                                meta: root.disliked-items.length > 0 ? "" + root.disliked-items.length + " tracks" : "Disliked songs";
+                                                clicked => { root.library-tab = "disliked"; }
                                             }
                                         }
                                         VerticalLayout {
@@ -4661,6 +4675,35 @@ export component AppWindow inherits Window {
                                         }
                                         if root.liked-items.length == 0 : Text {
                                             text: "Songs you like will appear here";
+                                            color: Theme.on-surface-variant;
+                                            font-family: "Poppins";
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                    }
+
+                                    // ---- Disliked songs dynamic view ----
+                                    if root.library-tab == "disliked" : VerticalLayout {
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                            TextButton { label: "Back"; small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: "Disliked songs";
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                        }
+                                        if root.disliked-items.length > 0 : CardGrid {
+                                            items: root.disliked-items;
+                                            card-clicked(idx) => { root.play-disliked(idx); }
+                                        }
+                                        if root.disliked-items.length == 0 : Text {
+                                            text: "Songs you dislike will appear here";
                                             color: Theme.on-surface-variant;
                                             font-family: "Poppins";
                                             font-size: 13px;
@@ -5020,6 +5063,7 @@ export component AppWindow inherits Window {
                                         index: idx;
                                         show-index: true;
                                         liked: item.liked;
+                                        disliked: item.disliked;
                                         clicked => { root.play-detail-track(idx); }
                                         like => { root.row-like("detail", idx); }
                                         more => { root.row-more("detail", idx); }
@@ -6013,7 +6057,7 @@ export component AppWindow inherits Window {
                                             Text { horizontal-stretch: 1; text: "Your recently played"; color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
                                             TextButton { label: "More"; small: true; width: 76px; clicked => { root.setting-changed("home", "recent"); } }
                                         }
-                                        for item[idx] in root.recent-items : TrackRow { item: item; liked: item.liked; clicked => { root.play-recent(idx); } like => { root.row-like("recent", idx); } more => { root.row-more("recent", idx); } context-menu => { root.row-context("recent", idx); } artist-clicked => { root.open-artist(item.artists); } }
+                                        for item[idx] in root.recent-items : TrackRow { item: item; liked: item.liked; disliked: item.disliked; clicked => { root.play-recent(idx); } like => { root.row-like("recent", idx); } more => { root.row-more("recent", idx); } context-menu => { root.row-context("recent", idx); } artist-clicked => { root.open-artist(item.artists); } }
                                     }
 
                                     // Top artists
@@ -7220,6 +7264,8 @@ fullscreen => { root.enter-fullscreen(); }
                         spacing: 2px;
                         for item[idx] in root.local-playlists : TrackRow {
                             item: item;
+                            liked: item.liked;
+                            disliked: item.disliked;
                             clicked => { root.add-current-to-playlist(idx); }
                         }
                     }

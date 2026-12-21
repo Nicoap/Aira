@@ -53,6 +53,54 @@ fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
 }
 
+/// Allocate the next sequence number for an async request. Responses carrying an older
+/// sequence number are stale and must be ignored by their event handler.
+fn next_request_seq(counter: &mut u64) -> u64 {
+    *counter = counter.wrapping_add(1);
+    *counter
+}
+
+fn is_current_request(current: u64, seq: u64) -> bool {
+    current == seq
+}
+
+/// Stable id linking the Now Playing UI (`root.now-track-id`) and queue rows.
+fn now_track_id_for(track_id: &str) -> String {
+    format!("track:{track_id}")
+}
+
+/// Current-row highlight condition shared with Slint (`item.id == root.now-track-id`).
+#[cfg(test)]
+fn now_track_id_matches(now_track_id: &str, track_id: &str) -> bool {
+    now_track_id == now_track_id_for(track_id)
+}
+
+/// Rating flags shown by rows/queues for a track (`Like`, `Dislike`, `None`).
+fn track_rating_flags(store: &Store, track_id: &str) -> (bool, bool) {
+    (store.is_liked(track_id), store.is_disliked(track_id))
+}
+
+/// Proxy-aware HTTP client used by `Catalog::http` (TV player JS, ratings, account profile).
+fn build_catalog_http_client(settings: &AppSettings) -> anyhow::Result<reqwest::Client> {
+    let builder = network::client_builder(&settings.network)?;
+    Ok(builder.build()?)
+}
+
+/// Apply proxy HTTP client and saved browser cookie to a catalog. Shared by startup and
+/// `rebuild_catalog()` so language/country/proxy changes never drop either one.
+fn configure_catalog_network(catalog: &mut Catalog, settings: &AppSettings) {
+    match build_catalog_http_client(settings) {
+        Ok(client) => catalog.set_http_client(client),
+        Err(e) => eprintln!(
+            "[network] failed to build proxy HTTP client: {e:#}; using default client"
+        ),
+    }
+    let cookie = settings.account.cookie.trim();
+    if !cookie.is_empty() {
+        catalog.prime_auth_cookie(cookie);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let dir = app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -157,11 +205,7 @@ fn main() -> anyhow::Result<()> {
         settings.content.chart_key.clone(),
         settings.content.home_limit,
     );
-    if let Ok(builder) = network::client_builder(&settings.network) {
-        if let Ok(client) = builder.build() {
-            catalog.set_http_client(client);
-        }
-    }
+    configure_catalog_network(&mut catalog, &settings);
     let catalog = Arc::new(catalog);
     let volume = settings.playback.player_volume.clamp(0.0, 1.0);
     let audio_quality = settings.playback.audio_quality.as_str().to_string();
@@ -341,8 +385,10 @@ fn main() -> anyhow::Result<()> {
         search_artists: CardList::new(),
         search_playlists: CardList::new(),
         suggest_seq: 0,
+        search_seq: 0,
         genre_seq: 0,
         liked: CardList::new(),
+        disliked: CardList::new(),
         recent: CardList::new(),
         followed_artists: CardList::new(),
         downloaded_tracks: CardList::new(),
@@ -435,7 +481,7 @@ fn main() -> anyhow::Result<()> {
         let mut st = state.borrow_mut();
         if let Some(track) = restored_track.clone() {
             ui.set_now_title(track.title.clone().into());
-            ui.set_now_track_id(format!("track:{}", track.id).into());
+            ui.set_now_track_id(now_track_id_for(&track.id).into());
             apply_now_metadata(&ui, &track);
             ui.set_position(restored_frac);
             ui.set_position_text(restored_pos_text.clone().into());
@@ -926,6 +972,7 @@ fn install_models(ui: &AppWindow, st: &AppState) {
     ui.set_search_artists(ModelRc::from(st.search_artists.model.clone()));
     ui.set_search_playlists(ModelRc::from(st.search_playlists.model.clone()));
     ui.set_liked_items(ModelRc::from(st.liked.model.clone()));
+    ui.set_disliked_items(ModelRc::from(st.disliked.model.clone()));
     ui.set_recent_items(ModelRc::from(st.recent.model.clone()));
     ui.set_followed_artists(ModelRc::from(st.followed_artists.model.clone()));
     ui.set_library_downloaded(ModelRc::from(st.downloaded_tracks.model.clone()));
@@ -1056,6 +1103,7 @@ fn install_callbacks(
             let mut s = st.borrow_mut();
             s.current_page = "search".into();
             s.suggest_seq += 1;
+            let seq = next_request_seq(&mut s.search_seq);
             let _ = s.store.add_search_history(&q);
             s.refresh_search_history(&ui);
             s.set_card_list(ListRef::SearchSuggestions, &[], 80);
@@ -1064,7 +1112,7 @@ fn install_callbacks(
             let rt = s.runtime.clone();
             rt.spawn(async move {
                 let result = catalog.search_all(&q).await.map_err(|e| format!("{e:#}"));
-                let _ = tx.send(UiEvent::Search(result));
+                let _ = tx.send(UiEvent::Search { seq, result });
             });
         });
     }
@@ -1254,6 +1302,16 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_play_disliked(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::Disliked, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_stats_track(move |idx| {
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut()
@@ -1270,8 +1328,9 @@ fn install_callbacks(
                 let list = list.to_string();
                 let idx = idx.max(0) as usize;
                 let Some(track) = s.row_track(&list, idx) else { return; };
-                let liked = s.toggle_track_like(&ui, &track);
-                s.row_apply_liked(&list, idx, liked);
+                s.toggle_track_like(&ui, &track);
+                let (liked, disliked) = track_rating_flags(&s.store, &track.id);
+                s.row_apply_liked(&list, idx, liked, disliked);
             }
         });
     }
@@ -1311,9 +1370,10 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let Some(track) = s.track_menu_target.clone() else { return; };
-                let liked = s.toggle_track_like(&ui, &track);
+                s.toggle_track_like(&ui, &track);
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
-                    s.row_apply_liked(&list, idx, liked);
+                    let (liked, disliked) = track_rating_flags(&s.store, &track.id);
+                    s.row_apply_liked(&list, idx, liked, disliked);
                 }
                 s.close_track_menu(&ui);
             }
@@ -1328,8 +1388,8 @@ fn install_callbacks(
                 let Some(track) = s.track_menu_target.clone() else { return; };
                 s.toggle_track_dislike(&ui, &track);
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
-                    let liked = s.store.is_liked(&track.id);
-                    s.row_apply_liked(&list, idx, liked);
+                    let (liked, disliked) = track_rating_flags(&s.store, &track.id);
+                    s.row_apply_liked(&list, idx, liked, disliked);
                 }
                 s.close_track_menu(&ui);
             }
@@ -2801,7 +2861,10 @@ fn install_callbacks(
 #[derive(Debug)]
 enum UiEvent {
     Home(Result<HomeFeed, String>),
-    Search(Result<SearchResults, String>),
+    Search {
+        seq: u64,
+        result: Result<SearchResults, String>,
+    },
     Suggestions {
         seq: u64,
         result: Result<(Vec<String>, Vec<Card>), String>,
@@ -3075,6 +3138,7 @@ impl CardList {
                         cover: image.clone(),
                         is_round: card.round,
                         liked: self.model.row_data(i).map(|old| old.liked).unwrap_or(false),
+                        disliked: self.model.row_data(i).map(|old| old.disliked).unwrap_or(false),
                     };
                     self.model.set_row_data(i, item);
                     changed = true;
@@ -3084,16 +3148,17 @@ impl CardList {
         changed
     }
 
-    /// Refresh the heart flag of every track card from the local rating store.
+    /// Refresh the heart/rating flag of every track card from the local rating store.
     fn sync_liked_from_store(&mut self, store: &Store) {
         for (i, card) in self.entries.iter().enumerate() {
             if card.kind != CardKind::Track {
                 continue;
             }
-            let liked = store.is_liked(&card.id);
+            let (liked, disliked) = track_rating_flags(store, &card.id);
             if let Some(mut item) = self.model.row_data(i) {
-                if item.liked != liked {
+                if item.liked != liked || item.disliked != disliked {
                     item.liked = liked;
+                    item.disliked = disliked;
                     self.model.set_row_data(i, item);
                 }
             }
@@ -3135,8 +3200,10 @@ struct AppState {
     search_artists: CardList,
     search_playlists: CardList,
     suggest_seq: u64,
+    search_seq: u64,
     genre_seq: u64,
     liked: CardList,
+    disliked: CardList,
     recent: CardList,
     followed_artists: CardList,
     downloaded_tracks: CardList,
@@ -4191,12 +4258,23 @@ impl AppState {
                 | "proxy-password"
         ) {
             if section.starts_with("proxy-") {
-                if let Ok(mut guard) = self.image_proxy.lock() {
-                    *guard = network::proxy_url(&self.settings.network).ok().flatten();
+                match network::proxy_url(&self.settings.network) {
+                    Ok(url) => {
+                        if let Ok(mut guard) = self.image_proxy.lock() {
+                            *guard = url;
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("Ошибка настроек прокси: {e:#}").into());
+                    }
                 }
             }
-            self.rebuild_catalog();
-            self.fetch_genres(ui);
+            match self.rebuild_catalog() {
+                Ok(()) => self.fetch_genres(ui),
+                Err(e) => {
+                    ui.set_status_text(format!("Не удалось пересобрать каталог: {e}").into());
+                }
+            }
         }
     }
 
@@ -4236,37 +4314,38 @@ impl AppState {
         ui.set_home_genres(model_rc(genres));
     }
 
-    fn rebuild_catalog(&mut self) {
-        let Ok(builder) = network::client_builder(&self.settings.network) else {
-            return;
-        };
+    fn rebuild_catalog(&mut self) -> Result<(), String> {
+        let builder = network::client_builder(&self.settings.network)
+            .map_err(|e| format!("{e:#}"))?;
         let dir = app_data_dir().join("rustypipe");
-        if let Ok(mut catalog) = Catalog::new_with_client_builder_locale(
+        let mut catalog = Catalog::new_with_client_builder_locale(
             &dir,
             builder,
             &self.settings.content.language,
             &self.settings.content.location,
-        ) {
-            catalog.set_content_preferences(
-                self.settings.content.chart_key.clone(),
-                self.settings.content.home_limit,
-            );
-            let cookie = self.settings.account.cookie.trim().to_string();
-            if !cookie.is_empty() {
-                catalog.prime_auth_cookie(&cookie);
-            }
-            let new_catalog = Arc::new(catalog);
-            // Re-apply a saved browser session to the new rustypipe client. The
-            // scoring/profile path works immediately via prime_auth_cookie above;
-            // rustypipe's cookie cache is normally reloaded from disk as well.
-            if !cookie.is_empty() {
-                let catalog_for_auth = new_catalog.clone();
-                self.runtime.spawn(async move {
-                    let _ = catalog_for_auth.set_auth_cookie(&cookie).await;
-                });
-            }
-            self.catalog = new_catalog;
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        catalog.set_content_preferences(
+            self.settings.content.chart_key.clone(),
+            self.settings.content.home_limit,
+        );
+        // Preserve the configured proxy client and browser cookie on the fresh catalog.
+        configure_catalog_network(&mut catalog, &self.settings);
+        let cookie = self.settings.account.cookie.trim().to_string();
+        let new_catalog = Arc::new(catalog);
+        // Re-apply a saved browser session to the new rustypipe client. The
+        // scoring/profile path works immediately via prime_auth_cookie above;
+        // rustypipe's cookie cache is normally reloaded from disk as well.
+        if !cookie.is_empty() {
+            let catalog_for_auth = new_catalog.clone();
+            self.runtime.spawn(async move {
+                if let Err(e) = catalog_for_auth.set_auth_cookie(&cookie).await {
+                    eprintln!("[auth] failed to reapply saved cookie after catalog rebuild: {e:#}");
+                }
+            });
         }
+        self.catalog = new_catalog;
+        Ok(())
     }
 
     fn apply_lyrics_document(&mut self, ui: &AppWindow, doc: &LyricsDocument, meta: &str) {
@@ -4364,6 +4443,7 @@ impl AppState {
             "detail" => Some(&mut self.detail_tracks),
             "recent" => Some(&mut self.recent),
             "liked" => Some(&mut self.liked),
+            "disliked" => Some(&mut self.disliked),
             "downloaded" => Some(&mut self.downloaded_tracks),
             "queue" => Some(&mut self.queue_list),
             _ => None,
@@ -4377,6 +4457,7 @@ impl AppState {
             "detail" => &self.detail_tracks,
             "recent" => &self.recent,
             "liked" => &self.liked,
+            "disliked" => &self.disliked,
             "downloaded" => &self.downloaded_tracks,
             "queue" => &self.queue_list,
             _ => return None,
@@ -4384,10 +4465,11 @@ impl AppState {
         cl.entries.get(idx).and_then(|c| c.track.clone())
     }
 
-    fn row_apply_liked(&mut self, list: &str, idx: usize, liked: bool) {
+    fn row_apply_liked(&mut self, list: &str, idx: usize, liked: bool, disliked: bool) {
         if let Some(cl) = self.row_card_list_mut(list) {
             if let Some(mut item) = cl.model.row_data(idx) {
                 item.liked = liked;
+                item.disliked = disliked;
                 cl.model.set_row_data(idx, item);
             }
         }
@@ -4410,6 +4492,7 @@ impl AppState {
         self.search_artists.sync_liked_from_store(store);
         self.search_playlists.sync_liked_from_store(store);
         self.liked.sync_liked_from_store(store);
+        self.disliked.sync_liked_from_store(store);
         self.recent.sync_liked_from_store(store);
         self.followed_artists.sync_liked_from_store(store);
         self.downloaded_tracks.sync_liked_from_store(store);
@@ -4667,6 +4750,11 @@ impl AppState {
                 false,
             );
             keys.push(key);
+            let (liked, disliked) = if card.kind == CardKind::Track {
+                track_rating_flags(&self.store, &card.id)
+            } else {
+                (false, false)
+            };
             items.push(CardItem {
                 id: card.key.clone().into(),
                 title: card.title.clone().into(),
@@ -4679,7 +4767,8 @@ impl AppState {
                     .into(),
                 cover,
                 is_round: card.round,
-                liked: card.kind == CardKind::Track && self.store.is_liked(&card.id),
+                liked,
+                disliked,
             });
         }
         (items, keys)
@@ -4697,6 +4786,7 @@ impl AppState {
             ListRef::SearchArtists => &mut self.search_artists,
             ListRef::SearchPlaylists => &mut self.search_playlists,
             ListRef::Liked => &mut self.liked,
+            ListRef::Disliked => &mut self.disliked,
             ListRef::Recent => &mut self.recent,
             ListRef::FollowedArtists => &mut self.followed_artists,
             ListRef::DownloadedTracks => &mut self.downloaded_tracks,
@@ -4719,8 +4809,10 @@ impl AppState {
 
     fn refresh_library(&mut self, ui: &AppWindow) {
         let liked = self.store.liked_tracks(100).unwrap_or_default();
+        let disliked = self.store.disliked_tracks(100).unwrap_or_default();
         let recent = self.store.recent_tracks(100).unwrap_or_default();
         self.set_track_list(ListRef::Liked, &liked, ROW_COVER_SIZE);
+        self.set_track_list(ListRef::Disliked, &disliked, ROW_COVER_SIZE);
         self.set_track_list(ListRef::Recent, &recent, ROW_COVER_SIZE);
         let downloaded: Vec<Track> = self
             .store
@@ -4978,6 +5070,7 @@ impl AppState {
             ListRef::SearchArtists => self.search_artists.entries.clone(),
             ListRef::SearchPlaylists => self.search_playlists.entries.clone(),
             ListRef::Liked => self.liked.entries.clone(),
+            ListRef::Disliked => self.disliked.entries.clone(),
             ListRef::Recent => self.recent.entries.clone(),
             ListRef::FollowedArtists => self.followed_artists.entries.clone(),
             ListRef::DownloadedTracks => self.downloaded_tracks.entries.clone(),
@@ -5020,6 +5113,7 @@ impl AppState {
         self.last_is_playing = false;
         ui.set_is_playing(false);
         ui.set_is_loading(false);
+        ui.set_now_track_id("".into());
         ui.set_status_text(message.into());
     }
 
@@ -5057,7 +5151,10 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::Search(result) => {
+            UiEvent::Search { seq, result } => {
+                if !is_current_request(self.search_seq, seq) {
+                    return;
+                }
                 ui.set_is_loading(false);
                 match result {
                     Ok(res) => {
@@ -5542,6 +5639,8 @@ impl AppState {
                 self.search_playlists.apply_image(&key, &image);
                 self.liked.apply_image(&key, &image);
                 self.recent.apply_image(&key, &image);
+                self.followed_artists.apply_image(&key, &image);
+                self.downloaded_tracks.apply_image(&key, &image);
                 self.queue_list.apply_image(&key, &image);
                 self.local_playlists.apply_image(&key, &image);
                 self.detail_tracks.apply_image(&key, &image);
@@ -6169,6 +6268,7 @@ impl AppState {
         let _ = self.store.add_search_history(q);
         self.refresh_search_history(ui);
         self.suggest_seq += 1;
+        let seq = next_request_seq(&mut self.search_seq);
         self.set_card_list(ListRef::SearchSuggestions, &[], 80);
         ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
         ui.set_is_loading(true);
@@ -6180,7 +6280,7 @@ impl AppState {
                 .search_all(&query_owned)
                 .await
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::Search(result));
+            let _ = tx.send(UiEvent::Search { seq, result });
         });
     }
 
@@ -6241,6 +6341,7 @@ impl AppState {
         self.play_seq += 1;
         let seq = self.play_seq;
         ui.set_now_title(track.title.clone().into());
+        ui.set_now_track_id(now_track_id_for(&track.id).into());
         apply_now_metadata(ui, &track);
         let liked = self.store.is_liked(&track.id);
         ui.set_liked(liked);
@@ -6684,7 +6785,9 @@ impl AppState {
                     self.settings.desktop.silent_startup,
                 );
                 let _ = platform_win::register_aira_protocol();
-                self.rebuild_catalog();
+                if let Err(e) = self.rebuild_catalog() {
+                    ui.set_status_text(format!("Ошибка каталога после восстановления: {e}").into());
+                }
                 self.refresh_search_history(ui);
                 self.refresh_library(ui);
                 self.refresh_local_playlists(ui);
@@ -6752,7 +6855,7 @@ impl AppState {
                     ui.set_duration_text(dur_text.into());
                     if let Some(track) = self.current_track.clone() {
                         ui.set_now_title(track.title.clone().into());
-                        ui.set_now_track_id(format!("track:{}", track.id).into());
+                        ui.set_now_track_id(now_track_id_for(&track.id).into());
                         apply_now_metadata(ui, &track);
                         ui.set_liked(self.store.is_liked(&track.id));
                         ui.set_disliked(self.store.is_disliked(&track.id));
@@ -7074,6 +7177,7 @@ enum ListRef {
     SearchArtists,
     SearchPlaylists,
     Liked,
+    Disliked,
     Recent,
     FollowedArtists,
     DownloadedTracks,
@@ -7294,5 +7398,78 @@ fn sized_url(url: &str, size: u32) -> String {
         out
     } else {
         url.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (Store, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aira-desktop-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(&dir.join("test.sqlite")).expect("open temp store");
+        (store, dir)
+    }
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artists: "Artist".into(),
+            album: None,
+            duration_secs: Some(180),
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn search_sequence_rejects_stale_responses() {
+        let mut counter = 0u64;
+        let first = next_request_seq(&mut counter);
+        let second = next_request_seq(&mut counter);
+        let third = next_request_seq(&mut counter);
+        assert_eq!((first, second, third), (1, 2, 3));
+        assert!(is_current_request(counter, third));
+        assert!(!is_current_request(counter, second));
+        assert!(!is_current_request(counter, first));
+        // Older responses arriving after the newest query are ignored; newer ones apply.
+        assert!(!is_current_request(second, first));
+        assert!(is_current_request(second, second));
+        assert!(!is_current_request(second, third));
+    }
+
+    #[test]
+    fn now_track_id_matches_only_current_queue_row_and_rating_flags_track_all_states() {
+        let (store, dir) = temp_store("now-playing");
+        let t1 = track("v1");
+        let t2 = track("v2");
+        let now_id = now_track_id_for(&t1.id);
+        assert_eq!(now_id, "track:v1");
+        assert!(now_track_id_matches(&now_id, "v1"));
+        assert!(!now_track_id_matches(&now_id, "v2"));
+        // Empty id clears current-row selection (stop/close paths).
+        assert!(!now_track_id_matches("", "v1"));
+
+        assert_eq!(track_rating_flags(&store, "v1"), (false, false));
+        store.set_rating(&t1, LikeStatus::Like).unwrap();
+        assert_eq!(track_rating_flags(&store, "v1"), (true, false));
+        assert_eq!(track_rating_flags(&store, "v2"), (false, false));
+        store.set_rating(&t1, LikeStatus::Dislike).unwrap();
+        assert_eq!(track_rating_flags(&store, "v1"), (false, true));
+        store.set_rating(&t2, LikeStatus::Like).unwrap();
+        assert_eq!(track_rating_flags(&store, "v2"), (true, false));
+        store.set_rating(&t1, LikeStatus::None).unwrap();
+        assert_eq!(track_rating_flags(&store, "v1"), (false, false));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
