@@ -1254,6 +1254,7 @@ mod tests {
             position_secs: 42.5,
             shuffle: true,
             repeat_mode: "all".into(),
+            ..Default::default()
         };
         let path = dir.join("with-queue.json");
         let summary = create_backup_with_queue(&source, &path, Some(&queue)).unwrap();

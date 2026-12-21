@@ -16,7 +16,8 @@ use rustypipe::param::{Country, Language, StreamFilter};
 pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
     Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus,
-    LyricsData, MoreAlbumsPage, RemoteCollection, SearchResults, SearchSuggestion, Track,
+    LyricsData, MoreAlbumsPage, PlaylistPage, RemoteCollection, SearchResults, SearchSuggestion,
+    Track,
 };
 use crate::ratings::{self, SessionScope};
 use crate::song_info;
@@ -1906,6 +1907,7 @@ impl Catalog {
             tracks,
             sections,
             playlist_id: album.playlist_id.clone(),
+            continuation: None,
         })
     }
 
@@ -1953,6 +1955,35 @@ impl Catalog {
             tracks,
             sections,
             playlist_id: Some(playlist.id.clone()),
+            continuation: playlist.tracks.ctoken.clone(),
+        })
+    }
+
+    /// Fetch the next page of a remote playlist using a continuation token
+    /// preserved from `playlist_details` or a previous page.
+    pub async fn playlist_continuation(
+        &self,
+        _playlist_id: &str,
+        continuation: &str,
+    ) -> Result<PlaylistPage> {
+        let token = continuation.trim();
+        if token.is_empty() {
+            return Err(anyhow!("empty playlist continuation token"));
+        }
+        let page = self
+            .rp
+            .query()
+            .continuation::<TrackItem, _>(
+                token,
+                rustypipe::model::paginator::ContinuationEndpoint::MusicBrowse,
+                None,
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let tracks: Vec<Track> = page.items.iter().map(track_from_item).collect();
+        Ok(PlaylistPage {
+            tracks,
+            continuation: page.ctoken,
         })
     }
 
@@ -1986,6 +2017,7 @@ impl Catalog {
             tracks,
             sections,
             playlist_id: None,
+            continuation: None,
         })
     }
 

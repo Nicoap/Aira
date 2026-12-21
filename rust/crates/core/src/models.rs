@@ -293,6 +293,17 @@ pub struct DetailPage {
     /// album's `audioPlaylistId` (OLAK5uy_...) for albums, the playlist id
     /// for playlists, `None` for artists. Used for remote save/like writes.
     pub playlist_id: Option<String>,
+    /// Continuation token for the next page of tracks (playlists only). `None`
+    /// when all tracks were returned or the page kind is not paginated.
+    pub continuation: Option<String>,
+}
+
+/// One page of additional playlist tracks returned by a continuation token.
+#[derive(Clone, Debug, Default)]
+pub struct PlaylistPage {
+    pub tracks: Vec<Track>,
+    /// Token for the page after this one, or `None` when exhausted.
+    pub continuation: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -359,6 +370,13 @@ pub struct PlaybackQueueState {
     pub position_secs: f64,
     pub shuffle: bool,
     pub repeat_mode: String,
+    /// Source playlist id when the queue was started from a paginated remote
+    /// playlist, so continuation pages can still be fetched after restart.
+    #[serde(default)]
+    pub playlist_id: Option<String>,
+    /// Continuation token for the next page of the source playlist.
+    #[serde(default)]
+    pub continuation: Option<String>,
 }
 
 impl Default for PlaybackQueueState {
@@ -369,6 +387,8 @@ impl Default for PlaybackQueueState {
             position_secs: 0.0,
             shuffle: false,
             repeat_mode: "off".into(),
+            playlist_id: None,
+            continuation: None,
         }
     }
 }
@@ -428,4 +448,22 @@ pub struct MoreAlbumsPage {
 pub struct SearchSuggestion {
     pub terms: Vec<String>,
     pub cards: Vec<Card>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlaybackQueueState;
+
+    #[test]
+    fn playback_queue_state_accepts_legacy_json_without_continuation_fields() {
+        let legacy =
+            r#"{"queue":[],"index":null,"position_secs":0.0,"shuffle":false,"repeat_mode":"off"}"#;
+        let state: PlaybackQueueState = serde_json::from_str(legacy).unwrap();
+        assert!(state.playlist_id.is_none());
+        assert!(state.continuation.is_none());
+        let roundtrip = serde_json::to_string(&state).unwrap();
+        let parsed: PlaybackQueueState = serde_json::from_str(&roundtrip).unwrap();
+        assert!(parsed.playlist_id.is_none());
+        assert!(parsed.continuation.is_none());
+    }
 }
