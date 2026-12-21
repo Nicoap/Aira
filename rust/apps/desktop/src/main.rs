@@ -421,8 +421,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(track) = restored_track.clone() {
             ui.set_now_title(track.title.clone().into());
             ui.set_now_track_id(format!("track:{}", track.id).into());
-            ui.set_now_track_id(format!("track:{}", track.id).into());
-            ui.set_now_subtitle(track.subtitle().into());
+            apply_now_metadata(&ui, &track);
             ui.set_position(restored_frac);
             ui.set_position_text(restored_pos_text.clone().into());
             ui.set_duration_text(restored_dur_text.clone().into());
@@ -1557,7 +1556,7 @@ fn install_callbacks(
                     ui.set_is_playing(false);
                     ui.set_now_title("Select a track".into());
                     ui.set_now_track_id("".into());
-                    ui.set_now_subtitle("Aira".into());
+                    clear_now_metadata(&ui);
                 }
                 if s.shuffle_on {
                     let cur = s.queue_index.unwrap_or(0);
@@ -2403,7 +2402,7 @@ fn install_callbacks(
                 ui.set_duration_text("0:00".into());
                 ui.set_now_title("Select a track".into());
                 ui.set_now_track_id("".into());
-                ui.set_now_subtitle("Aira".into());
+                clear_now_metadata(&ui);
                 s.discord_key.clear();
                 s.refresh_queue();
                 s.persist_queue_state();
@@ -3378,8 +3377,8 @@ impl AppState {
         island.set_is_playing(self.last_is_playing);
         island.set_loading(false);
         island.set_position(self.position_frac);
-        island.set_position_text(self.last_position_text.clone().into());
-        island.set_duration_text(self.last_duration_text.clone().into());
+        island.set_position_text(format_duration_short(self.current_time.max(0.0) as u32).into());
+        island.set_duration_text(format_duration_short(self.duration.max(0.0) as u32).into());
         island.set_volume(self.volume);
         let cover = self
             .now_cover_key
@@ -6034,12 +6033,7 @@ impl AppState {
         self.play_seq += 1;
         let seq = self.play_seq;
         ui.set_now_title(track.title.clone().into());
-        ui.set_now_subtitle(track.subtitle().into());
-        let now_desc = match track.album.as_deref() {
-            Some(album) if !album.trim().is_empty() => format!("{} • {}", track.artists, album),
-            _ => track.artists.clone(),
-        };
-        ui.set_now_description(now_desc.into());
+        apply_now_metadata(ui, &track);
         let liked = self.store.is_liked(&track.id);
         ui.set_liked(liked);
         ui.set_disliked(self.store.is_disliked(&track.id));
@@ -6493,14 +6487,7 @@ impl AppState {
                     if let Some(track) = self.current_track.clone() {
                         ui.set_now_title(track.title.clone().into());
                         ui.set_now_track_id(format!("track:{}", track.id).into());
-                        ui.set_now_subtitle(track.subtitle().into());
-                        let now_desc = match track.album.as_deref() {
-                            Some(album) if !album.trim().is_empty() => {
-                                format!("{} • {}", track.artists, album)
-                            }
-                            _ => track.artists.clone(),
-                        };
-                        ui.set_now_description(now_desc.into());
+                        apply_now_metadata(ui, &track);
                         ui.set_liked(self.store.is_liked(&track.id));
                         ui.set_disliked(self.store.is_disliked(&track.id));
                         self.request_now_images(ui);
@@ -6508,8 +6495,7 @@ impl AppState {
                     } else {
                         ui.set_now_title("Select a track".into());
                         ui.set_now_track_id("".into());
-                        ui.set_now_subtitle("Aira".into());
-                        ui.set_now_description("".into());
+                        clear_now_metadata(ui);
                         ui.set_liked(false);
                         ui.set_disliked(false);
                         ui.set_now_cover(Image::default());
@@ -6531,8 +6517,7 @@ impl AppState {
                     ui.set_duration_text("0:00".into());
                     ui.set_now_title("Select a track".into());
                     ui.set_now_track_id("".into());
-                    ui.set_now_subtitle("Aira".into());
-                    ui.set_now_description("".into());
+                    clear_now_metadata(&ui);
                     ui.set_liked(false);
                     ui.set_disliked(false);
                     ui.set_now_cover(Image::default());
@@ -6951,7 +6936,69 @@ fn tracks_word(n: usize) -> String {
     format!("{n} {word}")
 }
 
+fn now_artist_line(track: &Track) -> String {
+    let artists = track.artists.trim();
+    if artists.is_empty() {
+        "Unknown artist".to_string()
+    } else {
+        artists.to_string()
+    }
+}
+
+/// Old MiniPlayer/NowPlaying metadata: title + artist only (duration lives in the timecode,
+/// album is a separate link). Also resets extended Description-tab metadata until the host
+/// knows the song-info fields.
+fn apply_now_metadata(ui: &AppWindow, track: &Track) {
+    let artist = now_artist_line(track);
+    let album = track.album.clone().unwrap_or_default();
+    let author = if artist == "Unknown artist" {
+        String::new()
+    } else {
+        artist.clone()
+    };
+    ui.set_now_subtitle(artist.clone().into());
+    ui.set_now_artist(artist.clone().into());
+    ui.set_now_album(album.clone().into());
+    ui.set_now_author(author.into());
+    ui.set_now_author_subs("".into());
+    ui.set_now_upload_date("".into());
+    ui.set_now_view_count("".into());
+    ui.set_now_like_count("".into());
+    ui.set_now_dislike_count("".into());
+    ui.set_now_info_description("".into());
+    ui.set_now_author_thumbnail(Image::default());
+    let desc = if album.trim().is_empty() {
+        artist
+    } else {
+        format!("{artist}    {album}")
+    };
+    ui.set_now_description(desc.into());
+}
+
+fn clear_now_metadata(ui: &AppWindow) {
+    ui.set_now_subtitle("Aira".into());
+    ui.set_now_artist("".into());
+    ui.set_now_album("".into());
+    ui.set_now_author("".into());
+    ui.set_now_author_subs("".into());
+    ui.set_now_upload_date("".into());
+    ui.set_now_view_count("".into());
+    ui.set_now_like_count("".into());
+    ui.set_now_dislike_count("".into());
+    ui.set_now_info_description("".into());
+    ui.set_now_author_thumbnail(Image::default());
+    ui.set_now_description("".into());
+}
+
+/// Kotlin `formatDuration`: zero-padded minutes ("03:45"), used by mini-player and
+/// now-playing timeline readouts. The floating Dynamic Island uses unpadded minutes.
 fn format_duration(secs: u32) -> String {
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m:02}:{s:02}")
+}
+
+fn format_duration_short(secs: u32) -> String {
     let m = secs / 60;
     let s = secs % 60;
     format!("{m}:{s:02}")

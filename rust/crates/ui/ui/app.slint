@@ -790,9 +790,11 @@ component TrackRow inherits Rectangle {
         VerticalLayout {
             horizontal-stretch: 1;
             vertical-stretch: 1;
+            min-width: 0px;
             alignment: center; cross-axis-alignment: start;
             spacing: 1px;
             Text {
+                width: 100%;
                 text: root.item.title;
                 color: Theme.on-surface;
                 font-family: "Poppins";
@@ -804,9 +806,11 @@ component TrackRow inherits Rectangle {
             }
             Rectangle {
                 width: 100%;
+                min-width: 0px;
                 height: 16px;
                 background: transparent;
                 Text {
+                    width: 100%;
                     text: root.item.subtitle;
                     color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
                     font-family: "Poppins";
@@ -918,7 +922,7 @@ component QueueRow inherits Rectangle {
             alignment: center; cross-axis-alignment: start;
             spacing: 1px;
             Text {
-                width: 100%; min-width: 0px;
+                width: 100%;
                 text: root.item.title;
                 color: root.current ? Theme.primary : Theme.on-surface;
                 font-family: "Poppins";
@@ -1390,6 +1394,7 @@ component ThemeOptionRow inherits Rectangle {
                 horizontal-alignment: left;
             }
             Text {
+                width: 100%;
                 text: root.subtitle;
                 color: Theme.on-surface-variant;
                 font-family: "Poppins";
@@ -1498,8 +1503,19 @@ component SidePane inherits Rectangle {
     in property <string> artist: "";
     in property <string> description: "";
     in property <image> cover;
+    // Extended "Description" tab metadata (old NowPlayingMaximizedScreen AboutTab).
+    in property <string> author: "";
+    in property <string> author-subs: "";
+    in property <string> album: "";
+    in property <string> upload-date: "";
+    in property <string> view-count: "";
+    in property <string> like-count: "";
+    in property <string> dislike-count: "";
+    in property <string> info-description: "";
+    in property <image> author-thumbnail;
     in-out property <bool> endless: false;
     in-out property <int> queue-menu: -1;
+    in-out property <bool> desc-expanded: false;
     callback select-tab(string);
     callback play-queue(int);
     callback like-queue(int);
@@ -1510,6 +1526,7 @@ component SidePane inherits Rectangle {
     callback dedupe-queue();
     callback endless-changed(bool);
     callback lyrics-seek(int);
+    callback fullscreen-lyrics();
 
     background: transparent;
 
@@ -1543,14 +1560,22 @@ component SidePane inherits Rectangle {
                     height: 32px;
                     padding-left: 24px;
                     padding-right: 8px;
-                    padding-top: 8px;
-                    alignment: start;
+                    padding-top: 4px;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
                     Text {
+                        horizontal-stretch: 1;
                         text: root.lyrics-meta == "" ? "Lyrics" : root.lyrics-meta;
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 11px;
                         font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                    IconButton {
+                        glyph: "maximize"; btn-size: 28px; glyph-size: 15px;
+                        fg: Theme.on-surface-variant;
+                        clicked => { root.fullscreen-lyrics(); }
                     }
                 }
                 if root.lyrics-loading : Rectangle {
@@ -1714,7 +1739,8 @@ component SidePane inherits Rectangle {
                 }
             }
 
-            // Description tab
+            // Description tab (old NowPlayingMaximizedScreen AboutTab): artist card,
+            // stats and expandable description; metadata rows hidden until known.
             if root.tab == "description" : ScrollView {
                 x: 0; y: 0; width: 100%; height: 100%;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -1728,7 +1754,7 @@ component SidePane inherits Rectangle {
                     padding-bottom: 24px;
                     spacing: 16px;
 
-                    Rectangle {
+                    if root.author != "" : Rectangle {
                         width: 100%;
                         height: 80px;
                         border-radius: 8px;
@@ -1749,40 +1775,112 @@ component SidePane inherits Rectangle {
                                     name: "person"; icon-size: 24px; tint: Theme.on-surface-variant;
                                     x: (parent.width - 24px) / 2; y: (parent.height - 24px) / 2;
                                 }
-                                Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                                Image { source: root.author-thumbnail; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 alignment: center; cross-axis-alignment: start;
                                 spacing: 2px;
                                 Text {
-                                    text: root.artist == "" ? "Unknown artist" : root.artist;
+                                    width: 100%;
+                                    text: root.author;
                                     color: Theme.on-surface;
                                     font-family: "Poppins";
                                     font-size: 13px;
-                                    font-weight: 700;
+                                    font-weight: 600;
                                     horizontal-alignment: left;
                                     overflow: elide;
                                     wrap: no-wrap;
                                 }
-                                Text {
-                                    text: "Aira • YouTube Music";
+                                if root.author-subs != "" : Text {
+                                    width: 100%;
+                                    text: root.author-subs;
                                     color: Theme.on-surface-variant;
                                     font-family: "Poppins";
                                     font-size: 11px;
                                     font-weight: 500;
                                     horizontal-alignment: left;
+                                    overflow: elide;
+                                    wrap: no-wrap;
                                 }
                             }
                         }
+                        author-ta := TouchArea {
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            clicked => { root.open-artist(root.author); }
+                        }
                     }
-                    Text {
-                        text: root.description == "" ? "No description" : root.description;
+
+                    if root.album != "" : Text {
+                        width: 100%;
+                        text: "Album: " + root.album;
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        wrap: word-wrap;
+                    }
+                    if root.upload-date != "" : Text {
+                        width: 100%;
+                        text: "Published on " + root.upload-date;
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        wrap: word-wrap;
+                    }
+                    if root.view-count != "" : Text {
+                        width: 100%;
+                        text: root.view-count + " views";
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        wrap: word-wrap;
+                    }
+                    if root.like-count != "" || root.dislike-count != "" : Text {
+                        width: 100%;
+                        text: (root.like-count == "" ? "0" : root.like-count) + " like(s), " + (root.dislike-count == "" ? "0" : root.dislike-count) + " dislike(s)";
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        wrap: word-wrap;
+                    }
+
+                    if root.info-description != "" : Text {
+                        width: 100%;
+                        text: root.info-description;
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
                         font-weight: 500;
                         wrap: word-wrap;
+                        horizontal-alignment: left;
+                    }
+                    if root.author == "" && root.album == "" && root.upload-date == "" && root.view-count == "" && root.like-count == "" && root.dislike-count == "" && root.info-description == "" : Text {
+                        width: 100%;
+                        height: 120px;
+                        text: "No description";
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.info-description == "" && (root.author != "" || root.album != "" || root.upload-date != "" || root.view-count != "" || root.like-count != "" || root.dislike-count != "") : Text {
+                        width: 100%;
+                        text: "No description";
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
                         horizontal-alignment: left;
                     }
                 }
@@ -1911,6 +2009,15 @@ component NowPlayingPanel inherits Rectangle {
     in property <string> subtitle: "";
     in property <string> context: "Queue";
     in property <string> description: "";
+    in property <string> author: "";
+    in property <string> author-subs: "";
+    in property <string> album: "";
+    in property <string> upload-date: "";
+    in property <string> view-count: "";
+    in property <string> like-count: "";
+    in property <string> dislike-count: "";
+    in property <string> info-description: "";
+    in property <image> author-thumbnail;
     in property <image> cover;
     in property <string> np-tab: "queue";
     in-out property <bool> description-tab: false;
@@ -1948,6 +2055,7 @@ component NowPlayingPanel inherits Rectangle {
     callback toggle-shuffle();
     callback cycle-repeat();
     callback open-lyrics();
+    callback fullscreen-lyrics();
     callback lyrics-seek(int);
     callback open-queue-tab();
     callback play-queue(int);
@@ -1991,10 +2099,12 @@ component NowPlayingPanel inherits Rectangle {
             }
             VerticalLayout {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 alignment: center; cross-axis-alignment: start;
                 spacing: 0px;
                 padding-left: 6px;
                 Text {
+                    width: 100%;
                     text: "Now playing";
                     color: Theme.on-surface-variant;
                     font-family: "Poppins";
@@ -2005,6 +2115,7 @@ component NowPlayingPanel inherits Rectangle {
                     wrap: no-wrap;
                 }
                 Text {
+                    width: 100%;
                     text: root.context;
                     color: Theme.on-surface;
                     font-family: "Poppins";
@@ -2099,9 +2210,11 @@ component NowPlayingPanel inherits Rectangle {
                 width: 100%;
                 VerticalLayout {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 4px;
                     alignment: center; cross-axis-alignment: start;
                     Text {
+                        width: 100%;
                         text: root.title;
                         color: Theme.on-surface;
                         font-family: "Poppins";
@@ -2112,6 +2225,7 @@ component NowPlayingPanel inherits Rectangle {
                         wrap: no-wrap;
                     }
                     Text {
+                        width: 100%;
                         text: root.subtitle;
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
@@ -2163,6 +2277,7 @@ component NowPlayingPanel inherits Rectangle {
                     lyrics-lines: root.lyrics-lines;
                     lyrics-active: root.lyrics-active;
                     lyrics-seek(ms) => { root.lyrics-seek(ms); }
+                    fullscreen-lyrics => { root.fullscreen-lyrics(); }
                     queue-items: root.queue-items;
                     current-id: root.current-id;
                     current-liked: root.current-liked;
@@ -2171,6 +2286,15 @@ component NowPlayingPanel inherits Rectangle {
                     title: root.title;
                     artist: root.subtitle;
                     description: root.description;
+                    author: root.author;
+                    author-subs: root.author-subs;
+                    album: root.album;
+                    upload-date: root.upload-date;
+                    view-count: root.view-count;
+                    like-count: root.like-count;
+                    dislike-count: root.dislike-count;
+                    info-description: root.info-description;
+                    author-thumbnail: root.author-thumbnail;
                     cover: root.cover;
                     like-queue(idx) => { root.queue-like(idx); }
                     remove-queue(idx) => { root.queue-remove(idx); }
@@ -2422,6 +2546,7 @@ component NowPlayingPanel inherits Rectangle {
                     lyrics-lines: root.lyrics-lines;
                     lyrics-active: root.lyrics-active;
                     lyrics-seek(ms) => { root.lyrics-seek(ms); }
+                    fullscreen-lyrics => { root.fullscreen-lyrics(); }
                     queue-items: root.queue-items;
                     current-id: root.current-id;
                     current-liked: root.current-liked;
@@ -2430,6 +2555,15 @@ component NowPlayingPanel inherits Rectangle {
                     title: root.title;
                     artist: root.subtitle;
                     description: root.description;
+                    author: root.author;
+                    author-subs: root.author-subs;
+                    album: root.album;
+                    upload-date: root.upload-date;
+                    view-count: root.view-count;
+                    like-count: root.like-count;
+                    dislike-count: root.dislike-count;
+                    info-description: root.info-description;
+                    author-thumbnail: root.author-thumbnail;
                     cover: root.cover;
                     like-queue(idx) => { root.queue-like(idx); }
                     remove-queue(idx) => { root.queue-remove(idx); }
@@ -2829,8 +2963,8 @@ component StatsTrackRow inherits Rectangle {
             Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
         }
         VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center; cross-axis-alignment: start; spacing: 1px;
-            Text { width: 100%; min-width: 0px; text: root.item.title; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 700; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
-            Text { width: 100%; min-width: 0px; text: root.item.subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
+            Text { width: 100%; text: root.item.title; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 700; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
+            Text { width: 100%; text: root.item.subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
         }
         if root.extra != "" : Text { width: 150px; text: root.extra; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; overflow: elide; wrap: no-wrap; }
     }
@@ -2964,6 +3098,17 @@ export component AppWindow inherits Window {
     in property <image> now-backdrop;
     in-out property <color> now-glow-color: #FDC5E2;
     in property <string> now-track-id: "";
+    // Now Playing > Description tab / Song info metadata (old AboutTab: songInfoData).
+    in-out property <string> now-artist: "";
+    in-out property <string> now-album: "";
+    in-out property <string> now-author: "";
+    in-out property <string> now-author-subs: "";
+    in-out property <string> now-upload-date: "";
+    in-out property <string> now-view-count: "";
+    in-out property <string> now-like-count: "";
+    in-out property <string> now-dislike-count: "";
+    in-out property <string> now-info-description: "";
+    in-out property <image> now-author-thumbnail;
     in-out property <bool> endless-queue: false;
 
     in property <string> detail-kind: "";
@@ -3030,6 +3175,14 @@ export component AppWindow inherits Window {
     in-out property <bool> np-description-tab: false;
     in-out property <string> settings-page: "";
     in-out property <bool> show-theme-dialog: false;
+    in-out property <bool> show-sleep-sheet: false;
+    in-out property <bool> show-libraries-sheet: false;
+    in-out property <bool> show-info-sheet: false;
+    in-out property <bool> show-fullscreen-lyrics: false;
+    in-out property <bool> sleep-timer-on: false;
+    in-out property <bool> sleep-timer-end-of-song: false;
+    in-out property <string> sleep-timer-value: "";
+    in-out property <string> sleep-custom-minutes: "25";
     in-out property <string> app-language: "English";
     in-out property <string> content-country: "United States";
     in-out property <string> download-quality: "High";
@@ -3119,6 +3272,9 @@ export component AppWindow inherits Window {
     in-out property <bool> track-menu-liked: false;
     in-out property <bool> track-menu-disliked: false;
     in-out property <bool> track-menu-in-queue: false;
+    in-out property <bool> track-menu-local: false;
+    in-out property <bool> track-menu-can-up: false;
+    in-out property <bool> track-menu-can-down: false;
     in-out property <bool> dlg-visible: false;
     in-out property <string> dlg-kind: "select";
     in-out property <string> dlg-title: "";
@@ -3185,6 +3341,12 @@ export component AppWindow inherits Window {
     callback track-menu-radio();
     callback track-menu-download();
     callback track-menu-remove-queue();
+    callback track-menu-remove-playlist();
+    callback track-menu-move-up();
+    callback track-menu-move-down();
+    callback sleep-timer-set(string);
+    callback open-fullscreen-lyrics();
+    callback close-fullscreen-lyrics();
     callback row-like(string, int);
     callback row-more(string, int);
     callback row-context(string, int);
@@ -3964,7 +4126,7 @@ export component AppWindow inherits Window {
                                                         spacing: 1px;
                                                         alignment: center;
                                                         Text {
-                                                            width: 100%; min-width: 0px;
+                                                            width: 100%;
                                                             text: item.title;
                                                             color: Theme.on-surface;
                                                             font-family: "Poppins";
@@ -3975,7 +4137,7 @@ export component AppWindow inherits Window {
                                                             wrap: no-wrap;
                                                         }
                                                         if item.subtitle != "" : Text {
-                                                            width: 100%; min-width: 0px;
+                                                            width: 100%;
                                                             text: item.subtitle;
                                                             color: Theme.on-surface-variant;
                                                             font-family: "Poppins";
@@ -5843,6 +6005,15 @@ export component AppWindow inherits Window {
                             subtitle: root.now-subtitle;
                             context: root.now-subtitle == "" ? "Queue" : root.now-subtitle;
                             description: root.now-description;
+                            author: root.now-author;
+                            author-subs: root.now-author-subs;
+                            album: root.now-album;
+                            upload-date: root.now-upload-date;
+                            view-count: root.now-view-count;
+                            like-count: root.now-like-count;
+                            dislike-count: root.now-dislike-count;
+                            info-description: root.now-info-description;
+                            author-thumbnail: root.now-author-thumbnail;
                             cover: root.now-cover;
                             np-tab: root.np-tab;
                             description-tab <=> root.np-description-tab;
@@ -5878,6 +6049,7 @@ export component AppWindow inherits Window {
                             toggle-shuffle => { root.toggle-shuffle(); }
                             cycle-repeat => { root.cycle-repeat(); }
                             open-lyrics => { root.open-lyrics(); }
+            fullscreen-lyrics => { root.open-fullscreen-lyrics(); }
                             open-queue-tab => { root.open-queue-tab(); }
                             play-queue(idx) => { root.play-queue(idx); }
                             add-to-playlist => { root.open-playlist-picker(); }
@@ -5908,6 +6080,15 @@ export component AppWindow inherits Window {
                         subtitle: root.now-subtitle;
                         context: root.now-subtitle == "" ? "Queue" : root.now-subtitle;
                         description: root.now-description;
+                        author: root.now-author;
+                        author-subs: root.now-author-subs;
+                        album: root.now-album;
+                        upload-date: root.now-upload-date;
+                        view-count: root.now-view-count;
+                        like-count: root.now-like-count;
+                        dislike-count: root.now-dislike-count;
+                        info-description: root.now-info-description;
+                        author-thumbnail: root.now-author-thumbnail;
                         cover: root.now-cover;
                         np-tab: root.np-tab;
                         description-tab <=> root.np-description-tab;
@@ -5943,6 +6124,7 @@ fullscreen => { root.enter-fullscreen(); }
                         toggle-shuffle => { root.toggle-shuffle(); }
                         cycle-repeat => { root.cycle-repeat(); }
                         open-lyrics => { root.open-lyrics(); }
+            fullscreen-lyrics => { root.open-fullscreen-lyrics(); }
                         open-queue-tab => { root.open-queue-tab(); }
                         play-queue(idx) => { root.play-queue(idx); }
                         add-to-playlist => { root.open-playlist-picker(); }
@@ -6043,6 +6225,15 @@ fullscreen => { root.enter-fullscreen(); }
             subtitle: root.now-subtitle;
             context: root.now-subtitle == "" ? "Queue" : root.now-subtitle;
             description: root.now-description;
+            author: root.now-author;
+            author-subs: root.now-author-subs;
+            album: root.now-album;
+            upload-date: root.now-upload-date;
+            view-count: root.now-view-count;
+            like-count: root.now-like-count;
+            dislike-count: root.now-dislike-count;
+            info-description: root.now-info-description;
+            author-thumbnail: root.now-author-thumbnail;
             cover: root.now-cover;
             np-tab: root.np-tab;
             description-tab <=> root.np-description-tab;
@@ -6078,6 +6269,7 @@ fullscreen => { root.enter-fullscreen(); }
             toggle-shuffle => { root.toggle-shuffle(); }
             cycle-repeat => { root.cycle-repeat(); }
             open-lyrics => { root.open-lyrics(); }
+            fullscreen-lyrics => { root.open-fullscreen-lyrics(); }
             open-queue-tab => { root.open-queue-tab(); }
             play-queue(idx) => { root.play-queue(idx); }
             add-to-playlist => { root.open-playlist-picker(); }
@@ -7417,7 +7609,7 @@ export component IslandWindow inherits Window {
                     alignment: center;
                     spacing: 2px;
                     Text {
-                        width: 100%; min-width: 0px;
+                        width: 100%;
                         text: root.track-title;
                         color: root.text-color;
                         font-family: "Poppins";
@@ -7428,7 +7620,7 @@ export component IslandWindow inherits Window {
                         wrap: no-wrap;
                     }
                     Text {
-                        width: 100%; min-width: 0px;
+                        width: 100%;
                         text: root.track-subtitle;
                         color: root.secondary-color;
                         font-family: "Poppins";
