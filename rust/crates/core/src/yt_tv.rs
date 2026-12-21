@@ -1,0 +1,431 @@
+//! YouTube TV player extraction with yt-dlp's EJS signature solver.
+//!
+//! rustypipe 0.11.x ships an outdated player-JS deobfuscator, so its `player()` calls fail with
+//! `could not get deobf data`. The TVHTML5 InnerTube client still returns a progressive stream
+//! when called with a TV OAuth token and the player's 8-digit `signatureTimestamp`, but the stream
+//! URL is protected by `signatureCipher`. We solve `sig` and `n` challenges with the EJS solver
+//! (bundled minified JS, run through a local Node.js runtime).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+
+const EJS_LIB: &str = include_str!("ejs/solver.lib.min.js");
+const EJS_CORE: &str = include_str!("ejs/solver.core.min.js");
+
+const TV_CLIENT_VERSION: &str = "7.20260707.07.00";
+const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+const IFRAME_API_URL: &str = "https://www.youtube.com/iframe_api";
+const YOUTUBEI_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+
+static INPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NODE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+#[derive(Clone)]
+pub struct TvPlayerJs {
+    pub js: String,
+    pub signature_timestamp: u64,
+}
+
+/// Discover the current TV player JS and its 8-digit signature timestamp.
+pub async fn fetch_player_js(http: &reqwest::Client) -> Result<TvPlayerJs> {
+    let api = http
+        .get(IFRAME_API_URL)
+        .header(reqwest::header::USER_AGENT, CHROME_UA)
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .context("failed to load YouTube iframe_api")?
+        .error_for_status()
+        .context("YouTube iframe_api returned an error")?
+        .text()
+        .await
+        .context("failed to read YouTube iframe_api")?;
+    let hash_re = regex::Regex::new(r"player[/\\]+([A-Za-z0-9_-]{8})[/\\]+")?;
+    let hash = hash_re
+        .captures(&api)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .ok_or_else(|| anyhow!("could not find player hash in iframe_api"))?;
+    let js_url = format!(
+        "https://www.youtube.com/s/player/{hash}/tv-player-ias-tcl.vflset/tv-player-ias-tcl.js"
+    );
+    let js = http
+        .get(&js_url)
+        .header(reqwest::header::USER_AGENT, CHROME_UA)
+        .timeout(Duration::from_secs(40))
+        .send()
+        .await
+        .with_context(|| format!("failed to load player JS {js_url}"))?
+        .error_for_status()
+        .with_context(|| format!("player JS returned an error: {js_url}"))?
+        .text()
+        .await
+        .context("failed to read player JS")?;
+    let sts_re = regex::Regex::new(r#"(?:signatureTimestamp|sts)\s*[:=]\s*["']?(\d{5,8})"#)?;
+    let signature_timestamp = sts_re
+        .captures(&js)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+        .ok_or_else(|| anyhow!("could not find signatureTimestamp in player JS"))?;
+    Ok(TvPlayerJs {
+        js,
+        signature_timestamp,
+    })
+}
+
+/// Resolve a progressive stream URL using the TVHTML5 InnerTube client and EJS deobfuscation.
+pub async fn resolve_stream(
+    http: &reqwest::Client,
+    storage_dir: &Path,
+    access_token: &str,
+    video_id: &str,
+    hl: &str,
+    gl: &str,
+    player_js: &TvPlayerJs,
+) -> Result<String> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": hl,
+                "gl": gl,
+            }
+        },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "signatureTimestamp": player_js.signature_timestamp,
+            }
+        }
+    });
+    let response = http
+        .post(YOUTUBEI_PLAYER_URL)
+        .header(reqwest::header::USER_AGENT, TV_UA)
+        .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+        .header(reqwest::header::REFERER, "https://www.youtube.com/tv")
+        .header("X-YouTube-Client-Name", "7")
+        .header("X-YouTube-Client-Version", TV_CLIENT_VERSION)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .bearer_auth(access_token)
+        .timeout(Duration::from_secs(30))
+        .json(&body)
+        .send()
+        .await
+        .context("TV player request failed")?;
+    let status = response.status();
+    let text = response.text().await.context("failed to read TV player response")?;
+    if !status.is_success() {
+        let preview: String = text.chars().take(300).collect();
+        return Err(anyhow!("TV player HTTP {status}: {preview}"));
+    }
+    let root: Value = serde_json::from_str(&text).context("invalid TV player JSON")?;
+    let playability = root
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if playability != "OK" {
+        let reason = root
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown reason");
+        return Err(anyhow!("TV player unavailable: {playability} ({reason})"));
+    }
+    let formats = root
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| anyhow!("TV player returned no formats"))?;
+    let format = formats
+        .iter()
+        .max_by_key(|f| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0))
+        .ok_or_else(|| anyhow!("TV player returned no usable formats"))?;
+    if let Some(url) = format.get("url").and_then(Value::as_str) {
+        if !url.is_empty() {
+            return Ok(url.to_string());
+        }
+    }
+    let cipher = format
+        .get("signatureCipher")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("TV format has neither url nor signatureCipher"))?;
+
+    let mut cipher_s: Option<String> = None;
+    let mut cipher_url: Option<String> = None;
+    let mut sig_param = String::from("sig");
+    for part in cipher.split('&') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        match key {
+            "s" => cipher_s = Some(percent_decode(value)),
+            "url" => cipher_url = Some(percent_decode(value)),
+            "sp" => {
+                let decoded = percent_decode(value);
+                if !decoded.is_empty() {
+                    sig_param = decoded;
+                }
+            }
+            _ => {}
+        }
+    }
+    let cipher_s = cipher_s.ok_or_else(|| anyhow!("signatureCipher has no s parameter"))?;
+    let cipher_url = cipher_url.ok_or_else(|| anyhow!("signatureCipher has no url parameter"))?;
+
+    let (base, query) = cipher_url
+        .split_once('?')
+        .map(|(b, q)| (b.to_string(), q.to_string()))
+        .unwrap_or((cipher_url.clone(), String::new()));
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|part| {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect();
+    let n_challenge = pairs
+        .iter()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.clone());
+
+    let storage = storage_dir.to_path_buf();
+    let player_source = player_js.js.clone();
+    let sig_challenge = cipher_s.clone();
+    let n_for_task = n_challenge.clone();
+    let solved = tokio::task::spawn_blocking(move || {
+        solve_challenges(&storage, &player_source, &sig_challenge, n_for_task.as_deref())
+    })
+    .await
+    .context("EJS solver task panicked")??;
+
+    let sig_solved = solved
+        .get(&cipher_s)
+        .cloned()
+        .ok_or_else(|| anyhow!("EJS solver returned no signature"))?;
+    let n_solved = match &n_challenge {
+        Some(n) => Some(
+            solved
+                .get(n)
+                .cloned()
+                .ok_or_else(|| anyhow!("EJS solver returned no n parameter"))?,
+        ),
+        None => None,
+    };
+
+    let mut sig_replaced = false;
+    for (key, value) in pairs.iter_mut() {
+        if *key == sig_param {
+            *value = sig_solved.clone();
+            sig_replaced = true;
+        } else if key == "n" {
+            if let Some(n) = &n_solved {
+                *value = n.clone();
+            }
+        }
+    }
+    if !sig_replaced {
+        pairs.push((sig_param, sig_solved));
+    }
+    let encoded_query = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    Ok(format!("{base}?{encoded_query}"))
+}
+
+fn solve_challenges(
+    storage_dir: &Path,
+    player_js: &str,
+    sig_challenge: &str,
+    n_challenge: Option<&str>,
+) -> Result<HashMap<String, String>> {
+    let ejs_dir = storage_dir.join("ejs");
+    std::fs::create_dir_all(&ejs_dir).context("failed to create EJS cache directory")?;
+    let script_path = ejs_dir.join("solver.js");
+    let script = format!(
+        "const __airaNodeRequire=module.require.bind(module);\n\
+{EJS_LIB}\n\
+function require(name){{const result=(lib?.lib ?? lib)[name];if(!result){{throw new Error(`Missing library: ${{name}}`);}}return result;}}\n\
+if(typeof structuredClone !== 'function'){{globalThis.structuredClone=function(x){{return JSON.parse(JSON.stringify(x));}};}}\n\
+{EJS_CORE}\n\
+const fs=__airaNodeRequire('fs');\n\
+const data=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));\n\
+process.stdout.write(JSON.stringify(jsc.default(data)));\n"
+    );
+    let need_write = std::fs::read_to_string(&script_path)
+        .map(|existing| existing != script)
+        .unwrap_or(true);
+    if need_write {
+        let tmp = ejs_dir.join(format!("solver-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &script).context("failed to write EJS solver script")?;
+        if std::fs::rename(&tmp, &script_path).is_err() {
+            let _ = std::fs::copy(&tmp, &script_path);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    let mut requests = vec![json!({"type": "sig", "challenges": [sig_challenge]})];
+    if let Some(n) = n_challenge {
+        requests.push(json!({"type": "n", "challenges": [n]}));
+    }
+    let data = json!({
+        "type": "player",
+        "player": player_js,
+        "requests": requests,
+        "output_preprocessed": false,
+    });
+    let id = INPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let input_path = ejs_dir.join(format!("input-{}-{id}.json", std::process::id()));
+    std::fs::write(&input_path, serde_json::to_vec(&data)?)
+        .context("failed to write EJS solver input")?;
+
+    let node = node_path().ok_or_else(|| {
+        anyhow!("Node.js runtime not found (required for YouTube signature solving); install Node.js or set AIRA_NODE")
+    })?;
+    let mut command = Command::new(&node);
+    command
+        .arg(&script_path)
+        .arg(&input_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("failed to run Node.js at {}", node.display()));
+    let _ = std::fs::remove_file(&input_path);
+    let output = output?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "EJS solver failed ({}): {}",
+            output.status,
+            stderr.chars().take(600).collect::<String>()
+        ));
+    }
+    let parsed: Value =
+        serde_json::from_slice(&output.stdout).context("invalid JSON from EJS solver")?;
+    let mut out = HashMap::new();
+    if let Some(responses) = parsed.get("responses").and_then(Value::as_array) {
+        for response in responses {
+            if let Some(map) = response.get("data").and_then(Value::as_object) {
+                for (challenge, solved) in map {
+                    if let Some(s) = solved.as_str() {
+                        out.insert(challenge.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn node_path() -> Option<&'static Path> {
+    NODE_PATH
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(node) = std::env::var("AIRA_NODE") {
+                let trimmed = node.trim();
+                if !trimmed.is_empty() {
+                    candidates.push(PathBuf::from(trimmed));
+                }
+            }
+            candidates.push(PathBuf::from("node"));
+            #[cfg(windows)]
+            {
+                if let Ok(pf) = std::env::var("ProgramFiles") {
+                    candidates.push(PathBuf::from(pf).join("nodejs").join("node.exe"));
+                }
+                if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+                    candidates.push(PathBuf::from(pf86).join("nodejs").join("node.exe"));
+                }
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(
+                        PathBuf::from(local)
+                            .join("Programs")
+                            .join("nodejs")
+                            .join("node.exe"),
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                candidates.push(PathBuf::from("/usr/bin/node"));
+                candidates.push(PathBuf::from("/usr/local/bin/node"));
+            }
+            for candidate in candidates {
+                let mut command = Command::new(&candidate);
+                command
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x0800_0000);
+                }
+                if command.status().map(|s| s.success()).unwrap_or(false) {
+                    return Some(candidate);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}

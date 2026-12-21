@@ -11,6 +11,7 @@ pub mod settings;
 pub mod sponsorblock;
 pub mod store;
 pub mod theme;
+pub mod yt_tv;
 
 pub use backup::{
     create_backup, create_backup_with_queue, create_backup_with_queue_and_downloads,

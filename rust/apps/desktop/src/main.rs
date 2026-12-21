@@ -144,6 +144,11 @@ fn main() -> anyhow::Result<()> {
         settings.content.chart_key.clone(),
         settings.content.home_limit,
     );
+    if let Ok(builder) = network::client_builder(&settings.network) {
+        if let Ok(client) = builder.build() {
+            catalog.set_http_client(client);
+        }
+    }
     let catalog = Arc::new(catalog);
     let volume = settings.playback.player_volume.clamp(0.0, 1.0);
     let audio_quality = settings.playback.audio_quality.as_str().to_string();

@@ -1,5 +1,6 @@
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
-use std::path::Path;
 
 use anyhow::{anyhow, Result};
 use rustypipe::client::{ClientType, RustyPipe};
@@ -14,6 +15,7 @@ pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
     Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LyricsData, SearchResults, SearchSuggestion, Track,
 };
+use crate::yt_tv::{self, TvPlayerJs};
 
 pub struct Catalog {
     rp: RustyPipe,
@@ -21,6 +23,11 @@ pub struct Catalog {
     country: Country,
     chart_key: String,
     home_limit: u32,
+    hl: String,
+    gl: String,
+    storage_dir: PathBuf,
+    http: reqwest::Client,
+    tv_player: Mutex<Option<TvPlayerJs>>,
 }
 
 impl Catalog {
@@ -41,6 +48,11 @@ impl Catalog {
             country,
             chart_key: "ZZ".to_string(),
             home_limit: 5,
+            hl: "ru".to_string(),
+            gl: "RU".to_string(),
+            storage_dir: storage_dir.to_path_buf(),
+            http: reqwest::Client::new(),
+            tv_player: Mutex::new(None),
         })
     }
 
@@ -56,6 +68,12 @@ impl Catalog {
         country_code: &str,
     ) -> Result<Self> {
         std::fs::create_dir_all(storage_dir)?;
+        let hl = language_code
+            .split(['-', '_'])
+            .next()
+            .unwrap_or(language_code)
+            .to_ascii_lowercase();
+        let gl = country_code.to_ascii_uppercase();
         let language = language_code.parse::<Language>().unwrap_or(Language::Ru);
         let country = country_code.parse::<Country>().unwrap_or(Country::Ru);
         let rp = RustyPipe::builder()
@@ -71,6 +89,11 @@ impl Catalog {
             country,
             chart_key: "ZZ".to_string(),
             home_limit: 5,
+            hl,
+            gl,
+            storage_dir: storage_dir.to_path_buf(),
+            http: reqwest::Client::new(),
+            tv_player: Mutex::new(None),
         })
     }
 
@@ -88,6 +111,43 @@ impl Catalog {
             chart_key.trim().to_ascii_uppercase()
         };
         self.home_limit = normalize_home_limit(home_limit);
+    }
+
+    /// Use the app's configured HTTP client (proxy settings) for YouTube TV playback requests.
+    pub fn set_http_client(&mut self, client: reqwest::Client) {
+        self.http = client;
+    }
+
+    async fn tv_player(&self) -> Result<TvPlayerJs> {
+        if let Ok(guard) = self.tv_player.lock() {
+            if let Some(player) = guard.as_ref() {
+                return Ok(player.clone());
+            }
+        }
+        let player = yt_tv::fetch_player_js(&self.http).await?;
+        if let Ok(mut guard) = self.tv_player.lock() {
+            *guard = Some(player.clone());
+        }
+        Ok(player)
+    }
+
+    async fn resolve_stream_tv(&self, video_id: &str) -> Result<String> {
+        let token = self
+            .rp
+            .user_auth_access_token()
+            .await
+            .map_err(|e| anyhow!("YouTube login token unavailable: {e}"))?;
+        let player = self.tv_player().await?;
+        yt_tv::resolve_stream(
+            &self.http,
+            &self.storage_dir,
+            &token,
+            video_id,
+            &self.hl,
+            &self.gl,
+            &player,
+        )
+        .await
     }
 
     pub fn chart_key(&self) -> &str {
@@ -594,6 +654,10 @@ impl Catalog {
     }
 
     pub async fn resolve_stream(&self, video_id: &str, quality: &str) -> Result<String> {
+        let tv_err = match self.resolve_stream_tv(video_id).await {
+            Ok(url) => return Ok(url),
+            Err(e) => e,
+        };
         let preferred = if quality == "high" {
             StreamFilter::new().audio_max_bitrate(320_000)
         } else if quality == "low" {
@@ -633,7 +697,10 @@ impl Catalog {
                 tokio::time::sleep(Duration::from_millis(350 * (attempt + 1))).await;
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("Не удалось получить аудиопоток")))
+        Err(match last_err {
+            Some(e) => anyhow!("TV player failed: {tv_err:#}; legacy player failed: {e:#}"),
+            None => tv_err,
+        })
     }
 
     pub async fn album_details(&self, album_id: &str) -> Result<DetailPage> {
