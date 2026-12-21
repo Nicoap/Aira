@@ -3282,6 +3282,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-sleep-sheet: false;
     in-out property <bool> show-libraries-sheet: false;
     in-out property <bool> show-info-sheet: false;
+    in-out property <bool> show-notifications: false;
     in-out property <bool> show-fullscreen-lyrics: false;
     in-out property <bool> sleep-timer-on: false;
     in-out property <bool> sleep-timer-end-of-song: false;
@@ -3841,7 +3842,7 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: left;
                                         }
                                     }
-                                    IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "notifications"); } }
+                                    IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.show-notifications = true; } }
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
                                 }
@@ -7235,6 +7236,48 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
 
+    // ---- Notifications page (old NotificationScreen: followed artist new releases) ----
+    if root.show-notifications : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: Theme.background;
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { } }
+        VerticalLayout {
+            x: 0; y: 0; width: 100%; height: 100%;
+            spacing: 0px;
+            HorizontalLayout {
+                width: 100%; height: 56px;
+                padding-left: 8px; padding-right: 16px;
+                spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                IconButton { glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px; fg: Theme.on-background; clicked => { root.show-notifications = false; } }
+                Text { horizontal-stretch: 1; text: "Notifications"; color: Theme.on-background; font-family: "Poppins"; font-size: 18px; font-weight: 600; horizontal-alignment: left; }
+            }
+            Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
+            Rectangle {
+                width: 100%; vertical-stretch: 1; background: transparent;
+                VerticalLayout {
+                    width: 100%; height: 100%;
+                    alignment: center; cross-axis-alignment: center;
+                    spacing: 12px;
+                    Rectangle {
+                        width: 72px; height: 72px; border-radius: 36px;
+                        background: Theme.surface-container-high;
+                        Icon { name: "bell"; icon-size: 32px; tint: Theme.on-surface-variant; x: 20px; y: 20px; }
+                    }
+                    Text { text: "No new releases"; color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+                    Text {
+                        width: 360px;
+                        text: "Follow your favorite artists on YouTube Music to see new releases and updates here.";
+                        color: Theme.on-surface-variant;
+                        font-family: "Poppins";
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
     // ---- Login overlay (old LogInScreen / DiscordLoginScreen) ----
     Rectangle {
         visible: root.show-login;
