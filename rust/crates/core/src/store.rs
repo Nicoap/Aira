@@ -141,6 +141,11 @@ impl Store {
                 position INTEGER NOT NULL DEFAULT 0,
                 saved_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS album_playlist_ids (
+                album_id TEXT PRIMARY KEY,
+                playlist_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS saved_playlists (
                 playlist_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -213,6 +218,11 @@ impl Store {
     }
 
     pub fn set_rating(&self, track: &Track, rating: LikeStatus) -> Result<()> {
+        self.set_rating_at(track, rating, now())
+    }
+
+    /// Set a rating with an explicit timestamp (used by tests and timestamp-preserving restores).
+    pub fn set_rating_at(&self, track: &Track, rating: LikeStatus, updated_at: i64) -> Result<()> {
         match rating.as_storage_str() {
             Some(stored) => {
                 self.conn.execute(
@@ -234,7 +244,7 @@ impl Store {
                         track.duration_secs,
                         track.thumbnail,
                         stored,
-                        now()
+                        updated_at
                     ],
                 )?;
             }
@@ -419,9 +429,11 @@ impl Store {
     ) -> Result<()> {
         if saved {
             let playlist_id = playlist_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(normalize_playlist_target_id)
+                .filter(|s| !s.is_empty());
+            if let Some(pid) = playlist_id.as_deref() {
+                self.remember_album_playlist_id(&card.id, pid)?;
+            }
             self.conn.execute(
                 "INSERT INTO saved_albums (album_id, title, subtitle, thumbnail, playlist_id, position, saved_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
@@ -456,9 +468,11 @@ impl Store {
         saved_at: i64,
     ) -> Result<()> {
         let playlist_id = playlist_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(normalize_playlist_target_id)
+            .filter(|s| !s.is_empty());
+        if let Some(pid) = playlist_id.as_deref() {
+            self.remember_album_playlist_id(&card.id, pid)?;
+        }
         self.conn.execute(
             "INSERT INTO saved_albums (album_id, title, subtitle, thumbnail, playlist_id, position, saved_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -522,12 +536,47 @@ impl Store {
     }
 
     /// Remember the album's remote `audioPlaylistId` once album details are
+    /// loaded so save/un-save writes and reconciliation can address the correct
+    /// playlist target even after the local saved-album row is removed.
+    pub fn remember_album_playlist_id(&self, album_id: &str, playlist_id: &str) -> Result<()> {
+        let album_id = album_id.trim();
+        let playlist_id = normalize_playlist_target_id(playlist_id);
+        if album_id.is_empty() || playlist_id.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO album_playlist_ids (album_id, playlist_id, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(album_id) DO UPDATE SET
+                playlist_id = excluded.playlist_id,
+                updated_at = excluded.updated_at",
+            params![album_id, playlist_id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn album_playlist_id(&self, album_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT playlist_id FROM album_playlist_ids WHERE album_id = ?1",
+                params![album_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Remember the album's remote `audioPlaylistId` once album details are
     /// loaded so a later save/un-save can address the correct playlist target.
     pub fn update_saved_album_playlist_id(&self, album_id: &str, playlist_id: &str) -> Result<()> {
-        let playlist_id = playlist_id.trim();
+        let playlist_id = normalize_playlist_target_id(playlist_id);
         if playlist_id.is_empty() {
             return Ok(());
         }
+        self.remember_album_playlist_id(album_id, &playlist_id)?;
         self.conn.execute(
             "UPDATE saved_albums SET playlist_id = ?1 WHERE album_id = ?2",
             params![playlist_id, album_id],
@@ -666,11 +715,7 @@ impl Store {
     fn normalize_outbox_target(kind: RemoteTargetKind, target_id: &str) -> String {
         let trimmed = target_id.trim();
         match kind {
-            RemoteTargetKind::Playlist => trimmed
-                .strip_prefix("VL")
-                .unwrap_or(trimmed)
-                .trim()
-                .to_string(),
+            RemoteTargetKind::Playlist => normalize_playlist_target_id(trimmed),
             _ => trimmed.to_string(),
         }
     }
@@ -911,6 +956,18 @@ impl Store {
         Ok(out)
     }
 
+    pub fn recent_played_at(&self, video_id: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT played_at FROM recent WHERE video_id = ?1",
+                params![video_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn clear_recent(&self) -> Result<()> {
         self.conn.execute("DELETE FROM recent", [])?;
         Ok(())
@@ -1121,6 +1178,16 @@ impl Store {
     }
 
     pub fn set_followed_artist(&self, artist: &FollowedArtist, followed: bool) -> Result<()> {
+        self.set_followed_artist_at(artist, followed, now())
+    }
+
+    /// Set followed-artist state with an explicit timestamp (used by tests and timestamp-preserving restores).
+    pub fn set_followed_artist_at(
+        &self,
+        artist: &FollowedArtist,
+        followed: bool,
+        followed_at: i64,
+    ) -> Result<()> {
         if followed {
             self.conn.execute(
                 "INSERT INTO followed_artists (artist_id, name, thumbnail, followed_at)
@@ -1128,7 +1195,7 @@ impl Store {
                  ON CONFLICT(artist_id) DO UPDATE SET
                     name = excluded.name,
                     thumbnail = excluded.thumbnail",
-                params![artist.id, artist.name, artist.thumbnail, now()],
+                params![artist.id, artist.name, artist.thumbnail, followed_at],
             )?;
         } else {
             self.conn.execute(
@@ -1640,6 +1707,15 @@ impl Store {
             .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
     }
+}
+
+fn normalize_playlist_target_id(playlist_id: &str) -> String {
+    let trimmed = playlist_id.trim();
+    trimmed
+        .strip_prefix("VL")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
 }
 
 fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {

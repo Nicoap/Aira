@@ -589,6 +589,9 @@ msgstr "Заполнитель"
 msgid "Flat"
 msgstr "Ровный"
 
+msgid "Follow"
+msgstr "Подписаться"
+
 msgid "Follow along with synced lyrics from LRCLIB, BetterLyrics and YouTube transcripts, right inside Now Playing."
 msgstr "Слушайте с синхронизированными текстами из LRCLIB, BetterLyrics и субтитров YouTube прямо в окне «Сейчас играет»."
 
@@ -600,6 +603,9 @@ msgstr "Подписки"
 
 msgid "Followed artists"
 msgstr "Отслеживаемые исполнители"
+
+msgid "Following"
+msgstr "Вы подписаны"
 
 msgid "Fullscreen lyrics"
 msgstr "Текст во весь экран"
@@ -991,6 +997,12 @@ msgstr "Нет недавних запросов"
 msgid "No results found"
 msgstr "Ничего не найдено"
 
+msgid "No saved albums"
+msgstr "Нет сохранённых альбомов"
+
+msgid "No saved songs"
+msgstr "Нет сохранённых песен"
+
 msgid "No tracks"
 msgstr "Нет треков"
 
@@ -1308,6 +1320,12 @@ msgstr "Сохранять режимы перемешивания и повто
 
 msgid "Save songs and playlists for offline listening, customize your theme and make Aira truly yours."
 msgstr "Сохраняйте песни и плейлисты для офлайн-прослушивания, настраивайте тему и сделайте Aira своей."
+
+msgid "Saved albums"
+msgstr "Сохранённые альбомы"
+
+msgid "Saved songs"
+msgstr "Сохранённые песни"
 
 msgid "Scrobbling"
 msgstr "Скробблинг"

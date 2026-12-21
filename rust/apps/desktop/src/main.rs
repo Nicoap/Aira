@@ -26,7 +26,8 @@ use aira_core::scrobble::{
 };
 use aira_core::models::{
     DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, GoogleAccount,
-    LocalPlaylistSummary, LyricsData, PlaybackQueueState, SearchResults,
+    LocalPlaylistSummary, LyricsData, PlaybackQueueState, RemoteAction, RemoteCollection,
+    RemoteTargetKind, SearchResults,
 };
 use aira_core::lyrics::{
     load_cached, parse_for_provider, save_cached, translated_caption_url, LyricsDocument,
@@ -740,6 +741,9 @@ fn main() -> anyhow::Result<()> {
         last_saved_floating: Some(restored_floating),
         pending_search_focus: false,
         library_refresh_at: None,
+        outbox_flushing: false,
+        pending_sync_after_outbox: false,
+        last_outbox_check: None,
         resume_candidate: restored_track.as_ref().filter(|_| restored_time > 0.5).map(|t| (t.id.clone(), restored_time)),
         pending_seek_secs: None,
         last_tray_toggle: Instant::now() - Duration::from_secs(10),
@@ -798,6 +802,9 @@ fn main() -> anyhow::Result<()> {
         disliked: CardList::new(),
         recent: CardList::new(),
         followed_artists: CardList::new(),
+        saved_albums: CardList::new(),
+        saved_playlists: CardList::new(),
+        saved_tracks: CardList::new(),
         downloaded_tracks: CardList::new(),
         queue_list: CardList::new(),
         local_playlists: CardList::new(),
@@ -832,6 +839,8 @@ fn main() -> anyhow::Result<()> {
         detail_seq: 0,
         detail_local_id: None,
         detail_request: None,
+        detail_entity: None,
+        detail_playlist_id: None,
         lyrics_seq: 0,
         lyrics_lines: Vec::new(),
         lyrics_active: -1,
@@ -1431,6 +1440,9 @@ fn install_models(ui: &AppWindow, st: &AppState) {
     ui.set_disliked_items(ModelRc::from(st.disliked.model.clone()));
     ui.set_recent_items(ModelRc::from(st.recent.model.clone()));
     ui.set_followed_artists(ModelRc::from(st.followed_artists.model.clone()));
+    ui.set_saved_albums(ModelRc::from(st.saved_albums.model.clone()));
+    ui.set_saved_playlists(ModelRc::from(st.saved_playlists.model.clone()));
+    ui.set_saved_tracks(ModelRc::from(st.saved_tracks.model.clone()));
     ui.set_library_downloaded(ModelRc::from(st.downloaded_tracks.model.clone()));
     ui.set_queue_items(ModelRc::from(st.queue_list.model.clone()));
     ui.set_local_playlists(ModelRc::from(st.local_playlists.model.clone()));
@@ -2020,6 +2032,36 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_open_saved_album(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::SavedAlbums, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_saved_playlist(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::SavedPlaylists, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_saved_track(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::SavedTracks, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_open_artist(move |name| {
             if w.upgrade().is_none() {
                 return;
@@ -2306,35 +2348,19 @@ fn install_callbacks(
         ui.on_detail_toggle_like(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                let tracks = s.detail_tracks_vec();
-                if tracks.is_empty() {
+                if s.detail_local_id.is_some() {
+                    s.toggle_local_detail_like(&ui);
+                    return;
+                }
+                let Some((kind, id)) = s.detail_request.clone() else {
                     s.toggle_like_current(&ui);
-                } else {
-                    let any_liked = tracks.iter().any(|t| s.store.is_liked(&t.id));
-                    let target = if any_liked { LikeStatus::None } else { LikeStatus::Like };
-                    let mut remote = Vec::new();
-                    for track in &tracks {
-                        let _ = s.store.set_rating(track, target);
-                        if s.account_has_cookie() {
-                            remote.push((track.clone(), target));
-                        }
-                    }
-                    s.rating_status_seq += 1;
-                    s.refresh_all_rating_marks();
-                    s.refresh_library(&ui);
-                    s.refresh_queue();
-                    let current_matches = s
-                        .current_track
-                        .as_ref()
-                        .map(|cur| tracks.iter().any(|t| t.id == cur.id))
-                        .unwrap_or(false);
-                    if current_matches {
-                        ui.set_liked(target == LikeStatus::Like);
-                        ui.set_disliked(target == LikeStatus::Dislike);
-                        s.sync_island();
-                    }
-                    s.refresh_detail_liked(&ui);
-                    s.push_remote_ratings(remote);
+                    return;
+                };
+                match kind {
+                    CardKind::Album => s.toggle_album_saved(&ui, &id),
+                    CardKind::Playlist => s.toggle_playlist_saved(&ui, &id),
+                    CardKind::Artist => s.toggle_artist_follow(&ui, &id),
+                    CardKind::Track => {}
                 }
             }
         });
@@ -3483,19 +3509,21 @@ enum UiEvent {
     OpenArtist(Result<Option<String>, String>),
     RemoteLibrary {
         started_at: i64,
-        liked: Result<Vec<Track>, String>,
-        history: Result<Vec<Track>, String>,
-        artists: Result<Vec<(String, String, Option<String>)>, String>,
+        liked: Result<RemoteCollection<Track>, String>,
+        history: Result<RemoteCollection<Track>, String>,
+        artists: Result<RemoteCollection<Card>, String>,
+        saved_albums: Result<RemoteCollection<Card>, String>,
+        saved_playlists: Result<RemoteCollection<Card>, String>,
+        saved_tracks: Result<RemoteCollection<Track>, String>,
     },
     RatingStatus {
         seq: u64,
         track: Track,
         result: Result<LikeStatus, String>,
     },
-    RatingSynced {
-        track: Track,
-        rating: LikeStatus,
-        result: Result<(), String>,
+    OutboxFlushed {
+        results: Vec<OutboxAttemptResult>,
+        then_sync: bool,
     },
     SongInfo {
         seq: u64,
@@ -3504,6 +3532,13 @@ enum UiEvent {
     },
     LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
+}
+
+#[derive(Clone, Debug)]
+struct OutboxAttemptResult {
+    id: i64,
+    action: RemoteAction,
+    result: Result<(), String>,
 }
 
 #[derive(Clone, Debug)]
@@ -3871,6 +3906,9 @@ struct AppState {
     disliked: CardList,
     recent: CardList,
     followed_artists: CardList,
+    saved_albums: CardList,
+    saved_playlists: CardList,
+    saved_tracks: CardList,
     downloaded_tracks: CardList,
     queue_list: CardList,
     local_playlists: CardList,
@@ -3905,6 +3943,8 @@ struct AppState {
     detail_seq: u64,
     detail_local_id: Option<i64>,
     detail_request: Option<(CardKind, String)>,
+    detail_entity: Option<Card>,
+    detail_playlist_id: Option<String>,
     lyrics_seq: u64,
     lyrics_lines: Vec<(u64, u64, String)>,
     lyrics_active: i32,
@@ -3941,6 +3981,9 @@ struct AppState {
     last_saved_floating: Option<platform_win::WindowState>,
     pending_search_focus: bool,
     library_refresh_at: Option<Instant>,
+    outbox_flushing: bool,
+    pending_sync_after_outbox: bool,
+    last_outbox_check: Option<Instant>,
     resume_candidate: Option<(String, f64)>,
     pending_seek_secs: Option<f64>,
     last_tray_toggle: Instant,
@@ -5486,6 +5529,9 @@ impl AppState {
         self.disliked.sync_liked_from_store(store);
         self.recent.sync_liked_from_store(store);
         self.followed_artists.sync_liked_from_store(store);
+        self.saved_albums.sync_liked_from_store(store);
+        self.saved_playlists.sync_liked_from_store(store);
+        self.saved_tracks.sync_liked_from_store(store);
         self.downloaded_tracks.sync_liked_from_store(store);
         self.queue_list.sync_liked_from_store(store);
         self.local_playlists.sync_liked_from_store(store);
@@ -5502,6 +5548,14 @@ impl AppState {
     /// browser cookie. Stale responses are ignored via `rating_status_seq`.
     fn request_remote_rating(&mut self, track: &Track) {
         if !self.account_has_cookie() {
+            return;
+        }
+        // A queued local write is authoritative until it reaches YouTube; reading
+        // the old server state now would only risk stale UI flicker.
+        if self
+            .store
+            .has_pending_remote_write(RemoteTargetKind::Video, &track.id)
+        {
             return;
         }
         self.rating_status_seq += 1;
@@ -5558,33 +5612,113 @@ impl AppState {
         });
     }
 
-    fn push_remote_ratings(&mut self, items: Vec<(Track, LikeStatus)>) {
-        if items.is_empty() || !self.account_has_cookie() {
+    /// Flush due durable local->remote writes. When `then_sync` is set the full
+    /// remote library snapshot is fetched after the outbox attempt finishes so
+    /// acknowledged writes are visible and pending failures stay protected.
+    fn spawn_outbox_flush(&mut self, then_sync: bool) {
+        if !self.account_has_cookie() {
+            if then_sync {
+                self.spawn_remote_library_fetch();
+            }
+            return;
+        }
+        if self.outbox_flushing {
+            if then_sync {
+                self.pending_sync_after_outbox = true;
+            }
+            return;
+        }
+        let now = unix_now();
+        let entries = self.store.due_remote_writes(now, 50).unwrap_or_default();
+        if entries.is_empty() {
+            if then_sync {
+                self.spawn_remote_library_fetch();
+            }
+            return;
+        }
+        self.outbox_flushing = true;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let mut results = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let result = match (entry.kind, entry.action) {
+                    (RemoteTargetKind::Video, action) => {
+                        let rating = action.like_status().unwrap_or(LikeStatus::None);
+                        catalog
+                            .set_rating(&entry.target_id, rating)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                    (RemoteTargetKind::Playlist, action) => {
+                        let rating = action.like_status().unwrap_or(LikeStatus::None);
+                        catalog
+                            .set_playlist_rating(&entry.target_id, rating)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                    (RemoteTargetKind::Artist, RemoteAction::Subscribe) => catalog
+                        .set_artist_subscription(&entry.target_id, true)
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                    (RemoteTargetKind::Artist, RemoteAction::Unsubscribe) => catalog
+                        .set_artist_subscription(&entry.target_id, false)
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                    (RemoteTargetKind::Artist, _) => {
+                        Err("Invalid action queued for artist target".to_string())
+                    }
+                };
+                results.push(OutboxAttemptResult {
+                    id: entry.id,
+                    action: entry.action,
+                    result,
+                });
+            }
+            let _ = tx.send(UiEvent::OutboxFlushed { results, then_sync });
+        });
+    }
+
+    fn spawn_remote_library_fetch(&self) {
+        if !self.account_has_cookie() {
             return;
         }
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
+        let started_at = unix_now();
         self.runtime.spawn(async move {
-            for (track, rating) in items {
-                let result = catalog
-                    .set_rating(&track.id, rating)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(UiEvent::RatingSynced {
-                    track,
-                    rating,
-                    result,
-                });
-            }
+            let (liked_res, history_res, artists_res, albums_res, playlists_res, tracks_res) = tokio::join!(
+                catalog.liked_remote_full(),
+                catalog.history_tracks_full(),
+                catalog.saved_artists_full(),
+                catalog.saved_albums_full(),
+                catalog.saved_playlists_full(),
+                catalog.saved_tracks_full()
+            );
+            let _ = tx.send(UiEvent::RemoteLibrary {
+                started_at,
+                liked: liked_res.map_err(|e| format!("{e:#}")),
+                history: history_res.map_err(|e| format!("{e:#}")),
+                artists: artists_res.map_err(|e| format!("{e:#}")),
+                saved_albums: albums_res.map_err(|e| format!("{e:#}")),
+                saved_playlists: playlists_res.map_err(|e| format!("{e:#}")),
+                saved_tracks: tracks_res.map_err(|e| format!("{e:#}")),
+            });
         });
     }
 
     /// Persist a rating locally, refresh every visible like/dislike control and
-    /// write the same state to YouTube Music when signed in.
+    /// queue the same state to YouTube Music through the durable outbox.
     fn apply_track_rating(&mut self, ui: &AppWindow, track: &Track, rating: LikeStatus) {
         let changed = self.store.rating_of(&track.id) != rating;
         if changed {
             let _ = self.store.set_rating(track, rating);
+            if self.account_has_cookie() {
+                // Keep the remote "saved songs" library view optimistic with the click.
+                let _ = self
+                    .store
+                    .set_saved_track(track, rating == LikeStatus::Like);
+            }
         }
         // Any pending remote read is now stale relative to the user's click.
         self.rating_status_seq += 1;
@@ -5603,7 +5737,11 @@ impl AppState {
         self.sync_island();
         self.refresh_detail_liked(ui);
         if changed && self.account_has_cookie() {
-            self.push_remote_ratings(vec![(track.clone(), rating)]);
+            let action = RemoteAction::from_like_status(rating);
+            let _ = self
+                .store
+                .enqueue_remote_write(RemoteTargetKind::Video, &track.id, action);
+            self.spawn_outbox_flush(false);
         }
     }
 
@@ -5619,6 +5757,157 @@ impl AppState {
             .rating_of(&track.id)
             .toggled_with(LikeStatus::Dislike);
         self.apply_track_rating(ui, track, target);
+    }
+
+    fn detail_fallback_card(&self, kind: CardKind, id: &str) -> Card {
+        if let Some(card) = self
+            .detail_entity
+            .as_ref()
+            .filter(|card| card.kind == kind && card.id == id)
+        {
+            return card.clone();
+        }
+        Card {
+            key: format!("{}:{id}", kind.as_str()),
+            kind,
+            id: id.to_string(),
+            title: String::new(),
+            subtitle: String::new(),
+            thumbnail: None,
+            round: kind == CardKind::Artist,
+            track: None,
+        }
+    }
+
+    /// Local playlists have no remote entity; their heart toggles track ratings
+    /// (existing behavior), now routed through the durable outbox.
+    fn toggle_local_detail_like(&mut self, ui: &AppWindow) {
+        let tracks = self.detail_tracks_vec();
+        if tracks.is_empty() {
+            self.toggle_like_current(ui);
+            return;
+        }
+        let any_liked = tracks.iter().any(|t| self.store.is_liked(&t.id));
+        let target = if any_liked {
+            LikeStatus::None
+        } else {
+            LikeStatus::Like
+        };
+        let action = RemoteAction::from_like_status(target);
+        let mut queued = false;
+        for track in &tracks {
+            let _ = self.store.set_rating(track, target);
+            if self.account_has_cookie() {
+                let _ = self
+                    .store
+                    .set_saved_track(track, target == LikeStatus::Like);
+                let _ = self
+                    .store
+                    .enqueue_remote_write(RemoteTargetKind::Video, &track.id, action);
+                queued = true;
+            }
+        }
+        self.rating_status_seq += 1;
+        self.refresh_all_rating_marks();
+        self.refresh_library(ui);
+        self.refresh_queue();
+        let current_matches = self
+            .current_track
+            .as_ref()
+            .map(|cur| tracks.iter().any(|t| t.id == cur.id))
+            .unwrap_or(false);
+        if current_matches {
+            ui.set_liked(target == LikeStatus::Like);
+            ui.set_disliked(target == LikeStatus::Dislike);
+            self.sync_island();
+        }
+        self.refresh_detail_liked(ui);
+        if queued {
+            self.spawn_outbox_flush(false);
+        }
+    }
+
+    fn toggle_playlist_saved(&mut self, ui: &AppWindow, id: &str) {
+        let save = !self.store.is_saved_playlist(id);
+        let card = self.detail_fallback_card(CardKind::Playlist, id);
+        let _ = self.store.set_saved_playlist(&card, save);
+        self.refresh_library(ui);
+        self.refresh_detail_liked(ui);
+        if self.account_has_cookie() && !aira_core::ratings::is_radio_playlist_id(id) {
+            let action = if save {
+                RemoteAction::Like
+            } else {
+                RemoteAction::None
+            };
+            let _ = self
+                .store
+                .enqueue_remote_write(RemoteTargetKind::Playlist, id, action);
+            self.spawn_outbox_flush(false);
+        }
+    }
+
+    fn toggle_album_saved(&mut self, ui: &AppWindow, id: &str) {
+        let save = !self.store.is_saved_album(id);
+        let card = self.detail_fallback_card(CardKind::Album, id);
+        let playlist_id = self
+            .detail_playlist_id
+            .clone()
+            .or_else(|| self.store.saved_album_playlist_id(id))
+            .or_else(|| self.store.album_playlist_id(id));
+        let _ = self
+            .store
+            .set_saved_album(&card, playlist_id.as_deref(), save);
+        self.refresh_library(ui);
+        self.refresh_detail_liked(ui);
+        if self.account_has_cookie() {
+            match playlist_id.as_deref() {
+                Some(pid) if !aira_core::ratings::is_radio_playlist_id(pid) => {
+                    let action = if save {
+                        RemoteAction::Like
+                    } else {
+                        RemoteAction::None
+                    };
+                    let _ = self
+                        .store
+                        .enqueue_remote_write(RemoteTargetKind::Playlist, pid, action);
+                    self.spawn_outbox_flush(false);
+                }
+                Some(_) => {}
+                None => {
+                    eprintln!("[sync] album {id} has no audioPlaylistId; remote save skipped");
+                    if save {
+                        ui.set_status_text(
+                            format!("{}: album playlist id missing", self.tr("error_rating_sync"))
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_artist_follow(&mut self, ui: &AppWindow, id: &str) {
+        let follow = !self.store.is_followed_artist(id);
+        let card = self.detail_fallback_card(CardKind::Artist, id);
+        let artist = FollowedArtist {
+            id: id.to_string(),
+            name: card.title,
+            thumbnail: card.thumbnail,
+        };
+        let _ = self.store.set_followed_artist(&artist, follow);
+        self.refresh_library(ui);
+        self.refresh_detail_liked(ui);
+        if self.account_has_cookie() {
+            let action = if follow {
+                RemoteAction::Subscribe
+            } else {
+                RemoteAction::Unsubscribe
+            };
+            let _ = self
+                .store
+                .enqueue_remote_write(RemoteTargetKind::Artist, id, action);
+            self.spawn_outbox_flush(false);
+        }
     }
 
     fn suggest_for_local_playlist(&mut self, ui: &AppWindow) {
@@ -5713,28 +6002,11 @@ impl AppState {
         self.fetch_genres(ui);
     }
 
-    fn spawn_library_sync(&self) {
-        let catalog = self.catalog.clone();
-        let tx = self.event_tx.clone();
-        let started_at = unix_now();
-        self.runtime.spawn(async move {
-            let (liked_res, history_res, artists_res) = tokio::join!(
-                catalog.liked_remote(),
-                catalog.history_tracks(),
-                catalog.saved_artists()
-            );
-            let liked = liked_res.map_err(|e| format!("{e:#}"));
-            let history = history_res.map_err(|e| format!("{e:#}"));
-            let artists = artists_res
-                .map(|v| v.into_iter().map(|c| (c.id, c.title, c.thumbnail)).collect::<Vec<_>>())
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::RemoteLibrary {
-                started_at,
-                liked,
-                history,
-                artists,
-            });
-        });
+    fn spawn_library_sync(&mut self) {
+        if !self.account_has_cookie() {
+            return;
+        }
+        self.spawn_outbox_flush(true);
     }
 
     fn begin_refresh_library(&mut self, ui: &AppWindow) {
@@ -5851,6 +6123,9 @@ impl AppState {
             ListRef::Disliked => &mut self.disliked,
             ListRef::Recent => &mut self.recent,
             ListRef::FollowedArtists => &mut self.followed_artists,
+            ListRef::SavedAlbums => &mut self.saved_albums,
+            ListRef::SavedPlaylists => &mut self.saved_playlists,
+            ListRef::SavedTracks => &mut self.saved_tracks,
             ListRef::DownloadedTracks => &mut self.downloaded_tracks,
             ListRef::Queue => &mut self.queue_list,
             ListRef::LocalPlaylists => &mut self.local_playlists,
@@ -5901,6 +6176,12 @@ impl AppState {
             })
             .collect();
         self.set_card_list(ListRef::FollowedArtists, &followed, COVER_SIZE);
+        let saved_albums = self.store.saved_albums(200).unwrap_or_default();
+        let saved_playlists = self.store.saved_playlists(200).unwrap_or_default();
+        let saved_tracks = self.store.saved_tracks(200).unwrap_or_default();
+        self.set_card_list(ListRef::SavedAlbums, &saved_albums, COVER_SIZE);
+        self.set_card_list(ListRef::SavedPlaylists, &saved_playlists, COVER_SIZE);
+        self.set_track_list(ListRef::SavedTracks, &saved_tracks, ROW_COVER_SIZE);
         self.refresh_statistics(ui);
     }
 
@@ -6138,6 +6419,10 @@ impl AppState {
             return;
         };
         let _ = self.store.set_used_google_account(Some(&acc.email));
+        // Pending writes belong to the previous account and must never leak into the new one.
+        let _ = self.store.clear_remote_writes(None);
+        self.outbox_flushing = false;
+        self.pending_sync_after_outbox = false;
         self.settings.account.logged_in = true;
         self.settings.account.cookie = acc.cookie.clone();
         self.settings.account.page_id = acc.page_id.clone();
@@ -6169,6 +6454,9 @@ impl AppState {
 
     fn switch_to_guest(&mut self, ui: &AppWindow) {
         let _ = self.store.set_used_google_account(None);
+        let _ = self.store.clear_remote_writes(None);
+        self.outbox_flushing = false;
+        self.pending_sync_after_outbox = false;
         self.settings.account.logged_in = false;
         self.settings.account.cookie.clear();
         self.settings.account.page_id.clear();
@@ -6301,29 +6589,70 @@ impl AppState {
     }
 
     fn refresh_detail_liked(&self, ui: &AppWindow) {
-        let tracks: Vec<&Track> = self
-            .detail_tracks
-            .entries
-            .iter()
-            .filter_map(|c| c.track.as_ref())
-            .collect();
-        let liked = !tracks.is_empty() && tracks.iter().all(|t| self.store.is_liked(&t.id));
+        let (liked, followed) = if self.detail_local_id.is_some() {
+            let tracks: Vec<&Track> = self
+                .detail_tracks
+                .entries
+                .iter()
+                .filter_map(|c| c.track.as_ref())
+                .collect();
+            let liked = !tracks.is_empty() && tracks.iter().all(|t| self.store.is_liked(&t.id));
+            (liked, false)
+        } else if let Some((kind, id)) = self.detail_request.as_ref() {
+            match kind {
+                CardKind::Album => (self.store.is_saved_album(id), false),
+                CardKind::Playlist => (self.store.is_saved_playlist(id), false),
+                CardKind::Artist => {
+                    let followed = self.store.is_followed_artist(id);
+                    (followed, followed)
+                }
+                CardKind::Track => (false, false),
+            }
+        } else {
+            let tracks: Vec<&Track> = self
+                .detail_tracks
+                .entries
+                .iter()
+                .filter_map(|c| c.track.as_ref())
+                .collect();
+            let liked = !tracks.is_empty() && tracks.iter().all(|t| self.store.is_liked(&t.id));
+            (liked, false)
+        };
         ui.set_detail_liked(liked);
+        ui.set_detail_followed(followed);
     }
 
     fn apply_detail_page(&mut self, ui: &AppWindow, page: DetailPage) {
         let DetailPage {
             kind,
-            id: _,
+            id,
             title,
             subtitle,
             description,
             cover,
             tracks,
             sections,
+            playlist_id,
         } = page;
         self.detail_local_id = None;
             self.detail_cover_key = None;
+        self.detail_entity = Some(Card {
+            key: format!("{}:{}", kind.as_str(), id),
+            kind,
+            id: id.clone(),
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            thumbnail: cover.clone(),
+            round: kind == CardKind::Artist,
+            track: None,
+        });
+        self.detail_playlist_id = playlist_id.clone();
+        if kind == CardKind::Album {
+            if let Some(pid) = playlist_id.as_deref() {
+                let _ = self.store.remember_album_playlist_id(&id, pid);
+                let _ = self.store.update_saved_album_playlist_id(&id, pid);
+            }
+        }
         ui.set_detail_kind(kind.as_str().into());
         ui.set_detail_title(title.into());
         ui.set_detail_subtitle(subtitle.into());
@@ -6378,6 +6707,8 @@ impl AppState {
         self.detail_seq += 1;
         let seq = self.detail_seq;
         self.detail_request = Some((kind, id.clone()));
+        self.detail_entity = None;
+        self.detail_playlist_id = None;
         ui.set_is_loading(true);
         ui.set_detail_kind(kind.as_str().into());
         ui.set_detail_title(self.tr("detail_loading").into());
@@ -6419,6 +6750,8 @@ impl AppState {
         let cover = tracks.first().and_then(|t| t.thumbnail.clone());
         self.detail_local_id = Some(id);
         self.detail_request = None;
+        self.detail_entity = None;
+        self.detail_playlist_id = None;
         ui.set_detail_kind("local".into());
         ui.set_detail_title(summary.name.into());
         let lang = self.settings.content.language.clone();
@@ -6499,6 +6832,9 @@ impl AppState {
             ListRef::Disliked => self.disliked.entries.clone(),
             ListRef::Recent => self.recent.entries.clone(),
             ListRef::FollowedArtists => self.followed_artists.entries.clone(),
+            ListRef::SavedAlbums => self.saved_albums.entries.clone(),
+            ListRef::SavedPlaylists => self.saved_playlists.entries.clone(),
+            ListRef::SavedTracks => self.saved_tracks.entries.clone(),
             ListRef::DownloadedTracks => self.downloaded_tracks.entries.clone(),
             ListRef::Queue => self.queue_list.entries.clone(),
             ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
@@ -6717,6 +7053,9 @@ impl AppState {
                 self.settings.account.account_name.clear();
                 self.settings.account.account_thumb_url.clear();
                 let _ = self.store.clear_google_accounts();
+                let _ = self.store.clear_remote_writes(None);
+                self.outbox_flushing = false;
+                self.pending_sync_after_outbox = false;
                 let _ = self.settings.save(&self.store);
                 self.catalog.prime_auth_cookie("");
                 self.catalog.set_page_id_override("");
@@ -6768,56 +7107,58 @@ impl AppState {
                     ui.set_status_text(format!("{}: {e}", self.tr("error_artist")).into());
                 }
             },
-            UiEvent::RemoteLibrary { started_at, liked, history, artists } => {
-                if let Ok(tracks) = liked {
-                    let remote_ids: HashSet<String> =
-                        tracks.iter().map(|track| track.id.clone()).collect();
-                    for track in &tracks {
-                        let _ = self.store.set_rating(track, LikeStatus::Like);
-                    }
-                    // The signed-in YouTube Music library is authoritative for likes.
-                    // When "combine local and YouTube liked songs" is off, remove stale
-                    // local likes that were unliked on another client; keep likes made
-                    // while this sync request was already in flight.
-                    if !self.settings.content.combine_local_and_youtube_liked {
-                        for local in self.store.liked_tracks(i64::MAX).unwrap_or_default() {
-                            if remote_ids.contains(&local.id) {
-                                continue;
-                            }
-                            let just_liked = self
-                                .store
-                                .liked_at(&local.id)
-                                .map(|ts| ts >= started_at)
-                                .unwrap_or(false);
-                            if !just_liked {
-                                let _ = self.store.set_rating(&local, LikeStatus::None);
-                            }
-                        }
-                    }
+            UiEvent::RemoteLibrary {
+                started_at,
+                liked,
+                history,
+                artists,
+                saved_albums,
+                saved_playlists,
+                saved_tracks,
+            } => {
+                if let Ok(collection) = liked {
+                    reconcile_remote_likes(
+                        &self.store,
+                        &collection.items,
+                        collection.complete,
+                        started_at,
+                        self.settings.content.combine_local_and_youtube_liked,
+                    );
                 }
-                if let Ok(tracks) = history {
-                    // Remote history arrives newest-first; assign descending timestamps
-                    // so the local recent list keeps the same order (the old reversed
-                    // add_recent loop lost the order when all writes shared one second).
-                    let base = unix_now();
-                    for (i, track) in tracks.iter().enumerate() {
-                        let _ = self.store.add_recent_at(track, base - i as i64);
-                    }
+                if let Ok(collection) = history {
+                    reconcile_remote_history(&self.store, &collection.items, started_at);
                 }
-                if let Ok(items) = artists {
-                    let remote_ids: HashSet<String> =
-                        items.iter().map(|(id, _, _)| id.clone()).collect();
-                    for (id, name, thumbnail) in items {
-                        let artist = FollowedArtist { id, name, thumbnail };
-                        let _ = self.store.set_followed_artist(&artist, true);
-                    }
-                    // Mirror unsubscribes made on YouTube Music instead of keeping
-                    // stale followed artists forever.
-                    for local in self.store.followed_artists(i64::MAX).unwrap_or_default() {
-                        if !remote_ids.contains(&local.id) {
-                            let _ = self.store.set_followed_artist(&local, false);
-                        }
-                    }
+                if let Ok(collection) = artists {
+                    reconcile_remote_artists(
+                        &self.store,
+                        &collection.items,
+                        collection.complete,
+                        started_at,
+                    );
+                }
+                if let Ok(collection) = saved_albums {
+                    reconcile_remote_saved_albums(
+                        &self.store,
+                        &collection.items,
+                        collection.complete,
+                        started_at,
+                    );
+                }
+                if let Ok(collection) = saved_playlists {
+                    reconcile_remote_saved_playlists(
+                        &self.store,
+                        &collection.items,
+                        collection.complete,
+                        started_at,
+                    );
+                }
+                if let Ok(collection) = saved_tracks {
+                    reconcile_remote_saved_tracks(
+                        &self.store,
+                        &collection.items,
+                        collection.complete,
+                        started_at,
+                    );
                 }
                 self.refresh_all_rating_marks();
                 self.refresh_library(ui);
@@ -6829,6 +7170,9 @@ impl AppState {
                 self.refresh_detail_liked(ui);
                 self.sync_island();
                 self.refresh_statistics(ui);
+                if let Some(track) = self.current_track.clone() {
+                    self.request_remote_rating(&track);
+                }
             }
             UiEvent::RatingStatus { seq, track, result } => {
                 if seq != self.rating_status_seq {
@@ -6836,8 +7180,20 @@ impl AppState {
                 }
                 match result {
                     Ok(status) => {
+                        // A queued local write wins over an older remote read.
+                        if self
+                            .store
+                            .has_pending_remote_write(RemoteTargetKind::Video, &track.id)
+                        {
+                            return;
+                        }
                         if self.store.rating_of(&track.id) != status {
                             let _ = self.store.set_rating(&track, status);
+                            if self.account_has_cookie() {
+                                let _ = self
+                                    .store
+                                    .set_saved_track(&track, status == LikeStatus::Like);
+                            }
                             self.refresh_all_rating_marks();
                             self.refresh_library(ui);
                             self.refresh_queue();
@@ -6857,14 +7213,44 @@ impl AppState {
                     Err(e) => eprintln!("[rating] status {}: {e}", track.id),
                 }
             }
-            UiEvent::RatingSynced { track, rating, result } => {
-                if let Err(e) = result {
-                    eprintln!(
-                        "[rating] YouTube sync failed for {} ({}): {e}",
-                        track.id,
-                        rating.as_yt_str()
+            UiEvent::OutboxFlushed { results, then_sync } => {
+                self.outbox_flushing = false;
+                let should_sync = then_sync || self.pending_sync_after_outbox;
+                self.pending_sync_after_outbox = false;
+                let mut first_error: Option<String> = None;
+                let now = unix_now();
+                for attempt in results {
+                    match attempt.result {
+                        Ok(()) => {
+                            let _ = self.store.ack_remote_write(attempt.id, attempt.action);
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .store
+                                .fail_remote_write(attempt.id, attempt.action, &e, now);
+                            eprintln!("[outbox] remote write failed: {e}");
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_error {
+                    ui.set_status_text(
+                        format!("{}: {err}", self.tr("error_rating_sync")).into(),
                     );
-                    ui.set_status_text(format!("{}: {e}", self.tr("error_rating_sync")).into());
+                }
+                if should_sync {
+                    let has_due = self
+                        .store
+                        .next_remote_write_due_at()
+                        .map(|ts| ts <= unix_now())
+                        .unwrap_or(false);
+                    if has_due {
+                        self.spawn_outbox_flush(true);
+                    } else {
+                        self.spawn_remote_library_fetch();
+                    }
                 }
             }
             UiEvent::SongInfo {
@@ -6918,6 +7304,8 @@ impl AppState {
                         self.back_page = "home".into();
                         self.current_page = "detail".into();
                         self.detail_request = None;
+                        self.detail_entity = None;
+                        self.detail_playlist_id = None;
                         ui.set_active_page("detail".into());
                         ui.set_detail_kind("genre".into());
                         ui.set_detail_title(page.title.clone().into());
@@ -7443,6 +7831,21 @@ impl AppState {
 
     fn tick_integrations(&mut self, ui: &AppWindow) {
         self.maybe_run_auto_backup(ui);
+        if !self.outbox_flushing && self.account_has_cookie() {
+            let now = Instant::now();
+            let due_check = self
+                .last_outbox_check
+                .map(|at| now.duration_since(at) >= Duration::from_secs(1))
+                .unwrap_or(true);
+            if due_check {
+                self.last_outbox_check = Some(now);
+                if let Some(due) = self.store.next_remote_write_due_at() {
+                    if due <= unix_now() {
+                        self.spawn_outbox_flush(false);
+                    }
+                }
+            }
+        }
         if let Some(at) = self.library_refresh_at {
             if at.elapsed() >= Duration::from_millis(700) {
                 self.library_refresh_at = None;
@@ -9250,6 +9653,9 @@ enum ListRef {
     Disliked,
     Recent,
     FollowedArtists,
+    SavedAlbums,
+    SavedPlaylists,
+    SavedTracks,
     DownloadedTracks,
     Queue,
     LocalPlaylists,
@@ -9500,6 +9906,291 @@ fn sized_url(url: &str, size: u32) -> String {
         out
     } else {
         url.to_string()
+    }
+}
+
+/// Reconcile the signed-in account's remote liked list with local ratings.
+///
+/// * Remote likes are applied unless the track has a pending outbox write or
+///   was rated locally while the sync request was in flight.
+/// * When the remote snapshot is complete and "combine local and YouTube liked"
+///   is off, stale local LIKE rows are removed; local DISLIKE rows are kept
+///   (the remote liked list carries no dislike information), pending writes and
+///   fresh local changes are preserved.
+/// * A remote LIKE replaces a stale local DISLIKE once no local write is pending.
+fn reconcile_remote_likes(
+    store: &Store,
+    remote: &[Track],
+    complete: bool,
+    started_at: i64,
+    combine_local: bool,
+) {
+    let pending = store
+        .pending_remote_targets(RemoteTargetKind::Video)
+        .unwrap_or_default();
+    let remote_ids: HashSet<String> = remote.iter().map(|track| track.id.clone()).collect();
+    for track in remote {
+        if pending.contains(&track.id) {
+            continue;
+        }
+        let locally_changed = store
+            .rating_at(&track.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        if store.rating_of(&track.id) != LikeStatus::Like {
+            let _ = store.set_rating(track, LikeStatus::Like);
+        }
+    }
+    if !complete || combine_local {
+        return;
+    }
+    for local in store.liked_tracks(i64::MAX).unwrap_or_default() {
+        if remote_ids.contains(&local.id) || pending.contains(&local.id) {
+            continue;
+        }
+        let locally_changed = store
+            .rating_at(&local.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.set_rating(&local, LikeStatus::None);
+    }
+}
+
+/// Reconcile remote history (newest-first, may contain duplicates across pages)
+/// without dropping local recent tracks or overwriting plays newer than the sync.
+fn reconcile_remote_history(store: &Store, remote: &[Track], started_at: i64) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut offset = 0i64;
+    for track in remote {
+        if track.id.trim().is_empty() || !seen.insert(track.id.clone()) {
+            continue;
+        }
+        // Remote rows are placed just before the sync start so any local play made
+        // during the sync (played_at >= started_at) stays strictly newer.
+        let played_at = started_at - 1 - offset;
+        offset += 1;
+        let locally_newer = store
+            .recent_played_at(&track.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_newer {
+            continue;
+        }
+        let _ = store.add_recent_at(track, played_at);
+    }
+}
+
+/// Reconcile followed artists with YouTube Music subscriptions. Local follows
+/// made during the sync and pending subscribe/unsubscribe writes are preserved;
+/// stale remote-derived follows are removed only for a complete snapshot.
+fn reconcile_remote_artists(
+    store: &Store,
+    remote: &[Card],
+    complete: bool,
+    started_at: i64,
+) {
+    let pending = store
+        .pending_remote_targets(RemoteTargetKind::Artist)
+        .unwrap_or_default();
+    let remote_ids: HashSet<String> = remote.iter().map(|card| card.id.clone()).collect();
+    for card in remote {
+        if pending.contains(&card.id) {
+            continue;
+        }
+        let locally_changed = store
+            .followed_at(&card.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let artist = FollowedArtist {
+            id: card.id.clone(),
+            name: card.title.clone(),
+            thumbnail: card.thumbnail.clone(),
+        };
+        let _ = store.set_followed_artist(&artist, true);
+    }
+    if !complete {
+        return;
+    }
+    for local in store.followed_artists(i64::MAX).unwrap_or_default() {
+        if remote_ids.contains(&local.id) || pending.contains(&local.id) {
+            continue;
+        }
+        let locally_changed = store
+            .followed_at(&local.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.set_followed_artist(&local, false);
+    }
+}
+
+/// Reconcile saved albums with YouTube Music's library albums. Album remote
+/// writes are addressed by the album's `audioPlaylistId`, so pending playlist
+/// targets matching either the album id or its stored `playlist_id` protect it.
+fn reconcile_remote_saved_albums(
+    store: &Store,
+    remote: &[Card],
+    complete: bool,
+    started_at: i64,
+) {
+    let pending = store
+        .pending_remote_targets(RemoteTargetKind::Playlist)
+        .unwrap_or_default();
+    let remote_ids: HashSet<String> = remote.iter().map(|card| card.id.clone()).collect();
+    let is_pending_album = |id: &str| {
+        pending.contains(id)
+            || store
+                .saved_album_playlist_id(id)
+                .map(|pid| pending.contains(&pid))
+                .unwrap_or(false)
+            || store
+                .album_playlist_id(id)
+                .map(|pid| pending.contains(&pid))
+                .unwrap_or(false)
+    };
+    for (index, card) in remote.iter().enumerate() {
+        if is_pending_album(&card.id) {
+            continue;
+        }
+        let locally_changed = store
+            .saved_album_saved_at(&card.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let playlist_id = store
+            .saved_album_playlist_id(&card.id)
+            .or_else(|| store.album_playlist_id(&card.id));
+        let _ = store.upsert_saved_album_remote(
+            card,
+            playlist_id.as_deref(),
+            index as i64,
+            started_at - index as i64,
+        );
+    }
+    if !complete {
+        return;
+    }
+    for local in store.saved_albums(i64::MAX).unwrap_or_default() {
+        if remote_ids.contains(&local.id) || is_pending_album(&local.id) {
+            continue;
+        }
+        let locally_changed = store
+            .saved_album_saved_at(&local.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.set_saved_album(&local, None, false);
+    }
+}
+
+/// Reconcile saved playlists with YouTube Music's library playlists.
+fn reconcile_remote_saved_playlists(
+    store: &Store,
+    remote: &[Card],
+    complete: bool,
+    started_at: i64,
+) {
+    let pending = store
+        .pending_remote_targets(RemoteTargetKind::Playlist)
+        .unwrap_or_default();
+    let remote_ids: HashSet<String> = remote.iter().map(|card| card.id.clone()).collect();
+    for (index, card) in remote.iter().enumerate() {
+        if pending.contains(&card.id) {
+            continue;
+        }
+        let locally_changed = store
+            .saved_playlist_saved_at(&card.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.upsert_saved_playlist_remote(
+            card,
+            index as i64,
+            started_at - index as i64,
+        );
+    }
+    if !complete {
+        return;
+    }
+    for local in store.saved_playlists(i64::MAX).unwrap_or_default() {
+        if remote_ids.contains(&local.id) || pending.contains(&local.id) {
+            continue;
+        }
+        let locally_changed = store
+            .saved_playlist_saved_at(&local.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.set_saved_playlist(&local, false);
+    }
+}
+
+/// Reconcile remote saved/library tracks while preserving pending likes/dislikes
+/// and local changes made during the sync.
+fn reconcile_remote_saved_tracks(
+    store: &Store,
+    remote: &[Track],
+    complete: bool,
+    started_at: i64,
+) {
+    let pending = store
+        .pending_remote_targets(RemoteTargetKind::Video)
+        .unwrap_or_default();
+    let remote_ids: HashSet<String> = remote.iter().map(|track| track.id.clone()).collect();
+    for (index, track) in remote.iter().enumerate() {
+        if matches!(
+            store.pending_remote_action(RemoteTargetKind::Video, &track.id),
+            Some(RemoteAction::None | RemoteAction::Dislike)
+        ) {
+            continue;
+        }
+        let locally_changed = store
+            .saved_track_saved_at(&track.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.upsert_saved_track_remote(
+            track,
+            index as i64,
+            started_at - index as i64,
+        );
+    }
+    if !complete {
+        return;
+    }
+    for local in store.saved_tracks(i64::MAX).unwrap_or_default() {
+        if remote_ids.contains(&local.id) || pending.contains(&local.id) {
+            continue;
+        }
+        let locally_changed = store
+            .saved_track_saved_at(&local.id)
+            .map(|ts| ts >= started_at)
+            .unwrap_or(false);
+        if locally_changed {
+            continue;
+        }
+        let _ = store.set_saved_track(&local, false);
     }
 }
 
@@ -9873,6 +10564,307 @@ mod tests {
         assert_eq!(language_code_from_label("Tieng Viet"), "vi-VN");
         assert_eq!(language_code_from_label("Unknown"), "en-US");
         assert_eq!(language_code_from_label("ru-RU"), "ru-RU");
+    }
+
+    #[test]
+    fn remote_like_reconciliation_applies_remote_removes_stale_and_preserves_local_changes() {
+        let (store, dir) = temp_store("reconcile-likes");
+        let started = 1_000i64;
+        let remote_track = track("remote");
+        let stale_track = track("stale");
+        let dislike_track = track("disliked");
+        let pending_like = track("pending-like");
+        let pending_dislike = track("pending-dislike");
+        let inflight_track = track("inflight");
+        let conflict_track = track("conflict");
+
+        store
+            .set_rating_at(&stale_track, LikeStatus::Like, started - 10)
+            .unwrap();
+        store
+            .set_rating_at(&dislike_track, LikeStatus::Dislike, started - 10)
+            .unwrap();
+        store
+            .set_rating_at(&pending_like, LikeStatus::Like, started - 10)
+            .unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Video,
+                "pending-like",
+                RemoteAction::Like,
+                started - 10,
+            )
+            .unwrap();
+        store
+            .set_rating_at(&pending_dislike, LikeStatus::Dislike, started - 10)
+            .unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Video,
+                "pending-dislike",
+                RemoteAction::Dislike,
+                started - 10,
+            )
+            .unwrap();
+        store
+            .set_rating_at(&inflight_track, LikeStatus::Like, started)
+            .unwrap();
+        store
+            .set_rating_at(&conflict_track, LikeStatus::Dislike, started - 10)
+            .unwrap();
+        store
+            .set_rating_at(&remote_track, LikeStatus::Dislike, started - 10)
+            .unwrap();
+
+        // Incomplete snapshot must not remove stale local likes.
+        let remote = vec![
+            remote_track.clone(),
+            conflict_track.clone(),
+            pending_dislike.clone(),
+        ];
+        reconcile_remote_likes(&store, &remote, false, started, false);
+        assert!(store.is_liked("stale"));
+        assert_eq!(store.rating_of("remote"), LikeStatus::Like);
+        assert_eq!(store.rating_of("conflict"), LikeStatus::Like);
+        assert_eq!(store.rating_of("pending-dislike"), LikeStatus::Dislike);
+        assert!(store.is_liked("pending-like"));
+        assert!(store.is_liked("inflight"));
+        assert!(store.is_disliked("disliked"));
+
+        // Complete snapshot removes stale likes unless combine_local is enabled.
+        let remote2 = vec![
+            remote_track,
+            conflict_track,
+            pending_dislike,
+            inflight_track,
+        ];
+        reconcile_remote_likes(&store, &remote2, true, started, true);
+        assert!(store.is_liked("stale"));
+        reconcile_remote_likes(&store, &remote2, true, started, false);
+        assert!(!store.is_liked("stale"));
+        assert_eq!(store.rating_of("stale"), LikeStatus::None);
+        assert!(store.is_liked("pending-like"));
+        assert!(store.is_liked("inflight"));
+        assert!(store.is_disliked("disliked"));
+        assert!(store.is_liked("remote"));
+        assert!(store.has_pending_remote_write(RemoteTargetKind::Video, "pending-like"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_history_reconciliation_dedupes_and_preserves_local_plays() {
+        let (store, dir) = temp_store("reconcile-history");
+        let started = 2_000i64;
+        let local_only = track("local");
+        store.add_recent_at(&local_only, started - 50).unwrap();
+        let inflight = track("inflight");
+        store.add_recent_at(&inflight, started).unwrap();
+        let remote = vec![
+            track("a"),
+            track("b"),
+            track("a"),
+            inflight.clone(),
+            track("c"),
+        ];
+        reconcile_remote_history(&store, &remote, started);
+        let recent: Vec<String> = store
+            .recent_tracks(10)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(recent[0], "inflight");
+        assert!(recent.contains(&"local".to_string()));
+        assert_eq!(recent.iter().filter(|id| *id == "a").count(), 1);
+        assert_eq!(store.recent_played_at("inflight"), Some(started));
+        let a_ts = store.recent_played_at("a").unwrap();
+        let b_ts = store.recent_played_at("b").unwrap();
+        let c_ts = store.recent_played_at("c").unwrap();
+        assert!(a_ts > b_ts && b_ts > c_ts);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_artists_reconcile_with_pending_and_fresh_local_changes() {
+        let (store, dir) = temp_store("reconcile-artists");
+        let started = 3_000i64;
+        let stale = FollowedArtist {
+            id: "UCstale".into(),
+            name: "Stale".into(),
+            thumbnail: None,
+        };
+        store.set_followed_artist_at(&stale, true, started - 10).unwrap();
+        let pending = FollowedArtist {
+            id: "UCpending".into(),
+            name: "Pending".into(),
+            thumbnail: None,
+        };
+        store
+            .set_followed_artist_at(&pending, true, started - 10)
+            .unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Artist,
+                "UCpending",
+                RemoteAction::Unsubscribe,
+                started - 10,
+            )
+            .unwrap();
+        let fresh = FollowedArtist {
+            id: "UCfresh".into(),
+            name: "Fresh".into(),
+            thumbnail: None,
+        };
+        store.set_followed_artist_at(&fresh, true, started).unwrap();
+        let card = |id: &str, name: &str| Card {
+            key: format!("artist:{id}"),
+            kind: CardKind::Artist,
+            id: id.into(),
+            title: name.into(),
+            subtitle: "Artist".into(),
+            thumbnail: Some("https://example/thumb.jpg".into()),
+            round: true,
+            track: None,
+        };
+        reconcile_remote_artists(
+            &store,
+            &[card("UCremote", "Remote"), card("UCpending", "Pending Remote")],
+            false,
+            started,
+        );
+        assert!(store.is_followed_artist("UCremote"));
+        assert!(store.is_followed_artist("UCstale"));
+        assert!(store.is_followed_artist("UCpending"));
+        assert!(store.is_followed_artist("UCfresh"));
+
+        reconcile_remote_artists(
+            &store,
+            &[card("UCremote", "Remote"), card("UCpending", "Pending Remote")],
+            true,
+            started,
+        );
+        assert!(!store.is_followed_artist("UCstale"));
+        assert!(store.is_followed_artist("UCfresh"));
+        assert!(store.is_followed_artist("UCpending"));
+        assert!(store.is_followed_artist("UCremote"));
+        let followed = store.followed_artists(10).unwrap();
+        assert_eq!(
+            followed
+                .iter()
+                .find(|artist| artist.id == "UCpending")
+                .unwrap()
+                .name,
+            "Pending"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_saved_library_reconciliation_replaces_only_complete_snapshots() {
+        let (store, dir) = temp_store("reconcile-saved");
+        // Future sync start so rows created by set_saved_* (wall-clock now) are older
+        // than the sync, while the "fresh" row is explicitly stamped at/after start.
+        let started = unix_now() + 100;
+        let album = |id: &str| Card {
+            key: format!("album:{id}"),
+            kind: CardKind::Album,
+            id: id.into(),
+            title: format!("Album {id}"),
+            subtitle: "Artist".into(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        };
+        let playlist = |id: &str| Card {
+            key: format!("playlist:{id}"),
+            kind: CardKind::Playlist,
+            id: id.into(),
+            title: format!("Playlist {id}"),
+            subtitle: "Playlist".into(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        };
+        store
+            .set_saved_album(&album("stale"), Some("OLAK5uy_stale"), true)
+            .unwrap();
+        store.set_saved_playlist(&playlist("stale"), true).unwrap();
+        store.set_saved_track(&track("stale"), true).unwrap();
+        store
+            .set_saved_album(&album("pending"), Some("OLAK5uy_pending"), true)
+            .unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Playlist,
+                "OLAK5uy_pending",
+                RemoteAction::Like,
+                started - 10,
+            )
+            .unwrap();
+        store
+            .upsert_saved_playlist_remote(&playlist("fresh"), 0, started)
+            .unwrap();
+
+        reconcile_remote_saved_albums(&store, &[album("remote")], false, started);
+        reconcile_remote_saved_playlists(&store, &[playlist("remote")], false, started);
+        reconcile_remote_saved_tracks(&store, &[track("remote")], false, started);
+        assert!(store.is_saved_album("stale"));
+        assert!(store.is_saved_album("remote"));
+        assert!(store.is_saved_album("pending"));
+        assert!(store.is_saved_playlist("stale"));
+        assert!(store.is_saved_playlist("remote"));
+        assert!(store.is_saved_playlist("fresh"));
+        assert!(store.is_saved_track("stale"));
+        assert!(store.is_saved_track("remote"));
+
+        reconcile_remote_saved_albums(&store, &[album("remote")], true, started);
+        reconcile_remote_saved_playlists(&store, &[playlist("remote")], true, started);
+        reconcile_remote_saved_tracks(&store, &[track("remote")], true, started);
+        assert!(!store.is_saved_album("stale"));
+        assert!(store.is_saved_album("remote"));
+        assert!(store.is_saved_album("pending"));
+        // Pending local album removal (queued by audioPlaylistId) is not re-added by sync.
+        store
+            .remember_album_playlist_id("remote", "OLAK5uy_remote")
+            .unwrap();
+        store.set_saved_album(&album("remote"), None, false).unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Playlist,
+                "OLAK5uy_remote",
+                RemoteAction::None,
+                started - 5,
+            )
+            .unwrap();
+        reconcile_remote_saved_albums(&store, &[album("remote")], true, started);
+        assert!(!store.is_saved_album("remote"));
+        assert!(!store.is_saved_playlist("stale"));
+        assert!(store.is_saved_playlist("remote"));
+        assert!(store.is_saved_playlist("fresh"));
+        assert!(!store.is_saved_track("stale"));
+        assert!(store.is_saved_track("remote"));
+
+        // Pending local removal wins over a remote snapshot that still contains the track.
+        store.set_saved_track(&track("remote"), false).unwrap();
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Video,
+                "remote",
+                RemoteAction::None,
+                started - 5,
+            )
+            .unwrap();
+        reconcile_remote_saved_tracks(&store, &[track("remote")], true, started);
+        assert!(!store.is_saved_track("remote"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

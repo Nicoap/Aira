@@ -3265,6 +3265,7 @@ export component AppWindow inherits Window {
     in property <string> detail-description: "";
     in-out property <bool> detail-is-playing: false;
     in-out property <bool> detail-liked: false;
+    in-out property <bool> detail-followed: false;
     in-out property <bool> detail-desc-expanded: false;
     in property <image> detail-cover;
     in property <[CardItem]> detail-tracks;
@@ -3313,6 +3314,9 @@ export component AppWindow inherits Window {
     in property <[CardItem]> disliked-items;
     in property <[CardItem]> recent-items;
     in property <[CardItem]> followed-artists;
+    in property <[CardItem]> saved-albums;
+    in property <[CardItem]> saved-playlists;
+    in property <[CardItem]> saved-tracks;
     in property <[CardItem]> library-downloaded;
     in property <[CardItem]> queue-items;
 
@@ -3490,6 +3494,9 @@ export component AppWindow inherits Window {
     callback play-recent(int);
     callback play-downloaded-track(int);
     callback open-library-artist(int);
+    callback open-saved-album(int);
+    callback open-saved-playlist(int);
+    callback play-saved-track(int);
     callback play-queue(int);
     callback queue-like(int);
     callback queue-remove(int);
@@ -4961,7 +4968,25 @@ export component AppWindow inherits Window {
                                     if root.library-tab == "favorite" : VerticalLayout {
                                         spacing: 8px;
                                         Text { text: @tr("Favorite playlists"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
-                                        Text { text: @tr("No favorite playlists"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                        if root.saved-playlists.length > 0 : CardGrid {
+                                            items: root.saved-playlists;
+                                            card-clicked(idx) => { root.open-saved-playlist(idx); }
+                                        }
+                                        if root.saved-playlists.length == 0 : Text { text: @tr("No favorite playlists"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                        Rectangle { height: 8px; }
+                                        Text { text: @tr("Saved albums"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
+                                        if root.saved-albums.length > 0 : CardGrid {
+                                            items: root.saved-albums;
+                                            card-clicked(idx) => { root.open-saved-album(idx); }
+                                        }
+                                        if root.saved-albums.length == 0 : Text { text: @tr("No saved albums"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                        Rectangle { height: 8px; }
+                                        Text { text: @tr("Saved songs"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
+                                        if root.saved-tracks.length > 0 : CardGrid {
+                                            items: root.saved-tracks;
+                                            card-clicked(idx) => { root.play-saved-track(idx); }
+                                        }
+                                        if root.saved-tracks.length == 0 : Text { text: @tr("No saved songs"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                     }
 
                                     if root.library-tab == "downloaded" : VerticalLayout {
@@ -5077,7 +5102,14 @@ export component AppWindow inherits Window {
                                             fg: Theme.on-background;
                                             clicked => { root.detail-download(); }
                                         }
-                                        IconButton {
+                                        if root.detail-kind == "artist" : TextButton {
+                                            label: root.detail-followed ? @tr("Following") : @tr("Follow");
+                                            primary: !root.detail-followed;
+                                            small: true;
+                                            width: 116px;
+                                            clicked => { root.detail-toggle-like(); }
+                                        }
+                                        if root.detail-kind != "artist" : IconButton {
                                             glyph: root.detail-liked ? "heart" : "heart-o";
                                             btn-size: 40px; glyph-size: 22px;
                                             fg: root.detail-liked ? Theme.primary : Theme.on-background;
