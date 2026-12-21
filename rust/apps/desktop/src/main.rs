@@ -2004,6 +2004,27 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_open_fullscreen_lyrics(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_fullscreen_lyrics(true);
+                let mut s = st.borrow_mut();
+                if let Some(track) = s.current_track.clone() {
+                    s.request_lyrics(&ui, track);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_close_fullscreen_lyrics(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_fullscreen_lyrics(false);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_start_radio(move || {
             if w.upgrade().is_some() {
                 let mut s = st.borrow_mut();

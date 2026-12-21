@@ -6465,6 +6465,140 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
 
+    // ---- Fullscreen lyrics overlay (old FullscreenLyricsSheet): large centered lyrics ----
+    if root.show-fullscreen-lyrics : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #000000;
+        clip: true;
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { } }
+        Image {
+            x: 0; y: 0; width: 100%; height: 100%;
+            source: root.now-cover;
+            image-fit: ImageFit.cover;
+            opacity: 0.20;
+        }
+        Rectangle {
+            x: 0; y: 0; width: 100%; height: 100%;
+            background: @linear-gradient(180deg, #000000D9 0%, #000000A6 38%, #000000CC 70%, #000000F5 100%);
+        }
+        Rectangle {
+            x: 0; y: 0; width: 100%; height: 100%;
+            background: @radial-gradient(circle, root.now-glow-color.with-alpha(0.30) 0%, transparent 68%);
+        }
+        VerticalLayout {
+            x: 0; y: 0; width: 100%; height: 100%;
+            padding-left: 24px; padding-right: 24px; padding-top: 16px; padding-bottom: 24px;
+            spacing: 0px;
+            HorizontalLayout {
+                width: 100%; height: 56px;
+                spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                IconButton {
+                    glyph: "chevron-down"; btn-size: 40px; glyph-size: 22px; fg: #ffffff;
+                    clicked => { root.close-fullscreen-lyrics(); }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1; min-width: 0px;
+                    alignment: center; cross-axis-alignment: start; spacing: 1px;
+                    Text {
+                        width: 100%;
+                        text: root.now-title;
+                        color: #ffffff; font-family: "Poppins"; font-size: 16px; font-weight: 600;
+                        horizontal-alignment: left; overflow: elide; wrap: no-wrap;
+                    }
+                    Text {
+                        width: 100%;
+                        text: root.now-subtitle;
+                        color: #ffffffA6; font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                        horizontal-alignment: left; overflow: elide; wrap: no-wrap;
+                    }
+                }
+                IconButton {
+                    glyph: "more-vert"; btn-size: 40px; glyph-size: 20px; fg: #ffffff;
+                    clicked => { root.show-now-menu = true; }
+                }
+            }
+            Rectangle {
+                width: 100%;
+                vertical-stretch: 1;
+                background: transparent;
+                if root.lyrics-loading : Rectangle {
+                    width: 100%; height: 100%; background: transparent;
+                    Text {
+                        text: "Loading lyrics:"; color: #ffffffA6; font-family: "Poppins";
+                        font-size: 16px; font-weight: 500;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text == "" : Rectangle {
+                    width: 100%; height: 100%; background: transparent;
+                    Text {
+                        text: "No lyrics for this track"; color: #ffffffA6; font-family: "Poppins";
+                        font-size: 16px; font-weight: 500;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                if !root.lyrics-loading && root.lyrics-lines.length > 0 : ScrollView {
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    content-width: self.width;
+                    content-height: fs-lyrics-col.preferred-height;
+                    fs-lyrics-col := VerticalLayout {
+                        padding-left: 48px; padding-right: 48px; padding-top: 12px; padding-bottom: 24px;
+                        spacing: 18px;
+                        for line[idx] in root.lyrics-lines : Rectangle {
+                            width: 100%;
+                            height: line-text.preferred-height + 8px;
+                            background: line-ta.has-hover ? #ffffff0F : transparent;
+                            border-radius: 8px;
+                            line-text := Text {
+                                x: 8px; y: 4px;
+                                width: parent.width - 16px;
+                                text: line.text;
+                                color: idx == root.lyrics-active ? Theme.primary : (root.lyrics-active >= 0 ? #ffffff80 : #ffffffE6);
+                                font-family: "Poppins";
+                                font-size: idx == root.lyrics-active ? 26px : 22px;
+                                font-weight: idx == root.lyrics-active ? 700 : 500;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                                animate color { duration: 220ms; easing: ease-out; }
+                            }
+                            line-ta := TouchArea {
+                                x: 0; y: 0; width: 100%; height: 100%;
+                                clicked => { root.lyrics-seek(line.time-ms); }
+                            }
+                        }
+                    }
+                }
+                if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text != "" : ScrollView {
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    content-width: self.width;
+                    content-height: fs-lyrics-col2.preferred-height;
+                    fs-lyrics-col2 := VerticalLayout {
+                        padding-left: 48px; padding-right: 48px; padding-top: 12px; padding-bottom: 24px;
+                        Text {
+                            width: 100%;
+                            text: root.lyrics-text;
+                            color: #ffffffE6;
+                            font-family: "Poppins";
+                            font-size: 22px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            Text {
+                width: 100%; height: 24px;
+                text: root.lyrics-meta == "" ? "Lyrics" : root.lyrics-meta;
+                color: #ffffff8C; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+    }
     // =======================================================================
     // Global overlays
     // =======================================================================
@@ -6540,6 +6674,7 @@ fullscreen => { root.enter-fullscreen(); }
                 PopupMenuItem { label: root.disliked ? "Remove dislike" : "Dislike"; glyph: "thumb-down"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
                 PopupMenuItem { label: "Start radio"; glyph: "sensors"; clicked => { root.show-now-menu = false; root.start-radio(); } }
                 PopupMenuItem { label: "Download track"; glyph: "download"; clicked => { root.setting-changed("detail-download", root.now-title); root.show-now-menu = false; } }
+                PopupMenuItem { label: "Fullscreen lyrics"; glyph: "note"; clicked => { root.show-now-menu = false; root.open-fullscreen-lyrics(); } }
                 PopupMenuItem { label: "Sleep timer"; glyph: "history"; clicked => {
                     root.show-now-menu = false;
                     root.sleep-pick = root.sleep-timer-end-of-song ? "end" : (root.sleep-timer-on ? root.sleep-timer-value : "");
