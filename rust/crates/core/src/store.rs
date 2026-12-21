@@ -840,6 +840,18 @@ impl Store {
         Ok(())
     }
 
+    /// `(rows, approximate UTF-8 bytes)` currently stored in the local lyrics cache.
+    pub fn lyrics_cache_stats(&self) -> Result<(i64, i64)> {
+        let stats = self.conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(LENGTH(body) + LENGTH(COALESCE(synced, '')) + LENGTH(COALESCE(footer, ''))), 0)
+             FROM lyrics_cache",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        Ok(stats)
+    }
+
     pub fn reorder_playlist(&self, playlist_id: i64, video_ids: &[String]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for (pos, video_id) in video_ids.iter().enumerate() {
@@ -1037,6 +1049,26 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(ids, vec!["newest", "middle", "oldest"]);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lyrics_cache_stats_reports_rows_and_bytes_and_clear_resets() {
+        let path = temp_db_path("cache-stats");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.lyrics_cache_stats().unwrap(), (0, 0));
+        store
+            .cache_lyrics("t1", "lrclib", "hello world", Some("LINE_SYNCED"), "footer")
+            .unwrap();
+        store
+            .cache_lyrics("t2", "youtube", "second body", None, "")
+            .unwrap();
+        let (rows, bytes) = store.lyrics_cache_stats().unwrap();
+        assert_eq!(rows, 2);
+        assert!(bytes >= 22);
+        store.clear_lyrics_cache().unwrap();
+        assert_eq!(store.lyrics_cache_stats().unwrap(), (0, 0));
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

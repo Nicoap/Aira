@@ -282,6 +282,36 @@ struct BetterLyricsResponse {
     ttml: String,
 }
 
+/// Append/replace YouTube timedtext `tlang` query parameter so the caption endpoint returns
+/// machine-translated captions in `target_lang`. Empty target leaves the URL unchanged.
+pub fn translated_caption_url(url: &str, target_lang: &str) -> String {
+    let lang = target_lang.trim();
+    if lang.is_empty() {
+        return url.to_string();
+    }
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) => {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k != "tlang")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+            parsed.query_pairs_mut().append_pair("tlang", lang);
+            parsed.to_string()
+        }
+        Err(_) => {
+            if url.contains("tlang=") {
+                url.to_string()
+            } else if url.contains('?') {
+                format!("{url}&tlang={lang}")
+            } else {
+                format!("{url}?tlang={lang}")
+            }
+        }
+    }
+}
+
 /// Parse a raw response according to the provider that produced it.
 pub fn parse_for_provider(raw: &str, provider: LyricsProviderId) -> LyricsDocument {
     match provider {
@@ -801,6 +831,25 @@ mod tests {
         assert_eq!(doc.lines[0].start_ms, 12_340);
         assert_eq!(doc.lines[0].words, "Hello & world");
         assert_eq!(doc.lines[1].start_ms, 62_500);
+    }
+
+    #[test]
+    fn translated_caption_url_sets_or_replaces_tlang() {
+        assert_eq!(
+            translated_caption_url("https://www.youtube.com/api/timedtext?lang=en", "ru"),
+            "https://www.youtube.com/api/timedtext?lang=en&tlang=ru"
+        );
+        assert_eq!(
+            translated_caption_url(
+                "https://www.youtube.com/api/timedtext?lang=en&tlang=de&kind=asr",
+                "fr"
+            ),
+            "https://www.youtube.com/api/timedtext?lang=en&kind=asr&tlang=fr"
+        );
+        assert_eq!(
+            translated_caption_url("https://www.youtube.com/api/timedtext?lang=en", "  "),
+            "https://www.youtube.com/api/timedtext?lang=en"
+        );
     }
 
     #[test]

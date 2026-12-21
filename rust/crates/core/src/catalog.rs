@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ pub struct Catalog {
     auth_cookie: Mutex<Option<String>>,
     session_scope: Mutex<Option<(String, SessionScope)>>,
     stream_proxy: tokio::sync::Mutex<Option<crate::stream_proxy::StreamProxy>>,
+    /// `network.direct_stream_enabled`: when true, resolved googlevideo URLs are handed to the
+    /// player directly instead of being rewritten through the local chunk/range proxy.
+    direct_stream: AtomicBool,
 }
 
 impl Catalog {
@@ -64,6 +68,7 @@ impl Catalog {
             auth_cookie: Mutex::new(None),
             session_scope: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
+            direct_stream: AtomicBool::new(false),
         })
     }
 
@@ -109,6 +114,7 @@ impl Catalog {
             auth_cookie: Mutex::new(None),
             session_scope: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
+            direct_stream: AtomicBool::new(false),
         })
     }
 
@@ -131,6 +137,24 @@ impl Catalog {
     /// Use the app's configured HTTP client (proxy settings) for YouTube TV playback requests.
     pub fn set_http_client(&mut self, client: reqwest::Client) {
         self.http = client;
+    }
+
+    /// Applies persisted `network.direct_stream_enabled`. When enabled, resolved stream URLs
+    /// bypass the local range/chunk proxy (googlevideo serves them directly to mpv).
+    pub fn set_direct_stream(&self, enabled: bool) {
+        self.direct_stream.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn direct_stream_enabled(&self) -> bool {
+        self.direct_stream.load(Ordering::Relaxed)
+    }
+
+    /// Route a resolved stream URL through the local proxy unless direct streaming is enabled.
+    async fn route_stream_url(&self, url: &str, content_length: Option<u64>, mime: &str) -> Result<String> {
+        if self.direct_stream_enabled() {
+            return Ok(url.to_string());
+        }
+        Ok(self.stream_proxy().await?.register(url, content_length, mime))
     }
 
     async fn tv_player(&self) -> Result<TvPlayerJs> {
@@ -1238,7 +1262,6 @@ impl Catalog {
             .await
             {
                 Ok(mut media) => {
-                    let proxy = self.stream_proxy().await?;
                     // WEB_REMIX adaptive video URLs are often 403 on non-cookie sessions;
                     // when video playback is requested, fall back to the muxed TV HTML5
                     // 360p stream (itag 18, OAuth) for video tracks.
@@ -1248,8 +1271,9 @@ impl Catalog {
                                 .await
                                 .is_ok()
                             {
-                                media.video_url =
-                                    Some(proxy.register(&url, len, "video/mp4"));
+                                media.video_url = Some(
+                                    self.route_stream_url(&url, len, "video/mp4").await?,
+                                );
                                 media.video_content_length = len;
                                 media.video_muxed = true;
                                 media.video_itag = Some(18);
@@ -1260,12 +1284,15 @@ impl Catalog {
                     }
                     // WEB_REMIX googlevideo URLs only serve bounded Range chunks without a
                     // browser session; route them through the local chunking proxy so mpv
-                    // gets a normal seekable HTTP stream.
-                    media.audio_url = proxy.register(
-                        &media.audio_url,
-                        media.audio_content_length,
-                        &media.audio_mime,
-                    );
+                    // gets a normal seekable HTTP stream, unless the user enabled direct stream.
+                    let routed_audio = self
+                        .route_stream_url(
+                            &media.audio_url,
+                            media.audio_content_length,
+                            &media.audio_mime,
+                        )
+                        .await?;
+                    media.audio_url = routed_audio;
                     // A muxed progressive fallback (itag 18) also carries the 360p video
                     // track; reuse it as the video stream for video-mode playback.
                     if include_video
@@ -1285,11 +1312,10 @@ impl Catalog {
                                 .video_mime
                                 .clone()
                                 .unwrap_or_else(|| "video/mp4".into());
-                            media.video_url = Some(proxy.register(
-                                &video,
-                                media.video_content_length,
-                                &mime,
-                            ));
+                            media.video_url = Some(
+                                self.route_stream_url(&video, media.video_content_length, &mime)
+                                    .await?,
+                            );
                         }
                     }
                     return Ok(media);
@@ -1302,8 +1328,8 @@ impl Catalog {
         match self.resolve_stream_tv_info(video_id).await {
             Ok((url, content_length)) => match yt_media::probe_media_url_full(&self.http, &url, content_length).await {
                 Ok(()) => {
-                    let proxy_url = match self.stream_proxy().await {
-                        Ok(proxy) => proxy.register(&url, content_length, "video/mp4"),
+                    let proxy_url = match self.route_stream_url(&url, content_length, "video/mp4").await {
+                        Ok(proxy_url) => proxy_url,
                         Err(_) => url,
                     };
                     return Ok(ResolvedMedia {
@@ -1336,12 +1362,15 @@ impl Catalog {
 
         match self.resolve_stream_legacy(video_id, audio_quality).await {
             Ok(mut media) => {
-                if let Ok(proxy) = self.stream_proxy().await {
-                    media.audio_url = proxy.register(
+                if let Ok(routed) = self
+                    .route_stream_url(
                         &media.audio_url,
                         media.audio_content_length,
                         &media.audio_mime,
-                    );
+                    )
+                    .await
+                {
+                    media.audio_url = routed;
                 }
                 return Ok(media);
             }
@@ -1754,5 +1783,24 @@ mod tests {
         assert_ne!(playlist_subtitle(None), "Album");
         assert_eq!(album_type_label(AlbumType::Ep), "EP");
         assert_eq!(album_type_label(AlbumType::Single), "Single");
+    }
+
+    #[test]
+    fn direct_stream_setting_toggles_catalog_transport_policy() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-catalog-direct-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let catalog = Catalog::new(&dir).expect("catalog");
+        assert!(!catalog.direct_stream_enabled());
+        catalog.set_direct_stream(true);
+        assert!(catalog.direct_stream_enabled());
+        catalog.set_direct_stream(false);
+        assert!(!catalog.direct_stream_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

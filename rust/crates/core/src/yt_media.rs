@@ -116,6 +116,22 @@ impl ResolvedMedia {
             "bin"
         }
     }
+
+    /// File extension for the downloaded video container (muxed or video-only).
+    pub fn video_extension(&self) -> &'static str {
+        let mime = self
+            .video_mime
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if mime.starts_with("video/mp4") || mime.starts_with("audio/mp4") {
+            "mp4"
+        } else if mime.contains("webm") {
+            "webm"
+        } else {
+            self.audio_extension()
+        }
+    }
 }
 
 fn value_u64(value: &Value) -> Option<u64> {
@@ -913,5 +929,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(webm.audio_extension(), "webm");
+        let video_mp4 = ResolvedMedia {
+            audio_mime: "audio/webm; codecs=\"opus\"".into(),
+            video_mime: Some("video/mp4; codecs=\"avc1\"".into()),
+            ..Default::default()
+        };
+        assert_eq!(video_mp4.video_extension(), "mp4");
+        let video_webm = ResolvedMedia {
+            audio_mime: "audio/webm".into(),
+            video_mime: Some("video/webm; codecs=\"vp9\"".into()),
+            ..Default::default()
+        };
+        assert_eq!(video_webm.video_extension(), "webm");
     }
 }

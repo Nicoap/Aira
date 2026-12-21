@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use aira_core::backup::{auto_backup_due, auto_backup_file_path, prune_auto_backups};
 use aira_core::catalog::card_from_track;
 use aira_core::discord::{
     DiscordActivity, DiscordRpc, DiscordRpcSettings, DEFAULT_APPLICATION_ID,
@@ -28,13 +29,14 @@ use aira_core::models::{
     PlaybackQueueState, SearchResults,
 };
 use aira_core::lyrics::{
-    load_cached, parse_for_provider, save_cached, LyricsDocument, LyricsProviderId, LyricsService,
+    load_cached, parse_for_provider, save_cached, translated_caption_url, LyricsDocument,
+    LyricsProviderId, LyricsService,
 };
 use aira_core::network;
 use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
 use aira_core::settings::{
-    AudioQuality, LyricsProvider, ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus,
-    VideoQuality,
+    AudioQuality, AutoBackupFrequency, LocalPlaylistFilter, LyricsProvider, ProxyType,
+    RepeatMode as SettingsRepeatMode, SettingsLoadStatus, UpdateChannel, VideoQuality,
 };
 use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
 use aira_core::{
@@ -159,10 +161,201 @@ fn configure_catalog_network(catalog: &mut Catalog, settings: &AppSettings) {
             "[network] failed to build proxy HTTP client: {e:#}; using default client"
         ),
     }
+    catalog.set_direct_stream(settings.network.direct_stream_enabled);
     let cookie = settings.account.cookie.trim();
     if !cookie.is_empty() {
         catalog.prime_auth_cookie(cookie);
     }
+}
+
+/// Explicit-content filter shared by playback start and prefetch. The scraper `Track` model has
+/// no explicit flag, so this uses title/album markers (best effort, documented).
+fn explicit_track_blocked(settings: &AppSettings, track: &Track) -> bool {
+    !settings.content.explicit_content_enabled
+        && playback_effects::looks_explicit(&track.title, track.album.as_deref())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DownloadSource {
+    url: String,
+    extension: &'static str,
+    is_video: bool,
+}
+
+/// Choose what `download_track` saves. Muxed video (progressive MP4/HLS) is saved as video when
+/// the setting is enabled; adaptive-only video streams cannot be muxed by the desktop downloader
+/// and honestly fall back to the audio stream.
+fn select_download_source(media: &ResolvedMedia, include_video: bool) -> DownloadSource {
+    if include_video && media.is_video_track {
+        if let Some(video_url) = media.video_url.as_deref().filter(|u| !u.is_empty()) {
+            if media.video_muxed {
+                return DownloadSource {
+                    url: video_url.to_string(),
+                    extension: media.video_extension(),
+                    is_video: true,
+                };
+            }
+        }
+    }
+    DownloadSource {
+        url: media.audio_url.clone(),
+        extension: media.audio_extension(),
+        is_video: false,
+    }
+}
+
+fn format_cache_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn update_channel_label(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::GitHubRelease => "GitHub Releases",
+        UpdateChannel::Fdroid => "F-Droid (Android only)",
+        UpdateChannel::GitHubFossNightly => "Nightly (Android only)",
+    }
+}
+
+fn update_channel_from_label(value: &str) -> UpdateChannel {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("fdroid") || lower.contains("f-droid") {
+        UpdateChannel::Fdroid
+    } else if lower.contains("nightly") {
+        UpdateChannel::GitHubFossNightly
+    } else {
+        UpdateChannel::GitHubRelease
+    }
+}
+
+fn backup_frequency_label(frequency: AutoBackupFrequency) -> &'static str {
+    match frequency {
+        AutoBackupFrequency::Daily => "Daily",
+        AutoBackupFrequency::Weekly => "Weekly",
+        AutoBackupFrequency::Monthly => "Monthly",
+    }
+}
+
+fn backup_frequency_from_label(value: &str) -> AutoBackupFrequency {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "weekly" => AutoBackupFrequency::Weekly,
+        "monthly" => AutoBackupFrequency::Monthly,
+        _ => AutoBackupFrequency::Daily,
+    }
+}
+
+/// UTC `YYYY-MM-DD HH:MM` for the auto-backup "Last backup" row (no chrono dependency).
+fn format_epoch_ms_utc(ms: u64) -> String {
+    let total_secs = (ms / 1000) as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn auto_backup_last_label(last_time_ms: u64) -> String {
+    if last_time_ms == 0 {
+        "Never".to_string()
+    } else {
+        format_epoch_ms_utc(last_time_ms)
+    }
+}
+
+fn cache_limit_label(max_song_cache_size_mb: i64) -> &'static str {
+    if max_song_cache_size_mb <= 0 {
+        "Unlimited"
+    } else {
+        match max_song_cache_size_mb {
+            64 => "64 MB",
+            128 => "128 MB",
+            256 => "256 MB",
+            512 => "512 MB",
+            1024 => "1024 MB",
+            _ => "Custom",
+        }
+    }
+}
+
+fn cache_limit_from_label(value: &str) -> i64 {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.starts_with("unlimited") {
+        return -1;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .find_map(|part| part.parse::<i64>().ok())
+        .filter(|mb| *mb > 0)
+        .unwrap_or(-1)
+}
+
+fn local_playlist_filter_label(filter: LocalPlaylistFilter) -> &'static str {
+    match filter {
+        LocalPlaylistFilter::OlderFirst => "Older first",
+        LocalPlaylistFilter::NewerFirst => "Newer first",
+        LocalPlaylistFilter::Title => "Title",
+        LocalPlaylistFilter::CustomOrder => "Custom order",
+    }
+}
+
+fn local_playlist_filter_from_label(value: &str) -> LocalPlaylistFilter {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "newer first" => LocalPlaylistFilter::NewerFirst,
+        "title" => LocalPlaylistFilter::Title,
+        "custom order" => LocalPlaylistFilter::CustomOrder,
+        _ => LocalPlaylistFilter::OlderFirst,
+    }
+}
+
+/// Apply `content.local_playlist_filter` to the stored playlist summaries (old
+/// `LocalPlaylistViewModel` filter states).
+fn sort_local_playlists(mut lists: Vec<LocalPlaylistSummary>, filter: LocalPlaylistFilter) -> Vec<LocalPlaylistSummary> {
+    match filter {
+        LocalPlaylistFilter::OlderFirst | LocalPlaylistFilter::CustomOrder => {
+            lists.sort_by_key(|p| p.id);
+        }
+        LocalPlaylistFilter::NewerFirst => {
+            lists.sort_by(|a, b| b.id.cmp(&a.id));
+        }
+        LocalPlaylistFilter::Title => {
+            lists.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        }
+    }
+    lists
+}
+
+fn sync_auto_backup_ui(ui: &AppWindow, settings: &AppSettings) {
+    ui.set_auto_backup_enabled(settings.backup.auto_backup_enabled);
+    ui.set_auto_backup_frequency(backup_frequency_label(settings.backup.auto_backup_frequency).into());
+    ui.set_auto_backup_max_files(format!("Keep {} backups", settings.backup.auto_backup_max_files.max(1)).into());
+    ui.set_last_backup_label(auto_backup_last_label(settings.backup.auto_backup_last_time_ms).into());
+    ui.set_cache_limit_label(cache_limit_label(settings.storage.max_song_cache_size_mb).into());
+    ui.set_local_playlist_filter_label(local_playlist_filter_label(settings.content.local_playlist_filter).into());
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Push the combined effects (EQ/normalise/skip-silent/pitch/DJ/fade gain) to libmpv.
@@ -491,6 +684,7 @@ fn main() -> anyhow::Result<()> {
         song_info_seq: 0,
         song_info_cache: HashMap::new(),
         image_cache: HashMap::new(),
+        image_cache_bytes: 0,
         requested_images: HashSet::new(),
         image_tx: image_queue,
         image_proxy,
@@ -569,6 +763,7 @@ fn main() -> anyhow::Result<()> {
         island_shrink_at: None,
         pending_update_url: String::new(),
         pending_restore_path: None,
+        last_auto_backup_attempt: None,
         track_menu_target: None,
         track_menu_origin: None,
     }));
@@ -589,6 +784,7 @@ fn main() -> anyhow::Result<()> {
                 Some(Instant::now() + Duration::from_secs(pb.sleep_timer_minutes as u64 * 60));
         }
         st.sync_sleep_timer_ui(&ui);
+        st.sync_cache_ui(&ui);
     }
     {
         // Restore a saved YouTube Music session into the freshly built catalog (manual cookie
@@ -1044,6 +1240,11 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     }
     .into());
     ui.set_subtitle_language(settings.lyrics.youtube_subtitle_language.clone().into());
+    ui.set_translation_enabled(settings.lyrics.translation_enabled);
+    ui.set_translation_language(settings.lyrics.translation_language.clone().into());
+    ui.set_update_channel(update_channel_label(settings.updates.channel).into());
+    ui.set_blur_player_background(settings.appearance.blur_player_background);
+    ui.set_blur_fullscreen_lyrics(settings.appearance.blur_fullscreen_lyrics);
     ui.set_discord_enabled(settings.discord.rich_presence_enabled);
     ui.set_discord_button_1_label(settings.discord.button_one_label.clone().into());
     ui.set_discord_button_1_url(settings.discord.button_one_url.clone().into());
@@ -1064,6 +1265,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_cat_filler(cats.filler);
     ui.set_backup_downloaded(settings.backup.backup_downloaded);
     ui.set_auto_check_updates(settings.updates.auto_check_for_updates);
+    sync_auto_backup_ui(ui, settings);
     let appearance = &settings.appearance;
     ui.set_background_image_path(appearance.background_image.clone().into());
     ui.set_background_brightness(appearance.background_brightness);
@@ -3397,6 +3599,7 @@ struct AppState {
     song_info_seq: u64,
     song_info_cache: HashMap<String, SongInfo>,
     image_cache: HashMap<String, Image>,
+    image_cache_bytes: usize,
     requested_images: HashSet<String>,
     image_tx: Arc<ImageQueue>,
     image_proxy: Arc<Mutex<Option<String>>>,
@@ -3475,6 +3678,7 @@ struct AppState {
     island_shrink_at: Option<Instant>,
     pending_update_url: String,
     pending_restore_path: Option<String>,
+    last_auto_backup_attempt: Option<Instant>,
     track_menu_target: Option<Track>,
     track_menu_origin: Option<(String, usize)>,
     last_window_observed: Option<platform_win::WindowState>,
@@ -4154,14 +4358,68 @@ impl AppState {
                 self.settings.network.proxy_username = value.to_string();
             }
             "proxy-password" if value != "edit" => {
-                if !value.is_empty() {
-                    self.settings.network.proxy_password = value.to_string();
-                }
+                // Empty input clears a previously saved proxy password (old dialog prefilled the
+                // field; the Rust dialog intentionally starts blank, so blank means clear).
+                self.settings.network.proxy_password = value.to_string();
             }
             "save-playback-state" => self.settings.playback.save_state_of_playback = bool_val,
             "save-last-played" => self.settings.playback.save_recent_song_and_queue = bool_val,
             "endless-queue" => self.settings.playback.endless_queue = bool_val,
-            "direct-stream" => self.settings.network.direct_stream_enabled = bool_val,
+            "direct-stream" => {
+                self.settings.network.direct_stream_enabled = bool_val;
+                self.catalog.set_direct_stream(bool_val);
+                if let Ok(mut map) = self.preloaded_streams.lock() {
+                    map.clear();
+                }
+            }
+            "local-playlist-filter" => {
+                self.settings.content.local_playlist_filter =
+                    local_playlist_filter_from_label(value);
+                self.refresh_local_playlists(ui);
+            }
+            "cache-limit" => {
+                self.settings.storage.max_song_cache_size_mb = cache_limit_from_label(value);
+                self.enforce_cache_limit(ui);
+            }
+            "storage" if value == "clear-cache" => {
+                self.clear_local_caches(ui);
+            }
+            "translation-enabled" => {
+                self.settings.lyrics.translation_enabled = bool_val;
+                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                    if let Some(track) = self.current_track.clone() {
+                        self.request_lyrics(ui, track);
+                    }
+                }
+            }
+            "translation-language" => {
+                self.settings.lyrics.translation_language = value.trim().to_string();
+                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                    if let Some(track) = self.current_track.clone() {
+                        self.request_lyrics(ui, track);
+                    }
+                }
+            }
+            "auto-backup-enabled" => {
+                self.settings.backup.auto_backup_enabled = bool_val;
+            }
+            "auto-backup-frequency" => {
+                self.settings.backup.auto_backup_frequency =
+                    backup_frequency_from_label(value);
+            }
+            "auto-backup-max-files" => {
+                if let Some(v) = value
+                    .split(|c: char| !c.is_ascii_digit())
+                    .find_map(|p| p.parse::<u32>().ok())
+                {
+                    self.settings.backup.auto_backup_max_files = v.clamp(1, 50);
+                }
+                let dir = app_data_dir().join("backups");
+                let _ = prune_auto_backups(&dir, self.settings.backup.auto_backup_max_files);
+            }
+            "update-channel" => {
+                self.settings.updates.channel = update_channel_from_label(value);
+            }
             "launch-at-startup" => {
                 self.settings.desktop.launch_at_startup = bool_val;
                 let _ = platform_win::sync_autostart(
@@ -4227,6 +4485,12 @@ impl AppState {
                 self.settings.appearance.background_image.clear();
                 self.reload_background(ui);
             }
+            "blur-player-background" => {
+                self.settings.appearance.blur_player_background = bool_val;
+            }
+            "blur-fullscreen-lyrics" => {
+                self.settings.appearance.blur_fullscreen_lyrics = bool_val;
+            }
             "crossfade-duration" => {
                 let ms = if value.eq_ignore_ascii_case("auto") {
                     0
@@ -4243,9 +4507,19 @@ impl AppState {
                     "youtube" | "youtube transcript" => LyricsProvider::YouTube,
                     _ => LyricsProvider::Lrclib,
                 };
+                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                    if let Some(track) = self.current_track.clone() {
+                        self.request_lyrics(ui, track);
+                    }
+                }
             }
             "subtitle-language" => {
-                self.settings.lyrics.youtube_subtitle_language = value.to_string();
+                self.settings.lyrics.youtube_subtitle_language = value.trim().to_string();
+                if self.current_track.is_some() && ui.get_np_tab() == "lyrics" {
+                    if let Some(track) = self.current_track.clone() {
+                        self.request_lyrics(ui, track);
+                    }
+                }
             }
             "discord-enabled" => {
                 self.settings.discord.rich_presence_enabled = bool_val;
@@ -4646,6 +4920,12 @@ impl AppState {
         if !matches!(section, "login" | "login-token") {
             sync_settings_to_ui(ui, &self.settings);
         }
+        self.sync_cache_ui(ui);
+        if matches!(section, "auto-backup-enabled" | "auto-backup-frequency" | "auto-backup-max-files") {
+            if self.settings.backup.auto_backup_enabled {
+                self.maybe_run_auto_backup(ui);
+            }
+        }
         if matches!(
             section,
             "language"
@@ -4797,28 +5077,47 @@ impl AppState {
             LyricsProvider::BetterLyrics => LyricsProviderId::BetterLyrics,
             LyricsProvider::YouTube => LyricsProviderId::Youtube,
         };
-        if let Ok(Some(doc)) = load_cached(&self.store, &track.id, provider) {
-            ui.set_lyrics_loading(false);
-            ui.set_lyrics_text(document_text(&doc).into());
-            let meta = lyrics_meta(&doc, provider);
-            self.apply_lyrics_document(ui, &doc, &meta);
-            return;
+        // YouTube timedtext supports `tlang=` machine translation; translated captions bypass
+        // the provider-keyed cache so toggling translation never serves stale source captions.
+        let translation_lang = if self.settings.lyrics.translation_enabled {
+            self.settings.lyrics.translation_language.trim().to_string()
+        } else {
+            String::new()
+        };
+        let bypass_cache = provider == LyricsProviderId::Youtube && !translation_lang.is_empty();
+        if !bypass_cache {
+            if let Ok(Some(doc)) = load_cached(&self.store, &track.id, provider) {
+                ui.set_lyrics_loading(false);
+                ui.set_lyrics_text(document_text(&doc).into());
+                let meta = lyrics_meta(&doc, provider);
+                self.apply_lyrics_document(ui, &doc, &meta);
+                return;
+            }
         }
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let rt = self.runtime.clone();
         let subtitle_lang = self.settings.lyrics.youtube_subtitle_language.clone();
         rt.spawn(async move {
-            let fetched = fetch_lyrics_document(&catalog, &track, provider, &subtitle_lang).await;
+            let fetched = fetch_lyrics_document(
+                &catalog,
+                &track,
+                provider,
+                &subtitle_lang,
+                &translation_lang,
+            )
+            .await;
             match fetched {
                 Ok((doc, raw)) => {
                     let meta = lyrics_meta(&doc, provider);
-                    let _ = tx.send(UiEvent::LyricsCache {
-                        track_id: track.id.clone(),
-                        provider,
-                        raw,
-                        doc: doc.clone(),
-                    });
+                    if !bypass_cache {
+                        let _ = tx.send(UiEvent::LyricsCache {
+                            track_id: track.id.clone(),
+                            provider,
+                            raw,
+                            doc: doc.clone(),
+                        });
+                    }
                     let result = Ok(LyricsData {
                         body: document_text(&doc),
                         footer: String::new(),
@@ -5320,7 +5619,10 @@ impl AppState {
     }
 
     fn refresh_local_playlists(&mut self, _ui: &AppWindow) {
-        let lists: Vec<LocalPlaylistSummary> = self.store.local_playlists().unwrap_or_default();
+        let lists: Vec<LocalPlaylistSummary> = sort_local_playlists(
+            self.store.local_playlists().unwrap_or_default(),
+            self.settings.content.local_playlist_filter,
+        );
         let cards: Vec<Card> = lists
             .iter()
             .map(|p| Card {
@@ -5335,6 +5637,120 @@ impl AppState {
             })
             .collect();
         self.set_card_list(ListRef::LocalPlaylists, &cards, ROW_COVER_SIZE);
+    }
+
+    fn total_cache_bytes(&self) -> u64 {
+        let lyrics_bytes = self
+            .store
+            .lyrics_cache_stats()
+            .map(|(_, bytes)| bytes.max(0) as u64)
+            .unwrap_or(0);
+        lyrics_bytes.saturating_add(self.image_cache_bytes as u64)
+    }
+
+    fn sync_cache_ui(&self, ui: &AppWindow) {
+        ui.set_cache_size_label(format_cache_bytes(self.total_cache_bytes()).into());
+        ui.set_cache_limit_label(cache_limit_label(self.settings.storage.max_song_cache_size_mb).into());
+    }
+
+    fn clear_image_cache(&mut self) {
+        self.image_cache.clear();
+        self.image_cache_bytes = 0;
+        self.requested_images.clear();
+    }
+
+    /// Apply `storage.max_song_cache_size_mb` as a budget for the desktop's local caches
+    /// (lyrics cache + decoded artwork). `<= 0` means unlimited.
+    fn enforce_cache_limit(&mut self, ui: &AppWindow) {
+        let limit_mb = self.settings.storage.max_song_cache_size_mb;
+        if limit_mb > 0 {
+            let limit_bytes = (limit_mb as u64).saturating_mul(1024 * 1024);
+            if self.total_cache_bytes() > limit_bytes {
+                let _ = self.store.clear_lyrics_cache();
+                self.clear_image_cache();
+                ui.set_now_cover(Image::default());
+                ui.set_now_backdrop(Image::default());
+                self.request_now_images(ui);
+            }
+        }
+        self.sync_cache_ui(ui);
+    }
+
+    fn clear_local_caches(&mut self, ui: &AppWindow) {
+        let freed = self.total_cache_bytes();
+        let _ = self.store.clear_lyrics_cache();
+        self.clear_image_cache();
+        ui.set_now_cover(Image::default());
+        ui.set_now_backdrop(Image::default());
+        self.request_now_images(ui);
+        self.sync_cache_ui(ui);
+        ui.set_status_text(format!("Cache cleared ({})", format_cache_bytes(freed)).into());
+    }
+
+    fn queue_snapshot(&self) -> Option<PlaybackQueueState> {
+        if self.queue.is_empty() {
+            None
+        } else {
+            Some(PlaybackQueueState {
+                queue: self.queue.clone(),
+                index: self.queue_index,
+                position_secs: self.current_time,
+                shuffle: self.shuffle_on,
+                repeat_mode: self.repeat_mode.clone(),
+            })
+        }
+    }
+
+    fn maybe_run_auto_backup(&mut self, ui: &AppWindow) {
+        let now_ms = unix_now_ms();
+        let (enabled, last_ms, frequency, include_downloads, max_files) = {
+            let backup = &self.settings.backup;
+            (
+                backup.auto_backup_enabled,
+                backup.auto_backup_last_time_ms,
+                backup.auto_backup_frequency,
+                backup.backup_downloaded,
+                backup.auto_backup_max_files,
+            )
+        };
+        if !auto_backup_due(enabled, last_ms, frequency, now_ms) {
+            return;
+        }
+        // Avoid a 100 ms retry storm if the backup directory is unwritable.
+        if self
+            .last_auto_backup_attempt
+            .map(|at| at.elapsed() < Duration::from_secs(60))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.last_auto_backup_attempt = Some(Instant::now());
+        let dir = app_data_dir().join("backups");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("[backup] auto backup dir: {e:#}");
+            return;
+        }
+        let path = auto_backup_file_path(&dir, now_ms);
+        let queue = self.queue_snapshot();
+        match create_backup_with_queue_and_downloads(
+            &self.store,
+            &path,
+            queue.as_ref(),
+            include_downloads,
+        ) {
+            Ok(summary) => {
+                self.settings.backup.auto_backup_last_time_ms = now_ms;
+                let _ = self.settings.save(&self.store);
+                let removed = prune_auto_backups(&dir, max_files).unwrap_or(0);
+                eprintln!(
+                    "[backup] auto backup saved {} ({} bytes, pruned {removed})",
+                    path.display(),
+                    summary.bytes
+                );
+                sync_auto_backup_ui(ui, &self.settings);
+            }
+            Err(e) => eprintln!("[backup] auto backup failed: {e:#}"),
+        }
     }
 
     fn refresh_queue(&mut self) {
@@ -6226,11 +6642,23 @@ impl AppState {
                 }
                 let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
                 let image = Image::from_rgba8(buffer);
-                self.image_cache.insert(key.clone(), image.clone());
-                if self.image_cache.len() > 400 {
-                    self.image_cache.clear();
-                    self.requested_images.clear();
+                let entry_bytes = pixels.len();
+                if self.image_cache.insert(key.clone(), image.clone()).is_none() {
+                    self.image_cache_bytes = self.image_cache_bytes.saturating_add(entry_bytes);
                 }
+                let limit_bytes = if self.settings.storage.max_song_cache_size_mb > 0 {
+                    (self.settings.storage.max_song_cache_size_mb as usize)
+                        .saturating_mul(1024 * 1024)
+                } else {
+                    usize::MAX
+                };
+                if self.image_cache.len() > 400
+                    || (self.settings.storage.max_song_cache_size_mb > 0
+                        && self.image_cache_bytes > limit_bytes)
+                {
+                    self.clear_image_cache();
+                }
+                self.sync_cache_ui(ui);
                 self.quick.apply_image(&key, &image);
                 for row in &mut self.rows {
                     row.apply_image(&key, &image);
@@ -6398,13 +6826,25 @@ impl AppState {
     }
 
     fn check_for_updates(&self, ui: &AppWindow, manual: bool) {
-        if manual {
+        if self.settings.updates.channel != UpdateChannel::GitHubRelease {
+            // F-Droid / nightly channels are Android-only in the old client; desktop updates
+            // always come from GitHub Releases. Say so instead of pretending to check.
+            ui.set_update_status("Unavailable on desktop".into());
+            if manual {
+                ui.set_status_text(
+                    "F-Droid and Nightly update channels are Android-only; desktop uses GitHub Releases"
+                        .into(),
+                );
+            }
+            return;
         }
         ui.set_update_status("Checking\u{2026}".into());
         let tx = self.event_tx.clone();
+        let network_settings = self.settings.network.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let client = reqwest::Client::builder()
+                let client = network::client_builder(&network_settings)
+                    .map_err(|e| e.to_string())?
                     .user_agent("AiraRust/1.0.5")
                     .timeout(Duration::from_secs(15))
                     .build()
@@ -6442,6 +6882,7 @@ impl AppState {
     }
 
     fn tick_integrations(&mut self, ui: &AppWindow) {
+        self.maybe_run_auto_backup(ui);
         if let Some(at) = self.library_refresh_at {
             if at.elapsed() >= Duration::from_millis(700) {
                 self.library_refresh_at = None;
@@ -6963,21 +7404,15 @@ impl AppState {
     }
 
     fn play_track(&mut self, ui: &AppWindow, track: Track, queue: Vec<Track>, index: usize) {
-        // "Play explicit content" off: skip marked tracks (best-effort title/album markers because
-        // the scraper's Track model has no explicit flag), wrapping forward to the next allowed
-        // queue entry instead of starting playback.
-        if !self.settings.content.explicit_content_enabled
-            && playback_effects::looks_explicit(&track.title, track.album.as_deref())
-        {
+        // "Play explicit content" off: skip tracks whose title/album carries explicit markers,
+        // wrapping forward to the next allowed queue entry instead of starting playback.
+        if explicit_track_blocked(&self.settings, &track) {
             let len = queue.len();
             let mut replacement = None;
             if len > 1 {
                 for step in 1..len {
                     let idx = (index + step) % len;
-                    if !playback_effects::looks_explicit(
-                        &queue[idx].title,
-                        queue[idx].album.as_deref(),
-                    ) {
+                    if !explicit_track_blocked(&self.settings, &queue[idx]) {
                         replacement = Some(idx);
                         break;
                     }
@@ -6987,8 +7422,18 @@ impl AppState {
                 let next = queue[idx].clone();
                 return self.play_track(ui, next, queue, idx);
             }
+            if let Some(player) = &self.player {
+                let _ = player.stop();
+            }
+            self.player = None;
+            self.player_video_mode = false;
+            self.ended = true;
+            self.loaded_at = None;
             self.last_is_playing = false;
+            self.fade_stage = playback_effects::FadeStage::None;
+            self.fade_in_started = None;
             ui.set_is_playing(false);
+            ui.set_is_loading(false);
             let lang = self.settings.content.language.clone();
             ui.set_status_text(localization::host_text(&lang, "explicit_skipped").into());
             return;
@@ -7142,7 +7587,14 @@ impl AppState {
             return;
         }
         // "Tracks to preload": use a resolved media entry prepared for the next queue entry.
-        let preload_key = format!("{}:{}:{}:{}", track.id, quality, video_quality, include_video);
+        let preload_key = format!(
+            "{}:{}:{}:{}:{}",
+            track.id,
+            quality,
+            video_quality,
+            include_video,
+            self.settings.network.direct_stream_enabled
+        );
         let preloaded = self
             .preloaded_streams
             .lock()
@@ -7176,8 +7628,7 @@ impl AppState {
             };
             if next_idx < len && next_idx != cur {
                 let candidate = &self.queue[next_idx];
-                let blocked = !self.settings.content.explicit_content_enabled
-                    && playback_effects::looks_explicit(&candidate.title, candidate.album.as_deref());
+                let blocked = explicit_track_blocked(&self.settings, candidate);
                 let downloaded = self
                     .store
                     .download_record(&candidate.id)
@@ -7187,8 +7638,12 @@ impl AppState {
                     .unwrap_or(false);
                 if !blocked && !downloaded && candidate.id != track_id {
                     let key = format!(
-                        "{}:{}:{}:{}",
-                        candidate.id, quality, video_quality, include_video
+                        "{}:{}:{}:{}:{}",
+                        candidate.id,
+                        quality,
+                        video_quality,
+                        include_video,
+                        self.settings.network.direct_stream_enabled
                     );
                     let already = self
                         .preloaded_streams
@@ -7520,26 +7975,60 @@ impl AppState {
         let tx = self.event_tx.clone();
         let quality = self.settings.downloads.audio_quality.as_str().to_string();
         let video_quality = self.settings.downloads.video_quality.as_str().to_string();
+        let include_video = self.settings.downloads.download_video_enabled;
         let network_settings = self.settings.network.clone();
         let track_for_task = track.clone();
         ui.set_status_text(format!("Подготовка загрузки: {}…", track.title).into());
         self.runtime.spawn(async move {
-            let outcome: (Result<u64, String>, String) = async {
+            let outcome: (Result<u64, String>, String, String) = async {
                 let media = match catalog
-                    .resolve_media(&track_for_task.id, &quality, &video_quality, false)
+                    .resolve_media(
+                        &track_for_task.id,
+                        &quality,
+                        &video_quality,
+                        include_video,
+                    )
                     .await
                 {
                     Ok(media) => media,
-                    Err(e) => return (Err(format!("{e:#}")), String::new()),
+                    Err(e) => return (Err(format!("{e:#}")), String::new(), quality.clone()),
                 };
-                let dest_for_task = folder.join(format!("{}.{}", safe_id, media.audio_extension()));
+                let source = select_download_source(&media, include_video);
+                if include_video
+                    && media.is_video_track
+                    && !source.is_video
+                    && media.video_url.is_some()
+                {
+                    eprintln!(
+                        "[download] {}: adaptive video stream cannot be muxed; saving audio only",
+                        track_for_task.id
+                    );
+                }
+                let record_quality = if source.is_video {
+                    format!("video:{video_quality}")
+                } else {
+                    quality.clone()
+                };
+                let dest_for_task = folder.join(format!("{}.{}", safe_id, source.extension));
                 let builder = match network::client_builder(&network_settings) {
                     Ok(builder) => builder,
-                    Err(e) => return (Err(format!("{e:#}")), dest_for_task.to_string_lossy().into_owned()),
+                    Err(e) => {
+                        return (
+                            Err(format!("{e:#}")),
+                            dest_for_task.to_string_lossy().into_owned(),
+                            record_quality,
+                        )
+                    }
                 };
                 let client = match builder.build() {
                     Ok(client) => client,
-                    Err(e) => return (Err(format!("{e:#}")), dest_for_task.to_string_lossy().into_owned()),
+                    Err(e) => {
+                        return (
+                            Err(format!("{e:#}")),
+                            dest_for_task.to_string_lossy().into_owned(),
+                            record_quality,
+                        )
+                    }
                 };
                 let track_id = track_for_task.id.clone();
                 let title = track_for_task.title.clone();
@@ -7548,7 +8037,7 @@ impl AppState {
                 let mut last_pct: i64 = -2;
                 let result = download_to_file_cancellable(
                     &client,
-                    &media.audio_url,
+                    &source.url,
                     &dest_for_task,
                     |progress| {
                         let now = Instant::now();
@@ -7575,30 +8064,24 @@ impl AppState {
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
-                (result, dest_for_task.to_string_lossy().into_owned())
+                (
+                    result,
+                    dest_for_task.to_string_lossy().into_owned(),
+                    record_quality,
+                )
             }
             .await;
             let _ = tx.send(UiEvent::DownloadDone {
                 track: track_for_task,
                 file_path: outcome.1,
-                quality,
+                quality: outcome.2,
                 result: outcome.0,
             });
         });
     }
 
     fn backup_to_path(&mut self, ui: &AppWindow, path: &str) {
-        let queue = if self.queue.is_empty() {
-            None
-        } else {
-            Some(PlaybackQueueState {
-                queue: self.queue.clone(),
-                index: self.queue_index,
-                position_secs: self.current_time,
-                shuffle: self.shuffle_on,
-                repeat_mode: self.repeat_mode.clone(),
-            })
-        };
+        let queue = self.queue_snapshot();
         match create_backup_with_queue_and_downloads(
             &self.store,
             Path::new(path),
@@ -7638,6 +8121,7 @@ impl AppState {
 
                 apply_theme_to_ui(ui, &self.settings);
                 sync_settings_to_ui(ui, &self.settings);
+                self.sync_cache_ui(ui);
                 apply_dark_titlebar(ui, &self.settings);
                 let _ = platform_win::sync_autostart(
                     self.settings.desktop.launch_at_startup,
@@ -8210,6 +8694,7 @@ async fn fetch_lyrics_document(
     track: &Track,
     preferred: LyricsProviderId,
     subtitle_lang: &str,
+    translation_lang: &str,
 ) -> anyhow::Result<(LyricsDocument, String)> {
     let service = LyricsService::new()?;
     let mut order = vec![preferred];
@@ -8227,7 +8712,14 @@ async fn fetch_lyrics_document(
         match provider {
             LyricsProviderId::Youtube => {
                 let attempt = match catalog.caption_url(&track.id, subtitle_lang).await {
-                    Ok(Some(url)) => service.fetch_youtube_captions_from_url(&url).await,
+                    Ok(Some(url)) => {
+                        let url = if translation_lang.trim().is_empty() {
+                            url
+                        } else {
+                            translated_caption_url(&url, translation_lang)
+                        };
+                        service.fetch_youtube_captions_from_url(&url).await
+                    }
                     Ok(None) => Err(anyhow::anyhow!("YouTube captions are not available")),
                     Err(e) => Err(e),
                 };
@@ -8579,5 +9071,111 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_filter_and_download_source_policy() {
+        let mut settings = AppSettings::default();
+        let explicit = Track {
+            title: "Song (Explicit)".into(),
+            ..track("explicit")
+        };
+        let clean = track("clean");
+        assert!(settings.content.explicit_content_enabled);
+        assert!(!explicit_track_blocked(&settings, &explicit));
+        settings.content.explicit_content_enabled = false;
+        assert!(explicit_track_blocked(&settings, &explicit));
+        assert!(!explicit_track_blocked(&settings, &clean));
+
+        let audio_only = ResolvedMedia {
+            audio_url: "https://x/audio".into(),
+            audio_mime: "audio/webm".into(),
+            ..Default::default()
+        };
+        let selected = select_download_source(&audio_only, true);
+        assert_eq!(selected.url, "https://x/audio");
+        assert_eq!(selected.extension, "webm");
+        assert!(!selected.is_video);
+
+        let muxed = ResolvedMedia {
+            audio_url: "https://x/audio".into(),
+            audio_mime: "audio/webm".into(),
+            video_url: Some("https://x/video".into()),
+            video_mime: Some("video/mp4".into()),
+            video_muxed: true,
+            is_video_track: true,
+            ..Default::default()
+        };
+        let selected = select_download_source(&muxed, true);
+        assert_eq!(selected.url, "https://x/video");
+        assert_eq!(selected.extension, "mp4");
+        assert!(selected.is_video);
+        // Setting off keeps audio even for a video track.
+        let selected = select_download_source(&muxed, false);
+        assert_eq!(selected.url, "https://x/audio");
+        assert!(!selected.is_video);
+
+        // Adaptive-only video cannot be muxed by the desktop downloader -> honest audio fallback.
+        let adaptive = ResolvedMedia {
+            audio_url: "https://x/audio".into(),
+            audio_mime: "audio/mp4".into(),
+            video_url: Some("https://x/video-only".into()),
+            video_mime: Some("video/mp4".into()),
+            video_muxed: false,
+            is_video_track: true,
+            ..Default::default()
+        };
+        let selected = select_download_source(&adaptive, true);
+        assert_eq!(selected.url, "https://x/audio");
+        assert_eq!(selected.extension, "m4a");
+        assert!(!selected.is_video);
+    }
+
+    #[test]
+    fn settings_labels_and_helpers_roundtrip() {
+        assert_eq!(format_cache_bytes(0), "0 B");
+        assert_eq!(format_cache_bytes(1536), "1.5 KB");
+        assert_eq!(format_cache_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_epoch_ms_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_epoch_ms_utc(1_700_000_000_000), "2023-11-14 22:13");
+        assert_eq!(auto_backup_last_label(0), "Never");
+        assert_eq!(auto_backup_last_label(1_700_000_000_000), "2023-11-14 22:13");
+
+        assert_eq!(update_channel_from_label("F-Droid (Android only)"), UpdateChannel::Fdroid);
+        assert_eq!(update_channel_from_label("Nightly (Android only)"), UpdateChannel::GitHubFossNightly);
+        assert_eq!(update_channel_from_label("GitHub Releases"), UpdateChannel::GitHubRelease);
+        assert_eq!(update_channel_label(UpdateChannel::GitHubRelease), "GitHub Releases");
+
+        assert_eq!(backup_frequency_from_label("Weekly"), AutoBackupFrequency::Weekly);
+        assert_eq!(backup_frequency_from_label("Monthly"), AutoBackupFrequency::Monthly);
+        assert_eq!(backup_frequency_from_label("Daily"), AutoBackupFrequency::Daily);
+
+        assert_eq!(cache_limit_from_label("Unlimited"), -1);
+        assert_eq!(cache_limit_from_label("256 MB"), 256);
+        assert_eq!(cache_limit_label(256), "256 MB");
+        assert_eq!(cache_limit_label(-1), "Unlimited");
+
+        assert_eq!(local_playlist_filter_from_label("Title"), LocalPlaylistFilter::Title);
+        assert_eq!(local_playlist_filter_from_label("Newer first"), LocalPlaylistFilter::NewerFirst);
+        assert_eq!(local_playlist_filter_label(LocalPlaylistFilter::CustomOrder), "Custom order");
+    }
+
+    #[test]
+    fn local_playlist_sort_honors_filter_setting() {
+        let lists = vec![
+            LocalPlaylistSummary { id: 2, name: "beta".into(), track_count: 1, thumbnail: None },
+            LocalPlaylistSummary { id: 1, name: "Alpha".into(), track_count: 2, thumbnail: None },
+            LocalPlaylistSummary { id: 3, name: "gamma".into(), track_count: 0, thumbnail: None },
+        ];
+        let ids = |filter| -> Vec<i64> {
+            sort_local_playlists(lists.clone(), filter)
+                .into_iter()
+                .map(|p| p.id)
+                .collect()
+        };
+        assert_eq!(ids(LocalPlaylistFilter::OlderFirst), vec![1, 2, 3]);
+        assert_eq!(ids(LocalPlaylistFilter::NewerFirst), vec![3, 2, 1]);
+        assert_eq!(ids(LocalPlaylistFilter::Title), vec![1, 2, 3]);
+        assert_eq!(ids(LocalPlaylistFilter::CustomOrder), vec![1, 2, 3]);
     }
 }

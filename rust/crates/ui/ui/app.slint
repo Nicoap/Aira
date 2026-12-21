@@ -2026,6 +2026,8 @@ component NowPlayingPanel inherits Rectangle {
     in property <string> info-description: "";
     in property <image> author-thumbnail;
     in property <image> cover;
+    in property <image> backdrop;
+    in property <bool> blur-background: true;
     in property <string> np-tab: "queue";
     in-out property <bool> description-tab: false;
     in property <string> lyrics-text: "";
@@ -2077,6 +2079,13 @@ component NowPlayingPanel inherits Rectangle {
     clip: true;
 
     // Soft cover glow (old CoverGlow) at the top of the panel.
+    if root.blur-background : Image {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        source: root.backdrop;
+        image-fit: ImageFit.cover;
+        opacity: 0.35;
+    }
     Rectangle {
         x: 0; y: 0;
         width: 100%;
@@ -3337,6 +3346,18 @@ export component AppWindow inherits Window {
     in-out property <string> pitch-semitones: "0";
     in-out property <string> lyrics-provider: "LRCLIB";
     in-out property <string> subtitle-language: "en";
+    in-out property <bool> translation-enabled: false;
+    in-out property <string> translation-language: "";
+    in-out property <bool> auto-backup-enabled: false;
+    in-out property <string> auto-backup-frequency: "Daily";
+    in-out property <string> auto-backup-max-files: "Keep 5 backups";
+    in-out property <string> last-backup-label: "Never";
+    in-out property <string> cache-size-label: "0 B";
+    in-out property <string> cache-limit-label: "Unlimited";
+    in-out property <string> local-playlist-filter-label: "Older first";
+    in-out property <string> update-channel: "GitHub Releases";
+    in-out property <bool> blur-player-background: true;
+    in-out property <bool> blur-fullscreen-lyrics: true;
     in-out property <bool> discord-enabled: false;
     in-out property <bool> sponsorblock-enabled: false;
     in-out property <string> sponsorblock-categories: "Sponsor, Self Promo, Intro";
@@ -5335,6 +5356,20 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     SettingRow {
+                                        title: @tr("Blur player background");
+                                        subtitle: @tr("Show a blurred cover backdrop behind Now Playing");
+                                        show-switch: true;
+                                        checked <=> root.blur-player-background;
+                                        toggled(v) => { root.setting-changed("blur-player-background", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Blur fullscreen lyrics");
+                                        subtitle: @tr("Show blurred cover art behind fullscreen lyrics");
+                                        show-switch: true;
+                                        checked <=> root.blur-fullscreen-lyrics;
+                                        toggled(v) => { root.setting-changed("blur-fullscreen-lyrics", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
                                         title: @tr("Custom mini player theme");
                                         subtitle: root.mini-theme-enabled ? "Override colors of the mini player" : "Use app theme colors for the mini player";
                                         show-switch: true;
@@ -5482,25 +5517,26 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Send listening data to Google");
-                                        subtitle: @tr("Upload your listening history to YouTube Music server. It will make YouTube Music recommendation system better. Working only if logged in.");
+                                        subtitle: @tr("Not supported in this build — listening history is not uploaded to YouTube");
                                         small-subtitle: true;
+                                        enabled: false;
                                         show-switch: true;
                                         checked <=> root.send-listening-data;
-                                        toggled(v) => { root.setting-changed("send-listening-data", v ? "true" : "false"); }
                                     }
                                     SettingRow {
                                         title: @tr("Play explicit content");
-                                        subtitle: @tr("Allow explicit content to be played");
+                                        subtitle: @tr("Allow explicit content to be played (off skips tracks with explicit markers in title/album)");
                                         show-switch: true;
                                         checked <=> root.explicit-enabled;
                                         toggled(v) => { root.setting-changed("explicit-enabled", v ? "true" : "false"); }
                                     }
                                     SettingRow {
                                         title: @tr("Keep your YouTube playlist offline");
-                                        subtitle: @tr("Automatically keep your YouTube playlists offline");
+                                        subtitle: @tr("Not supported in this build — YouTube playlists are not downloaded automatically");
+                                        small-subtitle: true;
+                                        enabled: false;
                                         show-switch: true;
                                         checked <=> root.keep-playlist-offline;
-                                        toggled(v) => { root.setting-changed("keep-playlist-offline", v ? "true" : "false"); }
                                     }
                                     SettingRow {
                                         title: @tr("Local tracking");
@@ -5508,6 +5544,15 @@ export component AppWindow inherits Window {
                                         show-switch: true;
                                         checked <=> root.local-tracking;
                                         toggled(v) => { root.setting-changed("local-tracking", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Local playlist order");
+                                        subtitle: root.local-playlist-filter-label;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "local-playlist-filter"; root.dlg-title = @tr("Local playlist order");
+    root.dlg-message = ""; root.dlg-selected = root.local-playlist-filter-label; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Older first"), value: "Older first" }, { label: @tr("Newer first"), value: "Newer first" }, { label: @tr("Title"), value: "Title" }, { label: @tr("Custom order"), value: "Custom order" }]; root.dlg-visible = true;
+}
                                     }
                                     SettingRow {
                                         title: @tr("Proxy");
@@ -5580,7 +5625,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Direct stream");
-                                        subtitle: root.direct-stream ? "Connect directly to the stream URL" : "Use the default stream resolution";
+                                        subtitle: root.direct-stream ? "Connect directly to the stream URL (no local proxy)" : "Route streams through the local chunk/range proxy";
                                         show-switch: true;
                                         checked <=> root.direct-stream;
                                         toggled(v) => { root.setting-changed("direct-stream", v ? "true" : "false"); }
@@ -5685,6 +5730,22 @@ export component AppWindow inherits Window {
                                         clicked => {
     root.dlg-kind = "text"; root.dlg-section = "subtitle-language"; root.dlg-title = @tr("YouTube subtitle language");
     root.dlg-message = @tr("Enter a 2-letter language code (e.g. en). Preferred translation language for YouTube subtitles."); root.dlg-input = root.subtitle-language; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("Translate YouTube subtitles");
+                                        subtitle: @tr("Use YouTube timedtext machine translation for captions");
+                                        show-switch: true;
+                                        checked <=> root.translation-enabled;
+                                        toggled(v) => { root.setting-changed("translation-enabled", v ? "true" : "false"); }
+                                    }
+                                    if root.translation-enabled : SettingRow {
+                                        title: @tr("Translation language");
+                                        subtitle: root.translation-language == "" ? "Not set" : root.translation-language;
+                                        clicked => {
+    root.dlg-kind = "text"; root.dlg-section = "translation-language"; root.dlg-title = @tr("Translation language");
+    root.dlg-message = @tr("Enter a 2-letter target language code (e.g. en, ru, de)."); root.dlg-input = root.translation-language; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
     root.dlg-visible = true;
 }
                                     }
@@ -5798,6 +5859,28 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
+                                    // --- Storage ---
+                                    SectionHeader { label: @tr("Storage"); }
+                                    SettingRow {
+                                        title: @tr("Cached data");
+                                        subtitle: root.cache-size-label;
+                                        clickable: false;
+                                    }
+                                    SettingRow {
+                                        title: @tr("Clear cache");
+                                        subtitle: @tr("Remove cached lyrics and artwork");
+                                        clicked => { root.setting-changed("storage", "clear-cache"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Cache size limit");
+                                        subtitle: root.cache-limit-label;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "cache-limit"; root.dlg-title = @tr("Cache size limit");
+    root.dlg-message = @tr("Maximum size of the local lyrics and artwork cache."); root.dlg-selected = root.cache-limit-label; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Unlimited"), value: "Unlimited" }, { label: @tr("64 MB"), value: "64 MB" }, { label: @tr("128 MB"), value: "128 MB" }, { label: @tr("256 MB"), value: "256 MB" }, { label: @tr("512 MB"), value: "512 MB" }, { label: @tr("1024 MB"), value: "1024 MB" }]; root.dlg-visible = true;
+}
+                                    }
+
                                     // --- Backup ---
                                     SectionHeader { label: @tr("Backup"); }
                                     SettingRow {
@@ -5806,6 +5889,36 @@ export component AppWindow inherits Window {
                                         show-switch: true;
                                         checked <=> root.backup-downloaded;
                                         toggled(v) => { root.setting-changed("backup-downloaded", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Automatic backup");
+                                        subtitle: @tr("Save a backup automatically on schedule");
+                                        show-switch: true;
+                                        checked <=> root.auto-backup-enabled;
+                                        toggled(v) => { root.setting-changed("auto-backup-enabled", v ? "true" : "false"); }
+                                    }
+                                    if root.auto-backup-enabled : SettingRow {
+                                        title: @tr("Backup frequency");
+                                        subtitle: root.auto-backup-frequency;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "auto-backup-frequency"; root.dlg-title = @tr("Backup frequency");
+    root.dlg-message = ""; root.dlg-selected = root.auto-backup-frequency; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Daily"), value: "Daily" }, { label: @tr("Weekly"), value: "Weekly" }, { label: @tr("Monthly"), value: "Monthly" }]; root.dlg-visible = true;
+}
+                                    }
+                                    if root.auto-backup-enabled : SettingRow {
+                                        title: @tr("Keep backups");
+                                        subtitle: root.auto-backup-max-files;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "auto-backup-max-files"; root.dlg-title = @tr("Keep backups");
+    root.dlg-message = ""; root.dlg-selected = root.auto-backup-max-files; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Keep 3 backups"), value: "Keep 3 backups" }, { label: @tr("Keep 5 backups"), value: "Keep 5 backups" }, { label: @tr("Keep 10 backups"), value: "Keep 10 backups" }, { label: @tr("Keep 15 backups"), value: "Keep 15 backups" }]; root.dlg-visible = true;
+}
+                                    }
+                                    if root.auto-backup-enabled : SettingRow {
+                                        title: @tr("Last backup");
+                                        subtitle: root.last-backup-label;
+                                        clickable: false;
                                     }
                                     SettingRow {
                                         title: @tr("Save backup");
@@ -5843,6 +5956,16 @@ export component AppWindow inherits Window {
                                         show-switch: true;
                                         checked <=> root.auto-check-updates;
                                         toggled(v) => { root.setting-changed("auto-check-updates", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Update channel");
+                                        subtitle: root.update-channel;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "update-channel"; root.dlg-title = @tr("Update channel");
+    root.dlg-message = @tr("Desktop updates are published on GitHub Releases; F-Droid and Nightly are Android-only.");
+    root.dlg-selected = root.update-channel; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("GitHub Releases"), value: "GitHub Releases" }, { label: @tr("F-Droid (Android only)"), value: "F-Droid (Android only)" }, { label: @tr("Nightly (Android only)"), value: "Nightly (Android only)" }]; root.dlg-visible = true;
+}
                                     }
                                     SettingRow {
                                         title: @tr("Check for update");
@@ -6320,6 +6443,8 @@ export component AppWindow inherits Window {
                             info-description: root.now-info-description;
                             author-thumbnail: root.now-author-thumbnail;
                             cover: root.now-cover;
+                            backdrop: root.now-backdrop;
+                            blur-background: root.blur-player-background;
                             np-tab: root.np-tab;
                             description-tab <=> root.np-description-tab;
                             lyrics-text: root.lyrics-text;
@@ -6395,6 +6520,8 @@ export component AppWindow inherits Window {
                         info-description: root.now-info-description;
                         author-thumbnail: root.now-author-thumbnail;
                         cover: root.now-cover;
+                        backdrop: root.now-backdrop;
+                        blur-background: root.blur-player-background;
                         np-tab: root.np-tab;
                         description-tab <=> root.np-description-tab;
                         lyrics-text: root.lyrics-text;
@@ -6540,6 +6667,8 @@ fullscreen => { root.enter-fullscreen(); }
             info-description: root.now-info-description;
             author-thumbnail: root.now-author-thumbnail;
             cover: root.now-cover;
+            backdrop: root.now-backdrop;
+            blur-background: root.blur-player-background;
             np-tab: root.np-tab;
             description-tab <=> root.np-description-tab;
             lyrics-text: root.lyrics-text;
@@ -6739,7 +6868,7 @@ fullscreen => { root.enter-fullscreen(); }
         background: #000000;
         clip: true;
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { } }
-        Image {
+        if root.blur-fullscreen-lyrics : Image {
             x: 0; y: 0; width: 100%; height: 100%;
             source: root.now-cover;
             image-fit: ImageFit.cover;

@@ -51,6 +51,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{DownloadRecord, FollowedArtist, LikeStatus, PlaybackQueueState, Track};
+use crate::settings::AutoBackupFrequency;
 use crate::store::Store;
 
 /// Archive envelope identifier.
@@ -854,6 +855,69 @@ fn now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
+/// Automatic backup scheduling helpers (`backup.auto_backup_*`). The old desktop client
+/// only exposed these rows on Android; the Rust desktop client runs the same schedule in
+/// `app_data_dir()/backups` so the persisted preferences have a real effect.
+pub const AUTO_BACKUP_PREFIX: &str = "auto-backup-";
+
+pub fn auto_backup_interval_ms(frequency: AutoBackupFrequency) -> u64 {
+    match frequency {
+        AutoBackupFrequency::Daily => 24 * 60 * 60 * 1000,
+        AutoBackupFrequency::Weekly => 7 * 24 * 60 * 60 * 1000,
+        AutoBackupFrequency::Monthly => 30 * 24 * 60 * 60 * 1000,
+    }
+}
+
+/// True when auto-backup is enabled and the configured interval elapsed since the last run.
+/// `last_time_ms == 0` (never backed up) is due immediately.
+pub fn auto_backup_due(
+    enabled: bool,
+    last_time_ms: u64,
+    frequency: AutoBackupFrequency,
+    now_ms: u64,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    if last_time_ms == 0 {
+        return true;
+    }
+    now_ms.saturating_sub(last_time_ms) >= auto_backup_interval_ms(frequency)
+}
+
+pub fn auto_backup_file_path(dir: &Path, now_ms: u64) -> PathBuf {
+    dir.join(format!("{AUTO_BACKUP_PREFIX}{now_ms}.json"))
+}
+
+/// Keep only the newest `max_files` automatic backups in `dir`; returns how many were removed.
+/// Manual backups and unrelated files are ignored.
+pub fn prune_auto_backups(dir: &Path, max_files: u32) -> Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let keep = max_files.max(1) as usize;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read backup directory {}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with(AUTO_BACKUP_PREFIX) && name.ends_with(".json"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    let mut removed = 0usize;
+    if files.len() > keep {
+        for old in files.drain(..files.len() - keep) {
+            if std::fs::remove_file(&old).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,6 +968,62 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp-"))
             .collect()
+    }
+
+    #[test]
+    fn auto_backup_schedule_and_pruning_helpers() {
+        use crate::settings::AutoBackupFrequency;
+        assert_eq!(
+            auto_backup_interval_ms(AutoBackupFrequency::Daily),
+            86_400_000
+        );
+        assert_eq!(
+            auto_backup_interval_ms(AutoBackupFrequency::Weekly),
+            604_800_000
+        );
+        assert_eq!(
+            auto_backup_interval_ms(AutoBackupFrequency::Monthly),
+            2_592_000_000
+        );
+        assert!(!auto_backup_due(
+            false,
+            0,
+            AutoBackupFrequency::Daily,
+            1_000
+        ));
+        assert!(auto_backup_due(true, 0, AutoBackupFrequency::Daily, 1_000));
+        assert!(!auto_backup_due(
+            true,
+            1_000,
+            AutoBackupFrequency::Daily,
+            1_000 + 86_399_999
+        ));
+        assert!(auto_backup_due(
+            true,
+            1_000,
+            AutoBackupFrequency::Daily,
+            1_000 + 86_400_000
+        ));
+
+        let dir = TestDir::new("auto-backup-prune");
+        for ts in [1000u64, 2000, 3000, 4000, 5000] {
+            std::fs::write(auto_backup_file_path(&dir.path, ts), "{}").unwrap();
+        }
+        // Manual backups are never pruned.
+        let manual = dir.join("manual-backup.json");
+        std::fs::write(&manual, "{}").unwrap();
+        assert_eq!(prune_auto_backups(&dir.path, 2).unwrap(), 3);
+        let remaining: Vec<String> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(remaining.contains(&"auto-backup-4000.json".to_string()));
+        assert!(remaining.contains(&"auto-backup-5000.json".to_string()));
+        assert!(remaining.contains(&"manual-backup.json".to_string()));
+        assert!(!remaining.contains(&"auto-backup-1000.json".to_string()));
+        assert_eq!(prune_auto_backups(&dir.path, 0).unwrap(), 1);
+        assert_eq!(prune_auto_backups(&dir.join("missing"), 3).unwrap(), 0);
     }
 
     fn seed_store(store: &Store) {
