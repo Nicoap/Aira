@@ -2124,6 +2124,7 @@ component NowPlayingPanel inherits Rectangle {
             VerticalLayout {
                 horizontal-stretch: 85;
                 vertical-stretch: 1;
+                min-width: 0px;
                 spacing: 0px;
 
                 Rectangle {
@@ -2153,14 +2154,18 @@ component NowPlayingPanel inherits Rectangle {
                 Rectangle { height: 24px; }
 
                 HorizontalLayout {
+                    width: 100%;
                     spacing: 4px;
                     alignment: stretch;
                     cross-axis-alignment: center;
                     VerticalLayout {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 4px;
                         alignment: center; cross-axis-alignment: start;
                         Text {
+                            width: 100%;
+                            min-width: 0px;
                             text: root.title;
                             color: Theme.on-surface;
                             font-family: "Poppins";
@@ -2171,6 +2176,8 @@ component NowPlayingPanel inherits Rectangle {
                             wrap: no-wrap;
                         }
                         Text {
+                            width: 100%;
+                            min-width: 0px;
                             text: root.subtitle == "" ? " " : root.subtitle;
                             color: Theme.on-surface-variant;
                             font-family: "Poppins";
@@ -2317,6 +2324,7 @@ component NowPlayingPanel inherits Rectangle {
             Rectangle {
                 horizontal-stretch: 115;
                 vertical-stretch: 1;
+                min-width: 0px;
                 border-radius: 12px;
                 background: Theme.surface;
                 clip: true;
