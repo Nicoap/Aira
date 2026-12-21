@@ -169,10 +169,30 @@ component Icon inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.9px;
     }
-    if root.name == "thumb-down" : Path {
+    if root.name == "heart-dislike" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
-        commands: "M 15 4 L 6 4 C 5.2 4 4.5 4.5 4.2 5.2 L 1.3 11.8 C 1.1 12.2 1 12.6 1 13 L 1 15 C 1 16.1 1.9 17 3 17 L 9 17 L 8.1 21.4 L 8.1 21.7 C 8.1 22.1 8.3 22.5 8.5 22.7 L 9.6 23.8 L 16.4 17 C 16.7 16.6 17 16.1 17 15.5 L 17 6 C 17 4.9 16.1 4 15 4 Z M 19 4 L 19 16 L 23 16 L 23 4 Z";
-        fill: root.tint;
+        commands: "M 12 20.5 C 10.5 19.3 4 14.6 4 9.1 C 4 6.3 6.2 4 9 4 C 10.4 4 11.5 4.6 12 5.6 C 12.5 4.6 13.6 4 15 4 C 17.8 4 20 6.3 20 9.1 C 20 14.6 13.5 19.3 12 20.5 Z M 4.5 4.5 L 19.5 19.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.name == "tune" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 7 L 20 7 M 4 12 L 20 12 M 4 17 L 20 17";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.7px;
+        stroke-line-cap: round;
+    }
+    if root.name == "tune" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 8 4 L 8 10 M 16 9 L 16 15 M 11 14 L 11 20";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
     }
     if root.name == "search" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
@@ -472,10 +492,13 @@ component IconButton inherits Rectangle {
     in property <bool> bordered: false;
     in property <bool> gradient: false;
     callback clicked();
+    property <length> press-grow: ta.pressed ? 4px : 0px;
 
-    width: root.btn-size;
-    height: root.btn-size;
-    border-radius: root.btn-size / 2;
+    width: root.btn-size + root.press-grow;
+    height: root.btn-size + root.press-grow;
+    border-radius: root.btn-size / 2 + root.press-grow / 2;
+    animate width { duration: 140ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+    animate height { duration: 140ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
     background: root.prominent
         ? (ta.pressed ? Theme.primary.with-alpha(0.8) : (ta.has-hover ? Theme.accent-gradient-start : Theme.primary))
         : (ta.pressed ? Theme.on-surface.with-alpha(0.14) : (ta.has-hover ? Theme.on-surface.with-alpha(0.08) : (root.active ? Theme.primary-container : transparent)));
@@ -502,11 +525,15 @@ component TextButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> primary: false;
     in property <bool> small: false;
+    in property <length> base-width: 100px;
     callback clicked();
+    property <length> press-grow: ta.pressed ? 4px : 0px;
 
-    width: 100px;
-    height: root.small ? 34px : 44px;
+    width: root.base-width + root.press-grow;
+    height: (root.small ? 34px : 44px) + root.press-grow;
     border-radius: root.height / 2;
+    animate width { duration: 140ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+    animate height { duration: 140ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
     background: root.primary
         ? (ta.pressed ? Theme.primary.with-alpha(0.8) : (ta.has-hover ? Theme.accent-gradient-start : Theme.primary))
         : (ta.pressed ? Theme.on-surface.with-alpha(0.14) : (ta.has-hover ? Theme.on-surface.with-alpha(0.08) : Theme.surface-container-high));
@@ -633,9 +660,12 @@ component FilterChip inherits Rectangle {
     in property <bool> show-check: true;
     callback clicked();
 
-    width: tl.preferred-width + ((root.selected && root.show-check) ? 44px : 28px);
-    height: 34px;
-    border-radius: 17px;
+    property <length> press-grow: ta.pressed ? 4px : 0px;
+    width: tl.preferred-width + ((root.selected && root.show-check) ? 44px : 28px) + root.press-grow;
+    height: 34px + root.press-grow * 0.75;
+    border-radius: self.height / 2;
+    animate width { duration: 140ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+    animate height { duration: 140ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
     background: root.selected ? Theme.primary : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high);
     border-width: root.selected ? 0px : 1px;
     border-color: Theme.outline-variant;
@@ -880,7 +910,7 @@ component TrackRow inherits Rectangle {
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: root.liked ? "heart" : (root.disliked ? "thumb-down" : "heart-o");
+                name: root.liked ? "heart" : (root.disliked ? "heart-dislike" : "heart-o");
                 icon-size: 18px;
                 tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
@@ -1014,7 +1044,7 @@ component QueueRow inherits Rectangle {
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: root.liked ? "heart" : (root.disliked ? "thumb-down" : "heart-o"); icon-size: 18px;
+                name: root.liked ? "heart" : (root.disliked ? "heart-dislike" : "heart-o"); icon-size: 18px;
                 tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
@@ -1721,9 +1751,10 @@ component SidePane inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                // Synced lyrics window: larger type, active line vertically centered so the
-                // previous, current and next lines are visible at the same time like the
-                // original LyricsView (`headlineLarge` + centralize active line).
+                // Synced lyrics window matching Kotlin LyricsView:
+                // headlineLarge 23px Bold for sung/current lines, headlineMedium 20px Bold
+                // for upcoming lines, 12px vertical padding per line, dim LightGray at 35%
+                // except the current line (white). Active line stays vertically centered.
                 if !root.lyrics-loading && root.lyrics-lines.length > 0 : Rectangle {
                     width: 100%;
                     vertical-stretch: 1;
@@ -1732,11 +1763,11 @@ component SidePane inherits Rectangle {
                     lyrics-window := VerticalLayout {
                         x: 0; y: 0;
                         width: 100%; height: 100%;
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 6px;
-                        padding-bottom: 6px;
-                        spacing: 4px;
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 0px;
+                        padding-bottom: 0px;
+                        spacing: 0px;
                         alignment: center;
                         for line[idx] in root.lyrics-lines : Rectangle {
                             visible: root.lyrics-active >= 0
@@ -1745,32 +1776,31 @@ component SidePane inherits Rectangle {
                             width: 100%;
                             height: (idx == root.lyrics-active && line.words.length > 0
                                 ? active-word-flow.preferred-height
-                                : center-line-text.preferred-height) + 10px;
-                            border-radius: 8px;
-                            background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
+                                : lyric-line-text.preferred-height) + 24px;
+                            background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.04) : transparent;
                             active-word-flow := FlexboxLayout {
                                 visible: idx == root.lyrics-active && line.words.length > 0;
-                                x: 4px; y: 4px;
+                                x: 4px; y: 12px;
                                 width: parent.width - 8px;
                                 spacing: 5px;
                                 for word in line.words : Text {
                                     text: word.text;
-                                    color: word.start-ms <= root.lyrics-time-ms ? Theme.on-surface : Theme.on-surface.with-alpha(0.45);
+                                    color: word.start-ms <= root.lyrics-time-ms ? Theme.on-surface : #99D3D3D3;
                                     font-family: "Poppins";
-                                    font-size: 24px;
+                                    font-size: 23px;
                                     font-weight: 700;
                                     animate color { duration: 140ms; easing: ease-out; }
                                 }
                             }
-                            center-line-text := Text {
+                            lyric-line-text := Text {
                                 visible: !(idx == root.lyrics-active && line.words.length > 0);
-                                x: 4px; y: 4px;
+                                x: 4px; y: 12px;
                                 width: parent.width - 8px;
                                 text: line.text;
-                                color: idx == root.lyrics-active ? Theme.on-surface : Theme.on-surface.with-alpha(0.58);
+                                color: idx == root.lyrics-active ? Theme.on-surface : #59D3D3D3;
                                 font-family: "Poppins";
-                                font-size: idx == root.lyrics-active ? 24px : 21px;
-                                font-weight: idx == root.lyrics-active ? 700 : 500;
+                                font-size: idx <= root.lyrics-active ? 23px : 20px;
+                                font-weight: 700;
                                 wrap: word-wrap;
                                 horizontal-alignment: left;
                                 animate color { duration: 220ms; easing: ease-out; }
@@ -2513,7 +2543,7 @@ component NowPlayingPanel inherits Rectangle {
                     clicked => { root.toggle-like(); }
                 }
                 IconButton {
-                    glyph: "thumb-down";
+                    glyph: "heart-dislike";
                     btn-size: 36px; glyph-size: 20px;
                     fg: root.disliked ? Theme.primary : Theme.on-surface-variant;
                     clicked => { root.toggle-dislike(); }
@@ -2683,7 +2713,7 @@ component NowPlayingPanel inherits Rectangle {
                         clicked => { root.toggle-like(); }
                     }
                     IconButton {
-                        glyph: "thumb-down";
+                        glyph: "heart-dislike";
                         btn-size: 40px; glyph-size: 22px;
                         fg: root.disliked ? Theme.primary : Theme.on-surface-variant;
                         clicked => { root.toggle-dislike(); }
@@ -2937,8 +2967,10 @@ component MiniPlayerBar inherits Rectangle {
     callback toggle-shuffle();
     callback cycle-repeat();
     callback toggle-mini-player();
-    callback close-mini-player();
+    callback open-playback-controls();
 
+    in property <bool> playback-modified: false;
+    in property <bool> show-speed-hint: false;
     property <float> last-vol: 0.5;
     changed volume => {
         if (root.volume > 0.001) { root.last-vol = root.volume; }
@@ -3130,7 +3162,7 @@ component MiniPlayerBar inherits Rectangle {
                 clicked => { root.toggle-like(); }
             }
             IconButton {
-                glyph: "thumb-down";
+                glyph: "heart-dislike";
                 btn-size: 36px; glyph-size: 19px;
                 fg: root.disliked ? root.accent : Theme.on-surface-variant;
                 clicked => { root.toggle-dislike(); }
@@ -3160,15 +3192,12 @@ component MiniPlayerBar inherits Rectangle {
                 thumb-size: 8px;
                 changed(v) => { root.set-volume(v); }
             }
-            Rectangle {
-                width: 1px; height: 24px;
-                background: Theme.outline-variant;
-            }
             IconButton {
-                glyph: "close";
-                btn-size: 36px; glyph-size: 20px;
-                fg: Theme.on-surface-variant;
-                clicked => { root.close-mini-player(); }
+                glyph: "tune";
+                btn-size: 36px; glyph-size: 21px;
+                fg: root.playback-modified ? root.accent : Theme.on-surface-variant;
+                active: root.show-speed-hint;
+                clicked => { root.open-playback-controls(); }
             }
         }
     }
@@ -4533,7 +4562,7 @@ export component AppWindow inherits Window {
                                             TextButton {
                                                 label: @tr("Retry");
                                                 primary: true;
-                                                width: 120px;
+                                                base-width: 120px;
                                                 clicked => { root.retry-home(); root.nav-home(); }
                                             }
                                         }
@@ -4884,7 +4913,7 @@ export component AppWindow inherits Window {
                                                 if root.search-history.length > 0 : TextButton {
                                                     label: @tr("Clear search history");
                                                     small: true;
-                                                    width: 176px;
+                                                    base-width: 176px;
                                                     clicked => { root.clear-search-history(); }
                                                 }
                                             }
@@ -4984,7 +5013,7 @@ export component AppWindow inherits Window {
                                         if root.search-text != "" : TextButton {
                                             label: @tr("Retry");
                                             primary: true;
-                                            width: 110px;
+                                            base-width: 110px;
                                             clicked => { root.search(root.search-text); }
                                         }
                                     }
@@ -5211,7 +5240,7 @@ export component AppWindow inherits Window {
                                             }
                                             TilingCard {
                                                 x: 0; y: 176px; width: (parent.width - 10px) / 2; height: 78px;
-                                                label: @tr("Disliked"); glyph: "thumb-down";
+                                                label: @tr("Disliked"); glyph: "heart-dislike";
                                                 meta: root.disliked-items.length > 0 ? @tr("{} tracks", root.disliked-items.length) : @tr("Disliked songs");
                                                 clicked => { root.library-tab = "disliked"; }
                                             }
@@ -5263,7 +5292,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         HorizontalLayout {
                                             spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: @tr("Favorite songs");
@@ -5303,7 +5332,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         HorizontalLayout {
                                             spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: @tr("Disliked songs");
@@ -5343,7 +5372,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         HorizontalLayout {
                                             spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: @tr("Recently played");
@@ -5353,7 +5382,7 @@ export component AppWindow inherits Window {
                                                 font-weight: 700;
                                                 horizontal-alignment: left;
                                             }
-                                            TextButton { label: @tr("Clear"); small: true; width: 74px; clicked => { root.clear-recent(); } }
+                                            TextButton { label: @tr("Clear"); small: true; base-width: 74px; clicked => { root.clear-recent(); } }
                                         }
                                         if root.recent-items.length > 0 : VerticalLayout {
                                             width: 100%;
@@ -5384,7 +5413,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         HorizontalLayout {
                                             spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: @tr("Followed artists");
@@ -5413,7 +5442,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         HorizontalLayout {
                                             spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; width: 74px; clicked => { root.library-tab = "your"; } }
+                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: @tr("Most played");
@@ -5487,7 +5516,7 @@ export component AppWindow inherits Window {
                                                 font-weight: 700;
                                                 horizontal-alignment: left;
                                             }
-                                            TextButton { label: @tr("+ Create"); primary: true; small: true; width: 96px; clicked => { root.create-playlist(); } }
+                                            TextButton { label: @tr("+ Create"); primary: true; small: true; base-width: 96px; clicked => { root.create-playlist(); } }
                                         }
                                         local-grid := Rectangle {
                                             width: 100%;
@@ -5752,7 +5781,7 @@ export component AppWindow inherits Window {
                                         TextButton {
                                             x: (parent.width - 156px) / 2; y: 12px;
                                             label: @tr("Load more");
-                                            width: 156px;
+                                            base-width: 156px;
                                             clicked => { root.load-more-recently-added(); }
                                         }
                                     }
@@ -5969,7 +5998,7 @@ export component AppWindow inherits Window {
                                             label: root.detail-followed ? @tr("Following") : @tr("Follow");
                                             primary: !root.detail-followed;
                                             small: true;
-                                            width: 116px;
+                                            base-width: 116px;
                                             clicked => { root.detail-toggle-like(); }
                                         }
                                         if root.detail-kind != "artist" && root.detail-kind != "genre" : IconButton {
@@ -6035,7 +6064,7 @@ export component AppWindow inherits Window {
                                     if desc-text.preferred-height > 58px : TextButton {
                                         label: root.detail-desc-expanded ? @tr("Show less") : @tr("Show more");
                                         small: true;
-                                        width: 112px;
+                                        base-width: 112px;
                                         clicked => { root.detail-desc-expanded = !root.detail-desc-expanded; }
                                     }
                                     Rectangle { height: 8px; }
@@ -6072,7 +6101,7 @@ export component AppWindow inherits Window {
                                         TextButton {
                                             x: (parent.width - 156px) / 2; y: 12px;
                                             label: @tr("Load more");
-                                            width: 156px;
+                                            base-width: 156px;
                                             clicked => { root.load-more-detail(); }
                                         }
                                     }
@@ -6107,8 +6136,8 @@ export component AppWindow inherits Window {
                                     if root.detail-kind == "artist" : HorizontalLayout {
                                         width: 100%; height: 36px;
                                         spacing: 8px; alignment: start; cross-axis-alignment: center;
-                                        TextButton { label: @tr("More albums"); small: true; width: 132px; clicked => { root.open-more-albums("album"); } }
-                                        TextButton { label: @tr("More singles"); small: true; width: 132px; clicked => { root.open-more-albums("single"); } }
+                                        TextButton { label: @tr("More albums"); small: true; base-width: 132px; clicked => { root.open-more-albums("album"); } }
+                                        TextButton { label: @tr("More singles"); small: true; base-width: 132px; clicked => { root.open-more-albums("single"); } }
                                     }
                                     if root.detail-cards-a.length > 0 : CardRow {
                                         heading: root.detail-title-a;
@@ -7092,7 +7121,7 @@ export component AppWindow inherits Window {
                                         FilterChip { label: @tr("Custom 1"); selected: root.eq-preset == "Custom 1"; show-check: false; clicked => { root.setting-changed("eq-preset", "Custom 1"); } }
                                         FilterChip { label: @tr("Custom 2"); selected: root.eq-preset == "Custom 2"; show-check: false; clicked => { root.setting-changed("eq-preset", "Custom 2"); } }
                                         Rectangle { horizontal-stretch: 1; }
-                                        TextButton { label: @tr("Reset"); small: true; width: 76px; clicked => { root.setting-changed("eq-reset", "reset"); } }
+                                        TextButton { label: @tr("Reset"); small: true; base-width: 76px; clicked => { root.setting-changed("eq-reset", "reset"); } }
                                     }
                                     Text { text: @tr("Equalizer presets"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
                                     ScrollView {
@@ -7216,8 +7245,8 @@ export component AppWindow inherits Window {
                                         }
                                         HorizontalLayout {
                                             spacing: 10px; alignment: start; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Connect"); primary: true; width: 120px; clicked => { root.setting-changed("lastfm", "connect"); } }
-                                            TextButton { label: @tr("Create account"); width: 150px; clicked => { root.setting-changed("open-url", "https://www.last.fm/join"); } }
+                                            TextButton { label: @tr("Connect"); primary: true; base-width: 120px; clicked => { root.setting-changed("lastfm", "connect"); } }
+                                            TextButton { label: @tr("Create account"); base-width: 150px; clicked => { root.setting-changed("open-url", "https://www.last.fm/join"); } }
                                         }
                                     }
                                     if root.lastfm-connected : VerticalLayout {
@@ -7228,7 +7257,7 @@ export component AppWindow inherits Window {
                                             Text { text: @tr("Connected as ") + root.lastfm-username; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
                                             GradientSwitch { checked <=> root.lastfm-enabled; toggled(v) => { root.setting-changed("lastfm-enabled", v ? "true" : "false"); } }
                                         }
-                                        TextButton { label: @tr("Disconnect"); width: 140px; clicked => { root.setting-changed("lastfm", "disconnect"); } }
+                                        TextButton { label: @tr("Disconnect"); base-width: 140px; clicked => { root.setting-changed("lastfm", "disconnect"); } }
                                     }
                                     Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
                                     HorizontalLayout {
@@ -7243,7 +7272,7 @@ export component AppWindow inherits Window {
                                         EditTextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.listenbrainz-token; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; }
                                     }
                                     Text { text: @tr("Get yours at listenbrainz.org/settings"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; }
-                                    TextButton { label: @tr("Connect"); primary: true; width: 120px; clicked => { root.setting-changed("listenbrainz-token", root.listenbrainz-token); root.setting-changed("listenbrainz", "connect"); } }
+                                    TextButton { label: @tr("Connect"); primary: true; base-width: 120px; clicked => { root.setting-changed("listenbrainz-token", root.listenbrainz-token); root.setting-changed("listenbrainz", "connect"); } }
                                 }
                             }
 
@@ -7389,7 +7418,7 @@ export component AppWindow inherits Window {
                                             width: 100%; height: 46px; padding-left: 24px; padding-right: 16px;
                                             alignment: stretch; cross-axis-alignment: center;
                                             Text { horizontal-stretch: 1; text: @tr("Your recently played"); color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
-                                            TextButton { label: @tr("More"); small: true; width: 76px; clicked => { root.setting-changed("home", "recent"); } }
+                                            TextButton { label: @tr("More"); small: true; base-width: 76px; clicked => { root.setting-changed("home", "recent"); } }
                                         }
                                         for item[idx] in root.recent-items : TrackRow { item: item; liked: item.liked; disliked: item.disliked; clicked => { root.play-recent(idx); } like => { root.row-like("recent", idx); } more => { root.row-more("recent", idx); } context-menu => { root.row-context("recent", idx); } artist-clicked => { root.open-artist(item.artists); } }
                                     }
@@ -7670,7 +7699,9 @@ fullscreen => { root.enter-fullscreen(); }
             toggle-shuffle => { root.toggle-shuffle(); }
             cycle-repeat => { root.cycle-repeat(); }
             toggle-mini-player => { root.toggle-mini-player(); }
-            close-mini-player => { root.close-mini-player(); }
+            playback-modified: root.playback-speed-label != "x1.0" || root.pitch-semitones != "0" || root.eq-enabled;
+            show-speed-hint: root.show-speed-sheet;
+            open-playback-controls => { root.show-speed-sheet = !root.show-speed-sheet; }
         }
     }
 
@@ -7917,7 +7948,7 @@ fullscreen => { root.enter-fullscreen(); }
                     clicked => { root.toggle-like(); }
                 }
                 IconButton {
-                    glyph: "thumb-down"; btn-size: 40px; glyph-size: 19px;
+                    glyph: "heart-dislike"; btn-size: 40px; glyph-size: 19px;
                     fg: root.disliked ? Theme.primary : #ffffff;
                     clicked => { root.toggle-dislike(); }
                 }
@@ -8222,7 +8253,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Text { text: root.track-menu-subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
                 Rectangle { height: 6px; background: transparent; }
                 PopupMenuItem { label: root.track-menu-liked ? @tr("Unlike") : @tr("Like"); glyph: "heart-o"; clicked => { root.track-menu-like(); } }
-                PopupMenuItem { label: root.track-menu-disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "thumb-down"; clicked => { root.track-menu-dislike(); } }
+                PopupMenuItem { label: root.track-menu-disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "heart-dislike"; clicked => { root.track-menu-dislike(); } }
                 PopupMenuItem { label: @tr("Play next"); glyph: "play"; clicked => { root.track-menu-play-next(); } }
                 PopupMenuItem { label: @tr("Add to queue"); glyph: "playlist-add"; clicked => { root.track-menu-add-queue(); } }
                 PopupMenuItem { label: @tr("Start radio"); glyph: "sensors"; clicked => { root.track-menu-radio(); } }
@@ -8265,7 +8296,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Rectangle { height: 4px; }
                 PopupMenuItem { label: @tr("Add to playlist"); glyph: "playlist-add"; clicked => { root.show-now-menu = false; root.open-playlist-picker(); } }
                 PopupMenuItem { label: root.liked ? @tr("Unlike") : @tr("Like"); glyph: "heart-o"; clicked => { root.toggle-like(); root.show-now-menu = false; } }
-                PopupMenuItem { label: root.disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "thumb-down"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
+                PopupMenuItem { label: root.disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "heart-dislike"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
                 PopupMenuItem { label: @tr("Start radio"); glyph: "sensors"; clicked => { root.show-now-menu = false; root.start-radio(); } }
                 PopupMenuItem { label: @tr("Download track"); glyph: "download"; clicked => { root.setting-changed("detail-download", root.now-title); root.show-now-menu = false; } }
                 PopupMenuItem { label: @tr("Fullscreen lyrics"); glyph: "note"; clicked => { root.show-now-menu = false; root.open-fullscreen-lyrics(); } }
@@ -8366,10 +8397,10 @@ fullscreen => { root.enter-fullscreen(); }
                 Rectangle { vertical-stretch: 1; background: transparent; }
                 HorizontalLayout {
                     width: 100%; height: 44px; spacing: 8px; alignment: end; cross-axis-alignment: center;
-                    if root.sleep-timer-on : TextButton { label: @tr("Turn off"); width: 110px; clicked => { root.sleep-timer-set("off"); } }
+                    if root.sleep-timer-on : TextButton { label: @tr("Turn off"); base-width: 110px; clicked => { root.sleep-timer-set("off"); } }
                     Rectangle { horizontal-stretch: 1; }
                     TextButton {
-                        label: @tr("Set"); primary: true; width: 104px;
+                        label: @tr("Set"); primary: true; base-width: 104px;
                         clicked => {
                             root.sleep-timer-set(root.sleep-pick == "custom"
                                 ? "custom:" + root.sleep-custom-minutes
@@ -8380,34 +8411,36 @@ fullscreen => { root.enter-fullscreen(); }
             }
         }
     }
-    // ---- Playback speed & pitch sheet (old PlaybackSpeedPitchBottomSheet) ----
+    // ---- Playback controls context popover anchored above the bottom player ----
+    // Replaces the old MiniPlayer close X: shows speed, semitone pitch and equalizer
+    // directly over Home/Library without leaving the player bar.
     Rectangle {
         visible: root.show-speed-sheet;
         opacity: root.show-speed-sheet ? 1.0 : 0.0;
         x: 0; y: 0; width: 100%; height: 100%;
-        background: #99000000;
-        animate opacity { duration: 180ms; easing: ease-out; }
+        background: transparent;
+        animate opacity { duration: 160ms; easing: ease-out; }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-speed-sheet = false; } }
         Rectangle {
-            x: (parent.width - 440px) / 2;
-            y: parent.height - 340px + (root.show-speed-sheet ? 0px : 340px);
-            width: 440px; height: 340px;
+            x: parent.width - 500px - 20px;
+            y: parent.height - 84px - 12px - 580px + (root.show-speed-sheet ? 0px : 24px);
+            width: 500px; height: 580px;
             border-radius: 16px;
-            background: Theme.surface;
+            background: Theme.surface-container-high;
             border-width: 1px; border-color: Theme.outline-variant;
-            animate y { duration: 220ms; easing: ease-out; }
+            animate y { duration: 180ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
             TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
             VerticalLayout {
                 x: 0; y: 0; width: 100%; height: 100%;
-                padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 16px;
-                spacing: 10px;
+                padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 12px;
+                spacing: 8px;
                 HorizontalLayout {
                     width: 100%; height: 12px; alignment: center;
                     Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
                 }
                 HorizontalLayout {
                     width: 100%; height: 36px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                    Icon { name: "clock"; icon-size: 20px; tint: Theme.primary; }
+                    Icon { name: "tune"; icon-size: 20px; tint: Theme.primary; }
                     Text {
                         horizontal-stretch: 1;
                         text: @tr("Playback speed & pitch");
@@ -8418,78 +8451,159 @@ fullscreen => { root.enter-fullscreen(); }
                         horizontal-alignment: left;
                         vertical-alignment: center;
                     }
-                    IconButton { glyph: "close"; btn-size: 32px; glyph-size: 16px; fg: Theme.on-surface-variant; clicked => { root.show-speed-sheet = false; } }
                 }
                 Rectangle {
                     width: 100%; height: 74px; border-radius: 12px;
-                    background: Theme.surface-container-high;
+                    background: Theme.surface-container;
                     VerticalLayout {
                         x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
                         spacing: 4px;
-                        Text {
-                            text: @tr("Playback speed");
-                            color: Theme.on-surface-variant;
-                            font-family: "Poppins";
-                            font-size: 11px;
-                            font-weight: 600;
-                            horizontal-alignment: left;
-                        }
+                        Text { text: @tr("Playback speed"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; horizontal-alignment: left; }
                         HorizontalLayout {
-                            width: 100%; height: 40px;
-                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            width: 100%; height: 40px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
                             IconButton { glyph: "minus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.speed-step(-0.1); } }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.playback-speed-label;
-                                color: Theme.on-surface;
-                                font-family: "Poppins";
-                                font-size: 22px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                            Text { horizontal-stretch: 1; text: root.playback-speed-label; color: Theme.on-surface; font-family: "Poppins"; font-size: 22px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             IconButton { glyph: "plus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.speed-step(0.1); } }
                         }
                     }
                 }
                 Rectangle {
                     width: 100%; height: 74px; border-radius: 12px;
-                    background: Theme.surface-container-high;
+                    background: Theme.surface-container;
                     VerticalLayout {
                         x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
                         spacing: 4px;
-                        Text {
-                            text: @tr("Pitch");
-                            color: Theme.on-surface-variant;
-                            font-family: "Poppins";
-                            font-size: 11px;
-                            font-weight: 600;
-                            horizontal-alignment: left;
-                        }
+                        Text { text: @tr("Pitch"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; horizontal-alignment: left; }
                         HorizontalLayout {
-                            width: 100%; height: 40px;
-                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            width: 100%; height: 40px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
                             IconButton { glyph: "minus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.pitch-step(-1); } }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: @tr("{} semitones", root.pitch-semitones);
-                                color: Theme.on-surface;
-                                font-family: "Poppins";
-                                font-size: 18px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                            Text { horizontal-stretch: 1; text: @tr("{} semitones", root.pitch-semitones); color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             IconButton { glyph: "plus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.pitch-step(1); } }
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 100%; height: 268px; border-radius: 12px;
+                    background: Theme.surface-container;
+                    VerticalLayout {
+                        x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            width: 100%; height: 32px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            Text { horizontal-stretch: 1; text: @tr("Equalizer"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: left; vertical-alignment: center; }
+                            GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
+                        }
+                        ScrollView {
+                            width: 100%; height: 36px;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                            content-width: max(self.width, eq-pop-chips.preferred-width);
+                            content-height: 36px;
+                            eq-pop-chips := HorizontalLayout {
+                                spacing: 6px;
+                                            FilterChip { label: @tr("Flat"); show-check: false; selected: root.eq-preset == "Flat"; clicked => { root.setting-changed("eq-preset", "Flat"); } }
+                                            FilterChip { label: @tr("Bass Boost"); show-check: false; selected: root.eq-preset == "Bass Boost"; clicked => { root.setting-changed("eq-preset", "Bass Boost"); } }
+                                            FilterChip { label: @tr("Vocal Boost"); show-check: false; selected: root.eq-preset == "Vocal Boost"; clicked => { root.setting-changed("eq-preset", "Vocal Boost"); } }
+                                            FilterChip { label: @tr("Treble Boost"); show-check: false; selected: root.eq-preset == "Treble Boost"; clicked => { root.setting-changed("eq-preset", "Treble Boost"); } }
+                                            FilterChip { label: @tr("V-Shape"); show-check: false; selected: root.eq-preset == "V-Shape"; clicked => { root.setting-changed("eq-preset", "V-Shape"); } }
+                                            FilterChip { label: @tr("Podcast"); show-check: false; selected: root.eq-preset == "Podcast"; clicked => { root.setting-changed("eq-preset", "Podcast"); } }
+                                            FilterChip { label: @tr("Rock"); show-check: false; selected: root.eq-preset == "Rock"; clicked => { root.setting-changed("eq-preset", "Rock"); } }
+                                            FilterChip { label: @tr("Pop"); show-check: false; selected: root.eq-preset == "Pop"; clicked => { root.setting-changed("eq-preset", "Pop"); } }
+                                            FilterChip { label: @tr("Electronic"); show-check: false; selected: root.eq-preset == "Electronic"; clicked => { root.setting-changed("eq-preset", "Electronic"); } }
+                                            FilterChip { label: @tr("Acoustic"); show-check: false; selected: root.eq-preset == "Acoustic"; clicked => { root.setting-changed("eq-preset", "Acoustic"); } }
+                            }
+                        }
+                        Rectangle {
+                            opacity: root.eq-enabled ? 1.0 : 0.5;
+                            width: 100%; height: 24px;
+                            HorizontalLayout {
+                                width: 100%; height: 100%; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                Text { width: 46px; text: @tr("Preamp"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-preamp; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-preamp = v; root.eq-preset = "Custom 1"; root.eq-value-changed("preamp", v); } }
+                                Text { width: 48px; text: ((root.eq-preamp * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-preamp * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                            }
+                        }
+                        Rectangle {
+                            opacity: root.eq-enabled ? 1.0 : 0.55;
+                            width: 100%; height: 128px;
+                            HorizontalLayout {
+                                width: 100%; height: 100%; spacing: 14px; alignment: stretch;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px;
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "31"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band1; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band1 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band1", v); } }
+                                            Text { width: 48px; text: ((root.eq-band1 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band1 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "62"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band2; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band2 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band2", v); } }
+                                            Text { width: 48px; text: ((root.eq-band2 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band2 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "125"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band3; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band3 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band3", v); } }
+                                            Text { width: 48px; text: ((root.eq-band3 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band3 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "250"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band4; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band4 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band4", v); } }
+                                            Text { width: 48px; text: ((root.eq-band4 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band4 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "500"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band5; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band5 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band5", v); } }
+                                            Text { width: 48px; text: ((root.eq-band5 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band5 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px;
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "1K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band6; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band6 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band6", v); } }
+                                            Text { width: 48px; text: ((root.eq-band6 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band6 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "2K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band7; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band7 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band7", v); } }
+                                            Text { width: 48px; text: ((root.eq-band7 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band7 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "4K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band8; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band8 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band8", v); } }
+                                            Text { width: 48px; text: ((root.eq-band8 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band8 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "8K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band9; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band9 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band9", v); } }
+                                            Text { width: 48px; text: ((root.eq-band9 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band9 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 30px; text: "16K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
+                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band10; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band10 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band10", v); } }
+                                            Text { width: 48px; text: ((root.eq-band10 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band10 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                }
+                            }
                         }
                     }
                 }
                 Rectangle { vertical-stretch: 1; background: transparent; }
                 HorizontalLayout {
                     width: 100%; height: 44px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                    TextButton { label: @tr("Reset"); width: 110px; clicked => { root.reset-speed-pitch(); } }
+                    TextButton { label: @tr("Reset"); base-width: 110px; clicked => { root.reset-speed-pitch(); } }
                     Rectangle { horizontal-stretch: 1; }
-                    TextButton { label: @tr("Done"); primary: true; width: 110px; clicked => { root.show-speed-sheet = false; } }
+                    TextButton { label: @tr("Done"); primary: true; base-width: 110px; clicked => { root.show-speed-sheet = false; } }
                 }
             }
         }
@@ -8559,8 +8673,8 @@ fullscreen => { root.enter-fullscreen(); }
                         Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
                         HorizontalLayout {
                             width: 100%; height: 44px; spacing: 8px; alignment: start; cross-axis-alignment: center;
-                            TextButton { label: root.liked ? @tr("Unlike") : @tr("Like"); width: 120px; clicked => { root.toggle-like(); } }
-                            TextButton { label: @tr("Download"); primary: true; width: 136px; clicked => { root.setting-changed("detail-download", root.now-title); root.show-info-sheet = false; } }
+                            TextButton { label: root.liked ? @tr("Unlike") : @tr("Like"); base-width: 120px; clicked => { root.toggle-like(); } }
+                            TextButton { label: @tr("Download"); primary: true; base-width: 136px; clicked => { root.setting-changed("detail-download", root.now-title); root.show-info-sheet = false; } }
                             Rectangle { horizontal-stretch: 1; }
                         }
                     }
@@ -8753,7 +8867,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%; height: 48px;
                     alignment: end;
                     spacing: 8px;
-                    TextButton { label: @tr("Cancel"); width: 100px; clicked => { root.show-theme-dialog = false; } }
+                    TextButton { label: @tr("Cancel"); base-width: 100px; clicked => { root.show-theme-dialog = false; } }
                 }
             }
         }
@@ -8866,7 +8980,7 @@ fullscreen => { root.enter-fullscreen(); }
                     cross-axis-alignment: center;
                     spacing: 8px;
                     Rectangle { horizontal-stretch: 1; }
-                    TextButton { label: @tr("+ New playlist"); primary: true; width: 140px; clicked => { root.close-playlist-picker(); root.create-playlist(); } }
+                    TextButton { label: @tr("+ New playlist"); primary: true; base-width: 140px; clicked => { root.close-playlist-picker(); root.create-playlist(); } }
                 }
             }
         }
@@ -8949,7 +9063,7 @@ fullscreen => { root.enter-fullscreen(); }
                 TextButton {
                     x: parent.width - 196px; y: 11px;
                     label: root.login-manual ? @tr("Use browser sign-in") : @tr("Enter manually");
-                    small: true; width: 180px;
+                    small: true; base-width: 180px;
                     clicked => {
                         root.login-manual = !root.login-manual;
                         if (root.login-manual) {
@@ -9017,7 +9131,7 @@ fullscreen => { root.enter-fullscreen(); }
                             Text { text: @tr("Opening YouTube Music..."); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 14px; font-weight: 500; }
                         }
                         if !root.login-busy : TextButton {
-                            label: @tr("Sign in with browser"); primary: true; width: 220px;
+                            label: @tr("Sign in with browser"); primary: true; base-width: 220px;
                             clicked => { root.login-browser(); }
                         }
                         if !root.login-busy && root.login-status != "" : Text {
@@ -9086,7 +9200,7 @@ fullscreen => { root.enter-fullscreen(); }
                             }
                         }
                         TextButton {
-                            label: @tr("Connect"); primary: true; width: 160px;
+                            label: @tr("Connect"); primary: true; base-width: 160px;
                             clicked => { root.setting-changed("login-token", root.manual-token); }
                         }
                         if root.login-status != "" : Text {
@@ -9292,7 +9406,7 @@ fullscreen => { root.enter-fullscreen(); }
                 cross-axis-alignment: center;
                 TextButton {
                     label: root.onboarding-page == 0 ? @tr("Skip") : @tr("Back");
-                    width: (parent.width - 60px) / 3;
+                    base-width: (parent.width - 60px) / 3;
                     horizontal-stretch: 1;
                     clicked => {
                         if (root.onboarding-page == 0) {
@@ -9306,7 +9420,7 @@ fullscreen => { root.enter-fullscreen(); }
                 TextButton {
                     label: root.onboarding-page == 2 ? @tr("Get Started") : @tr("Next");
                     primary: true;
-                    width: 2 * (parent.width - 60px) / 3;
+                    base-width: 2 * (parent.width - 60px) / 3;
                     horizontal-stretch: 2;
                     clicked => {
                         if (root.onboarding-page == 2) {
@@ -9588,13 +9702,13 @@ fullscreen => { root.enter-fullscreen(); }
                     spacing: 8px;
                     if root.dlg-dismiss-label != "" : TextButton {
                         label: root.dlg-dismiss-label;
-                        width: 104px;
+                        base-width: 104px;
                         clicked => { root.dlg-visible = false; }
                     }
                     TextButton {
                         label: root.dlg-confirm-label;
                         primary: true;
-                        width: 112px;
+                        base-width: 112px;
                         clicked => {
                             root.dlg-visible = false;
                             if (root.dlg-kind == "color") {
@@ -9711,52 +9825,6 @@ component MarqueeText inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
         wrap: no-wrap;
-    }
-}
-
-// Tapered waveform along the bottom contour of the Dynamic Island (Kotlin
-// DynamicIsland.kt appendBottomWave / buildIslandWaveEdgePath / drawIslandSurface):
-// 48-point wave mapped to a 33-point polyline between the rounded corners
-// (flare 11 + corner 24), tapered to the bottom edge at both ends. The host supplies the
-// polyline in island logical coordinates (synthetic playback animation until real audio
-// levels cross the Slint boundary); an empty path is a safe no-op default.
-component IslandWave inherits Rectangle {
-    in property <string> path: "";
-    in property <bool> playing: false;
-    in property <color> tint: #FDC5E2;
-    in property <float> view-w: 264.0;
-    in property <float> view-h: 36.0;
-
-    width: 100%;
-    height: 100%;
-    background: transparent;
-    clip: true;
-
-    // Accent glow stroke while playing (Kotlin 5.5 dp @ 0.22 alpha).
-    if root.playing && root.path != "" : Path {
-        x: 0; y: 0; width: 100%; height: 100%;
-        viewbox-width: root.view-w;
-        viewbox-height: root.view-h;
-        fit: ImageFit.fill;
-        commands: root.path;
-        fill: transparent;
-        stroke: root.tint.with-alpha(0.22);
-        stroke-width: 5.5px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-    }
-    // Main waveform line (Kotlin 1.8 dp @ 0.95 alpha; subtler 1.1 dp @ 0.45 when paused).
-    if root.path != "" : Path {
-        x: 0; y: 0; width: 100%; height: 100%;
-        viewbox-width: root.view-w;
-        viewbox-height: root.view-h;
-        fit: ImageFit.fill;
-        commands: root.path;
-        fill: transparent;
-        stroke: root.tint.with-alpha(root.playing ? 0.95 : 0.45);
-        stroke-width: root.playing ? 1.8px : 1.1px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
     }
 }
 
@@ -9902,7 +9970,7 @@ export component IslandWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     width: root.window-expanded ? 424px : 264px;
-    height: root.window-expanded ? 178px : 36px;
+    height: root.window-expanded ? 186px : 44px;
     background: transparent;
 
     in-out property <bool> expanded: false;
@@ -9929,9 +9997,13 @@ export component IslandWindow inherits Window {
     in property <string> track-title: "Aira";
     in property <string> track-subtitle: "";
     in property <image> cover;
-    // Bottom-edge waveform polylines generated by the host for compact/expanded logical sizes.
-    in property <string> wave-path-compact: "";
-    in property <string> wave-path-expanded: "";
+    // Closed silhouette paths whose bottom edge is the live waveform (compact 264x44,
+    // expanded 424x186 including the 8 px downward-wave margin).
+    in property <string> silhouette-path-compact: "";
+    in property <string> silhouette-path-expanded: "";
+    // Open bottom-edge contours stroked with the theme accent over the filled silhouette.
+    in property <string> edge-path-compact: "";
+    in property <string> edge-path-expanded: "";
     // Localized island labels (Kotlin island_mode_hover / island_mode_click / island_nothing_playing).
     out property <string> mode-label: root.hover-mode ? @tr("Hover") : @tr("Click");
     out property <string> empty-label: @tr("Nothing playing");
@@ -9957,7 +10029,7 @@ export component IslandWindow inherits Window {
     property <float> compact-alpha: max(0.0, min(1.0, 1.0 - root.morph * 2.2));
     property <float> expanded-alpha: max(0.0, min(1.0, (root.morph - 0.45) / 0.55));
     property <length> island-width: 264px + 160px * root.morph;
-    property <length> island-height: 36px + 142px * root.morph;
+    property <length> island-height: 44px + 142px * root.morph;
 
     property <float> last-vol: 0.5;
     property <bool> pointer-inside: hover-ta.has-hover;
@@ -10030,18 +10102,87 @@ export component IslandWindow inherits Window {
         }
     }
 
-    // The island silhouette (flush top edge, 24 dp bottom corners) morphs inside the window.
+    // Filled island silhouette, flush with the top screen edge. Its bottom rounded
+    // contour IS the waveform: it bends downward while music plays and relaxes when idle.
     Rectangle {
         x: (root.width - self.width) / 2;
         y: 0;
         width: root.island-width;
         height: root.island-height;
-        background: root.bg-color;
-        border-top-left-radius: 0px;
-        border-top-right-radius: 0px;
-        border-bottom-left-radius: 24px;
-        border-bottom-right-radius: 24px;
+        background: transparent;
         clip: true;
+        Path {
+            visible: root.silhouette-path-compact != "" && root.morph < 0.999;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 264.0; viewbox-height: 44.0;
+            fit: ImageFit.fill;
+            commands: root.silhouette-path-compact;
+            fill: root.bg-color;
+            opacity: root.compact-alpha;
+        }
+        Path {
+            visible: root.silhouette-path-expanded != "" && root.morph > 0.001;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 424.0; viewbox-height: 186.0;
+            fit: ImageFit.fill;
+            commands: root.silhouette-path-expanded;
+            fill: root.bg-color;
+            opacity: root.expanded-alpha;
+        }
+        // Accent-colored bottom wave edge (glow + core) following the rounded lower
+        // contour and the exact same downward waveform points as the silhouette.
+        Path {
+            visible: root.edge-path-compact != "" && root.morph < 0.999;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 264.0; viewbox-height: 44.0;
+            fit: ImageFit.fill;
+            commands: root.edge-path-compact;
+            fill: transparent;
+            stroke: root.accent-color.with-alpha(root.is-playing ? 0.22 : 0.10);
+            stroke-width: 5.5px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            opacity: root.compact-alpha;
+        }
+        Path {
+            visible: root.edge-path-compact != "" && root.morph < 0.999;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 264.0; viewbox-height: 44.0;
+            fit: ImageFit.fill;
+            commands: root.edge-path-compact;
+            fill: transparent;
+            stroke: root.accent-color.with-alpha(root.is-playing ? 0.95 : (root.has-track ? 0.72 : 0.45));
+            stroke-width: 1.8px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            opacity: root.compact-alpha;
+        }
+        Path {
+            visible: root.edge-path-expanded != "" && root.morph > 0.001;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 424.0; viewbox-height: 186.0;
+            fit: ImageFit.fill;
+            commands: root.edge-path-expanded;
+            fill: transparent;
+            stroke: root.accent-color.with-alpha(root.is-playing ? 0.22 : 0.10);
+            stroke-width: 5.5px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            opacity: root.expanded-alpha;
+        }
+        Path {
+            visible: root.edge-path-expanded != "" && root.morph > 0.001;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 424.0; viewbox-height: 186.0;
+            fit: ImageFit.fill;
+            commands: root.edge-path-expanded;
+            fill: transparent;
+            stroke: root.accent-color.with-alpha(root.is-playing ? 0.95 : (root.has-track ? 0.72 : 0.45));
+            stroke-width: 1.8px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            opacity: root.expanded-alpha;
+        }
 
         // ---- Compact capsule content (fixed 264x36, fades out during the morph) ----
         // Explicit positions (Kotlin Row padding 19/17 + cover 22 + gap 9 + title + gap 9 +
@@ -10175,7 +10316,7 @@ export component IslandWindow inherits Window {
                             background: dislike-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
                             animate background { duration: 140ms; easing: ease-out; }
                             Icon {
-                                name: "thumb-down";
+                                name: "heart-dislike";
                                 icon-size: 17px;
                                 tint: root.disliked ? root.accent-color : root.text-color;
                                 x: 6px; y: 6px;
@@ -10346,29 +10487,6 @@ export component IslandWindow inherits Window {
             }
         }
 
-        // Bottom-edge waveform (Kotlin appendBottomWave): both sizes are anchored to the
-        // morphing silhouette's bottom edge and cross-faded like the compact/expanded content,
-        // clipped by the island shape and never overlapping the controls.
-        IslandWave {
-            x: (parent.width - 264px) / 2;
-            y: parent.height - 36px;
-            width: 264px; height: 36px;
-            view-w: 264.0; view-h: 36.0;
-            path: root.wave-path-compact;
-            playing: root.is-playing && root.has-track && !root.loading && root.shown;
-            tint: root.accent-color;
-            opacity: root.compact-alpha;
-        }
-        IslandWave {
-            x: (parent.width - 424px) / 2;
-            y: parent.height - 178px;
-            width: 424px; height: 178px;
-            view-w: 424.0; view-h: 178.0;
-            path: root.wave-path-expanded;
-            playing: root.is-playing && root.has-track && !root.loading && root.shown;
-            tint: root.accent-color;
-            opacity: root.expanded-alpha;
-        }
     }
 }
 

@@ -6,7 +6,7 @@
 use std::sync::Once;
 use std::time::Duration;
 
-use aira_ui::{island_wave_path, IslandWindow};
+use aira_ui::{island_bottom_edge_path, island_silhouette_path, IslandWindow};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalPosition};
 
@@ -79,50 +79,102 @@ fn region_diff(
 }
 
 fn set_wave(island: &IslandWindow, playing: bool, active: bool, phase: f32) {
-    island.set_wave_path_compact(island_wave_path(264.0, 36.0, phase, playing, active).into());
-    island.set_wave_path_expanded(island_wave_path(424.0, 178.0, phase, playing, active).into());
+    island.set_silhouette_path_compact(
+        island_silhouette_path(264.0, 44.0, phase, playing, active).into(),
+    );
+    island.set_silhouette_path_expanded(
+        island_silhouette_path(424.0, 186.0, phase, playing, active).into(),
+    );
+    island
+        .set_edge_path_compact(island_bottom_edge_path(264.0, 44.0, phase, playing, active).into());
+    island.set_edge_path_expanded(
+        island_bottom_edge_path(424.0, 186.0, phase, playing, active).into(),
+    );
 }
 
-fn parse_y_values(path: &str) -> Vec<f32> {
-    let path = path.strip_prefix("M ").unwrap_or(path);
+fn parse_l_points(path: &str) -> Vec<(f32, f32)> {
     path.split(" L ")
-        .filter_map(|p| p.split_whitespace().nth(1))
-        .filter_map(|v| v.parse::<f32>().ok())
+        .skip(1)
+        .filter_map(|part| {
+            let mut it = part.split_whitespace();
+            let x = it.next()?.parse::<f32>().ok()?;
+            let y = it.next()?.parse::<f32>().ok()?;
+            Some((x, y))
+        })
         .collect()
 }
 
+fn wave_points(path: &str, max_x: f32) -> Vec<f32> {
+    parse_l_points(path)
+        .into_iter()
+        .filter(|(x, _)| *x > 24.5 && *x < max_x - 24.5)
+        .map(|(_, y)| y)
+        .collect()
+}
+
+fn opaque_pixels(
+    w: u32,
+    pixels: &[slint::Rgba8Pixel],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> usize {
+    let mut n = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if pixels[(y * w + x) as usize].a > 180 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 #[test]
-fn island_wave_path_matches_kotlin_taper_amplitude_and_pause_states() {
-    let flat = island_wave_path(264.0, 36.0, 0.0, false, false);
-    assert!(flat.starts_with("M 35.00 35.00"), "{flat}");
-    assert!(flat.ends_with("L 229.00 35.00"), "{flat}");
-    assert_eq!(flat.matches(" L ").count(), 32);
-    // With no track the line is flat along the bottom edge (Kotlin paused fallback).
-    for y in parse_y_values(&flat) {
-        assert!((y - 35.0).abs() < 0.001, "expected flat line, got y={y}");
+fn island_silhouette_bottom_edge_is_downward_wave() {
+    // No track: flat bottom edge between rounded corners at content height (44 - 8).
+    let flat = island_silhouette_path(264.0, 44.0, 0.0, false, false);
+    assert!(flat.starts_with("M 0 0 L 264.00 0"), "{flat}");
+    assert!(flat.ends_with("Z"), "{flat}");
+    let ys = wave_points(&flat, 264.0);
+    assert!(!ys.is_empty());
+    for y in ys {
+        assert!(
+            (y - 36.0).abs() < 0.01,
+            "flat bottom edge expected y=36, got {y}"
+        );
     }
 
-    // Paused track: subtle tapered arc, never deeper than 1.15 dp * 0.55.
-    let paused = island_wave_path(264.0, 36.0, 0.0, false, true);
-    assert!(paused.starts_with("M 35.00 35.00"));
-    assert!(paused.ends_with("L 229.00 35.00"));
-    let ys = parse_y_values(&paused);
-    assert!(!ys.is_empty());
-    let min_y = ys.iter().cloned().fold(f32::INFINITY, f32::min);
-    assert!(min_y >= 34.3 && min_y < 35.0, "paused arc min_y={min_y}");
-
-    // Playing: Kotlin 4.5 dp amplitude, animated phase changes the polyline, endpoints stay tapered.
-    let a = island_wave_path(424.0, 178.0, 0.0, true, true);
-    let b = island_wave_path(424.0, 178.0, 1.7, true, true);
-    assert!(a.starts_with("M 35.00 177.00"), "{a}");
-    assert!(a.ends_with("L 389.00 177.00"), "{a}");
-    assert_eq!(a.matches(" L ").count(), 32);
-    assert_ne!(a, b, "playing waveform must react to phase");
-    let min_playing = parse_y_values(&a).into_iter().fold(f32::INFINITY, f32::min);
+    // Paused track: only a tiny downward breathing curve from the baseline.
+    let paused = island_silhouette_path(264.0, 44.0, 0.0, false, true);
+    let paused_max = wave_points(&paused, 264.0)
+        .into_iter()
+        .fold(0.0f32, f32::max);
     assert!(
-        min_playing >= 168.0 && min_playing < 174.0,
-        "playing wave should stay within the bottom ~9px band, min_y={min_playing}"
+        paused_max > 36.1 && paused_max < 37.4,
+        "paused max={paused_max}"
     );
+
+    // Playing: bottom edge itself bends DOWN below the 178 baseline (up to 6 px max).
+    let a = island_silhouette_path(424.0, 186.0, 0.0, true, true);
+    let b = island_silhouette_path(424.0, 186.0, 1.7, true, true);
+    assert_ne!(a, b, "playing wave must animate with phase");
+    let (min_y, max_y) = wave_points(&a, 424.0)
+        .into_iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| {
+            (lo.min(y), hi.max(y))
+        });
+    assert!(
+        min_y >= 177.9,
+        "wave should start at/under baseline, min={min_y}"
+    );
+    assert!(
+        max_y > 182.0 && max_y <= 184.2,
+        "wave must bulge downward, max={max_y}"
+    );
+    // Expanded height 186 leaves the wave inside the 8 px bottom margin.
+    let _ = island_silhouette_path(424.0, 186.0, 0.0, false, false);
 }
 
 #[test]
@@ -142,13 +194,13 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     island.set_hover_mode(true);
     set_wave(&island, true, true, 0.8);
 
-    // Expanded panel at 424x178.
+    // Expanded panel at 424x186 (178 content + 8 px downward-wave margin).
     island.set_window_expanded(true);
     island.set_expanded(true);
     island.show().expect("show island");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let (w, h, expanded_playing) = snapshot(&island);
-    assert_eq!((w, h), (424, 178));
+    assert_eq!((w, h), (424, 186));
 
     // Localized mode pill / empty state (Kotlin island_mode_hover/click/nothing_playing).
     slint::select_bundled_translation("ru").expect("select ru catalog");
@@ -187,31 +239,26 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         "island action icons missing (pixels={actions})"
     );
 
-    // Bottom-edge waveform renders inside the clipped silhouette and differs while paused.
-    let wave_playing = bright_pixels(w, &expanded_playing, 35, 166, 389, 178, 55);
+    // Bottom silhouette edge itself is the waveform: while playing it fills pixels
+    // BELOW the 178 baseline (downward bulge); paused it relaxes to a thin straight edge.
+    let playing_bulge = opaque_pixels(w, &expanded_playing, 35, 181, 389, 186);
     assert!(
-        wave_playing > 120,
-        "playing bottom waveform missing (pixels={wave_playing})"
+        playing_bulge > 30,
+        "playing silhouette must bend downward below baseline (opaque={playing_bulge})"
     );
-    let wave_playing_strong = bright_pixels(w, &expanded_playing, 35, 166, 389, 178, 140);
     island.set_is_playing(false);
     set_wave(&island, false, true, 0.8);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let (_, _, expanded_paused) = snapshot(&island);
-    let wave_paused = bright_pixels(w, &expanded_paused, 35, 166, 389, 178, 55);
+    let paused_bulge = opaque_pixels(w, &expanded_paused, 35, 181, 389, 186);
     assert!(
-        wave_paused > 100,
-        "paused bottom waveform missing (pixels={wave_paused})"
+        playing_bulge > paused_bulge + 30,
+        "playing bottom edge must protrude further down than paused (playing={playing_bulge}, paused={paused_bulge})"
     );
-    let wave_paused_strong = bright_pixels(w, &expanded_paused, 35, 166, 389, 178, 140);
-    assert!(
-        wave_playing_strong > wave_paused_strong + 100,
-        "playing waveform should be visibly stronger than paused (playing={wave_playing_strong}, paused={wave_paused_strong})"
-    );
-    let wave_diff = region_diff(w, &expanded_playing, &expanded_paused, 35, 160, 389, 178);
+    let wave_diff = region_diff(w, &expanded_playing, &expanded_paused, 35, 174, 389, 186);
     assert!(
         wave_diff > 100,
-        "waveform did not change between playing and paused (diff={wave_diff})"
+        "silhouette bottom edge did not change between playing and paused (diff={wave_diff})"
     );
 
     // Spinning vinyl disc keeps animating while playing (disc area x 23..87, y 12..76).
@@ -244,27 +291,58 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
 
-    // Compact capsule at 264x36 still shows the track title next to cover and vinyl.
+    // Compact capsule at 264x44 still shows the track title next to cover and vinyl.
     island.set_expanded(false);
     island.set_window_expanded(false);
     // The real host calls reposition_island(..., false) -> Window::set_size after the shrink
     // delay; the testing backend does not resize from the Slint width/height binding alone.
     island
         .window()
-        .set_size(slint::LogicalSize::new(264.0, 36.0));
+        .set_size(slint::LogicalSize::new(264.0, 44.0));
     island.set_hover_mode(false); // avoid hover reopen timers in the test
     set_wave(&island, true, true, 0.8);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let (cw, ch, compact) = snapshot(&island);
-    assert_eq!((cw, ch), (264, 36));
+    assert_eq!((cw, ch), (264, 44));
     let compact_title = bright_pixels(cw, &compact, 50, 4, 210, 32, 110);
     assert!(
         compact_title > 80,
         "compact title missing (bright pixels={compact_title})"
     );
-    let compact_wave = bright_pixels(cw, &compact, 35, 28, 229, 36, 55);
+    let compact_wave = opaque_pixels(cw, &compact, 35, 39, 229, 44);
     assert!(
-        compact_wave > 60,
-        "compact bottom waveform missing (pixels={compact_wave})"
+        compact_wave > 20,
+        "compact bottom edge waveform missing downward bulge (opaque={compact_wave})"
+    );
+}
+
+#[test]
+fn island_bottom_edge_is_highlighted_with_accent_color() {
+    init_backend();
+    let island = IslandWindow::new().expect("create IslandWindow");
+    slint::select_bundled_translation("en").expect("select en catalog");
+    island.set_shown(true);
+    island.set_has_track(true);
+    island.set_is_playing(true);
+    island.set_track_title("Accent edge".into());
+    island.set_track_subtitle("Wave".into());
+    island.set_window_expanded(true);
+    island.set_expanded(true);
+    set_wave(&island, true, true, 0.4);
+    island.show().expect("show island");
+
+    island.set_accent_color(slint::Color::from_rgb_u8(255, 0, 170));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
+    let (w, _, accent) = snapshot(&island);
+
+    // With an accent identical to the silhouette fill, the edge highlight vanishes.
+    island.set_accent_color(slint::Color::from_rgb_u8(6, 5, 15));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    let (_, _, neutral) = snapshot(&island);
+
+    let edge_diff = region_diff(w, &accent, &neutral, 16, 172, 408, 186);
+    assert!(
+        edge_diff > 150,
+        "accent bottom edge was not drawn along the lower wave contour (diff={edge_diff})"
     );
 }

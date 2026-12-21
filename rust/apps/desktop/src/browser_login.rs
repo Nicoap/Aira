@@ -1140,6 +1140,7 @@ mod embed {
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         fn IsWindow(hwnd: Hwnd) -> i32;
+        fn IsChild(parent: Hwnd, child: Hwnd) -> i32;
         fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
         fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
@@ -1818,16 +1819,28 @@ mod embed {
             if !host_is_foreground(host) {
                 return;
             }
-            let host_tid = GetWindowThreadProcessId(host as Hwnd, std::ptr::null_mut());
-            let mut info: GuiThreadInfo = std::mem::zeroed();
-            info.cb_size = std::mem::size_of::<GuiThreadInfo>() as u32;
-            if host_tid != 0
-                && GetGUIThreadInfo(host_tid, &mut info) != 0
-                && info.hwnd_focus == browser as Hwnd
-            {
-                return;
+            // Never steal focus once Chromium owns it. Clicking the Google page
+            // focuses Chrome_RenderWidgetHostHWND (a descendant of the app
+            // window), while the previous check only accepted the top-level
+            // browser HWND and called SetFocus on every 50 ms tick. That
+            // repeatedly pulled focus out of the email/password inputs, so
+            // clicks appeared to do nothing and typed keys never reached the
+            // page. Leave any focus inside the browser window alone.
+            let browser_hwnd = browser as Hwnd;
+            let browser_tid = GetWindowThreadProcessId(browser_hwnd, std::ptr::null_mut());
+            if browser_tid != 0 {
+                let mut info: GuiThreadInfo = std::mem::zeroed();
+                info.cb_size = std::mem::size_of::<GuiThreadInfo>() as u32;
+                if GetGUIThreadInfo(browser_tid, &mut info) != 0 {
+                    let focus = info.hwnd_focus;
+                    if !focus.is_null()
+                        && (focus == browser_hwnd || IsChild(browser_hwnd, focus) != 0)
+                    {
+                        return;
+                    }
+                }
             }
-            let _ = SetFocus(browser as Hwnd);
+            let _ = SetFocus(browser_hwnd);
         }
     }
 

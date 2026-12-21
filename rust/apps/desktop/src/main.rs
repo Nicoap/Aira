@@ -48,7 +48,8 @@ use aira_core::{
 };
 use aira_player::MpvPlayer;
 use aira_ui::{
-    island_wave_path, AccountItem, AppWindow, CardItem, CheckOption, GenreChip, IslandWindow,
+    island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
+    GenreChip, IslandWindow,
     LyricLineItem, LyricWordItem, TrayPopupWindow,
 };
 use slint::{
@@ -875,6 +876,8 @@ fn main() -> anyhow::Result<()> {
         tray_popup: None,
         tray_popup_open: false,
         tray_popup_opened_at: Instant::now() - Duration::from_secs(10),
+        tray_popup_armed: false,
+        last_titlebar_apply: Instant::now(),
         _platform_window: platform_window,
         _hotkeys: hotkeys,
         background: background::BackgroundState::default(),
@@ -4489,6 +4492,8 @@ struct AppState {
     tray_popup: Option<Rc<TrayPopupWindow>>,
     tray_popup_open: bool,
     tray_popup_opened_at: Instant,
+    tray_popup_armed: bool,
+    last_titlebar_apply: Instant,
     _platform_window: Option<platform_win::MessageWindow>,
     _hotkeys: Option<platform_win::HotkeyManager>,
     background: background::BackgroundState,
@@ -4646,9 +4651,9 @@ struct AppState {
 
 /// Dynamic Island rest and expanded logical sizes (Kotlin IslandCompactSize / IslandExpandedSize).
 const ISLAND_COMPACT_WIDTH: f32 = 264.0;
-const ISLAND_COMPACT_HEIGHT: f32 = 36.0;
+const ISLAND_COMPACT_HEIGHT: f32 = 44.0;
 const ISLAND_EXPANDED_WIDTH: f32 = 424.0;
-const ISLAND_EXPANDED_HEIGHT: f32 = 178.0;
+const ISLAND_EXPANDED_HEIGHT: f32 = 186.0;
 /// Kotlin IslandAnimationMs = 320; MiniPlayerWindow shrinks the OS window after animation + 80 ms.
 const ISLAND_ANIMATION_MS: u64 = 320;
 const ISLAND_SHRINK_GRACE_MS: u64 = 80;
@@ -5035,8 +5040,8 @@ impl AppState {
 
     /// Update the compact/expanded bottom-edge waveform polylines from the current phase.
     fn push_island_wave(&self, island: &IslandWindow, playing: bool, has_track: bool) {
-        island.set_wave_path_compact(
-            island_wave_path(
+        island.set_silhouette_path_compact(
+            island_silhouette_path(
                 ISLAND_COMPACT_WIDTH,
                 ISLAND_COMPACT_HEIGHT,
                 self.island_wave_phase,
@@ -5045,8 +5050,28 @@ impl AppState {
             )
             .into(),
         );
-        island.set_wave_path_expanded(
-            island_wave_path(
+        island.set_silhouette_path_expanded(
+            island_silhouette_path(
+                ISLAND_EXPANDED_WIDTH,
+                ISLAND_EXPANDED_HEIGHT,
+                self.island_wave_phase,
+                playing,
+                has_track,
+            )
+            .into(),
+        );
+        island.set_edge_path_compact(
+            island_bottom_edge_path(
+                ISLAND_COMPACT_WIDTH,
+                ISLAND_COMPACT_HEIGHT,
+                self.island_wave_phase,
+                playing,
+                has_track,
+            )
+            .into(),
+        );
+        island.set_edge_path_expanded(
+            island_bottom_edge_path(
                 ISLAND_EXPANDED_WIDTH,
                 ISLAND_EXPANDED_HEIGHT,
                 self.island_wave_phase,
@@ -5150,6 +5175,7 @@ impl AppState {
         platform_win::configure_tray_popup_window(platform_win::TRAY_POPUP_TITLE, x, y, pw, ph);
         platform_win::focus_window_by_title(platform_win::TRAY_POPUP_TITLE);
         self.tray_popup_open = true;
+        self.tray_popup_armed = false;
         self.tray_popup_opened_at = Instant::now();
     }
 
@@ -5158,16 +5184,28 @@ impl AppState {
             let _ = popup.hide();
         }
         self.tray_popup_open = false;
+        self.tray_popup_armed = false;
     }
 
     fn tick_tray_popup(&mut self) {
         if !self.tray_popup_open {
             return;
         }
+        // A tray callback can arrive while the right mouse button is still held
+        // (or the shell may deliver the context callback twice for one click).
+        // Wait until every mouse button is released once before arming the
+        // outside-click dismissal; otherwise the first tick sees the same held
+        // button over the taskbar (outside the popup) and immediately hides it.
+        if !self.tray_popup_armed {
+            if !platform_win::any_mouse_button_down() {
+                self.tray_popup_armed = true;
+            }
+            return;
+        }
         // Winit/Windows can move focus between our own windows (the Dynamic Island
         // and popup) after activation; do not dismiss just because foreground
-        // changed to another Aira window. A real click outside the popup dismisses it.
-        if self.tray_popup_opened_at.elapsed() < Duration::from_millis(220) {
+        // changed to another Aira window. A fresh click outside the popup dismisses it.
+        if self.tray_popup_opened_at.elapsed() < Duration::from_millis(100) {
             return;
         }
         if platform_win::any_mouse_button_down()
@@ -9360,6 +9398,13 @@ impl AppState {
     }
 
     fn tick_integrations(&mut self, ui: &AppWindow) {
+        // Windows/winit may reset DWM caption colors during first activation,
+        // monitor changes or Explorer restarts. Re-apply the theme surface colour
+        // periodically so the native titlebar always matches the selected theme.
+        if self.last_titlebar_apply.elapsed() >= Duration::from_secs(1) {
+            self.last_titlebar_apply = Instant::now();
+            apply_dark_titlebar(ui, &self.settings);
+        }
         self.maybe_run_auto_backup(ui);
         if !self.outbox_flushing && self.account_has_cookie() {
             let now = Instant::now();
@@ -9578,6 +9623,12 @@ impl AppState {
                         // Right-click toggles the custom Slint tray popup (replaces the blocking
                         // native TrackPopupMenuEx menu, which also risked RefCell re-entrancy).
                         if self.tray_popup_open {
+                            // Ignore duplicate context callbacks from the same physical
+                            // click (some shell/tray versions send both mouse-up and
+                            // context-menu notifications); a later right click closes it.
+                            if self.tray_popup_opened_at.elapsed() < Duration::from_millis(350) {
+                                return;
+                            }
                             self.hide_tray_popup();
                         } else {
                             self.open_tray_popup(ui, cursor);
@@ -12916,27 +12967,27 @@ mod tests {
 
     #[test]
     fn island_window_geometry_matches_kotlin_sizes_top_center_and_shrink_delay() {
-        assert_eq!(island_logical_size(false), (264.0, 36.0));
-        assert_eq!(island_logical_size(true), (424.0, 178.0));
+        assert_eq!(island_logical_size(false), (264.0, 44.0));
+        assert_eq!(island_logical_size(true), (424.0, 186.0));
         // Kotlin MiniPlayerWindow: IslandAnimationMs (320) + 80 ms grace before shrinking.
         assert_eq!(ISLAND_SHRINK_DELAY_MS, 400);
 
         let p = island_placement(false, 1.0, 1920);
-        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 36));
+        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 44));
         let p = island_placement(true, 1.0, 1920);
-        assert_eq!((p.x, p.y, p.width, p.height), (748, 0, 424, 178));
+        assert_eq!((p.x, p.y, p.width, p.height), (748, 0, 424, 186));
 
         let p = island_placement(false, 1.5, 2560);
-        assert_eq!((p.x, p.y, p.width, p.height), (1082, 0, 396, 54));
+        assert_eq!((p.x, p.y, p.width, p.height), (1082, 0, 396, 66));
         let p = island_placement(true, 2.0, 1280);
-        assert_eq!((p.x, p.y, p.width, p.height), (216, 0, 848, 356));
+        assert_eq!((p.x, p.y, p.width, p.height), (216, 0, 848, 372));
 
         // Narrow monitor: keep the window intact and pin it at the left edge.
         let p = island_placement(true, 1.0, 300);
-        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 424, 178));
+        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 424, 186));
         // Invalid scale factors fall back to 1.0 instead of collapsing the window.
         let p = island_placement(false, 0.0, 1920);
-        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 36));
+        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 44));
     }
 
     #[test]
@@ -12953,9 +13004,6 @@ mod tests {
         let vinyl_start = src
             .find("component VinylDisc inherits Rectangle")
             .expect("VinylDisc component");
-        let wave_start = src
-            .find("component IslandWave inherits Rectangle")
-            .expect("IslandWave component");
         let island_start = src
             .find("export component IslandWindow inherits Window")
             .expect("IslandWindow component");
@@ -12964,7 +13012,6 @@ mod tests {
             .map(|i| island_start + i)
             .unwrap_or(src.len());
         let vinyl = &src[vinyl_start..island_start];
-        let wave = &src[wave_start..vinyl_start];
         let island = &src[island_start..island_end];
 
         // Vinyl component: disc-sized circle, spinning timer gated by playing, album cover label.
@@ -12985,21 +13032,19 @@ mod tests {
             island
                 .matches("playing: root.is-playing && root.has-track && !root.loading && root.shown;")
                 .count(),
-            4
+            2
         );
-        // Bottom-edge waveform component (Kotlin appendBottomWave/drawIslandSurface): host
-        // polyline, accent glow while playing, subtle stroke when paused, clipped to island.
-        assert!(wave.contains("in property <string> path: \"\";"));
-        assert!(wave.contains("commands: root.path;"));
-        assert!(wave.contains("stroke-width: 5.5px;"));
-        assert!(wave.contains("stroke-width: root.playing ? 1.8px : 1.1px;"));
-        assert!(wave.contains("stroke: root.tint.with-alpha(0.22);"));
-        assert!(wave.contains("clip: true;"));
-        assert!(island.contains("in property <string> wave-path-compact: \"\";"));
-        assert!(island.contains("in property <string> wave-path-expanded: \"\";"));
-        assert_eq!(island.matches("IslandWave {").count(), 2);
-        assert!(island.contains("path: root.wave-path-compact;"));
-        assert!(island.contains("path: root.wave-path-expanded;"));
+        // The lower silhouette edge itself is the filled waveform; there is no separate
+        // stroked wave/bar component anymore (user-approved downward-bending contour).
+        assert!(!src.contains("component IslandWave inherits Rectangle"));
+        assert!(island.contains("in property <string> silhouette-path-compact: \"\";"));
+        assert!(island.contains("in property <string> silhouette-path-expanded: \"\";"));
+        assert!(island.contains("commands: root.silhouette-path-compact;"));
+        assert!(island.contains("commands: root.silhouette-path-expanded;"));
+        assert!(island.contains("fill: root.bg-color;"));
+        assert!(island.contains("viewbox-width: 264.0; viewbox-height: 44.0;"));
+        assert!(island.contains("viewbox-width: 424.0; viewbox-height: 186.0;"));
+        assert!(!island.contains("IslandWave {"));
         // Explicit metadata/header layout: title and artist column is 230 px wide next to the
         // 64 px vinyl and 60 px action column, so it can no longer collapse to zero width.
         assert!(!island.contains("VerticalLayout"));
@@ -13031,9 +13076,9 @@ mod tests {
         // 320 ms FastOutSlowIn morph, flush top edge, 24 dp bottom corners, fades.
         assert!(island.contains("duration: 320ms;"));
         assert!(island.contains("easing: cubic-bezier(0.4, 0.0, 0.2, 1.0);"));
-        assert!(island.contains("border-top-left-radius: 0px;"));
-        assert!(island.contains("border-bottom-left-radius: 24px;"));
-        assert!(island.contains("border-bottom-right-radius: 24px;"));
+        assert!(island.contains("height: root.window-expanded ? 186px : 44px;"));
+        assert!(island.contains("clip: true;"));
+        assert!(island.contains("opacity: root.compact-alpha;"));
         assert!(island.contains("property <bool> window-expanded: false;"));
         assert!(island.contains("1.0 - root.morph * 2.2"));
         assert!(island.contains("(root.morph - 0.45) / 0.55"));

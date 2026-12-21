@@ -49,3 +49,128 @@ pub fn island_wave_path(
     }
     out
 }
+
+/// Closed Dynamic Island silhouette whose bottom edge itself is the audio waveform.
+/// The shape is filled directly (no separate stroked stripe): the lower contour bends
+/// downward from the rounded bottom corners while playing and eases back to a straight
+/// edge when idle. `height` includes an 8 px transparent margin below the content so the
+/// downward bulge never clips; compact 44 = 36 content + 8, expanded 186 = 178 + 8.
+pub fn island_silhouette_path(
+    width: f32,
+    height: f32,
+    phase: f32,
+    playing: bool,
+    active: bool,
+) -> String {
+    use std::fmt::Write as _;
+    const CORNER: f32 = 24.0;
+    const MARGIN: f32 = 8.0;
+    const STEPS: usize = 40;
+    let width = width.max(CORNER * 2.0 + 1.0);
+    let base = (height - MARGIN).max(CORNER + 1.0);
+    let radius = CORNER.min(base - 1.0).min(width / 2.0);
+    let k = 0.552_284_8;
+    let amp = if playing {
+        6.0
+    } else if active {
+        1.2
+    } else {
+        0.0
+    };
+    let mut out = String::with_capacity(1200);
+    let _ = write!(
+        out,
+        "M 0 0 L {width:.2} 0 L {width:.2} {:.2}",
+        base - radius
+    );
+    let _ = write!(
+        out,
+        " C {width:.2} {:.2} {:.2} {base:.2} {:.2} {base:.2}",
+        base - radius + k * radius,
+        width - radius + k * radius,
+        width - radius
+    );
+    let span = width - radius * 2.0;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let x = (width - radius) - span * t;
+        let taper = (std::f32::consts::PI * t).sin();
+        let sample = if playing {
+            (0.62 * (t * 17.0 + phase * 3.1).sin() + 0.38 * (t * 6.5 - phase * 2.2).sin())
+                * taper
+                * 0.85
+        } else {
+            0.0
+        };
+        let y = base + amp * taper * (0.55 + 0.45 * sample);
+        let _ = write!(out, " L {x:.2} {y:.2}");
+    }
+    let _ = write!(
+        out,
+        " C {:.2} {base:.2} 0 {:.2} 0 {:.2} Z",
+        radius - k * radius,
+        base - radius + k * radius,
+        base - radius
+    );
+    out
+}
+
+/// Open contour for the bottom edge (right lower corner, downward waveform,
+/// left lower corner) of `island_silhouette_path`. Drawn as a stroked accent
+/// edge so the active audio wave is highlighted without adding a separate bar
+/// or line beneath the silhouette.
+pub fn island_bottom_edge_path(
+    width: f32,
+    height: f32,
+    phase: f32,
+    playing: bool,
+    active: bool,
+) -> String {
+    use std::fmt::Write as _;
+    const CORNER: f32 = 24.0;
+    const MARGIN: f32 = 8.0;
+    const STEPS: usize = 40;
+    let width = width.max(CORNER * 2.0 + 1.0);
+    let base = (height - MARGIN).max(CORNER + 1.0);
+    let radius = CORNER.min(base - 1.0).min(width / 2.0);
+    let k = 0.552_284_8;
+    let amp = if playing {
+        6.0
+    } else if active {
+        1.2
+    } else {
+        0.0
+    };
+    let mut out = String::with_capacity(1200);
+    let _ = write!(
+        out,
+        "M {width:.2} {:.2} C {width:.2} {:.2} {:.2} {base:.2} {:.2} {base:.2}",
+        base - radius,
+        base - radius + k * radius,
+        width - radius + k * radius,
+        width - radius
+    );
+    let span = width - radius * 2.0;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let x = (width - radius) - span * t;
+        let taper = (std::f32::consts::PI * t).sin();
+        let sample = if playing {
+            (0.62 * (t * 17.0 + phase * 3.1).sin() + 0.38 * (t * 6.5 - phase * 2.2).sin())
+                * taper
+                * 0.85
+        } else {
+            0.0
+        };
+        let y = base + amp * taper * (0.55 + 0.45 * sample);
+        let _ = write!(out, " L {x:.2} {y:.2}");
+    }
+    let _ = write!(
+        out,
+        " C {:.2} {base:.2} 0 {:.2} 0 {:.2}",
+        radius - k * radius,
+        base - radius + k * radius,
+        base - radius
+    );
+    out
+}
