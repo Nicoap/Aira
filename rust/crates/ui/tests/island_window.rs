@@ -11,7 +11,6 @@ use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalPosition};
 
 static BACKEND: Once = Once::new();
-
 fn init_backend() {
     BACKEND.call_once(|| {
         let backend = i_slint_backend_testing::TestingBackend::new(
@@ -314,32 +313,23 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         compact_wave > 20,
         "compact bottom edge waveform missing downward bulge (opaque={compact_wave})"
     );
-}
 
-#[test]
-fn island_bottom_edge_is_highlighted_with_accent_color() {
-    init_backend();
-    let island = IslandWindow::new().expect("create IslandWindow");
-    slint::select_bundled_translation("en").expect("select en catalog");
-    island.set_shown(true);
-    island.set_has_track(true);
-    island.set_is_playing(true);
-    island.set_track_title("Accent edge".into());
-    island.set_track_subtitle("Wave".into());
-    island.set_window_expanded(true);
+    // Accent stroke follows the same lower wave contour (expanded view). The Slint
+    // testing platform is thread-affine, so keep both render checks in one test.
+    island
+        .window()
+        .set_size(slint::LogicalSize::new(424.0, 186.0));
     island.set_expanded(true);
+    island.set_window_expanded(true);
+    island.set_hover_mode(true);
     set_wave(&island, true, true, 0.4);
-    island.show().expect("show island");
-
     island.set_accent_color(slint::Color::from_rgb_u8(255, 0, 170));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let (w, _, accent) = snapshot(&island);
-
     // With an accent identical to the silhouette fill, the edge highlight vanishes.
     island.set_accent_color(slint::Color::from_rgb_u8(6, 5, 15));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
     let (_, _, neutral) = snapshot(&island);
-
     let edge_diff = region_diff(w, &accent, &neutral, 16, 172, 408, 186);
     assert!(
         edge_diff > 150,
