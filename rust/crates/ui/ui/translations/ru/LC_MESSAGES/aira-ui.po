@@ -1688,16 +1688,16 @@ msgid "min"
 msgstr "мин"
 
 msgid "{} like(s), {} dislike(s)"
-msgstr "{} лайков, {} дизлайков"
+msgstr "Лайков: {}, дизлайков: {}"
 
 msgid "{} semitones"
-msgstr "{} полутонов"
+msgstr "Полутонов: {}"
 
 msgid "{} tracks"
-msgstr "{} треков"
+msgstr "Треков: {}"
 
 msgid "{} views"
-msgstr "{} просмотров"
+msgstr "Просмотров: {}"
 
 msgid "© 2026 Aira v1.0.5 · Nicoap"
 msgstr "© 2026 Aira v1.0.5 · Nicoap"

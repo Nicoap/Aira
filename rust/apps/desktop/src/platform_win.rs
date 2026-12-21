@@ -576,30 +576,30 @@ extern "system" {
 
 /// Native Windows "Save backup" dialog (old desktop Compose file picker).
 #[cfg(windows)]
-pub fn pick_save_file(default_name: &str, ext: &str, title: &str) -> Option<String> {
-    pick_file_dialog(default_name, ext, title, true)
+pub fn pick_save_file(default_name: &str, ext: &str, title: &str, locale: &str) -> Option<String> {
+    pick_file_dialog(default_name, ext, title, true, locale)
 }
 
 /// Native Windows "Open backup" dialog.
 #[cfg(windows)]
-pub fn pick_open_file(ext: &str, title: &str) -> Option<String> {
-    pick_file_dialog("", ext, title, false)
+pub fn pick_open_file(ext: &str, title: &str, locale: &str) -> Option<String> {
+    pick_file_dialog("", ext, title, false, locale)
 }
 
 /// Native Windows "Open image" dialog for the custom app background (photo or animated GIF).
 /// Accepts PNG/JPG/JPEG/WebP/GIF/BMP.
 #[cfg(windows)]
-pub fn pick_image_file(title: &str) -> Option<String> {
-    pick_file_dialog("", "image", title, false)
+pub fn pick_image_file(title: &str, locale: &str) -> Option<String> {
+    pick_file_dialog("", "image", title, false, locale)
 }
 
 #[cfg(not(windows))]
-pub fn pick_image_file(_title: &str) -> Option<String> {
+pub fn pick_image_file(_title: &str, _locale: &str) -> Option<String> {
     None
 }
 
 #[cfg(windows)]
-fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool) -> Option<String> {
+fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool, locale: &str) -> Option<String> {
     const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
@@ -611,10 +611,19 @@ fn pick_file_dialog(default_name: &str, ext: &str, title: &str, save: bool) -> O
     for (dst, ch) in file.iter_mut().zip(default_name.encode_utf16()) {
         *dst = ch;
     }
+    let all_files = crate::localization::host_text(locale, "file_filter_all");
     let filter_text = if ext == "image" {
-        "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0All files (*.*)\0*.*\0".to_string()
+        format!(
+            "{}\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0{}\0*.*\0",
+            crate::localization::host_text(locale, "file_filter_images"),
+            all_files
+        )
     } else {
-        format!("Aira backup (*.{ext})\0*.{ext}\0All files (*.*)\0*.*\0")
+        format!(
+            "{}\0*.{ext}\0{}\0*.*\0",
+            crate::localization::host_format(locale, "file_filter_backup", &[ext]),
+            all_files
+        )
     };
     let filter_wide = wide(&filter_text);
     let title_wide = wide(title);
@@ -713,12 +722,12 @@ pub fn pick_folder(_title: &str) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-pub fn pick_save_file(_default_name: &str, _ext: &str, _title: &str) -> Option<String> {
+pub fn pick_save_file(_default_name: &str, _ext: &str, _title: &str, _locale: &str) -> Option<String> {
     None
 }
 
 #[cfg(not(windows))]
-pub fn pick_open_file(_ext: &str, _title: &str) -> Option<String> {
+pub fn pick_open_file(_ext: &str, _title: &str, _locale: &str) -> Option<String> {
     None
 }
 

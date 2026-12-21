@@ -9,8 +9,9 @@
 //! (selected with `"en"`); Russian ships as `ru`. Other language codes fall back to English until
 //! a `.po` catalog is added.
 //!
-//! The Rust host also renders some strings itself (tray popup labels, sleep timer/status toasts).
-//! Those go through the tiny `t()` table below so they follow the same selected language.
+//! The Rust host also renders some strings itself (tray popup labels, status toasts, dialogs,
+//! statistics labels, login/update statuses). Those go through the table below so they follow the
+//! same selected language.
 
 use crate::platform_win::TrayMenuLabels;
 
@@ -75,33 +76,541 @@ pub fn tray_menu_labels(locale: &str) -> TrayMenuLabels {
     }
 }
 
-/// Host-rendered strings that are not part of the Slint component tree.
+/// Host-rendered strings that are not part of the Slint component tree. `{0}`, `{1}`, ... are
+/// substituted by [`host_format`]. Keep English and Russian entries in sync (tests enforce it).
+pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
+    ("sleep_timer_off", "Sleep timer off", "Таймер сна отключён"),
+    ("sleep_timer_set", "Sleep timer", "Таймер сна"),
+    (
+        "sleep_timer_set_min",
+        "Sleep timer: {0} min",
+        "Таймер сна: {0} мин",
+    ),
+    (
+        "sleep_timer_end_of_track",
+        "Sleep timer: end of current track",
+        "Таймер сна: после текущего трека",
+    ),
+    (
+        "sleep_timer_finished",
+        "Sleep timer: playback paused",
+        "Таймер сна: воспроизведение приостановлено",
+    ),
+    (
+        "sleep_timer_invalid",
+        "Please set the correct format time",
+        "Укажите корректное время",
+    ),
+    (
+        "background_pick_title",
+        "Choose a background photo or GIF",
+        "Выберите фоновое изображение или GIF",
+    ),
+    (
+        "background_load_error",
+        "Could not load the background image",
+        "Не удалось загрузить фоновое изображение",
+    ),
+    (
+        "explicit_skipped",
+        "Explicit content is disabled in Settings",
+        "Явный контент отключён в настройках",
+    ),
+    (
+        "restore_ok",
+        "Backup restored",
+        "Резервная копия восстановлена",
+    ),
+    (
+        "removed_from_playlist",
+        "Removed from playlist",
+        "Удалено из плейлиста",
+    ),
+    (
+        "track_order_updated",
+        "Track order updated",
+        "Порядок треков обновлён",
+    ),
+    ("select_a_track", "Select a track", "Выберите трек"),
+    ("default_playlist_name", "Playlist {0}", "Плейлист {0}"),
+    (
+        "dialog_new_playlist_title",
+        "New playlist",
+        "Новый плейлист",
+    ),
+    (
+        "dialog_new_playlist_message",
+        "Enter a playlist name",
+        "Введите название плейлиста",
+    ),
+    ("confirm_create", "Create", "Создать"),
+    ("cancel", "Cancel", "Отмена"),
+    ("save", "Save", "Сохранить"),
+    ("confirm_delete", "Delete", "Удалить"),
+    ("confirm_restore", "Restore", "Восстановить"),
+    ("confirm_ok", "OK", "ОК"),
+    (
+        "custom_palette_missing",
+        "Custom palette has not been saved yet",
+        "Своя палитра ещё не сохранена",
+    ),
+    (
+        "invalid_color_format",
+        "Invalid color format. Use #RRGGBB",
+        "Неверный формат цвета. Используйте #RRGGBB",
+    ),
+    (
+        "code_copied",
+        "Code copied to clipboard",
+        "Код скопирован в буфер обмена",
+    ),
+    (
+        "copy_code_failed",
+        "Could not copy code",
+        "Не удалось скопировать код",
+    ),
+    (
+        "dialog_genre_chips_title",
+        "Choose genre chips",
+        "Выберите жанры",
+    ),
+    (
+        "dialog_genre_chips_message",
+        "Pick the moods and genres shown as chips on Home",
+        "Выберите настроения и жанры, отображаемые на главной",
+    ),
+    (
+        "select_download_folder",
+        "Select download folder",
+        "Выберите папку загрузок",
+    ),
+    (
+        "save_backup_title",
+        "Save Aira backup",
+        "Сохранить резервную копию Aira",
+    ),
+    (
+        "restore_backup_title",
+        "Restore Aira backup",
+        "Восстановить резервную копию Aira",
+    ),
+    (
+        "restore_backup_confirm",
+        "Replace your local library, settings, history and queue with the selected backup?",
+        "Заменить локальную библиотеку, настройки, историю и очередь выбранной резервной копией?",
+    ),
+    (
+        "local_mix_not_enough_history",
+        "Not enough history for a local mix",
+        "Недостаточно истории для локального микса",
+    ),
+    (
+        "dialog_rename_playlist_title",
+        "Rename playlist",
+        "Переименовать плейлист",
+    ),
+    (
+        "dialog_delete_playlist_title",
+        "Delete playlist",
+        "Удалить плейлист",
+    ),
+    (
+        "dialog_delete_playlist_message",
+        "Delete this playlist? Downloaded tracks stay on disk.",
+        "Удалить этот плейлист? Скачанные треки останутся на диске.",
+    ),
+    (
+        "playlist_renamed",
+        "Playlist renamed",
+        "Плейлист переименован",
+    ),
+    ("playlist_deleted", "Playlist deleted", "Плейлист удалён"),
+    (
+        "lastfm_missing_keys",
+        "Set LASTFM_API_KEY/SECRET for Last.fm",
+        "Для Last.fm укажите LASTFM_API_KEY/SECRET",
+    ),
+    (
+        "login_paste_valid_cookie",
+        "Paste a valid cookie header",
+        "Вставьте корректный заголовок cookie",
+    ),
+    (
+        "playlist_name_empty",
+        "Playlist name is empty",
+        "Название плейлиста пустое",
+    ),
+    ("playlist_created", "Playlist created", "Плейлист создан"),
+    (
+        "error_playlist_create",
+        "Could not create playlist",
+        "Не удалось создать плейлист",
+    ),
+    (
+        "error_proxy_settings",
+        "Proxy settings error",
+        "Ошибка настроек прокси",
+    ),
+    (
+        "error_catalog_rebuild",
+        "Could not rebuild catalog",
+        "Не удалось пересобрать каталог",
+    ),
+    (
+        "suggest_open_local",
+        "Open a local playlist to suggest tracks",
+        "Откройте локальный плейлист, чтобы предложить треки",
+    ),
+    (
+        "no_suggestions",
+        "No suggestions yet",
+        "Пока нет предложений",
+    ),
+    (
+        "suggestions_added",
+        "Added {0} suggested tracks",
+        "Добавлено подсказанных треков: {0}",
+    ),
+    ("already_in_queue", "Already in queue", "Уже в очереди"),
+    (
+        "will_play_next",
+        "Will play next",
+        "Будет воспроизведено следующим",
+    ),
+    ("added_to_queue", "Added to queue", "Добавлено в очередь"),
+    (
+        "error_reorder_playlist",
+        "Could not reorder playlist",
+        "Не удалось изменить порядок плейлиста",
+    ),
+    ("error_load", "Load error", "Ошибка загрузки"),
+    ("error_search", "Search error", "Ошибка поиска"),
+    (
+        "signed_in_successfully",
+        "Signed in successfully",
+        "Вход выполнен",
+    ),
+    ("signed_in", "Signed in", "Вход выполнен"),
+    ("sign_in_failed", "Sign-in failed", "Ошибка входа"),
+    ("sign_in_error", "Sign-in error", "Ошибка входа"),
+    ("signed_out", "Signed out", "Выход выполнен"),
+    (
+        "session_restore_failed",
+        "Saved YouTube session could not be restored",
+        "Не удалось восстановить сохранённую сессию YouTube",
+    ),
+    (
+        "artist_not_found",
+        "Artist not found",
+        "Исполнитель не найден",
+    ),
+    ("error_artist", "Artist error", "Ошибка исполнителя"),
+    (
+        "error_rating_sync",
+        "YouTube Music rating sync failed",
+        "Не удалось синхронизировать оценку с YouTube Music",
+    ),
+    ("error_genre", "Genre error", "Ошибка жанра"),
+    ("open_failed", "Could not open", "Не удалось открыть"),
+    (
+        "error_open_link",
+        "Could not open link",
+        "Не удалось открыть ссылку",
+    ),
+    ("radio_not_found", "Radio not found", "Радио не найдено"),
+    (
+        "radio_start_failed",
+        "Could not start radio",
+        "Не удалось запустить радио",
+    ),
+    (
+        "playback_libmpv_missing",
+        "Error: libmpv not found",
+        "Ошибка: libmpv не найден",
+    ),
+    ("playback_error", "Playback error", "Ошибка воспроизведения"),
+    (
+        "stream_resolve_failed",
+        "Could not get stream",
+        "Не удалось получить поток",
+    ),
+    (
+        "download_progress",
+        "Downloading: {0} — {1}% ({2}/{3} MB)",
+        "Загрузка: {0} — {1}% ({2}/{3} МБ)",
+    ),
+    (
+        "download_progress_unknown",
+        "Downloading: {0} — {1} MB",
+        "Загрузка: {0} — {1} МБ",
+    ),
+    (
+        "error_download_save",
+        "Failed to save download",
+        "Ошибка сохранения загрузки",
+    ),
+    (
+        "downloaded_status",
+        "Downloaded: {0} ({1} bytes)",
+        "Скачано: {0} ({1} байт)",
+    ),
+    (
+        "download_cancelled",
+        "Download cancelled",
+        "Загрузка отменена",
+    ),
+    ("error_download", "Download error", "Ошибка загрузки"),
+    ("error_lastfm", "Last.fm error", "Ошибка Last.fm"),
+    (
+        "update_available",
+        "Update available: v{0}",
+        "Доступно обновление: v{0}",
+    ),
+    (
+        "update_new_version_fallback",
+        "A new version is available.",
+        "Доступна новая версия.",
+    ),
+    (
+        "dialog_update_title",
+        "Update available",
+        "Доступно обновление",
+    ),
+    (
+        "dialog_update_message",
+        "Aira {0} is available.\n\n{1}",
+        "Доступна версия Aira {0}.\n\n{1}",
+    ),
+    ("confirm_download", "Download", "Скачать"),
+    ("later", "Later", "Позже"),
+    (
+        "update_up_to_date",
+        "You're up to date",
+        "У вас последняя версия",
+    ),
+    ("update_check_failed", "Check failed", "Ошибка проверки"),
+    (
+        "update_check_failed_detail",
+        "Update check failed",
+        "Ошибка проверки обновлений",
+    ),
+    ("update_checking", "Checking…", "Проверка…"),
+    (
+        "link_unsupported",
+        "This link is not supported",
+        "Эта ссылка не поддерживается",
+    ),
+    ("stats_plays", "{0} plays", "Прослушиваний: {0}"),
+    ("stats_seconds", "{0} seconds", "Секунд: {0}"),
+    (
+        "stats_no_data",
+        "No data for analytics yet",
+        "Пока нет данных для аналитики",
+    ),
+    ("dialog_good_night_title", "Good night", "Доброй ночи"),
+    (
+        "dialog_good_night_message",
+        "Sleep timer finished. Playback paused.",
+        "Таймер сна завершён. Воспроизведение приостановлено.",
+    ),
+    (
+        "download_cancelling",
+        "Cancelling download…",
+        "Отмена загрузки…",
+    ),
+    (
+        "download_already_downloading",
+        "This song is already downloading",
+        "Эта песня уже скачивается",
+    ),
+    (
+        "download_already_downloaded",
+        "Song already downloaded",
+        "Песня уже скачана",
+    ),
+    (
+        "error_create_download_folder",
+        "Could not create download folder",
+        "Не удалось создать папку загрузок",
+    ),
+    (
+        "download_preparing",
+        "Preparing download: {0}…",
+        "Подготовка загрузки: {0}…",
+    ),
+    (
+        "backup_saved",
+        "Backup saved ({0} bytes)",
+        "Резервная копия сохранена ({0} байт)",
+    ),
+    ("error_backup", "Backup error", "Ошибка резервной копии"),
+    (
+        "error_catalog_after_restore",
+        "Catalog error after restore",
+        "Ошибка каталога после восстановления",
+    ),
+    (
+        "restored_with_warnings",
+        "Data restored (warnings: {0})",
+        "Данные восстановлены (предупреждений: {0})",
+    ),
+    ("error_restore", "Restore error", "Ошибка восстановления"),
+    (
+        "playback_failed",
+        "Failed to play track",
+        "Не удалось воспроизвести трек",
+    ),
+    (
+        "lyrics_not_found",
+        "Lyrics not found",
+        "Текст песни не найден",
+    ),
+    (
+        "youtube_captions_unavailable",
+        "YouTube captions are not available",
+        "Субтитры YouTube недоступны",
+    ),
+    ("lyrics_synced", "Synced", "Синхронизировано"),
+    (
+        "lyrics_rich_synced",
+        "Rich synced",
+        "Подробная синхронизация",
+    ),
+    ("lyrics_unsynced", "Unsynced", "Без синхронизации"),
+    ("lyrics_label", "Lyrics", "Текст песни"),
+    (
+        "unknown_artist",
+        "Unknown artist",
+        "Неизвестный исполнитель",
+    ),
+    ("artist_label", "Artist", "Исполнитель"),
+    (
+        "settings_repaired",
+        "Settings data was repaired; the original was preserved as {0}",
+        "Данные настроек восстановлены; оригинал сохранён как {0}",
+    ),
+    (
+        "settings_salvaged",
+        "Settings data was partially corrupt; invalid fields were reset ({0}) and the original was preserved as {1}",
+        "Данные настроек частично повреждены; неверные поля сброшены ({0}), оригинал сохранён как {1}",
+    ),
+    (
+        "settings_corrupt_preserved",
+        "Settings JSON is corrupt ({0}); defaults are in use, original preserved as {1}",
+        "JSON настроек повреждён ({0}); используются настройки по умолчанию, оригинал сохранён как {1}",
+    ),
+    (
+        "settings_corrupt_untouched",
+        "Settings JSON is corrupt ({0}); defaults are in use, original row left untouched",
+        "JSON настроек повреждён ({0}); используются настройки по умолчанию, исходная запись не изменена",
+    ),
+    (
+        "file_filter_images",
+        "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)",
+        "Изображения (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)",
+    ),
+    ("file_filter_all", "All files (*.*)", "Все файлы (*.*)"),
+    (
+        "file_filter_backup",
+        "Aira backup (*.{0})",
+        "Резервная копия Aira (*.{0})",
+    ),
+    (
+        "local_playlist_subtitle",
+        "Playlist • {0}",
+        "Плейлист • {0}",
+    ),
+    (
+        "local_playlist_description",
+        "Local playlist. Add tracks with the + button.",
+        "Локальный плейлист. Добавляйте треки кнопкой «+».",
+    ),
+    ("detail_loading", "Loading…", "Загрузка…"),
+    (
+        "detail_unsupported_type",
+        "Unsupported type",
+        "Неподдерживаемый тип",
+    ),
+    (
+        "youtube_music_account",
+        "YouTube Music account",
+        "Аккаунт YouTube Music",
+    ),
+    ("sb_sponsor", "Sponsor", "Спонсор"),
+    ("sb_selfpromo", "Self-promotion", "Самореклама"),
+    (
+        "sb_interaction",
+        "Interaction reminder",
+        "Напоминание о взаимодействии",
+    ),
+    ("sb_intro", "Intro animation", "Интро-анимация"),
+    ("sb_outro", "Outro / endcards", "Аутро / конечные заставки"),
+    ("sb_preview", "Preview / recap", "Превью / обзор"),
+    (
+        "sb_music_offtopic",
+        "Non-music section",
+        "Не музыкальная часть",
+    ),
+    (
+        "sb_poi_highlight",
+        "Highlight / point of interest",
+        "Яркий момент / точка интереса",
+    ),
+    ("sb_filler", "Filler tangent", "Заполнитель"),
+];
+
+/// Look up a host-rendered string in the selected language. Unknown keys pass through unchanged.
 pub fn host_text(locale: &str, key: &str) -> String {
-    if is_russian(locale) {
-        match key {
-            "sleep_timer_off" => "Таймер сна отключён".into(),
-            "sleep_timer_set" => "Таймер сна".into(),
-            "sleep_timer_end_of_track" => "Таймер сна: после текущего трека".into(),
-            "sleep_timer_finished" => "Таймер сна: воспроизведение приостановлено".into(),
-            "background_pick_title" => "Выберите фоновое изображение или GIF".into(),
-            "background_load_error" => "Не удалось загрузить фоновое изображение".into(),
-            "explicit_skipped" => "Явный контент отключён в настройках".into(),
-            "restore_ok" => "Резервная копия восстановлена".into(),
-            _ => key.into(),
+    match HOST_STRINGS.iter().find(|(k, _, _)| *k == key) {
+        Some((_, en, ru)) => {
+            if is_russian(locale) && !ru.is_empty() {
+                (*ru).to_string()
+            } else {
+                (*en).to_string()
+            }
         }
-    } else {
-        match key {
-            "sleep_timer_off" => "Sleep timer off".into(),
-            "sleep_timer_set" => "Sleep timer".into(),
-            "sleep_timer_end_of_track" => "Sleep timer: end of current track".into(),
-            "sleep_timer_finished" => "Sleep timer: playback paused".into(),
-            "background_pick_title" => "Choose a background photo or GIF".into(),
-            "background_load_error" => "Could not load the background image".into(),
-            "explicit_skipped" => "Explicit content is disabled in Settings".into(),
-            "restore_ok" => "Backup restored".into(),
-            _ => key.into(),
-        }
+        None => key.to_string(),
     }
+}
+
+/// Like [`host_text`], substituting `{0}`, `{1}`, ... placeholders with `args`.
+pub fn host_format(locale: &str, key: &str, args: &[&str]) -> String {
+    let mut out = host_text(locale, key);
+    for (i, arg) in args.iter().enumerate() {
+        out = out.replace(&format!("{{{i}}}"), arg);
+    }
+    out
+}
+
+/// Localized "N track(s)" used by local playlist subtitles/cards.
+pub fn track_count(locale: &str, n: usize) -> String {
+    if is_russian(locale) {
+        let mod100 = n % 100;
+        let mod10 = n % 10;
+        let word = if (11..=14).contains(&mod100) {
+            "треков"
+        } else {
+            match mod10 {
+                1 => "трек",
+                2..=4 => "трека",
+                _ => "треков",
+            }
+        };
+        format!("{n} {word}")
+    } else if n == 1 {
+        "1 track".to_string()
+    } else {
+        format!("{n} tracks")
+    }
+}
+
+/// Localized, comma-separated SponsorBlock category summary for the Settings row.
+pub fn sponsorblock_categories(locale: &str, categories: &[&str]) -> String {
+    categories
+        .iter()
+        .map(|c| host_text(locale, &format!("sb_{c}")))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -135,6 +644,56 @@ mod tests {
         assert_eq!(host_text("ru-RU", "sleep_timer_off"), "Таймер сна отключён");
         // Unknown keys pass through unchanged.
         assert_eq!(host_text("ru-RU", "unknown-key"), "unknown-key");
+    }
+
+    #[test]
+    fn host_strings_are_complete_and_placeholders_match() {
+        let mut seen = std::collections::HashSet::new();
+        for (key, en, ru) in HOST_STRINGS {
+            assert!(seen.insert(*key), "duplicate host key: {key}");
+            assert!(!en.trim().is_empty(), "empty English host string: {key}");
+            assert!(!ru.trim().is_empty(), "empty Russian host string: {key}");
+            for i in 0..4 {
+                let ph = format!("{{{i}}}");
+                assert_eq!(
+                    en.matches(&ph).count(),
+                    ru.matches(&ph).count(),
+                    "placeholder {ph} mismatch for {key}"
+                );
+            }
+            // Russian text should actually differ from English except for brand-only strings.
+            if !matches!(*key, "youtube_music_account") {
+                assert_ne!(en, ru, "Russian host string is still English: {key}");
+            }
+        }
+        assert_eq!(
+            host_format("ru-RU", "suggestions_added", &["5"]),
+            "Добавлено подсказанных треков: 5"
+        );
+        assert_eq!(
+            host_format("en-US", "download_progress", &["Song", "42", "1.0", "2.0"]),
+            "Downloading: Song — 42% (1.0/2.0 MB)"
+        );
+    }
+
+    #[test]
+    fn track_count_and_sponsorblock_labels_are_localized() {
+        assert_eq!(track_count("en-US", 0), "0 tracks");
+        assert_eq!(track_count("en-US", 1), "1 track");
+        assert_eq!(track_count("en-US", 3), "3 tracks");
+        assert_eq!(track_count("ru-RU", 1), "1 трек");
+        assert_eq!(track_count("ru-RU", 2), "2 трека");
+        assert_eq!(track_count("ru-RU", 5), "5 треков");
+        assert_eq!(track_count("ru-RU", 11), "11 треков");
+        assert_eq!(track_count("ru-RU", 21), "21 трек");
+        assert_eq!(
+            sponsorblock_categories("en-US", &["sponsor", "intro"]),
+            "Sponsor, Intro animation"
+        );
+        assert_eq!(
+            sponsorblock_categories("ru-RU", &["sponsor", "intro"]),
+            "Спонсор, Интро-анимация"
+        );
     }
 
     #[test]

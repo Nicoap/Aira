@@ -480,7 +480,43 @@ fn main() -> anyhow::Result<()> {
     let loaded_settings = AppSettings::load_with_recovery(&store);
     let settings_missing = matches!(loaded_settings.status, SettingsLoadStatus::Missing);
     let settings_can_persist = loaded_settings.can_persist();
-    let settings_load_warning = loaded_settings.warning();
+    let settings_load_warning = match &loaded_settings.status {
+        SettingsLoadStatus::Salvaged {
+            backup_key,
+            dropped_fields,
+        } => {
+            let lang = &loaded_settings.settings.content.language;
+            if dropped_fields.is_empty() {
+                Some(localization::host_format(
+                    lang,
+                    "settings_repaired",
+                    &[backup_key],
+                ))
+            } else {
+                Some(localization::host_format(
+                    lang,
+                    "settings_salvaged",
+                    &[&dropped_fields.join(", "), backup_key],
+                ))
+            }
+        }
+        SettingsLoadStatus::Corrupt { backup_key, error } => {
+            let lang = &loaded_settings.settings.content.language;
+            match backup_key {
+                Some(key) => Some(localization::host_format(
+                    lang,
+                    "settings_corrupt_preserved",
+                    &[error, key],
+                )),
+                None => Some(localization::host_format(
+                    lang,
+                    "settings_corrupt_untouched",
+                    &[error],
+                )),
+            }
+        }
+        SettingsLoadStatus::Missing | SettingsLoadStatus::Loaded => None,
+    };
     let mut settings = loaded_settings.settings;
     if let Some(warning) = &settings_load_warning {
         eprintln!("[settings] {warning}");
@@ -694,6 +730,10 @@ fn main() -> anyhow::Result<()> {
         maximized: false,
         ..restored_window
     };
+    let initial_catalog_locale = (
+        settings.content.language.clone(),
+        settings.content.location.clone(),
+    );
     let state = Rc::new(RefCell::new(AppState {
         last_window_observed: None,
         window_dirty_since: None,
@@ -723,6 +763,7 @@ fn main() -> anyhow::Result<()> {
         preloaded_streams: Arc::new(Mutex::new(HashMap::new())),
         muted: false,
         catalog,
+        catalog_locale: initial_catalog_locale,
         store,
         settings,
         runtime: runtime.handle().clone(),
@@ -790,6 +831,7 @@ fn main() -> anyhow::Result<()> {
         page_stack: Vec::new(),
         detail_seq: 0,
         detail_local_id: None,
+        detail_request: None,
         lyrics_seq: 0,
         lyrics_lines: Vec::new(),
         lyrics_active: -1,
@@ -815,6 +857,8 @@ fn main() -> anyhow::Result<()> {
         island_expanded: false,
         island_shrink_at: None,
         pending_update_url: String::new(),
+        update_status_key: "update_up_to_date".to_string(),
+        update_status_arg: String::new(),
         pending_restore_path: None,
         last_auto_backup_attempt: None,
         track_menu_target: None,
@@ -872,7 +916,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(track) = restored_track.clone() {
             ui.set_now_title(track.title.clone().into());
             ui.set_now_track_id(now_track_id_for(&track.id).into());
-            apply_now_metadata(&ui, &track);
+            apply_now_metadata(&ui, &track, &st.settings.content.language);
             ui.set_position(restored_frac);
             ui.set_position_text(restored_pos_text.clone().into());
             ui.set_duration_text(restored_dur_text.clone().into());
@@ -939,8 +983,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(link) = startup_link {
         state.borrow_mut().handle_deep_link(&ui, link);
     }
-    if state.borrow().settings.updates.auto_check_for_updates {
-        state.borrow().check_for_updates(&ui, false);
+    let auto_check_updates = state.borrow().settings.updates.auto_check_for_updates;
+    if auto_check_updates {
+        state.borrow_mut().check_for_updates(&ui, false);
     }
     {
         // Old DesktopApp: closing the main window hides it to the tray and keeps playback,
@@ -1142,9 +1187,10 @@ fn language_code_from_label(label: &str) -> String {
     let lower = l.to_lowercase();
     let code = match l {
         "English" => "en-US",
-        "Az\u{0259}rbaycan" => "az-AZ",
-        "\u{7e41}\u{9ad4}\u{4e2d}\u{6587}" => "zh-Hant-TW",
-        "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064a}\u{0629}" => "ar-SA",
+        "Azərbaycan" | "Azərbaycanca" | "Azerbaijani" => "az-AZ",
+        "繁體中文" | "繁體中文 (Traditional Chinese)" | "中文 (Traditional Chinese)" => "zh-Hant-TW",
+        "简体中文 (Simplified Chinese)" | "中文 (Simplified Chinese)" | "中文" | "简体中文" => "zh-CN",
+        "العربية" | "اللغة العربية" | "العربية (Saudi Arabia)" => "ar-SA",
         "Tiếng Việt" | "Tieng Viet" => "vi-VN",
         "Italiano" => "it-IT",
         "Deutsch" => "de-DE",
@@ -1158,28 +1204,24 @@ fn language_code_from_label(label: &str) -> String {
         "Bahasa Indonesia" => "id-ID",
         "Українська" => "uk-UA",
         "עברית" => "iw-IL",
-        "Azərbaycanca" => "az-AZ",
         "हिन्दी" => "hi-IN",
-        "ไทย" => "th-TH",
+        "ไทย" | "ภาษาไทย" => "th-TH",
         "Nederlands" => "nl-NL",
         "한국어" => "ko-KR",
         "Català" => "ca-ES",
         "فارسی" => "fa-AF",
-        "Български" => "bg-BG",
+        "Български" | "български" => "bg-BG",
         "日本語" => "ja-JP",
         "Svenska" => "sv-SE",
         "Čeština" | "Cestina" => "cs-CZ",
         "Magyar" => "hu-HU",
         "Română" | "Romana" => "ro-RO",
         "Ελληνικά" => "el-GR",
-        "العربية (Saudi Arabia)" => "ar-SA",
-        "中文 (Traditional Chinese)" => "zh-Hant-TW",
-        "中文 (Simplified Chinese)" | "中文" => "zh-CN",
         other if other.contains('-') => return other.to_string(),
         _ => {
-            if lower.contains("simplified") {
+            if lower.contains("simplified") || l.contains("简体") {
                 "zh-CN"
-            } else if lower.contains("traditional") {
+            } else if lower.contains("traditional") || l.contains("繁體") {
                 "zh-Hant-TW"
             } else if lower.contains("arabic") || l.contains("العربية") {
                 "ar-SA"
@@ -1205,12 +1247,12 @@ fn language_label_from_code(code: &str) -> &'static str {
         "fr-FR" => "Français",
         "es-ES" => "Español",
         "id-ID" => "Bahasa Indonesia",
-        "ar-SA" => "العربية (Saudi Arabia)",
+        "ar-SA" => "العربية",
         "ja-JP" => "日本語",
-        "zh-CN" => "中文 (Simplified Chinese)",
-        "zh-Hant-TW" | "zh-TW" => "中文 (Traditional Chinese)",
+        "zh-CN" => "中文",
+        "zh-Hant-TW" | "zh-TW" => "繁體中文",
         "uk-UA" => "Українська",
-        "iw-IL" => "עברית",
+        "iw-IL" | "he-IL" => "עברית",
         "az-AZ" => "Azərbaycanca",
         "hi-IN" => "हिन्दी",
         "th-TH" => "ไทย",
@@ -1233,8 +1275,10 @@ fn audio_quality_label(q: AudioQuality) -> &'static str {
 
 fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_account_logged_in(settings.account.logged_in);
-    let account_label = if settings.account.account_name.trim().is_empty() {
-        "YouTube Music account".to_string()
+    let account_label = if settings.account.account_name.trim().is_empty()
+        || settings.account.account_name.trim() == "YouTube Music account"
+    {
+        localization::host_text(&settings.content.language, "youtube_music_account")
     } else {
         settings.account.account_name.clone()
     };
@@ -1307,7 +1351,10 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_discord_button_2_url(settings.discord.button_two_url.clone().into());
     ui.set_discord_small_image_url(settings.discord.small_image_url.clone().into());
     ui.set_sponsorblock_enabled(settings.sponsor_block.enabled);
-    ui.set_sponsorblock_categories(settings.sponsorblock_enabled_categories().join(", ").into());
+    let sb_categories = settings.sponsorblock_enabled_categories();
+    ui.set_sponsorblock_categories(
+        localization::sponsorblock_categories(&settings.content.language, &sb_categories).into(),
+    );
     let cats = &settings.sponsor_block.categories;
     ui.set_cat_sponsor(cats.sponsor);
     ui.set_cat_selfpromo(cats.selfpromo);
@@ -1898,7 +1945,7 @@ fn install_callbacks(
                         let _ = s.store.remove_track_from_playlist(id, &track.id);
                         s.apply_local_detail(&ui, id);
                         s.refresh_local_playlists(&ui);
-                        ui.set_status_text("Removed from playlist".into());
+                        ui.set_status_text(localization::host_text(&s.settings.content.language, "removed_from_playlist").into());
                     }
                 }
                 s.close_track_menu(&ui);
@@ -1913,7 +1960,7 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     if list == "detail" && s.move_local_playlist_track(&ui, idx, -1) {
-                        ui.set_status_text("Track order updated".into());
+                        ui.set_status_text(localization::host_text(&s.settings.content.language, "track_order_updated").into());
                     }
                 }
                 s.close_track_menu(&ui);
@@ -1928,7 +1975,7 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     if list == "detail" && s.move_local_playlist_track(&ui, idx, 1) {
-                        ui.set_status_text("Track order updated".into());
+                        ui.set_status_text(localization::host_text(&s.settings.content.language, "track_order_updated").into());
                     }
                 }
                 s.close_track_menu(&ui);
@@ -2092,7 +2139,7 @@ fn install_callbacks(
                     s.last_is_playing = false;
                     ui.set_now_visible(false);
                     ui.set_is_playing(false);
-                    ui.set_now_title("Select a track".into());
+                    ui.set_now_title(localization::host_text(&s.settings.content.language, "select_a_track").into());
                     ui.set_now_track_id("".into());
                     clear_now_metadata(&ui);
                 }
@@ -2371,20 +2418,21 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_create_playlist(move || {
             if let Some(ui) = w.upgrade() {
-                let n = st
-                    .borrow()
-                    .store
-                    .local_playlists()
-                    .map(|v| v.len() + 1)
-                    .unwrap_or(1);
-                let name = format!("Плейлист {n}");
+                let (n, lang) = {
+                    let s = st.borrow();
+                    (
+                        s.store.local_playlists().map(|v| v.len() + 1).unwrap_or(1),
+                        s.settings.content.language.clone(),
+                    )
+                };
+                let name = localization::host_format(&lang, "default_playlist_name", &[&n.to_string()]);
                 ui.set_dlg_kind("text".into());
                 ui.set_dlg_section("playlist-create".into());
-                ui.set_dlg_title("Новый плейлист".into());
-                ui.set_dlg_message("Введите название плейлиста".into());
+                ui.set_dlg_title(localization::host_text(&lang, "dialog_new_playlist_title").into());
+                ui.set_dlg_message(localization::host_text(&lang, "dialog_new_playlist_message").into());
                 ui.set_dlg_input(name.into());
-                ui.set_dlg_confirm_label("Создать".into());
-                ui.set_dlg_dismiss_label("Отмена".into());
+                ui.set_dlg_confirm_label(localization::host_text(&lang, "confirm_create").into());
+                ui.set_dlg_dismiss_label(localization::host_text(&lang, "cancel").into());
                 ui.set_dlg_visible(true);
             }
         });
@@ -2830,7 +2878,7 @@ fn install_callbacks(
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
                     } else {
-                        ui.set_status_text("Своя палитра ещё не сохранена".into());
+                        ui.set_status_text(s.tr("custom_palette_missing").into());
                     }
                 }
             }
@@ -2915,7 +2963,7 @@ fn install_callbacks(
                     apply_theme_to_ui(&ui, &s.settings);
                     sync_settings_to_ui(&ui, &s.settings);
                 } else {
-                    ui.set_status_text("Неверный формат цвета. Используйте #RRGGBB".into());
+                    ui.set_status_text(s.tr("invalid_color_format").into());
                 }
             }
         });
@@ -2930,11 +2978,20 @@ fn install_callbacks(
                     s.settings.content.language = language_code_from_label(&language);
                 }
                 localization::apply_slint_language(&s.settings.content.language);
-                ui.set_app_language(language_label_from_code(&s.settings.content.language).into());
+                let label = language_label_from_code(&s.settings.content.language);
+                ui.set_app_language(label.into());
+                ui.set_onboarding_language(label.into());
                 let _ = s.settings.save(&s.store);
                 ui.set_show_onboarding(false);
-                if let Err(e) = s.rebuild_catalog() {
-                    eprintln!("[catalog] onboarding rebuild failed: {e}");
+                sync_settings_to_ui(&ui, &s.settings);
+                let locale_matches = s.catalog_locale.0 == s.settings.content.language
+                    && s.catalog_locale.1 == s.settings.content.location;
+                if !locale_matches {
+                    if let Err(e) = s.rebuild_catalog() {
+                        let msg = format!("{}: {e}", s.tr("error_catalog_rebuild"));
+                        ui.set_status_text(msg.into());
+                    }
+                    s.apply_locale_change_to_ui(&ui);
                 }
                 s.fetch_genres(&ui);
                 s.fetch_home(&ui);
@@ -3006,7 +3063,7 @@ fn install_callbacks(
                 ui.set_position(0.0);
                 ui.set_position_text("0:00".into());
                 ui.set_duration_text("0:00".into());
-                ui.set_now_title("Select a track".into());
+                ui.set_now_title(localization::host_text(&s.settings.content.language, "select_a_track").into());
                 ui.set_now_track_id("".into());
                 clear_now_metadata(&ui);
                 s.discord_key.clear();
@@ -3252,13 +3309,15 @@ fn install_callbacks(
         });
     {
         let w = weak.clone();
+        let st = state.clone();
         ui.on_login_copy_code(move || {
             if let Some(ui) = w.upgrade() {
                 let code = ui.get_login_oauth_code().to_string();
                 if code.trim().is_empty() { return; }
+                let lang = st.borrow().settings.content.language.clone();
                 match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code)) {
-                    Ok(()) => { ui.set_login_status("Code copied to clipboard".into()); }
-                    Err(e) => { ui.set_login_status(format!("Could not copy code: {e}").into()); }
+                    Ok(()) => { ui.set_login_status(localization::host_text(&lang, "code_copied").into()); }
+                    Err(e) => { ui.set_login_status(format!("{}: {e}", localization::host_text(&lang, "copy_code_failed")).into()); }
                 }
             }
         });
@@ -3777,6 +3836,7 @@ struct AppState {
     preloaded_streams: Arc<Mutex<HashMap<String, ResolvedMedia>>>,
     muted: bool,
     catalog: Arc<Catalog>,
+    catalog_locale: (String, String),
     store: Store,
     settings: AppSettings,
     runtime: tokio::runtime::Handle,
@@ -3844,6 +3904,7 @@ struct AppState {
     page_stack: Vec<String>,
     detail_seq: u64,
     detail_local_id: Option<i64>,
+    detail_request: Option<(CardKind, String)>,
     lyrics_seq: u64,
     lyrics_lines: Vec<(u64, u64, String)>,
     lyrics_active: i32,
@@ -3869,6 +3930,8 @@ struct AppState {
     island_expanded: bool,
     island_shrink_at: Option<Instant>,
     pending_update_url: String,
+    update_status_key: String,
+    update_status_arg: String,
     pending_restore_path: Option<String>,
     last_auto_backup_attempt: Option<Instant>,
     track_menu_target: Option<Track>,
@@ -4147,6 +4210,14 @@ fn main_window_native_visible(ui: &AppWindow) -> bool {
 }
 
 impl AppState {
+    fn tr(&self, key: &str) -> String {
+        localization::host_text(&self.settings.content.language, key)
+    }
+
+    fn trf(&self, key: &str, args: &[&str]) -> String {
+        localization::host_format(&self.settings.content.language, key, args)
+    }
+
     fn sync_island(&mut self) {
         let Some(island) = self.island.clone() else {
             return;
@@ -4454,17 +4525,19 @@ impl AppState {
                 ui.set_dlg_check_options(model_rc(opts));
                 ui.set_dlg_kind("chips".into());
                 ui.set_dlg_section("home-chips".into());
-                ui.set_dlg_title("Choose genre chips".into());
-                ui.set_dlg_message("Pick the moods and genres shown as chips on Home".into());
-                ui.set_dlg_confirm_label("Save".into());
-                ui.set_dlg_dismiss_label("Cancel".into());
+                ui.set_dlg_title(self.tr("dialog_genre_chips_title").into());
+                ui.set_dlg_message(self.tr("dialog_genre_chips_message").into());
+                ui.set_dlg_confirm_label(self.tr("save").into());
+                ui.set_dlg_dismiss_label(self.tr("cancel").into());
                 ui.set_dlg_visible(true);
                 return;
             }
             "language" => {
                 let code = language_code_from_label(value);
                 self.settings.content.language = code;
-                ui.set_app_language(value.to_string().into());
+                let label = language_label_from_code(&self.settings.content.language);
+                ui.set_app_language(label.into());
+                ui.set_onboarding_language(label.into());
                 localization::apply_slint_language(&self.settings.content.language);
             }
             "content-country" => {
@@ -4518,7 +4591,7 @@ impl AppState {
                     self.settings.downloads.download_folder =
                         app_data_dir().join("downloads").to_string_lossy().into_owned();
                 } else if value == "pick" {
-                    if let Some(folder) = platform_win::pick_folder("Select download folder") {
+                    if let Some(folder) = platform_win::pick_folder(&self.tr("select_download_folder")) {
                         self.settings.downloads.download_folder = folder;
                     }
                 } else {
@@ -4677,7 +4750,7 @@ impl AppState {
             "background-pick" => {
                 let lang = self.settings.content.language.clone();
                 let title = localization::host_text(&lang, "background_pick_title");
-                if let Some(path) = platform_win::pick_image_file(&title) {
+                if let Some(path) = platform_win::pick_image_file(&title, &lang) {
                     self.settings.appearance.background_image = path;
                     self.settings.appearance.clamp_background_in_place();
                     self.reload_background(ui);
@@ -4760,28 +4833,30 @@ impl AppState {
             "backup-downloaded" => self.settings.backup.backup_downloaded = bool_val,
             "backup" => match value {
                 "save" => {
+                    let lang = self.settings.content.language.clone();
                     if let Some(path) = platform_win::pick_save_file(
                         "aira_backup.json",
                         "json",
-                        "Save Aira backup",
+                        &self.tr("save_backup_title"),
+                        &lang,
                     ) {
                         self.backup_to_path(ui, &path);
                     }
                 }
                 "restore" => {
-                    if let Some(path) =
-                        platform_win::pick_open_file("json", "Restore Aira backup")
-                    {
+                    let lang = self.settings.content.language.clone();
+                    if let Some(path) = platform_win::pick_open_file(
+                        "json",
+                        &self.tr("restore_backup_title"),
+                        &lang,
+                    ) {
                         self.pending_restore_path = Some(path);
                         ui.set_dlg_kind("confirm".into());
                         ui.set_dlg_section("restore-confirm".into());
-                        ui.set_dlg_title("Restore Aira backup".into());
-                        ui.set_dlg_message(
-                            "Replace your local library, settings, history and queue with the selected backup?"
-                                .into(),
-                        );
-                        ui.set_dlg_confirm_label("Restore".into());
-                        ui.set_dlg_dismiss_label("Cancel".into());
+                        ui.set_dlg_title(self.tr("restore_backup_title").into());
+                        ui.set_dlg_message(self.tr("restore_backup_confirm").into());
+                        ui.set_dlg_confirm_label(self.tr("confirm_restore").into());
+                        ui.set_dlg_dismiss_label(self.tr("cancel").into());
                         ui.set_dlg_selected("".into());
                         ui.set_dlg_visible(true);
                     }
@@ -4828,7 +4903,7 @@ impl AppState {
                     if let Some(first) = mix.first().cloned() {
                         self.play_track(ui, first, mix, 0);
                     } else {
-                        ui.set_status_text("Недостаточно истории для локального микса".into());
+                        ui.set_status_text(self.tr("local_mix_not_enough_history").into());
                     }
                 }
                 "recent" => {
@@ -4853,11 +4928,11 @@ impl AppState {
                             .unwrap_or_default();
                         ui.set_dlg_kind("text".into());
                         ui.set_dlg_section("local-rename".into());
-                        ui.set_dlg_title("Rename playlist".into());
+                        ui.set_dlg_title(self.tr("dialog_rename_playlist_title").into());
                         ui.set_dlg_message("".into());
                         ui.set_dlg_input(cur.into());
-                        ui.set_dlg_confirm_label("Save".into());
-                        ui.set_dlg_dismiss_label("Cancel".into());
+                        ui.set_dlg_confirm_label(self.tr("save").into());
+                        ui.set_dlg_dismiss_label(self.tr("cancel").into());
                         ui.set_dlg_visible(true);
                     }
                 }
@@ -4865,12 +4940,10 @@ impl AppState {
                     if self.detail_local_id.is_some() {
                         ui.set_dlg_kind("confirm".into());
                         ui.set_dlg_section("local-delete-confirm".into());
-                        ui.set_dlg_title("Delete playlist".into());
-                        ui.set_dlg_message(
-                            "Delete this playlist? Downloaded tracks stay on disk.".into(),
-                        );
-                        ui.set_dlg_confirm_label("Delete".into());
-                        ui.set_dlg_dismiss_label("Cancel".into());
+                        ui.set_dlg_title(self.tr("dialog_delete_playlist_title").into());
+                        ui.set_dlg_message(self.tr("dialog_delete_playlist_message").into());
+                        ui.set_dlg_confirm_label(self.tr("confirm_delete").into());
+                        ui.set_dlg_dismiss_label(self.tr("cancel").into());
                         ui.set_dlg_visible(true);
                     }
                 }
@@ -4884,7 +4957,7 @@ impl AppState {
                         if self.store.rename_playlist(id, name).is_ok() {
                             ui.set_detail_title(name.to_string().into());
                             self.refresh_local_playlists(ui);
-                            ui.set_status_text("Playlist renamed".into());
+                            ui.set_status_text(self.tr("playlist_renamed").into());
                         }
                     }
                 }
@@ -4897,7 +4970,7 @@ impl AppState {
                     self.current_page = "library".into();
                     ui.set_library_tab("local".into());
                     ui.set_active_page("library".into());
-                    ui.set_status_text("Playlist deleted".into());
+                    ui.set_status_text(self.tr("playlist_deleted").into());
                 }
             }
             "detail-download" => {
@@ -4912,13 +4985,7 @@ impl AppState {
             "stats-range" => {
                 if let Ok(days) = value.parse::<u32>() {
                     self.stats_range_days = days.clamp(7, 365);
-                    let label = match self.stats_range_days {
-                        7 => "Last 7 days",
-                        90 => "Last 90 days",
-                        365 => "This year",
-                        _ => "Last 30 days",
-                    };
-                    ui.set_stats_range_label(label.into());
+                    ui.set_stats_range_label(self.stats_range_days.to_string().into());
                     self.refresh_statistics(ui);
                 }
             }
@@ -5052,7 +5119,7 @@ impl AppState {
                         let _ = tx.send(UiEvent::LastFmLogin(result));
                     });
                 } else {
-                    ui.set_status_text("Для Last.fm укажите LASTFM_API_KEY/SECRET".into());
+                    ui.set_status_text(self.tr("lastfm_missing_keys").into());
                 }
             }
             "open-url" => {
@@ -5070,7 +5137,7 @@ impl AppState {
             "login-token" => {
                 let token = value.trim().to_string();
                 if token.is_empty() {
-                    ui.set_login_status("Paste a valid cookie header".into());
+                    ui.set_login_status(self.tr("login_paste_valid_cookie").into());
                 } else {
                     // Old validateAndSaveYouTubeCookie: validate/apply the cookie through the
                     // network client first; only a successful session becomes logged in.
@@ -5096,16 +5163,16 @@ impl AppState {
             "playlist-create" => {
                 let name = value.trim();
                 if name.is_empty() {
-                    ui.set_status_text("Название плейлиста пустое".into());
+                    ui.set_status_text(self.tr("playlist_name_empty").into());
                 } else {
                     match self.store.create_playlist(name) {
                         Ok(id) => {
                             self.refresh_local_playlists(ui);
                             self.open_local_detail(ui, id);
-                            ui.set_status_text("Плейлист создан".into());
+                            ui.set_status_text(self.tr("playlist_created").into());
                         }
                         Err(e) => {
-                            ui.set_status_text(format!("Не удалось создать плейлист: {e:#}").into());
+                            ui.set_status_text(format!("{}: {e:#}", self.tr("error_playlist_create")).into());
                         }
                     }
                 }
@@ -5148,14 +5215,25 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        ui.set_status_text(format!("Ошибка настроек прокси: {e:#}").into());
+                        ui.set_status_text(format!("{}: {e:#}", self.tr("error_proxy_settings")).into());
                     }
                 }
             }
-            match self.rebuild_catalog() {
-                Ok(()) => self.fetch_genres(ui),
-                Err(e) => {
-                    ui.set_status_text(format!("Не удалось пересобрать каталог: {e}").into());
+            let is_locale_section = matches!(section, "language" | "content-country");
+            let locale_matches = self.catalog_locale.0 == self.settings.content.language
+                && self.catalog_locale.1 == self.settings.content.location;
+            if !is_locale_section || !locale_matches {
+                match self.rebuild_catalog() {
+                    Ok(()) => {
+                        if is_locale_section {
+                            self.apply_locale_change_to_ui(ui);
+                        } else {
+                            self.fetch_genres(ui);
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_catalog_rebuild")).into());
+                    }
                 }
             }
         }
@@ -5228,6 +5306,10 @@ impl AppState {
             });
         }
         self.catalog = new_catalog;
+        self.catalog_locale = (
+            self.settings.content.language.clone(),
+            self.settings.content.location.clone(),
+        );
         // Media resolved with the old locale/cookie/proxy may no longer be valid.
         if let Ok(mut map) = self.preloaded_streams.lock() {
             map.clear();
@@ -5292,7 +5374,7 @@ impl AppState {
             if let Ok(Some(doc)) = load_cached(&self.store, &track.id, provider) {
                 ui.set_lyrics_loading(false);
                 ui.set_lyrics_text(document_text(&doc).into());
-                let meta = lyrics_meta(&doc, provider);
+                let meta = lyrics_meta(&doc, provider, &self.settings.content.language);
                 self.apply_lyrics_document(ui, &doc, &meta);
                 return;
             }
@@ -5301,6 +5383,7 @@ impl AppState {
         let tx = self.event_tx.clone();
         let rt = self.runtime.clone();
         let subtitle_lang = self.settings.lyrics.youtube_subtitle_language.clone();
+        let lyrics_lang = self.settings.content.language.clone();
         rt.spawn(async move {
             let fetched = fetch_lyrics_document(
                 &catalog,
@@ -5312,7 +5395,7 @@ impl AppState {
             .await;
             match fetched {
                 Ok((doc, raw)) => {
-                    let meta = lyrics_meta(&doc, provider);
+                    let meta = lyrics_meta(&doc, provider, &lyrics_lang);
                     if !bypass_cache {
                         let _ = tx.send(UiEvent::LyricsCache {
                             track_id: track.id.clone(),
@@ -5540,7 +5623,7 @@ impl AppState {
 
     fn suggest_for_local_playlist(&mut self, ui: &AppWindow) {
         let Some(id) = self.detail_local_id else {
-            ui.set_status_text("Open a local playlist to suggest tracks".into());
+            ui.set_status_text(self.tr("suggest_open_local").into());
             return;
         };
         let existing = self.store.local_playlist_tracks(id).unwrap_or_default();
@@ -5551,7 +5634,7 @@ impl AppState {
             .unwrap_or(1);
         let suggestions = suggested_tracks_for_playlist(&self.store, &existing_ids, seed, 5);
         if suggestions.is_empty() {
-            ui.set_status_text("No suggestions yet".into());
+            ui.set_status_text(self.tr("no_suggestions").into());
             return;
         }
         let mut added = 0usize;
@@ -5563,9 +5646,9 @@ impl AppState {
         if added > 0 {
             self.apply_local_detail(ui, id);
             self.refresh_local_playlists(ui);
-            ui.set_status_text(format!("Added {added} suggested tracks").into());
+            ui.set_status_text(self.trf("suggestions_added", &[&added.to_string()]).into());
         } else {
-            ui.set_status_text("No suggestions yet".into());
+            ui.set_status_text(self.tr("no_suggestions").into());
         }
     }
 
@@ -5610,7 +5693,7 @@ impl AppState {
             }
         } else {
             if self.queue.iter().any(|t| t.id == track.id) {
-                ui.set_status_text("Already in queue".into());
+                ui.set_status_text(self.tr("already_in_queue").into());
                 return;
             }
             self.queue.push(track);
@@ -5621,7 +5704,7 @@ impl AppState {
         }
         self.refresh_queue();
         self.persist_queue_state();
-        ui.set_status_text(if play_next { "Will play next".into() } else { "Added to queue".into() });
+        ui.set_status_text(self.tr(if play_next { "will_play_next" } else { "added_to_queue" }).into());
     }
 
     fn begin_refresh_home(&self, ui: &AppWindow) {
@@ -5811,7 +5894,7 @@ impl AppState {
                 kind: CardKind::Artist,
                 id: artist.id,
                 title: artist.name,
-                subtitle: "Artist".into(),
+                subtitle: localization::host_text(&self.settings.content.language, "artist_label").into(),
                 thumbnail: artist.thumbnail,
                 round: true,
                 track: None,
@@ -5833,7 +5916,12 @@ impl AppState {
                 kind: CardKind::Playlist,
                 id: p.id.to_string(),
                 title: p.name.clone(),
-                subtitle: format!("Плейлист • {}", tracks_word(p.track_count as usize)),
+                subtitle: localization::host_format(
+                    &self.settings.content.language,
+                    "local_playlist_subtitle",
+                    &[&localization::track_count(&self.settings.content.language, p.track_count as usize)],
+                )
+                .into(),
             thumbnail: p.thumbnail.clone(),
                 round: false,
                 track: None,
@@ -6269,19 +6357,30 @@ impl AppState {
         if kind == CardKind::Track {
             return;
         }
-        self.detail_seq += 1;
-        let seq = self.detail_seq;
         if self.current_page != "detail" {
             self.back_page = self.current_page.clone();
         }
         self.page_stack.push(self.current_page.clone());
         self.current_page = "detail".into();
         self.detail_local_id = None;
-            self.detail_cover_key = None;
+        self.detail_cover_key = None;
         ui.set_active_page("detail".into());
+        self.fetch_detail(ui, kind, id);
+    }
+
+    fn refresh_detail(&mut self, ui: &AppWindow, kind: CardKind, id: String) {
+        self.detail_local_id = None;
+        self.detail_cover_key = None;
+        self.fetch_detail(ui, kind, id);
+    }
+
+    fn fetch_detail(&mut self, ui: &AppWindow, kind: CardKind, id: String) {
+        self.detail_seq += 1;
+        let seq = self.detail_seq;
+        self.detail_request = Some((kind, id.clone()));
         ui.set_is_loading(true);
         ui.set_detail_kind(kind.as_str().into());
-        ui.set_detail_title("Загрузка…".into());
+        ui.set_detail_title(self.tr("detail_loading").into());
         ui.set_detail_subtitle("".into());
         ui.set_detail_description("".into());
         ui.set_detail_cover(Image::default());
@@ -6291,12 +6390,15 @@ impl AppState {
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let rt = self.runtime.clone();
+        let lang = self.settings.content.language.clone();
         rt.spawn(async move {
             let result = match kind {
                 CardKind::Album => catalog.album_details(&id).await,
                 CardKind::Playlist => catalog.playlist_details(&id).await,
                 CardKind::Artist => catalog.artist_details(&id).await,
-                CardKind::Track => Err(anyhow::anyhow!("Неподдерживаемый тип")),
+                CardKind::Track => Err(anyhow::anyhow!(
+                    localization::host_text(&lang, "detail_unsupported_type")
+                )),
             }
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiEvent::Detail { seq, result });
@@ -6316,10 +6418,19 @@ impl AppState {
         let tracks = self.store.local_playlist_tracks(id).unwrap_or_default();
         let cover = tracks.first().and_then(|t| t.thumbnail.clone());
         self.detail_local_id = Some(id);
+        self.detail_request = None;
         ui.set_detail_kind("local".into());
         ui.set_detail_title(summary.name.into());
-        ui.set_detail_subtitle(format!("Плейлист • {}", tracks_word(tracks.len())).into());
-        ui.set_detail_description("Локальный плейлист. Добавляйте треки кнопкой «+».".into());
+        let lang = self.settings.content.language.clone();
+        ui.set_detail_subtitle(
+            localization::host_format(
+                &lang,
+                "local_playlist_subtitle",
+                &[&localization::track_count(&lang, tracks.len())],
+            )
+            .into(),
+        );
+        ui.set_detail_description(localization::host_text(&lang, "local_playlist_description").into());
         let (cover_img, key) = Self::cover_for(
             &mut self.image_cache,
             &mut self.requested_images,
@@ -6353,7 +6464,7 @@ impl AppState {
             return false;
         };
         if let Err(e) = self.store.reorder_playlist(id, &ids) {
-            ui.set_status_text(format!("Could not reorder playlist: {e:#}").into());
+            ui.set_status_text(format!("{}: {e:#}", self.tr("error_reorder_playlist")).into());
             return false;
         }
         self.apply_local_detail(ui, id);
@@ -6368,6 +6479,7 @@ impl AppState {
         self.page_stack.push(self.current_page.clone());
         self.current_page = "detail".into();
         self.detail_seq += 1;
+        self.detail_request = None;
         ui.set_active_page("detail".into());
         ui.set_is_loading(false);
         self.apply_local_detail(ui, id)
@@ -6416,7 +6528,7 @@ impl AppState {
 
     /// A failed resolve/load must never leave the previous stream audible under the new track's
     /// UI (round-2 runtime P0-3). Stop and drop the player and reflect the stopped state.
-    fn fail_playback(&mut self, ui: &AppWindow, message: &str) {
+    fn fail_playback(&mut self, ui: &AppWindow, message_key: &str) {
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
@@ -6430,6 +6542,7 @@ impl AppState {
         ui.set_is_playing(false);
         ui.set_is_loading(false);
         ui.set_now_track_id("".into());
+        let message = self.tr(message_key);
         ui.set_status_text(message.into());
     }
 
@@ -6463,7 +6576,7 @@ impl AppState {
                         let _ = titles;
                     }
                     Err(e) => {
-                        ui.set_status_text(format!("Ошибка загрузки: {e}").into());
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
                     }
                 }
             }
@@ -6481,7 +6594,7 @@ impl AppState {
                         self.set_card_list(ListRef::SearchPlaylists, &res.playlists, COVER_SIZE);
                     }
                     Err(e) => {
-                        ui.set_status_text(format!("Search error: {e}").into());
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_search")).into());
                     }
                 }
                 self.refresh_search_history(ui);
@@ -6527,9 +6640,9 @@ impl AppState {
                         let _ = self.settings.save(&self.store);
                         sync_settings_to_ui(ui, &self.settings);
                         self.sync_account_ui(ui);
-                        ui.set_login_status("Signed in successfully".into());
+                        ui.set_login_status(self.tr("signed_in_successfully").into());
                         ui.set_show_login(false);
-                        ui.set_status_text("Вход выполнен".into());
+                        ui.set_status_text(self.tr("signed_in").into());
                         self.refresh_library(ui);
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
@@ -6545,8 +6658,8 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        ui.set_login_status(format!("Sign-in failed: {e}").into());
-                        ui.set_status_text(format!("Ошибка входа: {e}").into());
+                        ui.set_login_status(format!("{}: {e}", self.tr("sign_in_failed")).into());
+                        ui.set_status_text(format!("{}: {e}", self.tr("sign_in_error")).into());
                     }
                 }
             }
@@ -6564,9 +6677,9 @@ impl AppState {
                         let _ = self.settings.save(&self.store);
                         sync_settings_to_ui(ui, &self.settings);
                         self.sync_account_ui(ui);
-                        ui.set_login_status("Signed in successfully".into());
+                        ui.set_login_status(self.tr("signed_in_successfully").into());
                         ui.set_show_login(false);
-                        ui.set_status_text("Вход выполнен".into());
+                        ui.set_status_text(self.tr("signed_in").into());
                         self.refresh_library(ui);
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
@@ -6587,9 +6700,9 @@ impl AppState {
                         if es.contains("cancelled") {
                             ui.set_login_status("".into());
                         } else {
-                            let msg = format!("Sign-in failed: {e}");
+                            let msg = format!("{}: {e}", self.tr("sign_in_failed"));
                             ui.set_login_status(msg.clone().into());
-                            ui.set_status_text(format!("Ошибка входа: {e}").into());
+                            ui.set_status_text(format!("{}: {e}", self.tr("sign_in_error")).into());
                         }
                     }
                 }
@@ -6609,7 +6722,7 @@ impl AppState {
                 self.catalog.set_page_id_override("");
                 sync_settings_to_ui(ui, &self.settings);
                 self.sync_account_ui(ui);
-                ui.set_status_text("Signed out".into());
+                ui.set_status_text(self.tr("signed_out").into());
                 self.refresh_library(ui);
                 self.fetch_home(ui);
             }
@@ -6632,7 +6745,7 @@ impl AppState {
                     }
                     Err(e) => {
                         eprintln!("[auth] saved session could not be applied: {e}");
-                        ui.set_status_text("Saved YouTube session could not be restored".into());
+                        ui.set_status_text(self.tr("session_restore_failed").into());
                     }
                 }
             }
@@ -6649,10 +6762,10 @@ impl AppState {
                     self.open_detail(ui, CardKind::Artist, id);
                 }
                 Ok(None) => {
-                    ui.set_status_text("Artist not found".into());
+                    ui.set_status_text(self.tr("artist_not_found").into());
                 }
                 Err(e) => {
-                    ui.set_status_text(format!("Artist error: {e}").into());
+                    ui.set_status_text(format!("{}: {e}", self.tr("error_artist")).into());
                 }
             },
             UiEvent::RemoteLibrary { started_at, liked, history, artists } => {
@@ -6751,7 +6864,7 @@ impl AppState {
                         track.id,
                         rating.as_yt_str()
                     );
-                    ui.set_status_text(format!("YouTube Music rating sync failed: {e}").into());
+                    ui.set_status_text(format!("{}: {e}", self.tr("error_rating_sync")).into());
                 }
             }
             UiEvent::SongInfo {
@@ -6825,7 +6938,7 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        ui.set_status_text(format!("Genre error: {e}").into());
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_genre")).into());
                     }
                 }
             }
@@ -6839,9 +6952,9 @@ impl AppState {
                         self.apply_detail_page(ui, page);
                     }
                     Err(e) => {
-                        ui.set_detail_title("Не удалось открыть".into());
+                        ui.set_detail_title(self.tr("open_failed").into());
                         ui.set_detail_description(e.into());
-                        ui.set_status_text("Ошибка загрузки".into());
+                        ui.set_status_text(self.tr("error_load").into());
                     }
                 }
             }
@@ -6853,7 +6966,7 @@ impl AppState {
                     self.play_track(ui, track.clone(), vec![track], 0);
                 }
                 Err(e) => {
-                    ui.set_status_text(format!("Не удалось открыть ссылку: {e}").into());
+                    ui.set_status_text(format!("{}: {e}", self.tr("error_open_link")).into());
                 }
             },
             UiEvent::Lyrics { seq, result, meta, doc } => {
@@ -6900,10 +7013,10 @@ impl AppState {
                         }
                     }
                     Ok(_) => {
-                        ui.set_status_text("Радио не найдено".into());
+                        ui.set_status_text(self.tr("radio_not_found").into());
                     }
                     Err(_) => {
-                        ui.set_status_text("Не удалось запустить радио".into());
+                        ui.set_status_text(self.tr("radio_start_failed").into());
                     }
                 }
             }
@@ -6946,7 +7059,7 @@ impl AppState {
                                     self.apply_playback_processing();
                                 }
                                 Err(e) => {
-                                    self.fail_playback(ui, "Ошибка: libmpv не найден");
+                                    self.fail_playback(ui, "playback_libmpv_missing");
                                     eprintln!("[player] {e:#}");
                                     return;
                                 }
@@ -6990,7 +7103,7 @@ impl AppState {
                                     }
                                 }
                                 Err(e) => {
-                                    self.fail_playback(ui, "Ошибка: libmpv не найден");
+                                    self.fail_playback(ui, "playback_libmpv_missing");
                                     eprintln!("[player] {e:#}");
                                     return;
                                 }
@@ -7002,7 +7115,7 @@ impl AppState {
                             }
                             self.player = None;
                             self.player_video_mode = false;
-                            self.fail_playback(ui, "Ошибка воспроизведения");
+                            self.fail_playback(ui, "playback_error");
                             eprintln!("[player] {e:#}");
                             return;
                         }
@@ -7045,7 +7158,7 @@ impl AppState {
                         }
                         self.player = None;
                         self.player_video_mode = false;
-                        self.fail_playback(ui, "Не удалось получить поток");
+                        self.fail_playback(ui, "stream_resolve_failed");
                         eprintln!("[stream] {e}");
                     }
                 }
@@ -7148,15 +7261,20 @@ impl AppState {
                 let text = match total.filter(|t| *t > 0) {
                     Some(total) => {
                         let pct = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
-                        format!(
-                            "Загрузка: {} — {}% ({:.1}/{:.1} МБ)",
-                            title,
-                            pct,
-                            mb,
-                            total as f64 / 1_048_576.0
+                        self.trf(
+                            "download_progress",
+                            &[
+                                &title,
+                                &pct.to_string(),
+                                &format!("{mb:.1}"),
+                                &format!("{:.1}", total as f64 / 1_048_576.0),
+                            ],
                         )
                     }
-                    None => format!("Загрузка: {} — {:.1} МБ", title, mb),
+                    None => self.trf(
+                        "download_progress_unknown",
+                        &[&title, &format!("{mb:.1}")],
+                    ),
                 };
                 ui.set_status_text(text.into());
             }
@@ -7181,10 +7299,10 @@ impl AppState {
                             downloaded_at: now,
                         };
                         if let Err(e) = self.store.save_download(&record) {
-                            ui.set_status_text(format!("Ошибка сохранения загрузки: {e:#}").into());
+                            ui.set_status_text(format!("{}: {e:#}", self.tr("error_download_save")).into());
                         } else {
                             ui.set_status_text(
-                                format!("Скачано: {} ({} байт)", track.title, bytes).into(),
+                                self.trf("downloaded_status", &[&track.title, &bytes.to_string()]).into(),
                             );
                         }
                         self.refresh_library(ui);
@@ -7194,9 +7312,9 @@ impl AppState {
                     }
                     Err(e) => {
                         if is_cancel_error(&e) {
-                            ui.set_status_text("Загрузка отменена".into());
+                            ui.set_status_text(self.tr("download_cancelled").into());
                         } else {
-                            ui.set_status_text(format!("Ошибка загрузки: {e}").into());
+                            ui.set_status_text(format!("{}: {e}", self.tr("error_download")).into());
                             eprintln!("[download] {}: {e}", track.id);
                         }
                     }
@@ -7220,7 +7338,7 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        ui.set_status_text(format!("Ошибка Last.fm: {e}").into());
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_lastfm")).into());
                     }
                 }
             }
@@ -7228,33 +7346,43 @@ impl AppState {
                 Ok(info) => {
                     if version_newer(&info.version, APP_VERSION) {
                         self.pending_update_url = info.url.clone();
-                        ui.set_update_status(format!("Update available: v{}", info.version).into());
+                        self.update_status_key = "update_available".into();
+                        self.update_status_arg = info.version.clone();
+                        ui.set_update_status(self.trf("update_available", &[&info.version]).into());
                         let notes: String = if info.notes.trim().is_empty() {
-                            "A new version is available.".to_string()
+                            self.tr("update_new_version_fallback")
                         } else {
                             info.notes.chars().take(1400).collect()
                         };
                         ui.set_dlg_kind("confirm".into());
                         ui.set_dlg_section("update-download".into());
-                        ui.set_dlg_title("Update available".into());
-                        ui.set_dlg_message(format!("Aira {} is available.\n\n{}", info.version, notes).into());
-                        ui.set_dlg_confirm_label("Download".into());
-                        ui.set_dlg_dismiss_label("Later".into());
+                        ui.set_dlg_title(self.tr("dialog_update_title").into());
+                        ui.set_dlg_message(
+                            self.trf("dialog_update_message", &[&info.version, &notes]).into(),
+                        );
+                        ui.set_dlg_confirm_label(self.tr("confirm_download").into());
+                        ui.set_dlg_dismiss_label(self.tr("later").into());
                         ui.set_dlg_visible(true);
                     } else {
-                        ui.set_update_status("You're up to date".into());
+                        self.update_status_key = "update_up_to_date".into();
+                        self.update_status_arg.clear();
+                        ui.set_update_status(self.tr("update_up_to_date").into());
                     }
                 }
                 Err(e) => {
-                    ui.set_update_status("Check failed".into());
-                    ui.set_status_text(format!("Update check failed: {e}").into());
+                    self.update_status_key = "update_check_failed".into();
+                    self.update_status_arg.clear();
+                    ui.set_update_status(self.tr("update_check_failed").into());
+                    ui.set_status_text(
+                        format!("{}: {e}", self.tr("update_check_failed_detail")).into(),
+                    );
                 }
             },
             UiEvent::Platform(event) => self.handle_platform_event(ui, event),
         }
     }
 
-    fn check_for_updates(&self, ui: &AppWindow, manual: bool) {
+    fn check_for_updates(&mut self, ui: &AppWindow, manual: bool) {
         if self.settings.updates.channel != UpdateChannel::GitHubRelease {
             // F-Droid / nightly channels are Android-only in the old client; desktop updates
             // always come from GitHub Releases. Say so instead of pretending to check.
@@ -7267,7 +7395,9 @@ impl AppState {
             }
             return;
         }
-        ui.set_update_status("Checking\u{2026}".into());
+        self.update_status_key = "update_checking".into();
+        self.update_status_arg.clear();
+        ui.set_update_status(self.tr("update_checking").into());
         let tx = self.event_tx.clone();
         let network_settings = self.settings.network.clone();
         self.runtime.spawn(async move {
@@ -7757,7 +7887,7 @@ impl AppState {
                 if id.starts_with("UC") {
                     self.open_detail(ui, CardKind::Artist, id);
                 } else {
-                    ui.set_status_text("Эта ссылка не поддерживается".into());
+                    ui.set_status_text(self.tr("link_unsupported").into());
                 }
             }
             DeepLinkRoute::Track { id } | DeepLinkRoute::Watch { video_id: id } => {
@@ -7775,7 +7905,7 @@ impl AppState {
                 });
             }
             DeepLinkRoute::Unknown { .. } => {
-                ui.set_status_text("Эта ссылка не поддерживается".into());
+                ui.set_status_text(self.tr("link_unsupported").into());
             }
         }
     }
@@ -7869,8 +7999,7 @@ impl AppState {
             self.fade_in_started = None;
             ui.set_is_playing(false);
             ui.set_is_loading(false);
-            let lang = self.settings.content.language.clone();
-            ui.set_status_text(localization::host_text(&lang, "explicit_skipped").into());
+            ui.set_status_text(self.tr("explicit_skipped").into());
             return;
         }
         if let Some(player) = &self.player {
@@ -7898,7 +8027,7 @@ impl AppState {
         let seq = self.play_seq;
         ui.set_now_title(track.title.clone().into());
         ui.set_now_track_id(now_track_id_for(&track.id).into());
-        apply_now_metadata(ui, &track);
+        apply_now_metadata(ui, &track, &self.settings.content.language);
         self.request_song_info(ui, &track);
         let liked = self.store.is_liked(&track.id);
         ui.set_liked(liked);
@@ -8175,10 +8304,10 @@ impl AppState {
             })
             .collect();
         ui.set_stats_heatmap(ModelRc::from(Rc::new(VecModel::from(levels))));
-        ui.set_stats_heatmap_summary(format!("{} plays", songs).into());
+        ui.set_stats_heatmap_summary(self.trf("stats_plays", &[&songs.to_string()]).into());
         ui.set_stats_songs_played(songs.to_string().into());
         ui.set_stats_artists_count(artists_set.len().to_string().into());
-        ui.set_stats_total_time(format!("{} seconds", total_ms / 1000).into());
+        ui.set_stats_total_time(self.trf("stats_seconds", &[&(total_ms / 1000).to_string()]).into());
 
         if let Some((track, _plays)) = analytics.top_tracks.first() {
             let secs = per_track
@@ -8187,11 +8316,11 @@ impl AppState {
                 .unwrap_or(track.duration_secs.unwrap_or(0) as i64);
             ui.set_stats_top_title(track.title.clone().into());
             ui.set_stats_top_artist(track.artists.clone().into());
-            ui.set_stats_top_time(format!("{} seconds", secs).into());
+            ui.set_stats_top_time(self.trf("stats_seconds", &[&secs.to_string()]).into());
         } else {
-            ui.set_stats_top_title("No data for analytics yet".into());
+            ui.set_stats_top_title(self.tr("stats_no_data").into());
             ui.set_stats_top_artist("".into());
-            ui.set_stats_top_time("0 seconds".into());
+            ui.set_stats_top_time(self.trf("stats_seconds", &["0"]).into());
         }
 
         let artist_cards: Vec<Card> = analytics
@@ -8203,7 +8332,7 @@ impl AppState {
                 kind: CardKind::Artist,
                 id: a.name.clone(),
                 title: a.name.clone(),
-                subtitle: format!("{} plays", a.plays),
+                subtitle: self.trf("stats_plays", &[&a.plays.to_string()]).into(),
                 thumbnail: None,
                 round: true,
                 track: None,
@@ -8242,7 +8371,13 @@ impl AppState {
                     kind: CardKind::Track,
                     id: track.id.clone(),
                     title: track.title.clone(),
-                    subtitle: format!("{} · {} sec · {} plays", track.artists, secs, plays),
+                    subtitle: format!(
+                        "{} · {} · {}",
+                        track.artists,
+                        self.trf("stats_seconds", &[&secs.to_string()]),
+                        self.trf("stats_plays", &[&plays.to_string()])
+                    )
+                    .into(),
                     thumbnail: track.thumbnail.clone(),
                     round: false,
                     track: Some(track.clone()),
@@ -8281,6 +8416,60 @@ impl AppState {
         }
     }
 
+    fn apply_locale_change_to_ui(&mut self, ui: &AppWindow) {
+        let lang = self.settings.content.language.clone();
+        if self.current_track.is_none() {
+            ui.set_now_title(localization::host_text(&lang, "select_a_track").into());
+        }
+        let unknown_artist_track = self
+            .current_track
+            .as_ref()
+            .map(|t| t.artists.trim().is_empty())
+            .unwrap_or(false);
+        if unknown_artist_track {
+            let unknown = localization::host_text(&lang, "unknown_artist");
+            let album = self
+                .current_track
+                .as_ref()
+                .and_then(|t| t.album.clone())
+                .unwrap_or_default();
+            let desc = if album.trim().is_empty() {
+                unknown.clone()
+            } else {
+                format!("{unknown}    {album}")
+            };
+            ui.set_now_subtitle(unknown.clone().into());
+            ui.set_now_artist(unknown.into());
+            ui.set_now_description(desc.into());
+        }
+        if !self.update_status_key.is_empty() {
+            let text = if self.update_status_arg.is_empty() {
+                localization::host_text(&lang, &self.update_status_key)
+            } else {
+                localization::host_format(&lang, &self.update_status_key, &[&self.update_status_arg])
+            };
+            ui.set_update_status(text.into());
+        }
+        if self.sleep_end_of_track {
+            ui.set_status_text(localization::host_text(&lang, "sleep_timer_end_of_track").into());
+        } else if let Some(deadline) = self.sleep_deadline {
+            let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+            let mins = (secs / 60).max(1).to_string();
+            ui.set_status_text(localization::host_format(&lang, "sleep_timer_set_min", &[&mins]).into());
+        }
+        self.refresh_library(ui);
+        self.refresh_local_playlists(ui);
+        self.begin_refresh_home(ui);
+        if self.current_page == "detail" {
+            if let Some(id) = self.detail_local_id {
+                self.apply_local_detail(ui, id);
+            } else if let Some((kind, id)) = self.detail_request.clone() {
+                self.refresh_detail(ui, kind, id);
+            }
+        }
+        self.sync_island();
+    }
+
     fn sync_sleep_timer_ui(&self, ui: &AppWindow) {
         ui.set_sleep_timer_on(self.sleep_end_of_track || self.sleep_deadline.is_some());
         ui.set_sleep_timer_end_of_song(self.sleep_end_of_track);
@@ -8303,15 +8492,14 @@ impl AppState {
         self.sync_sleep_timer_ui(ui);
         ui.set_dlg_kind("info".into());
         ui.set_dlg_section("sleep-done".into());
-        ui.set_dlg_title("Good night".into());
-        ui.set_dlg_message("Sleep timer finished. Playback paused.".into());
-        ui.set_dlg_confirm_label("OK".into());
+        ui.set_dlg_title(self.tr("dialog_good_night_title").into());
+        ui.set_dlg_message(self.tr("dialog_good_night_message").into());
+        ui.set_dlg_confirm_label(self.tr("confirm_ok").into());
         ui.set_dlg_dismiss_label("".into());
         ui.set_dlg_visible(true);
     }
 
     fn set_sleep_timer(&mut self, ui: &AppWindow, minutes: u32) {
-        let lang = self.settings.content.language.clone();
         if minutes == 0 {
             self.sleep_deadline = None;
             self.sleep_end_of_track = false;
@@ -8319,7 +8507,7 @@ impl AppState {
             self.settings.playback.sleep_timer_end_of_track = false;
             let _ = self.settings.save(&self.store);
             self.sync_sleep_timer_ui(ui);
-            ui.set_status_text(localization::host_text(&lang, "sleep_timer_off").into());
+            ui.set_status_text(self.tr("sleep_timer_off").into());
             return;
         }
         self.sleep_deadline = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
@@ -8329,14 +8517,14 @@ impl AppState {
         let _ = self.settings.save(&self.store);
         self.sync_sleep_timer_ui(ui);
         ui.set_status_text(
-            format!("{}: {minutes} min", localization::host_text(&lang, "sleep_timer_set")).into(),
+            self.trf("sleep_timer_set_min", &[&minutes.to_string()]).into(),
         );
     }
 
     fn set_sleep_timer_value(&mut self, ui: &AppWindow, value: &str) {
         let v = value.trim();
         if v.is_empty() {
-            ui.set_status_text("Please set the correct format time".into());
+            ui.set_status_text(self.tr("sleep_timer_invalid").into());
             return;
         }
         if v.eq_ignore_ascii_case("off") {
@@ -8345,14 +8533,13 @@ impl AppState {
             return;
         }
         if v.eq_ignore_ascii_case("end") {
-            let lang = self.settings.content.language.clone();
             self.sleep_deadline = None;
             self.sleep_end_of_track = true;
             self.settings.playback.sleep_timer_minutes = 0;
             self.settings.playback.sleep_timer_end_of_track = true;
             let _ = self.settings.save(&self.store);
             self.sync_sleep_timer_ui(ui);
-            ui.set_status_text(localization::host_text(&lang, "sleep_timer_end_of_track").into());
+            ui.set_status_text(self.tr("sleep_timer_end_of_track").into());
             ui.set_show_sleep_sheet(false);
             return;
         }
@@ -8362,7 +8549,7 @@ impl AppState {
                 ui.set_show_sleep_sheet(false);
             }
             _ => {
-                ui.set_status_text("Please set the correct format time".into());
+                ui.set_status_text(self.tr("sleep_timer_invalid").into());
             }
         }
     }
@@ -8376,14 +8563,14 @@ impl AppState {
         if self.downloading.contains(&track.id) {
             if let Some(flag) = self.download_cancels.get(&track.id) {
                 flag.store(true, Ordering::Relaxed);
-                ui.set_status_text("Отмена загрузки…".into());
+                ui.set_status_text(self.tr("download_cancelling").into());
             } else {
-                ui.set_status_text("Эта песня уже скачивается".into());
+                ui.set_status_text(self.tr("download_already_downloading").into());
             }
             return;
         }
         if self.store.is_downloaded(&track.id) {
-            ui.set_status_text("Песня уже скачана".into());
+            ui.set_status_text(self.tr("download_already_downloaded").into());
             return;
         }
         let folder = {
@@ -8395,7 +8582,7 @@ impl AppState {
             }
         };
         if let Err(e) = std::fs::create_dir_all(&folder) {
-            ui.set_status_text(format!("Не удалось создать папку загрузок: {e}").into());
+            ui.set_status_text(format!("{}: {e}", self.tr("error_create_download_folder")).into());
             return;
         }
         let safe_id: String = track
@@ -8413,7 +8600,7 @@ impl AppState {
         let include_video = self.settings.downloads.download_video_enabled;
         let network_settings = self.settings.network.clone();
         let track_for_task = track.clone();
-        ui.set_status_text(format!("Подготовка загрузки: {}…", track.title).into());
+        ui.set_status_text(self.trf("download_preparing", &[&track.title]).into());
         self.runtime.spawn(async move {
             let outcome: (Result<u64, String>, String, String) = async {
                 let media = match catalog
@@ -8525,11 +8712,11 @@ impl AppState {
         ) {
             Ok(summary) => {
                 ui.set_status_text(
-                    format!("Резервная копия сохранена ({} байт)", summary.bytes).into(),
+                    self.trf("backup_saved", &[&summary.bytes.to_string()]).into(),
                 );
             }
             Err(e) => {
-                ui.set_status_text(format!("Ошибка резервной копии: {e:#}").into());
+                ui.set_status_text(format!("{}: {e:#}", self.tr("error_backup")).into());
             }
         }
     }
@@ -8555,6 +8742,7 @@ impl AppState {
                 self.shuffle_on = self.settings.playback.shuffle;
 
                 apply_theme_to_ui(ui, &self.settings);
+                localization::apply_slint_language(&self.settings.content.language);
                 sync_settings_to_ui(ui, &self.settings);
                 self.sync_cache_ui(ui);
                 self.sync_account_ui(ui);
@@ -8565,7 +8753,7 @@ impl AppState {
                 );
                 let _ = platform_win::register_aira_protocol();
                 if let Err(e) = self.rebuild_catalog() {
-                    ui.set_status_text(format!("Ошибка каталога после восстановления: {e}").into());
+                    ui.set_status_text(format!("{}: {e}", self.tr("error_catalog_after_restore")).into());
                 }
                 self.refresh_search_history(ui);
                 self.refresh_library(ui);
@@ -8642,14 +8830,14 @@ impl AppState {
                     if let Some(track) = self.current_track.clone() {
                         ui.set_now_title(track.title.clone().into());
                         ui.set_now_track_id(now_track_id_for(&track.id).into());
-                        apply_now_metadata(ui, &track);
+                        apply_now_metadata(ui, &track, &self.settings.content.language);
                         ui.set_liked(self.store.is_liked(&track.id));
                         ui.set_disliked(self.store.is_disliked(&track.id));
                         self.request_now_images(ui);
                         self.request_remote_rating(&track);
                         self.request_song_info(ui, &track);
                     } else {
-                        ui.set_now_title("Select a track".into());
+                        ui.set_now_title(self.tr("select_a_track").into());
                         ui.set_now_track_id("".into());
                         clear_now_metadata(ui);
                         ui.set_liked(false);
@@ -8671,7 +8859,7 @@ impl AppState {
                     ui.set_position(0.0);
                     ui.set_position_text("0:00".into());
                     ui.set_duration_text("0:00".into());
-                    ui.set_now_title("Select a track".into());
+                    ui.set_now_title(self.tr("select_a_track").into());
                     ui.set_now_track_id("".into());
                     clear_now_metadata(&ui);
                     ui.set_liked(false);
@@ -8702,15 +8890,15 @@ impl AppState {
                     .filter(|w| !w.contains("queue snapshot"))
                     .collect();
                 if extra.is_empty() {
-                    ui.set_status_text("Данные восстановлены".into());
+                    ui.set_status_text(self.tr("restore_ok").into());
                 } else {
                     ui.set_status_text(
-                        format!("Данные восстановлены (предупреждений: {})", extra.len()).into(),
+                        self.trf("restored_with_warnings", &[&extra.len().to_string()]).into(),
                     );
                 }
             }
             Err(e) => {
-                ui.set_status_text(format!("Ошибка восстановления: {e:#}").into());
+                ui.set_status_text(format!("{}: {e:#}", self.tr("error_restore")).into());
             }
         }
     }
@@ -8959,7 +9147,7 @@ impl AppState {
             self.ended = true;
             self.player = None;
             ui.set_is_playing(false);
-            ui.set_status_text("Failed to play track".into());
+            ui.set_status_text(self.tr("playback_failed").into());
             return;
         }
 
@@ -8998,7 +9186,7 @@ impl AppState {
                 self.player_video_mode = false;
                 ui.set_is_playing(false);
                 ui.set_is_loading(false);
-                ui.set_status_text("Failed to play track".into());
+                ui.set_status_text(self.tr("playback_failed").into());
                 return;
             }
         } else {
@@ -9027,8 +9215,7 @@ impl AppState {
                 self.fade_in_started = None;
                 self.last_is_playing = false;
                 ui.set_is_playing(false);
-                let lang = self.settings.content.language.clone();
-                ui.set_status_text(localization::host_text(&lang, "sleep_timer_finished").into());
+                ui.set_status_text(self.tr("sleep_timer_finished").into());
                 self.sleep_done_dialog(ui);
                 return;
             }
@@ -9117,12 +9304,12 @@ fn clean_lyric_words(words: &str, rich: bool) -> String {
     out.trim().to_string()
 }
 
-fn lyrics_meta(doc: &LyricsDocument, provider: LyricsProviderId) -> String {
+fn lyrics_meta(doc: &LyricsDocument, provider: LyricsProviderId, locale: &str) -> String {
     let sync = match doc.sync_type.as_str() {
-        "LINE_SYNCED" => "Synced",
-        "RICH_SYNCED" => "Rich synced",
-        "UNSYNCED" => "Unsynced",
-        _ => "Lyrics",
+        "LINE_SYNCED" => localization::host_text(locale, "lyrics_synced"),
+        "RICH_SYNCED" => localization::host_text(locale, "lyrics_rich_synced"),
+        "UNSYNCED" => localization::host_text(locale, "lyrics_unsynced"),
+        _ => localization::host_text(locale, "lyrics_label"),
     };
     let prov = match provider {
         LyricsProviderId::Lrclib => "LRCLIB",
@@ -9187,28 +9374,13 @@ async fn fetch_lyrics_document(
             },
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Текст песни не найден")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Lyrics not found")))
 }
 
-fn tracks_word(n: usize) -> String {
-    let n_mod100 = n % 100;
-    let n_mod10 = n % 10;
-    let word = if (11..=14).contains(&n_mod100) {
-        "треков"
-    } else {
-        match n_mod10 {
-            1 => "трек",
-            2..=4 => "трека",
-            _ => "треков",
-        }
-    };
-    format!("{n} {word}")
-}
-
-fn now_artist_line(track: &Track) -> String {
+fn now_artist_line(track: &Track, locale: &str) -> String {
     let artists = track.artists.trim();
     if artists.is_empty() {
-        "Unknown artist".to_string()
+        localization::host_text(locale, "unknown_artist")
     } else {
         artists.to_string()
     }
@@ -9217,10 +9389,11 @@ fn now_artist_line(track: &Track) -> String {
 /// Old MiniPlayer/NowPlaying metadata: title + artist only (duration lives in the timecode,
 /// album is a separate link). Also resets extended Description-tab metadata until the host
 /// knows the song-info fields.
-fn apply_now_metadata(ui: &AppWindow, track: &Track) {
-    let artist = now_artist_line(track);
+fn apply_now_metadata(ui: &AppWindow, track: &Track, locale: &str) {
+    let unknown_artist = localization::host_text(locale, "unknown_artist");
+    let artist = now_artist_line(track, locale);
     let album = track.album.clone().unwrap_or_default();
-    let author = if artist == "Unknown artist" {
+    let author = if artist == unknown_artist {
         String::new()
     } else {
         artist.clone()
@@ -9660,5 +9833,56 @@ mod tests {
         assert_eq!(ids(LocalPlaylistFilter::NewerFirst), vec![3, 2, 1]);
         assert_eq!(ids(LocalPlaylistFilter::Title), vec![1, 2, 3]);
         assert_eq!(ids(LocalPlaylistFilter::CustomOrder), vec![1, 2, 3]);
+    }
+
+    #[test]
+        fn language_label_and_code_roundtrip_for_every_supported_locale() {
+        use aira_core::settings::SUPPORTED_LANGUAGE_CODES;
+        let slint_source = include_str!("../../../crates/ui/ui/app.slint");
+        for code in SUPPORTED_LANGUAGE_CODES {
+            let label = language_label_from_code(code);
+            assert_eq!(
+                language_code_from_label(label),
+                *code,
+                "label {label:?} must map back to {code}"
+            );
+            assert!(
+                slint_source.contains(&format!("\"{label}\"")),
+                "label {label:?} for {code} must appear in app.slint language lists"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_language_labels_still_map_to_supported_codes() {
+        assert_eq!(language_code_from_label("English"), "en-US");
+        assert_eq!(language_code_from_label("Русский"), "ru-RU");
+        assert_eq!(language_code_from_label("简体中文 (Simplified Chinese)"), "zh-CN");
+        assert_eq!(language_code_from_label("中文 (Simplified Chinese)"), "zh-CN");
+        assert_eq!(language_code_from_label("中文"), "zh-CN");
+        assert_eq!(language_code_from_label("繁體中文 (Traditional Chinese)"), "zh-Hant-TW");
+        assert_eq!(language_code_from_label("中文 (Traditional Chinese)"), "zh-Hant-TW");
+        assert_eq!(language_code_from_label("繁體中文"), "zh-Hant-TW");
+        assert_eq!(language_code_from_label("اللغة العربية"), "ar-SA");
+        assert_eq!(language_code_from_label("العربية"), "ar-SA");
+        assert_eq!(language_code_from_label("Azerbaijani"), "az-AZ");
+        assert_eq!(language_code_from_label("Azərbaycanca"), "az-AZ");
+        assert_eq!(language_code_from_label("български"), "bg-BG");
+        assert_eq!(language_code_from_label("Български"), "bg-BG");
+        assert_eq!(language_code_from_label("Tieng Viet"), "vi-VN");
+        assert_eq!(language_code_from_label("Unknown"), "en-US");
+        assert_eq!(language_code_from_label("ru-RU"), "ru-RU");
+    }
+
+    #[test]
+    fn language_labels_cover_slint_dialog_and_onboarding_lists() {
+        assert_eq!(language_label_from_code("zh-Hant-TW"), "繁體中文");
+        assert_eq!(language_label_from_code("zh-TW"), "繁體中文");
+        assert_eq!(language_label_from_code("zh-CN"), "中文");
+        assert_eq!(language_label_from_code("ar-SA"), "العربية");
+        assert_eq!(language_label_from_code("az-AZ"), "Azərbaycanca");
+        assert_eq!(language_label_from_code("bg-BG"), "Български");
+        assert_eq!(language_label_from_code("he-IL"), "עברית");
+        assert_eq!(language_label_from_code("unknown"), "English");
     }
 }
