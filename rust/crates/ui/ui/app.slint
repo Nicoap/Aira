@@ -3269,6 +3269,7 @@ export component AppWindow inherits Window {
     in-out property <bool> detail-desc-expanded: false;
     in property <image> detail-cover;
     in property <[CardItem]> detail-tracks;
+    in property <bool> detail-has-more: false;
     in property <string> detail-title-a;
     in property <[CardItem]> detail-cards-a;
     in property <string> detail-title-b;
@@ -3554,6 +3555,7 @@ export component AppWindow inherits Window {
     callback open-more-album(int);
     callback play-detail-track(int);
     callback play-detail-all();
+    callback load-more-detail();
     callback play-genre-mix();
     callback detail-download();
     callback detail-toggle-like();
@@ -5584,6 +5586,16 @@ export component AppWindow inherits Window {
                                         more => { root.row-more("detail", idx); }
                                         context-menu => { root.row-context("detail", idx); }
                                                     artist-clicked => { root.open-artist(item.artists); }
+                                    }
+                                    if root.detail-has-more : Rectangle {
+                                        width: 100%; height: 64px;
+                                        background: transparent;
+                                        TextButton {
+                                            x: (parent.width - 156px) / 2; y: 12px;
+                                            label: @tr("Load more");
+                                            width: 156px;
+                                            clicked => { root.load-more-detail(); }
+                                        }
                                     }
                                 }
                                 if root.is-loading && root.detail-tracks.length == 0 : VerticalLayout {

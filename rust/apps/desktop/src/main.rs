@@ -26,8 +26,8 @@ use aira_core::scrobble::{
 };
 use aira_core::models::{
     DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, GoogleAccount,
-    LocalPlaylistSummary, LyricsData, MoreAlbumsPage, PlaybackQueueState, RemoteAction,
-    RemoteCollection, RemoteTargetKind, SearchResults,
+    LocalPlaylistSummary, LyricsData, MoreAlbumsPage, PlaybackQueueState, PlaylistPage,
+    RemoteAction, RemoteCollection, RemoteTargetKind, SearchResults,
 };
 use aira_core::lyrics::{
     load_cached, parse_for_provider, save_cached, translated_caption_url, LyricsDocument,
@@ -854,6 +854,9 @@ fn main() -> anyhow::Result<()> {
         more_albums_kind: String::new(),
         detail_artist_id: None,
         detail_tracks: CardList::new(),
+        detail_continuation: None,
+        detail_loading_more: false,
+        detail_more_seq: 0,
         detail_cards: [CardList::new(), CardList::new(), CardList::new()],
         stats_artists: CardList::new(),
         stats_albums: CardList::new(),
@@ -865,6 +868,12 @@ fn main() -> anyhow::Result<()> {
         shuffle_on,
         shuffle_order: Vec::new(),
         shuffle_cursor: 0,
+        queue_playlist_id: saved_queue.as_ref().and_then(|q| q.playlist_id.clone()),
+        queue_continuation: saved_queue.as_ref().and_then(|q| q.continuation.clone()),
+        queue_local_source: false,
+        queue_loading_more: false,
+        queue_more_seq: 0,
+        pending_queue_advance: false,
         duration: restored_duration,
         current_time: restored_time,
         position_frac: restored_frac,
@@ -983,6 +992,18 @@ fn main() -> anyhow::Result<()> {
         st.refresh_library(&ui);
         st.refresh_local_playlists(&ui);
         st.refresh_queue();
+        // Restored queues must start with a valid shuffle permutation so the first Next
+        // after a restart already follows shuffle order (W2-11).
+        if st.shuffle_on && !st.queue.is_empty() {
+            let cur = st
+                .queue_index
+                .unwrap_or(0)
+                .min(st.queue.len().saturating_sub(1));
+            st.rebuild_shuffle_order(cur);
+        } else if !st.shuffle_on {
+            st.shuffle_order.clear();
+            st.shuffle_cursor = 0;
+        }
         st.fetch_home(&ui);
         st.fetch_genres(&ui);
     }
@@ -2091,6 +2112,15 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_load_more_detail(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().load_more_detail(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_downloaded_track(move |idx| {
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut().activate_list(
@@ -2402,7 +2432,7 @@ fn install_callbacks(
                             .iter()
                             .position(|t| t.id == track.id)
                             .unwrap_or(i);
-                        s.play_track(&ui, track, tracks, start);
+                        s.play_detail_queue(&ui, track, tracks, start);
                     }
                 }
             }
@@ -2425,7 +2455,7 @@ fn install_callbacks(
                     .filter_map(|c| c.track.clone())
                     .collect();
                 if let Some(first) = tracks.first().cloned() {
-                    s.play_track(&ui, first, tracks, 0);
+                    s.play_detail_queue(&ui, first, tracks, 0);
                 }
             }
         });
@@ -2535,7 +2565,7 @@ fn install_callbacks(
                         let _ = cur;
                     }
                     if let Some(first) = tracks.first().cloned() {
-                        s.play_track(&ui, first, tracks, 0);
+                        s.play_detail_queue(&ui, first, tracks, 0);
                     }
                 }
             }
@@ -2757,21 +2787,7 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_toggle_shuffle(move || {
             if let Some(ui) = w.upgrade() {
-                let mut s = st.borrow_mut();
-                s.shuffle_on = !s.shuffle_on;
-                if s.shuffle_on {
-                    let cur = s.queue_index.unwrap_or(0);
-                    s.rebuild_shuffle_order(cur);
-                } else {
-                    s.shuffle_order.clear();
-                    s.shuffle_cursor = 0;
-                }
-                if s.settings.playback.save_state_of_playback {
-                    s.settings.playback.shuffle = s.shuffle_on;
-                    let _ = s.store.set_setting("shuffle", if s.shuffle_on { "1" } else { "0" });
-                    let _ = s.settings.save(&s.store);
-                }
-                ui.set_shuffle_on(s.shuffle_on);
+                st.borrow_mut().toggle_shuffle_state(&ui);
             }
         });
     }
@@ -3195,6 +3211,7 @@ fn install_callbacks(
                 s.queue_index = None;
                 s.shuffle_order.clear();
                 s.shuffle_cursor = 0;
+                s.clear_queue_source();
                 s.current_time = 0.0;
                 s.duration = 0.0;
                 s.ended = true;
@@ -3619,6 +3636,17 @@ enum UiEvent {
         seq: u64,
         result: Result<DetailPage, String>,
     },
+    DetailContinuation {
+        seq: u64,
+        playlist_id: String,
+        result: Result<PlaylistPage, String>,
+    },
+    QueueContinuation {
+        seq: u64,
+        playlist_id: String,
+        continuation: String,
+        result: Result<PlaylistPage, String>,
+    },
     Lyrics {
         seq: u64,
         result: Result<LyricsData, String>,
@@ -4018,6 +4046,65 @@ impl CardList {
     }
 }
 
+#[derive(Clone, Debug)]
+enum QueueSource {
+    RemotePlaylist {
+        playlist_id: String,
+        continuation: Option<String>,
+    },
+    LocalPlaylist,
+    Other,
+}
+
+/// Start fetching the next playlist page when this many (or fewer) entries remain
+/// including the current one, matching the old player's `< 3` near-end trigger.
+const QUEUE_CONTINUATION_PREFETCH_WINDOW: usize = 3;
+
+fn should_preload_queue_continuation(queue_len: usize, current_index: usize) -> bool {
+    queue_len > 0 && queue_len.saturating_sub(current_index) <= QUEUE_CONTINUATION_PREFETCH_WINDOW
+}
+
+/// Insert a source index into the shuffle permutation immediately after `current`.
+/// Old indices at/after `inserted_at` shift by one to stay aligned with the source
+/// queue after the insertion. Returns the shuffle cursor position of `current`.
+fn insert_play_next_shuffle_index(
+    order: &mut Vec<usize>,
+    old_len: usize,
+    current: usize,
+    inserted_at: usize,
+) -> usize {
+    if old_len == 0 {
+        order.clear();
+        order.push(inserted_at);
+        return 0;
+    }
+    if order.len() != old_len || !order.iter().any(|&index| index == current) {
+        order.clear();
+        order.extend(0..old_len);
+        if let Some(pos) = order.iter().position(|&index| index == current) {
+            order.swap(0, pos);
+        }
+    }
+    let current_pos = order.iter().position(|&index| index == current).unwrap_or(0);
+    for index in order.iter_mut() {
+        if *index >= inserted_at {
+            *index += 1;
+        }
+    }
+    let insert_pos = (current_pos + 1).min(order.len());
+    order.insert(insert_pos, inserted_at);
+    current_pos
+}
+
+fn append_shuffle_index(order: &mut Vec<usize>, old_len: usize, new_index: usize) -> bool {
+    if order.len() == old_len {
+        order.push(new_index);
+        true
+    } else {
+        false
+    }
+}
+
 struct AppState {
     scrobble: Option<Arc<tokio::sync::Mutex<ScrobbleManager>>>,
     scrobbled_seq: u64,
@@ -4090,6 +4177,9 @@ struct AppState {
     more_albums_kind: String,
     detail_artist_id: Option<String>,
     detail_tracks: CardList,
+    detail_continuation: Option<String>,
+    detail_loading_more: bool,
+    detail_more_seq: u64,
     detail_cards: [CardList; 3],
     stats_artists: CardList,
     stats_albums: CardList,
@@ -4101,6 +4191,12 @@ struct AppState {
     shuffle_on: bool,
     shuffle_order: Vec<usize>,
     shuffle_cursor: usize,
+    queue_playlist_id: Option<String>,
+    queue_continuation: Option<String>,
+    queue_local_source: bool,
+    queue_loading_more: bool,
+    queue_more_seq: u64,
+    pending_queue_advance: bool,
     duration: f64,
     current_time: f64,
     position_frac: f32,
@@ -6240,24 +6336,46 @@ impl AppState {
     fn insert_track_after_current(&mut self, ui: &AppWindow, track: Track, play_next: bool) {
         if play_next {
             if let Some(cur) = self.queue_index {
-                let at = (cur + 1).min(self.queue.len());
+                let old_len = self.queue.len();
+                let at = (cur + 1).min(old_len);
                 self.queue.insert(at, track);
+                if self.shuffle_on {
+                    self.shuffle_cursor =
+                        insert_play_next_shuffle_index(&mut self.shuffle_order, old_len, cur, at);
+                }
             } else if self.queue.is_empty() {
                 self.queue.push(track);
                 self.queue_index = Some(0);
+                if self.shuffle_on {
+                    self.shuffle_order = vec![0];
+                    self.shuffle_cursor = 0;
+                }
             } else {
+                let old_len = self.queue.len();
                 self.queue.insert(0, track);
+                if self.shuffle_on {
+                    if self.shuffle_order.len() == old_len {
+                        for index in self.shuffle_order.iter_mut() {
+                            *index += 1;
+                        }
+                        self.shuffle_order.insert(0, 0);
+                        self.shuffle_cursor = 0;
+                    } else {
+                        self.rebuild_shuffle_order(0);
+                    }
+                }
             }
         } else {
             if self.queue.iter().any(|t| t.id == track.id) {
                 ui.set_status_text(self.tr("already_in_queue").into());
                 return;
             }
+            let old_len = self.queue.len();
             self.queue.push(track);
-        }
-        if self.shuffle_on {
-            let cur = self.queue_index.unwrap_or(0);
-            self.rebuild_shuffle_order(cur);
+            if self.shuffle_on && !append_shuffle_index(&mut self.shuffle_order, old_len, old_len) {
+                let cur = self.queue_index.unwrap_or(0);
+                self.rebuild_shuffle_order(cur);
+            }
         }
         self.refresh_queue();
         self.persist_queue_state();
@@ -6903,6 +7021,8 @@ impl AppState {
                 position_secs: self.current_time,
                 shuffle: self.shuffle_on,
                 repeat_mode: self.repeat_mode.clone(),
+                playlist_id: self.queue_playlist_id.clone(),
+                continuation: self.queue_continuation.clone(),
             })
         }
     }
@@ -7047,6 +7167,7 @@ impl AppState {
             tracks,
             sections,
             playlist_id,
+            continuation,
         } = page;
         self.detail_local_id = None;
         self.detail_artist_id = if kind == CardKind::Artist {
@@ -7066,6 +7187,11 @@ impl AppState {
             track: None,
         });
         self.detail_playlist_id = playlist_id.clone();
+        self.detail_continuation = continuation
+            .filter(|token| !token.trim().is_empty());
+        self.detail_loading_more = false;
+        self.detail_more_seq = self.detail_more_seq.wrapping_add(1);
+        ui.set_detail_has_more(self.detail_continuation.is_some());
         if kind == CardKind::Album {
             if let Some(pid) = playlist_id.as_deref() {
                 let _ = self.store.remember_album_playlist_id(&id, pid);
@@ -7104,6 +7230,73 @@ impl AppState {
         self.refresh_detail_liked(ui);
     }
 
+    fn detail_queue_source(&self) -> QueueSource {
+        if self.detail_local_id.is_some() {
+            return QueueSource::LocalPlaylist;
+        }
+        match self.detail_request.as_ref().map(|(kind, _)| *kind) {
+            Some(CardKind::Playlist) => {
+                let playlist_id = self
+                    .detail_playlist_id
+                    .clone()
+                    .or_else(|| self.detail_request.as_ref().map(|(_, id)| id.clone()))
+                    .unwrap_or_default();
+                QueueSource::RemotePlaylist {
+                    playlist_id,
+                    continuation: self.detail_continuation.clone(),
+                }
+            }
+            _ => QueueSource::Other,
+        }
+    }
+
+    fn play_detail_queue(
+        &mut self,
+        ui: &AppWindow,
+        track: Track,
+        queue: Vec<Track>,
+        index: usize,
+    ) {
+        let source = self.detail_queue_source();
+        self.play_track_with_source(ui, track, queue, index, Some(source));
+    }
+
+    fn load_more_detail(&mut self, _ui: &AppWindow) {
+        if self.detail_loading_more || self.detail_local_id.is_some() {
+            return;
+        }
+        let Some(continuation) = self
+            .detail_continuation
+            .clone()
+            .filter(|token| !token.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(playlist_id) = self
+            .detail_playlist_id
+            .clone()
+            .or_else(|| self.detail_request.as_ref().map(|(_, id)| id.clone()))
+        else {
+            return;
+        };
+        self.detail_loading_more = true;
+        self.detail_more_seq = self.detail_more_seq.wrapping_add(1);
+        let seq = self.detail_more_seq;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .playlist_continuation(&playlist_id, &continuation)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::DetailContinuation {
+                seq,
+                playlist_id,
+                result,
+            });
+        });
+    }
+
     fn open_detail(&mut self, ui: &AppWindow, kind: CardKind, id: String) {
         if kind == CardKind::Track {
             return;
@@ -7131,6 +7324,9 @@ impl AppState {
         self.detail_request = Some((kind, id.clone()));
         self.detail_entity = None;
         self.detail_playlist_id = None;
+        self.detail_continuation = None;
+        self.detail_loading_more = false;
+        self.detail_more_seq = self.detail_more_seq.wrapping_add(1);
         self.detail_artist_id = None;
         self.genre_mix_id = None;
         self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
@@ -7141,6 +7337,7 @@ impl AppState {
         ui.set_detail_title(self.tr("detail_loading").into());
         ui.set_detail_subtitle("".into());
         ui.set_detail_description("".into());
+        ui.set_detail_has_more(false);
         ui.set_detail_cover(Image::default());
         self.set_track_list(ListRef::DetailTracks, &[], ROW_COVER_SIZE);
         ui.set_detail_liked(false);
@@ -7179,6 +7376,9 @@ impl AppState {
         self.detail_request = None;
         self.detail_entity = None;
         self.detail_playlist_id = None;
+        self.detail_continuation = None;
+        self.detail_loading_more = false;
+        self.detail_more_seq = self.detail_more_seq.wrapping_add(1);
         self.detail_artist_id = None;
         self.genre_mix_id = None;
         self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
@@ -7186,6 +7386,7 @@ impl AppState {
         ui.set_genre_mix_loading(false);
         ui.set_detail_kind("local".into());
         ui.set_detail_title(summary.name.into());
+        ui.set_detail_has_more(false);
         let lang = self.settings.content.language.clone();
         ui.set_detail_subtitle(
             localization::host_format(
@@ -7290,7 +7491,11 @@ impl AppState {
             let tracks: Vec<Track> = entries.iter().filter_map(|c| c.track.clone()).collect();
             let start = tracks.iter().position(|t| t.id == track.id).unwrap_or(index);
             if !tracks.is_empty() {
-                self.play_track(ui, track, tracks, start);
+                if matches!(list, ListRef::DetailTracks) {
+                    self.play_detail_queue(ui, track, tracks, start);
+                } else {
+                    self.play_track(ui, track, tracks, start);
+                }
             }
         } else {
             self.open_detail(ui, clicked.kind, clicked.id);
@@ -7841,6 +8046,119 @@ impl AppState {
                     }
                 }
             }
+            UiEvent::DetailContinuation {
+                seq,
+                playlist_id,
+                result,
+            } => {
+                if seq != self.detail_more_seq
+                    || self.detail_local_id.is_some()
+                    || self.detail_playlist_id.as_deref() != Some(playlist_id.as_str())
+                    || self
+                        .detail_request
+                        .as_ref()
+                        .map(|(kind, _)| *kind != CardKind::Playlist)
+                        .unwrap_or(true)
+                {
+                    return;
+                }
+                self.detail_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        let old_token = self.detail_continuation.clone();
+                        let old_len = self.detail_tracks.entries.len();
+                        if !page.tracks.is_empty() {
+                            let mut tracks = self.detail_tracks_vec();
+                            tracks.extend(page.tracks);
+                            self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
+                        }
+                        let next_token = page
+                            .continuation
+                            .filter(|token| !token.trim().is_empty());
+                        if self.detail_tracks.entries.len() == old_len
+                            && next_token == old_token
+                        {
+                            self.detail_continuation = None;
+                        } else {
+                            self.detail_continuation = next_token;
+                        }
+                        ui.set_detail_has_more(self.detail_continuation.is_some());
+                        self.refresh_detail_liked(ui);
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
+                    }
+                }
+            }
+            UiEvent::QueueContinuation {
+                seq,
+                playlist_id,
+                continuation,
+                result,
+            } => {
+                if seq != self.queue_more_seq
+                    || self.queue_playlist_id.as_deref() != Some(playlist_id.as_str())
+                    || self.queue_continuation.as_deref() != Some(continuation.as_str())
+                {
+                    return;
+                }
+                self.queue_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        let old_len = self.queue.len();
+                        if !page.tracks.is_empty() {
+                            self.queue.extend(page.tracks);
+                            let new_len = self.queue.len();
+                            if self.shuffle_on {
+                                if self.shuffle_order.len() == old_len {
+                                    self.shuffle_order.extend(old_len..new_len);
+                                } else if self.shuffle_order.len() != new_len {
+                                    let cur = self.queue_index.unwrap_or(0);
+                                    self.rebuild_shuffle_order(cur);
+                                }
+                            }
+                            self.refresh_queue();
+                        }
+                        let next_token = page
+                            .continuation
+                            .filter(|token| !token.trim().is_empty());
+                        if self.queue.len() == old_len
+                            && next_token.as_deref() == Some(continuation.as_str())
+                        {
+                            self.queue_continuation = None;
+                        } else {
+                            self.queue_continuation = next_token;
+                        }
+                        self.persist_queue_state();
+                        if self.pending_queue_advance {
+                            if self.queue.len() > old_len {
+                                self.pending_queue_advance = false;
+                                let _ = self.step_track(ui, 1);
+                            } else if self.queue_continuation.is_some() {
+                                self.spawn_queue_continuation_load();
+                            } else {
+                                self.pending_queue_advance = false;
+                                if !self.try_endless_radio(ui) {
+                                    self.stop_queue_end(ui);
+                                }
+                            }
+                        } else if self.queue_continuation.is_some() {
+                            let _ = self.maybe_load_queue_continuation(ui);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[queue] playlist continuation failed: {e}");
+                        self.queue_continuation = None;
+                        self.persist_queue_state();
+                        if self.pending_queue_advance {
+                            self.pending_queue_advance = false;
+                            if !self.try_endless_radio(ui) {
+                                self.stop_queue_end(ui);
+                            }
+                        }
+                    }
+                }
+            }
             UiEvent::LyricsCache { track_id, provider, raw, doc } => {
                 let _ = save_cached(&self.store, &track_id, provider, &raw, &doc);
             }
@@ -7891,7 +8209,13 @@ impl AppState {
                 match result {
                     Ok(tracks) if !tracks.is_empty() => {
                         if let Some(first) = tracks.first().cloned() {
-                            self.play_track(ui, first, tracks, 0);
+                            self.play_track_with_source(
+                                ui,
+                                first,
+                                tracks,
+                                0,
+                                Some(QueueSource::Other),
+                            );
                             ui.set_np_tab("queue".into());
                         }
                     }
@@ -8691,12 +9015,28 @@ impl AppState {
 
     fn toggle_shuffle_state(&mut self, ui: &AppWindow) {
         self.shuffle_on = !self.shuffle_on;
+        if self.shuffle_on {
+            if !self.queue.is_empty() {
+                let cur = self
+                    .queue_index
+                    .unwrap_or(0)
+                    .min(self.queue.len().saturating_sub(1));
+                self.rebuild_shuffle_order(cur);
+            } else {
+                self.shuffle_order.clear();
+                self.shuffle_cursor = 0;
+            }
+        } else {
+            self.shuffle_order.clear();
+            self.shuffle_cursor = 0;
+        }
         if self.settings.playback.save_state_of_playback {
             self.settings.playback.shuffle = self.shuffle_on;
             let _ = self.store.set_setting("shuffle", if self.shuffle_on { "1" } else { "0" });
             let _ = self.settings.save(&self.store);
         }
         ui.set_shuffle_on(self.shuffle_on);
+        self.persist_queue_state();
     }
 
     fn cycle_repeat_state(&mut self, ui: &AppWindow) {
@@ -8867,7 +9207,111 @@ impl AppState {
         self.detail_tracks_vec().into_iter().next()
     }
 
+    fn clear_queue_source(&mut self) {
+        self.queue_playlist_id = None;
+        self.queue_continuation = None;
+        self.queue_local_source = false;
+        self.queue_loading_more = false;
+        self.pending_queue_advance = false;
+        self.queue_more_seq = self.queue_more_seq.wrapping_add(1);
+    }
+
+    fn apply_queue_source(&mut self, source: QueueSource) {
+        self.queue_playlist_id = None;
+        self.queue_continuation = None;
+        self.queue_local_source = false;
+        self.queue_loading_more = false;
+        self.pending_queue_advance = false;
+        self.queue_more_seq = self.queue_more_seq.wrapping_add(1);
+        match source {
+            QueueSource::RemotePlaylist {
+                playlist_id,
+                continuation,
+            } => {
+                if !playlist_id.trim().is_empty() {
+                    self.queue_playlist_id = Some(playlist_id);
+                    self.queue_continuation =
+                        continuation.filter(|token| !token.trim().is_empty());
+                }
+            }
+            QueueSource::LocalPlaylist => self.queue_local_source = true,
+            QueueSource::Other => {}
+        }
+    }
+
+    fn queue_has_pending_continuation(&self) -> bool {
+        self.queue_playlist_id.is_some()
+            && self
+                .queue_continuation
+                .as_deref()
+                .map(|token| !token.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    fn spawn_queue_continuation_load(&mut self) {
+        if self.queue_loading_more {
+            return;
+        }
+        let Some(playlist_id) = self.queue_playlist_id.clone() else {
+            return;
+        };
+        let Some(continuation) = self
+            .queue_continuation
+            .clone()
+            .filter(|token| !token.trim().is_empty())
+        else {
+            return;
+        };
+        self.queue_loading_more = true;
+        self.queue_more_seq = self.queue_more_seq.wrapping_add(1);
+        let seq = self.queue_more_seq;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .playlist_continuation(&playlist_id, &continuation)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::QueueContinuation {
+                seq,
+                playlist_id,
+                continuation,
+                result,
+            });
+        });
+    }
+
+    fn maybe_load_queue_continuation(&mut self, _ui: &AppWindow) -> bool {
+        if !self.queue_has_pending_continuation() {
+            return false;
+        }
+        if self.queue_loading_more {
+            return true;
+        }
+        let len = self.queue.len();
+        if len == 0 {
+            return false;
+        }
+        let cur = self.queue_index.unwrap_or(0).min(len - 1);
+        if !should_preload_queue_continuation(len, cur) {
+            return false;
+        }
+        self.spawn_queue_continuation_load();
+        true
+    }
+
     fn play_track(&mut self, ui: &AppWindow, track: Track, queue: Vec<Track>, index: usize) {
+        self.play_track_with_source(ui, track, queue, index, None);
+    }
+
+    fn play_track_with_source(
+        &mut self,
+        ui: &AppWindow,
+        track: Track,
+        queue: Vec<Track>,
+        index: usize,
+        source: Option<QueueSource>,
+    ) {
         // "Play explicit content" off: skip tracks whose title/album carries explicit markers,
         // wrapping forward to the next allowed queue entry instead of starting playback.
         if explicit_track_blocked(&self.settings, &track) {
@@ -8884,7 +9328,7 @@ impl AppState {
             }
             if let Some(idx) = replacement {
                 let next = queue[idx].clone();
-                return self.play_track(ui, next, queue, idx);
+                return self.play_track_with_source(ui, next, queue, idx, source);
             }
             if let Some(player) = &self.player {
                 let _ = player.stop();
@@ -8909,8 +9353,14 @@ impl AppState {
         self.stream_retry_count = 0;
         let queue_changed = self.queue.len() != queue.len()
             || self.queue.iter().zip(&queue).any(|(a, b)| a.id != b.id);
+        if queue_changed {
+            self.clear_queue_source();
+        }
         self.queue = queue;
         self.queue_index = Some(index);
+        if let Some(source) = source {
+            self.apply_queue_source(source);
+        }
         if self.shuffle_on {
             if queue_changed || self.shuffle_order.len() != self.queue.len() {
                 self.rebuild_shuffle_order(index);
@@ -8974,6 +9424,7 @@ impl AppState {
         self.request_now_images(ui);
         self.refresh_queue();
         self.persist_queue_state();
+        let _ = self.maybe_load_queue_continuation(ui);
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let quality = self.audio_quality.clone();
@@ -9296,6 +9747,8 @@ impl AppState {
             position_secs: self.current_time,
             shuffle: self.shuffle_on,
             repeat_mode: self.repeat_mode.clone(),
+            playlist_id: self.queue_playlist_id.clone(),
+            continuation: self.queue_continuation.clone(),
         };
         if let Ok(json) = serde_json::to_string(&state) {
             let _ = self.store.set_setting("saved_playback_queue_json", &json);
@@ -9680,12 +10133,15 @@ impl AppState {
                         .index
                         .filter(|&i| i < self.queue.len())
                         .or_else(|| if self.queue.is_empty() { None } else { Some(0) });
-                    if let Some(i) = self.queue_index {
-                        self.rebuild_shuffle_order(i);
-                    } else {
-                        self.shuffle_order.clear();
-                        self.shuffle_cursor = 0;
-                    }
+                    self.queue_playlist_id = queue.playlist_id.clone();
+                    self.queue_continuation = queue
+                        .continuation
+                        .clone()
+                        .filter(|token| !token.trim().is_empty());
+                    self.queue_local_source = false;
+                    self.queue_loading_more = false;
+                    self.pending_queue_advance = false;
+                    self.queue_more_seq = self.queue_more_seq.wrapping_add(1);
                     self.shuffle_on = queue.shuffle;
                     self.repeat_mode = queue.repeat_mode;
                     if self.settings.playback.save_state_of_playback {
@@ -9697,6 +10153,17 @@ impl AppState {
                         self.repeat_mode = "off".into();
                         self.settings.playback.shuffle = false;
                         self.settings.playback.repeat_mode = SettingsRepeatMode::Off;
+                    }
+                    if self.shuffle_on {
+                        if let Some(i) = self.queue_index {
+                            self.rebuild_shuffle_order(i);
+                        } else {
+                            self.shuffle_order.clear();
+                            self.shuffle_cursor = 0;
+                        }
+                    } else {
+                        self.shuffle_order.clear();
+                        self.shuffle_cursor = 0;
                     }
                     let _ = self.settings.save(&self.store);
                     ui.set_shuffle_on(self.shuffle_on);
@@ -9754,6 +10221,7 @@ impl AppState {
                     self.position_frac = 0.0;
                     self.shuffle_order.clear();
                     self.shuffle_cursor = 0;
+                    self.clear_queue_source();
                     let _ = self.store.set_setting("saved_playback_queue_json", "");
                     ui.set_position(0.0);
                     ui.set_position_text("0:00".into());
@@ -9803,7 +10271,7 @@ impl AppState {
     }
 
     fn try_endless_radio(&mut self, _ui: &AppWindow) -> bool {
-        if !self.settings.playback.endless_queue {
+        if !self.settings.playback.endless_queue || self.queue_local_source {
             return false;
         }
         let Some(track) = self.current_track.clone() else {
@@ -9841,7 +10309,20 @@ impl AppState {
         let len = self.queue.len();
         let cur = self.queue_index.unwrap_or(0).min(len - 1);
         let next = if delta > 0 {
-            if self.shuffle_on && self.shuffle_order.len() == len {
+            let shuffle_active = self.shuffle_on && self.shuffle_order.len() == len;
+            let at_playback_end = if shuffle_active {
+                self.shuffle_cursor + 1 >= len
+            } else {
+                cur + 1 >= len
+            };
+            // A paginated playlist still has tracks on the server: wait for the next
+            // page instead of wrapping early, stopping, or jumping to radio.
+            if at_playback_end && self.queue_has_pending_continuation() {
+                self.pending_queue_advance = true;
+                self.spawn_queue_continuation_load();
+                return true;
+            }
+            if shuffle_active {
                 if self.shuffle_cursor + 1 < len {
                     self.shuffle_cursor += 1;
                     self.shuffle_order[self.shuffle_cursor]
@@ -11601,5 +12082,67 @@ mod tests {
         assert_eq!(island.matches("MarqueeText {").count(), 2);
         assert!(island.contains("text: root.track-title;"));
         assert!(island.contains("text: root.track-subtitle;"));
+    fn play_next_shuffle_insert_places_inserted_track_next_and_keeps_permutation() {
+        // Current source index 2, shuffle order has it at position 0.
+        let mut order = vec![2, 0, 3, 1];
+        let cursor = insert_play_next_shuffle_index(&mut order, 4, 2, 3);
+        assert_eq!(cursor, 0);
+        assert_eq!(order.len(), 5);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+        // Inserted source index 3 is immediately after current in playback order.
+        assert_eq!(order[0], 2);
+        assert_eq!(order[1], 3);
+        // Remaining old order is preserved (old 3 shifted to 4).
+        assert_eq!(order[2], 0);
+        assert_eq!(order[3], 4);
+        assert_eq!(order[4], 1);
+
+        // Current in the middle of shuffle order: insert directly after it.
+        let mut order = vec![4, 1, 0, 2, 3];
+        let cursor = insert_play_next_shuffle_index(&mut order, 5, 0, 1);
+        assert_eq!(cursor, 2);
+        assert_eq!(order[2], 0);
+        assert_eq!(order[3], 1);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5]);
+
+        // Stale/invalid shuffle order is rebuilt deterministically around current.
+        let mut order = vec![3, 1];
+        let cursor = insert_play_next_shuffle_index(&mut order, 4, 2, 3);
+        assert_eq!(cursor, 0);
+        assert_eq!(order[0], 2);
+        assert_eq!(order[1], 3);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+
+        // Empty queue case.
+        let mut empty = Vec::new();
+        let cursor = insert_play_next_shuffle_index(&mut empty, 0, 0, 0);
+        assert_eq!(cursor, 0);
+        assert_eq!(empty, vec![0]);
+    }
+
+    #[test]
+    fn append_shuffle_index_extends_only_valid_permutations() {
+        let mut order = vec![2, 0, 1];
+        assert!(append_shuffle_index(&mut order, 3, 3));
+        assert_eq!(order, vec![2, 0, 1, 3]);
+        assert!(!append_shuffle_index(&mut order, 2, 4));
+        assert_eq!(order, vec![2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn queue_continuation_prefetches_near_end_of_playlist() {
+        assert!(should_preload_queue_continuation(100, 97));
+        assert!(should_preload_queue_continuation(100, 98));
+        assert!(should_preload_queue_continuation(100, 99));
+        assert!(!should_preload_queue_continuation(100, 96));
+        assert!(should_preload_queue_continuation(2, 0));
+        assert!(should_preload_queue_continuation(1, 0));
+        assert!(!should_preload_queue_continuation(0, 0));
     }
 }
