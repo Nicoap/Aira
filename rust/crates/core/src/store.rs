@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::{
-    DownloadRecord, FollowedArtist, LikeStatus, LocalPlaylistSummary, TopAlbum, TopArtist, Track,
+    DownloadRecord, FollowedArtist, GoogleAccount, LikeStatus, LocalPlaylistSummary, TopAlbum,
+    TopArtist, Track,
 };
 
 pub struct Store {
@@ -108,6 +109,15 @@ impl Store {
                 footer TEXT,
                 fetched_at INTEGER NOT NULL,
                 PRIMARY KEY (track_id, provider)
+            );
+            CREATE TABLE IF NOT EXISTS google_accounts (
+                email TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                thumbnail_url TEXT NOT NULL DEFAULT '',
+                cookie TEXT NOT NULL,
+                page_id TEXT NOT NULL DEFAULT '',
+                is_used INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_play_history_played_at
                 ON play_history(played_at);
@@ -840,6 +850,90 @@ impl Store {
         Ok(())
     }
 
+    /// All saved Google accounts in insertion order (old `getAllGoogleAccount`).
+    pub fn google_accounts(&self) -> Result<Vec<GoogleAccount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT email, name, thumbnail_url, cookie, page_id, is_used, added_at
+             FROM google_accounts ORDER BY added_at ASC, email ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(GoogleAccount {
+                email: row.get(0)?,
+                name: row.get(1)?,
+                thumbnail_url: row.get(2)?,
+                cookie: row.get(3)?,
+                page_id: row.get(4)?,
+                is_used: row.get::<_, i64>(5)? != 0,
+                added_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Insert or update a saved account. Marking `is_used` clears the marker on every other
+    /// account so there is at most one active account (old `updateGoogleAccountUsed`).
+    pub fn save_google_account(&self, account: &GoogleAccount) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if account.is_used {
+            self.conn
+                .execute("UPDATE google_accounts SET is_used = 0", [])?;
+        }
+        self.conn.execute(
+            "INSERT INTO google_accounts
+                (email, name, thumbnail_url, cookie, page_id, is_used, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(email) DO UPDATE SET
+                name = excluded.name,
+                thumbnail_url = excluded.thumbnail_url,
+                cookie = excluded.cookie,
+                page_id = excluded.page_id,
+                is_used = excluded.is_used",
+            params![
+                account.email,
+                account.name,
+                account.thumbnail_url,
+                account.cookie,
+                account.page_id,
+                if account.is_used { 1 } else { 0 },
+                account.added_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark one account active (`Some(email)`) or switch to guest (`None`, keeping saved rows).
+    pub fn set_used_google_account(&self, email: Option<&str>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn
+            .execute("UPDATE google_accounts SET is_used = 0", [])?;
+        if let Some(email) = email {
+            self.conn.execute(
+                "UPDATE google_accounts SET is_used = 1 WHERE email = ?1",
+                params![email],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_google_account(&self, email: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM google_accounts WHERE email = ?1",
+            params![email],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_google_accounts(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM google_accounts", [])?;
+        Ok(())
+    }
+
     /// `(rows, approximate UTF-8 bytes)` currently stored in the local lyrics cache.
     pub fn lyrics_cache_stats(&self) -> Result<(i64, i64)> {
         let stats = self.conn.query_row(
@@ -1049,6 +1143,63 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(ids, vec!["newest", "middle", "oldest"]);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn google_accounts_roundtrip_switching_and_cleanup() {
+        let path = temp_db_path("google-accounts");
+        let store = Store::open(&path).unwrap();
+        assert!(store.google_accounts().unwrap().is_empty());
+        let alice = GoogleAccount {
+            email: "alice@example.com".into(),
+            name: "Alice".into(),
+            thumbnail_url: "https://example/a.jpg".into(),
+            cookie: "SAPISID=alice".into(),
+            page_id: "page-a".into(),
+            is_used: true,
+            added_at: 10,
+        };
+        let bob = GoogleAccount {
+            email: "bob@example.com".into(),
+            name: "Bob".into(),
+            thumbnail_url: "https://example/b.jpg".into(),
+            cookie: "SAPISID=bob".into(),
+            page_id: "page-b".into(),
+            is_used: false,
+            added_at: 20,
+        };
+        store.save_google_account(&alice).unwrap();
+        store.save_google_account(&bob).unwrap();
+        let accounts = store.google_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].email, "alice@example.com");
+        assert!(accounts[0].is_used);
+        assert!(!accounts[1].is_used);
+        // Switching active account clears the previous used flag.
+        store
+            .set_used_google_account(Some("bob@example.com"))
+            .unwrap();
+        let accounts = store.google_accounts().unwrap();
+        assert!(!accounts[0].is_used);
+        assert!(accounts[1].is_used);
+        // Guest keeps rows, marks none used.
+        store.set_used_google_account(None).unwrap();
+        assert!(store.google_accounts().unwrap().iter().all(|a| !a.is_used));
+        // Updating an existing row preserves its position and updates profile data.
+        let mut bob_updated = bob.clone();
+        bob_updated.name = "Bob Updated".into();
+        bob_updated.is_used = true;
+        store.save_google_account(&bob_updated).unwrap();
+        let accounts = store.google_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[1].name, "Bob Updated");
+        assert!(accounts[1].is_used);
+        store.remove_google_account("alice@example.com").unwrap();
+        assert_eq!(store.google_accounts().unwrap().len(), 1);
+        store.clear_google_accounts().unwrap();
+        assert!(store.google_accounts().unwrap().is_empty());
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

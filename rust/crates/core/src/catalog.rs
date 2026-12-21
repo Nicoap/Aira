@@ -35,6 +35,10 @@ pub struct Catalog {
     web_player: Mutex<Option<TvPlayerJs>>,
     auth_cookie: Mutex<Option<String>>,
     session_scope: Mutex<Option<(String, SessionScope)>>,
+    /// Active Google account page id (`settings.account.page_id` / saved account row) applied
+    /// as `X-Goog-PageId` on WEB_REMIX user-data requests so switching accounts uses the right
+    /// delegated identity even when accounts share one browser cookie.
+    page_id_override: Mutex<Option<String>>,
     stream_proxy: tokio::sync::Mutex<Option<crate::stream_proxy::StreamProxy>>,
     /// `network.direct_stream_enabled`: when true, resolved googlevideo URLs are handed to the
     /// player directly instead of being rewritten through the local chunk/range proxy.
@@ -67,6 +71,7 @@ impl Catalog {
             web_player: Mutex::new(None),
             auth_cookie: Mutex::new(None),
             session_scope: Mutex::new(None),
+            page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
             direct_stream: AtomicBool::new(false),
         })
@@ -113,6 +118,7 @@ impl Catalog {
             web_player: Mutex::new(None),
             auth_cookie: Mutex::new(None),
             session_scope: Mutex::new(None),
+            page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
             direct_stream: AtomicBool::new(false),
         })
@@ -147,6 +153,28 @@ impl Catalog {
 
     pub fn direct_stream_enabled(&self) -> bool {
         self.direct_stream.load(Ordering::Relaxed)
+    }
+
+    /// Override the delegated Google account page id sent with cookie-authenticated requests.
+    /// Pass an empty string to clear it (logout/guest).
+    pub fn set_page_id_override(&self, page_id: &str) {
+        if let Ok(mut guard) = self.page_id_override.lock() {
+            let trimmed = page_id.trim();
+            *guard = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+    }
+
+    fn apply_page_id_override(&self, mut scope: SessionScope) -> SessionScope {
+        if let Ok(guard) = self.page_id_override.lock() {
+            if let Some(page_id) = guard.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                scope.page_id = Some(page_id.to_string());
+            }
+        }
+        scope
     }
 
     /// Route a resolved stream URL through the local proxy unless direct streaming is enabled.
@@ -675,6 +703,16 @@ impl Catalog {
     /// where TV OAuth profile API is unavailable). Tries WEB_REMIX `account_menu`
     /// first, then the youtube.com account switcher endpoint as a fallback.
     pub async fn account_profile_cookie(&self, cookie: &str) -> Result<(String, Option<String>)> {
+        self.account_profile_cookie_info(cookie)
+            .await
+            .map(|info| (info.name, info.thumb))
+    }
+
+    /// Full cookie profile including email/handle and page id when the response exposes them.
+    pub async fn account_profile_cookie_info(
+        &self,
+        cookie: &str,
+    ) -> Result<ratings::AccountProfileInfo> {
         let cookie = cookie.trim();
         if cookie.is_empty() {
             return Err(anyhow!("no browser cookie"));
@@ -722,7 +760,10 @@ impl Catalog {
                 let text = resp.text().await.unwrap_or_default();
                 if status.is_success() {
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if let Some(profile) = ratings::parse_account_menu(&value) {
+                        if let Some(mut profile) = ratings::parse_account_menu_info(&value) {
+                            if profile.page_id.is_none() {
+                                profile.page_id = scope.page_id.clone();
+                            }
                             return Ok(profile);
                         }
                         Some("account name missing in cookie account response".into())
@@ -738,12 +779,27 @@ impl Catalog {
 
         // Fallback: the youtube.com account switcher endpoint (plain signed GET
         // behind Google's XSSI guard), used by the old Kotlin client.
+        if let Some(accounts) = self.fetch_account_switcher_accounts(cookie, &scope).await {
+            if let Some(profile) = accounts.into_iter().next() {
+                return Ok(profile);
+            }
+        }
+        Err(anyhow!(
+            "{}; account switcher fallback failed",
+            menu_error.unwrap_or_else(|| "account profile unavailable".into())
+        ))
+    }
+
+    async fn fetch_account_switcher_accounts(
+        &self,
+        cookie: &str,
+        scope: &SessionScope,
+    ) -> Option<Vec<ratings::AccountProfileInfo>> {
         let auth = ratings::sapisid_hash_header(
             cookie,
             ratings::MUSIC_ORIGIN,
             ratings::now_unix_secs(),
-        )
-        .ok_or_else(|| anyhow!("cookie has no SAPISID family value"))?;
+        )?;
         let mut req = self
             .http
             .get(ratings::account_switcher_url())
@@ -757,25 +813,44 @@ impl Catalog {
         if let Some(page_id) = scope.page_id.as_deref().filter(|s| !s.trim().is_empty()) {
             req = req.header("X-Goog-PageId", page_id);
         }
-        let switcher = match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
                 let text = resp.text().await.unwrap_or_default();
-                if status.is_success() {
-                    ratings::parse_account_switcher(&text)
-                } else {
+                let accounts = ratings::parse_account_switcher_accounts(&text);
+                if accounts.is_empty() {
                     None
+                } else {
+                    Some(accounts)
                 }
             }
-            Err(_) => None,
-        };
-        if let Some(profile) = switcher {
-            return Ok(profile);
+            _ => None,
         }
-        Err(anyhow!(
-            "{}; account switcher fallback failed",
-            menu_error.unwrap_or_else(|| "account profile unavailable".into())
-        ))
+    }
+
+    /// List every Google account available to the cookie session (old
+    /// `getAccountListWithPageId`). Used to seed the multi-account manager after login.
+    pub async fn accounts_list_cookie(
+        &self,
+        cookie: &str,
+    ) -> Result<Vec<ratings::AccountProfileInfo>> {
+        let cookie = cookie.trim();
+        if cookie.is_empty() {
+            return Err(anyhow!("no browser cookie"));
+        }
+        if ratings::sapisid_from_cookie(cookie).is_none() {
+            return Err(anyhow!("cookie has no SAPISID/__Secure-3PAPISID/__Secure-1PAPISID"));
+        }
+        let scope = self
+            .ensure_session_scope(cookie)
+            .await
+            .unwrap_or_else(|_| SessionScope {
+                logged_in: true,
+                auth_user: "0".to_string(),
+                ..SessionScope::default()
+            });
+        self.fetch_account_switcher_accounts(cookie, &scope)
+            .await
+            .ok_or_else(|| anyhow!("account switcher returned no accounts"))
     }
 
     pub async fn auth_logout(&self) -> Result<()> {
@@ -844,7 +919,7 @@ impl Catalog {
         if let Ok(guard) = self.session_scope.lock() {
             if let Some((cached_cookie, scope)) = guard.as_ref() {
                 if cached_cookie == cookie {
-                    return Ok(scope.clone());
+                    return Ok(self.apply_page_id_override(scope.clone()));
                 }
             }
         }
@@ -877,7 +952,7 @@ impl Catalog {
         if let Ok(mut guard) = self.session_scope.lock() {
             *guard = Some((cookie.to_string(), scope.clone()));
         }
-        Ok(scope)
+        Ok(self.apply_page_id_override(scope))
     }
 
     fn music_web_request(

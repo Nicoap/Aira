@@ -35,6 +35,14 @@ export struct LyricLineItem {
     text: string,
 }
 
+export struct AccountItem {
+    id: string,
+    name: string,
+    email: string,
+    thumb: image,
+    is-used: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Theme tokens. Defaults are the old Kotlin app's "Graphite" preset, derived
 // with the same rules as AppTheme() in ui/theme/Theme.kt.
@@ -1233,6 +1241,8 @@ component SettingRow inherits Rectangle {
     in property <bool> show-swatch: false;
     in property <color> swatch: transparent;
     in property <string> swatch-text: "";
+    in property <bool> show-avatar: false;
+    in property <image> avatar;
     callback clicked();
     callback toggled(bool);
 
@@ -1264,6 +1274,15 @@ component SettingRow inherits Rectangle {
         alignment: stretch;
         cross-axis-alignment: center;
         opacity: root.enabled ? 1.0 : 0.38;
+
+        if root.show-avatar : Rectangle {
+            width: 36px; height: 36px;
+            border-radius: 18px;
+            background: Theme.surface-variant;
+            clip: true;
+            Icon { name: "person"; icon-size: 18px; tint: Theme.on-surface-variant; x: 9px; y: 9px; }
+            Image { x: 0; y: 0; width: 100%; height: 100%; source: root.avatar; image-fit: cover; }
+        }
 
         VerticalLayout {
             horizontal-stretch: 1;
@@ -3388,7 +3407,9 @@ export component AppWindow inherits Window {
     in-out property <bool> show-login: false;
     in-out property <bool> account-logged-in: false;
     in-out property <string> account-name: "YouTube Music account";
-    in-out property <string> login-kind: "youtube";
+    in-out property <image> account-thumb;
+    in-out property <[AccountItem]> account-items: [];
+    in-out property <bool> show-account-dialog: false;
     in-out property <string> manual-token: "";
     in-out property <bool> login-manual: false;
     in-out property <bool> login-busy: false;
@@ -3549,6 +3570,10 @@ export component AppWindow inherits Window {
     callback login-cancel-browser();
     callback login-open-url();
     callback login-copy-code();
+    callback account-dialog-open();
+    callback account-select(string);
+    callback account-guest();
+    callback close-account-dialog();
     callback dlg-check-toggle(string);
     callback home-chips-save();
     callback retry-home();
@@ -3828,11 +3853,17 @@ export component AppWindow inherits Window {
                             width: 48px; height: 48px;
                             border-radius: 24px;
                             background: Theme.surface-variant;
+                            clip: true;
                             AppLogo {
                                 x: 8px; y: 8px;
                                 width: 32px; height: 32px;
                                 tint: Theme.primary;
                                 bg: Theme.surface-variant;
+                            }
+                            if root.account-logged-in : Image {
+                                x: 0; y: 0; width: 100%; height: 100%;
+                                source: root.account-thumb;
+                                image-fit: cover;
                             }
                         }
                     }
@@ -4598,7 +4629,13 @@ export component AppWindow inherits Window {
                                         width: 30px; height: 30px;
                                         border-radius: 15px;
                                         background: Theme.surface-variant;
+                                        clip: true;
                                         AppLogo { x: 5px; y: 5px; width: 20px; height: 20px; tint: Theme.primary; bg: Theme.surface-variant; }
+                                        if root.account-logged-in : Image {
+                                            x: 0; y: 0; width: 100%; height: 100%;
+                                            source: root.account-thumb;
+                                            image-fit: cover;
+                                        }
                                     }
                                     Text {
                                         horizontal-stretch: 1;
@@ -5413,11 +5450,11 @@ export component AppWindow inherits Window {
                                     SettingRow {
                                         title: @tr("YouTube account");
                                         subtitle: root.account-logged-in ? ("Signed in: " + root.account-name) : "Manage your YouTube accounts";
+                                        show-avatar: true;
+                                        avatar: root.account-thumb;
                                         clicked => {
-    root.dlg-kind = "info"; root.dlg-section = "youtube-login"; root.dlg-title = @tr("YouTube account");
-    root.dlg-message = root.account-logged-in ? ("Signed in as " + root.account-name + ". Likes and playlists are synced with YouTube Music.") : "No account";
-    root.dlg-confirm-label = root.account-logged-in ? "Sign out" : "Log in"; root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
+    root.account-dialog-open();
+    root.show-account-dialog = true;
 }
                                     }
                                     SettingRow {
@@ -7627,7 +7664,7 @@ fullscreen => { root.enter-fullscreen(); }
                 }
                 Text {
                     x: 60px; y: 0; height: 100%;
-                    text: root.login-kind == "discord" ? "Log in to Discord" : "Log in";
+                    text: @tr("Log in");
                     color: Theme.on-surface;
                     font-family: "Poppins";
                     font-size: 18px;
@@ -7636,18 +7673,14 @@ fullscreen => { root.enter-fullscreen(); }
                 }
                 TextButton {
                     x: parent.width - 196px; y: 11px;
-                    label: root.login-kind == "discord" ? "Enter manually" : (root.login-manual ? "Use browser sign-in" : "Enter manually");
+                    label: root.login-manual ? "Use browser sign-in" : "Enter manually";
                     small: true; width: 180px;
                     clicked => {
-                        if (root.login-kind == "discord") {
-                            root.login-manual = true;
+                        root.login-manual = !root.login-manual;
+                        if (root.login-manual) {
+                            root.login-cancel-browser();
                         } else {
-                            root.login-manual = !root.login-manual;
-                            if (root.login-manual) {
-                                root.login-cancel-browser();
-                            } else {
-                                root.login-browser();
-                            }
+                            root.login-browser();
                         }
                     }
                 }
@@ -7665,7 +7698,7 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: root.login-kind == "discord" ? "Log in to Discord to enable Rich Presence and show what you're listening to." : "Sign in to your YouTube Music account in the window below. It closes by itself as soon as you are signed in. If the page does not work, use \"Enter manually\".";
+                        text: @tr("Sign in to your YouTube Music account in the window below. It closes by itself as soon as you are signed in. If the page does not work, use \"Enter manually\".");
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -7674,7 +7707,7 @@ fullscreen => { root.enter-fullscreen(); }
                         horizontal-alignment: left;
                     }
                 }
-                if root.login-busy && root.login-kind != "discord" : Rectangle {
+                if root.login-busy : Rectangle {
                     x: 0; y: parent.height - 3px;
                     width: 36%; height: 3px;
                     background: Theme.primary;
@@ -7723,10 +7756,10 @@ fullscreen => { root.enter-fullscreen(); }
                         Rectangle {
                             width: 76px; height: 76px; border-radius: 38px;
                             background: Theme.primary-container;
-                            Icon { name: root.login-kind == "discord" ? "sensors" : "lock"; icon-size: 34px; tint: Theme.primary; x: 21px; y: 21px; }
+                            Icon { name: "lock"; icon-size: 34px; tint: Theme.primary; x: 21px; y: 21px; }
                         }
                         Text {
-                            text: root.login-kind == "discord" ? "Connect Discord" : "Sign in manually";
+                            text: @tr("Sign in manually");
                             color: Theme.on-surface;
                             font-family: "Poppins";
                             font-size: 20px;
@@ -7735,7 +7768,7 @@ fullscreen => { root.enter-fullscreen(); }
                         }
                         Text {
                             width: 460px;
-                            text: root.login-kind == "discord" ? "Paste your Discord token below." : "Paste your YouTube Music cookie header below.";
+                            text: @tr("Paste your YouTube Music cookie header below.");
                             color: Theme.on-surface-variant;
                             font-family: "Poppins";
                             font-size: 13px;
@@ -7762,7 +7795,7 @@ fullscreen => { root.enter-fullscreen(); }
                             }
                             if root.manual-token == "" : Text {
                                 x: 14px; y: 0; width: parent.width - 28px; height: 100%;
-                                text: root.login-kind == "discord" ? "Paste your Discord token" : "Paste your cookie header";
+                                text: @tr("Paste your cookie header");
                                 color: Theme.on-surface-variant;
                                 font-family: "Poppins";
                                 font-size: 13px;
@@ -7996,6 +8029,99 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
 
+    // ---- Account manager dialog (old SettingScreen account sheet) ----
+    if root.show-account-dialog : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #000000A8;
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.close-account-dialog(); } }
+        Rectangle {
+            x: (parent.width - 440px) / 2;
+            y: max(24px, (parent.height - 460px) / 2);
+            width: 440px;
+            height: min(parent.height - 48px, 460px);
+            border-radius: 16px;
+            background: Theme.surface-container-high;
+            border-width: 1px;
+            border-color: Theme.outline-variant;
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+            VerticalLayout {
+                x: 0; y: 0; width: 100%; height: 100%;
+                padding-left: 16px; padding-right: 16px; padding-top: 12px; padding-bottom: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    width: 100%; height: 44px;
+                    alignment: stretch; cross-axis-alignment: center;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("YouTube account");
+                        color: Theme.on-surface;
+                        font-family: "Poppins";
+                        font-size: 18px;
+                        font-weight: 700;
+                    }
+                    IconButton { glyph: "close"; btn-size: 36px; glyph-size: 18px; fg: Theme.on-surface-variant; clicked => { root.close-account-dialog(); } }
+                }
+                if root.account-items.length == 0 : Text {
+                    width: 100%;
+                    text: @tr("No account");
+                    color: Theme.on-surface-variant;
+                    font-family: "Poppins";
+                    font-size: 13px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                }
+                if root.account-items.length > 0 : ScrollView {
+                    width: 100%;
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                    content-width: self.width;
+                    content-height: account-list.preferred-height;
+                    account-list := VerticalLayout {
+                        spacing: 4px;
+                        for item in root.account-items : Rectangle {
+                            height: 58px; width: 100%; border-radius: 10px;
+                            background: item.is-used ? Theme.primary.with-alpha(0.10) : transparent;
+                            TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.account-select(item.id); } }
+                            HorizontalLayout {
+                                x: 8px; y: 0; width: parent.width - 16px; height: 100%;
+                                spacing: 12px; alignment: stretch; cross-axis-alignment: center;
+                                Rectangle {
+                                    width: 42px; height: 42px; border-radius: 21px;
+                                    background: Theme.surface-variant;
+                                    clip: true;
+                                    Icon { name: "person"; icon-size: 20px; tint: Theme.on-surface-variant; x: 11px; y: 11px; }
+                                    Image { x: 0; y: 0; width: 100%; height: 100%; source: item.thumb; image-fit: cover; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; min-width: 0px;
+                                    alignment: center; cross-axis-alignment: start; spacing: 1px;
+                                    Text { width: 100%; text: item.name; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 600; overflow: elide; wrap: no-wrap; }
+                                    if item.email != "" && item.email != item.name : Text { width: 100%; text: item.email; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; overflow: elide; wrap: no-wrap; }
+                                }
+                                if item.is-used : Text { text: @tr("Signed in"); color: Theme.primary; font-family: "Poppins"; font-size: 11px; font-weight: 600; }
+                            }
+                        }
+                    }
+                }
+                TextButton { label: @tr("Guest"); width: 100%; clicked => { root.account-guest(); } }
+                TextButton { label: @tr("Log out"); width: 100%; clicked => {
+                    root.close-account-dialog();
+                    root.dlg-kind = "confirm"; root.dlg-section = "account-logout-confirm"; root.dlg-title = @tr("Log out");
+                    root.dlg-message = @tr("Remove all saved accounts and sign out of YouTube Music?");
+                    root.dlg-confirm-label = @tr("Log out"); root.dlg-dismiss-label = @tr("Cancel");
+                    root.dlg-visible = true;
+                } }
+                TextButton { label: @tr("Add an account"); primary: true; width: 100%; clicked => {
+                    root.close-account-dialog();
+                    root.login-manual = false; root.login-oauth-code = ""; root.login-status = "";
+                    root.show-login = true;
+                    root.login-browser();
+                } }
+            }
+        }
+    }
+
     // ---- Generic settings dialog (select / text / color / confirm / multi / info) ----
     Rectangle {
         visible: root.dlg-visible;
@@ -8173,6 +8299,8 @@ fullscreen => { root.enter-fullscreen(); }
                                 root.theme-color-set(root.dlg-section, root.dlg-input);
                             } else if (root.dlg-section == "reset-theme") {
                                 root.reset-theme();
+                            } else if (root.dlg-section == "account-logout-confirm") {
+                                root.setting-changed("youtube-logout", "yes");
                             } else if (root.dlg-section == "youtube-login") {
                                 if (root.account-logged-in) {
                                     root.setting-changed("youtube-logout", "yes");
@@ -8181,7 +8309,7 @@ fullscreen => { root.enter-fullscreen(); }
                                     root.login-oauth-code = "";
                                     root.login-status = "";
                                     root.show-login = true;
-                                    if (root.login-kind != "discord") { root.login-browser(); }
+                                    root.login-browser();
                                 }
                             } else if (root.dlg-section == "home-chips") {
                                 root.home-chips-save();

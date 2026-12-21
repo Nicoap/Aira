@@ -192,6 +192,20 @@ pub struct TopAlbum {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoogleAccount {
+    /// Primary key: account email/handle, falling back to page id or display name when the
+    /// account menu/switcher payload omits an email.
+    pub email: String,
+    pub name: String,
+    pub thumbnail_url: String,
+    /// YouTube cookie header used to switch back to this account (plaintext, like old Room DB).
+    pub cookie: String,
+    pub page_id: String,
+    pub is_used: bool,
+    pub added_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FollowedArtist {
     pub id: String,
     pub name: String,

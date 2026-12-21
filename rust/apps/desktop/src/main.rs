@@ -25,14 +25,15 @@ use aira_core::scrobble::{
     ScrobbleTrack,
 };
 use aira_core::models::{
-    DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, LocalPlaylistSummary, LyricsData,
-    PlaybackQueueState, SearchResults,
+    DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, GoogleAccount,
+    LocalPlaylistSummary, LyricsData, PlaybackQueueState, SearchResults,
 };
 use aira_core::lyrics::{
     load_cached, parse_for_provider, save_cached, translated_caption_url, LyricsDocument,
     LyricsProviderId, LyricsService,
 };
 use aira_core::network;
+use aira_core::ratings::AccountProfileInfo;
 use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
 use aira_core::settings::{
     AudioQuality, AutoBackupFrequency, LocalPlaylistFilter, LyricsProvider, ProxyType,
@@ -46,7 +47,8 @@ use aira_core::{
 };
 use aira_player::MpvPlayer;
 use aira_ui::{
-    AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem, TrayPopupWindow,
+    AccountItem, AppWindow, CardItem, CheckOption, GenreChip, IslandWindow, LyricLineItem,
+    TrayPopupWindow,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -162,6 +164,7 @@ fn configure_catalog_network(catalog: &mut Catalog, settings: &AppSettings) {
         ),
     }
     catalog.set_direct_stream(settings.network.direct_stream_enabled);
+    catalog.set_page_id_override(&settings.account.page_id);
     let cookie = settings.account.cookie.trim();
     if !cookie.is_empty() {
         catalog.prime_auth_cookie(cookie);
@@ -349,6 +352,36 @@ fn sync_auto_backup_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_last_backup_label(auto_backup_last_label(settings.backup.auto_backup_last_time_ms).into());
     ui.set_cache_limit_label(cache_limit_label(settings.storage.max_song_cache_size_mb).into());
     ui.set_local_playlist_filter_label(local_playlist_filter_label(settings.content.local_playlist_filter).into());
+}
+
+/// Stable key for the saved-account table: email/handle when present, else page id, else the
+/// display name (the account switcher often exposes only a channel handle).
+fn google_account_key(info: &AccountProfileInfo) -> String {
+    let email = info.email.trim();
+    if !email.is_empty() {
+        return email.to_string();
+    }
+    if let Some(page_id) = info.page_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return page_id.to_string();
+    }
+    let name = info.name.trim();
+    if name.is_empty() {
+        "current".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn account_key_from_settings(settings: &AppSettings) -> String {
+    let page_id = settings.account.page_id.trim();
+    if !page_id.is_empty() {
+        return page_id.to_string();
+    }
+    let name = settings.account.account_name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    "current".to_string()
 }
 
 fn unix_now_ms() -> u64 {
@@ -686,6 +719,8 @@ fn main() -> anyhow::Result<()> {
         image_cache: HashMap::new(),
         image_cache_bytes: 0,
         requested_images: HashSet::new(),
+        account_thumb_key: None,
+        accounts: AccountListState::new(),
         image_tx: image_queue,
         image_proxy,
         event_tx: event_tx.clone(),
@@ -785,6 +820,8 @@ fn main() -> anyhow::Result<()> {
         }
         st.sync_sleep_timer_ui(&ui);
         st.sync_cache_ui(&ui);
+        st.ensure_account_migrated();
+        st.sync_account_ui(&ui);
     }
     {
         // Restore a saved YouTube Music session into the freshly built catalog (manual cookie
@@ -3048,10 +3085,6 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_login_start_oauth(move || {
             let Some(ui) = w.upgrade() else { return };
-            if ui.get_login_kind() == "discord" {
-                ui.set_login_manual(true);
-                return;
-            }
             let (catalog, runtime, tx) = {
                 let s = st.borrow();
                 (s.catalog.clone(), s.runtime.clone(), s.event_tx.clone())
@@ -3135,6 +3168,43 @@ fn install_callbacks(
                     }
                 }
             });
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_account_dialog_open(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.ensure_account_migrated();
+                s.sync_account_ui(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_account_select(move |email| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().switch_account(&ui, email.as_str());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_account_guest(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().switch_to_guest(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_close_account_dialog(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_show_account_dialog(false);
+            }
         });
     }
     {
@@ -3321,7 +3391,7 @@ enum UiEvent {
         result: Result<(), String>,
     },
     SessionRestore(Result<(), String>),
-    AccountProfile(Result<(String, Option<String>), String>),
+    AccountProfile(Result<FetchedAccountProfile, String>),
     OpenArtist(Result<Option<String>, String>),
     RemoteLibrary {
         started_at: i64,
@@ -3355,6 +3425,12 @@ struct UpdateInfo {
     url: String,
 }
 
+#[derive(Clone, Debug)]
+struct FetchedAccountProfile {
+    primary: AccountProfileInfo,
+    accounts: Vec<AccountProfileInfo>,
+}
+
 const APP_VERSION: &str = "1.0.5";
 
 fn unix_now() -> i64 {
@@ -3366,23 +3442,59 @@ fn unix_now() -> i64 {
 
 /// Resolve the account display name/avatar: browser-cookie profile first when a
 /// cookie session is present (TV OAuth has no token for cookie logins), with the
-/// TV OAuth accounts endpoint as fallback.
+/// TV OAuth accounts endpoint as fallback. Also collects the multi-account switcher
+/// list (best effort) so browser login can seed all Google accounts.
 async fn fetch_account_profile(
     catalog: &Catalog,
     cookie: &str,
-) -> Result<(String, Option<String>), String> {
+) -> Result<FetchedAccountProfile, String> {
     if !cookie.trim().is_empty() {
-        match catalog.account_profile_cookie(cookie).await {
-            Ok(profile) => return Ok(profile),
+        match catalog.account_profile_cookie_info(cookie).await {
+            Ok(primary) => {
+                let mut accounts = catalog.accounts_list_cookie(cookie).await.unwrap_or_default();
+                if accounts.is_empty() {
+                    accounts.push(primary.clone());
+                } else {
+                    let primary_present = accounts.iter().any(|a| {
+                        a.name == primary.name
+                            && ((!primary.email.is_empty() && a.email == primary.email)
+                                || (primary.page_id.is_some() && a.page_id == primary.page_id))
+                    });
+                    if !primary_present {
+                        accounts.insert(0, primary.clone());
+                    }
+                }
+                return Ok(FetchedAccountProfile { primary, accounts });
+            }
             Err(cookie_err) => {
-                return catalog
+                let primary = catalog
                     .account_profile()
                     .await
-                    .map_err(|e| format!("cookie profile: {cookie_err:#}; TV profile: {e:#}"));
+                    .map_err(|e| format!("cookie profile: {cookie_err:#}; TV profile: {e:#}"))?;
+                let info = AccountProfileInfo {
+                    name: primary.0,
+                    email: String::new(),
+                    page_id: None,
+                    thumb: primary.1,
+                };
+                return Ok(FetchedAccountProfile {
+                    accounts: vec![info.clone()],
+                    primary: info,
+                });
             }
         }
     }
-    catalog.account_profile().await.map_err(|e| format!("{e:#}"))
+    let primary = catalog.account_profile().await.map_err(|e| format!("{e:#}"))?;
+    let info = AccountProfileInfo {
+        name: primary.0,
+        email: String::new(),
+        page_id: None,
+        thumb: primary.1,
+    };
+    Ok(FetchedAccountProfile {
+        accounts: vec![info.clone()],
+        primary: info,
+    })
 }
 
 fn version_newer(latest: &str, current: &str) -> bool {
@@ -3488,6 +3600,55 @@ fn image_worker(
                 break;
             }
         }
+    }
+}
+
+struct AccountListState {
+    model: Rc<VecModel<AccountItem>>,
+    entries: Vec<GoogleAccount>,
+    keys: Vec<Option<String>>,
+}
+
+impl AccountListState {
+    fn new() -> Self {
+        Self {
+            model: Rc::new(VecModel::from(Vec::<AccountItem>::new())),
+            entries: Vec::new(),
+            keys: Vec::new(),
+        }
+    }
+
+    fn set_entries(
+        &mut self,
+        entries: Vec<GoogleAccount>,
+        items: Vec<AccountItem>,
+        keys: Vec<Option<String>>,
+    ) {
+        self.entries = entries;
+        self.keys = keys;
+        self.model.set_vec(items);
+    }
+
+    fn apply_image(&mut self, key: &str, image: &Image) -> bool {
+        let mut changed = false;
+        for i in 0..self.keys.len() {
+            if self.keys[i].as_deref() == Some(key) {
+                if let Some(entry) = self.entries.get(i) {
+                    self.model.set_row_data(
+                        i,
+                        AccountItem {
+                            id: entry.email.clone().into(),
+                            name: entry.name.clone().into(),
+                            email: entry.email.clone().into(),
+                            thumb: image.clone(),
+                            is_used: entry.is_used,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -3601,6 +3762,8 @@ struct AppState {
     image_cache: HashMap<String, Image>,
     image_cache_bytes: usize,
     requested_images: HashSet<String>,
+    account_thumb_key: Option<String>,
+    accounts: AccountListState,
     image_tx: Arc<ImageQueue>,
     image_proxy: Arc<Mutex<Option<String>>>,
     event_tx: Sender<UiEvent>,
@@ -4921,6 +5084,7 @@ impl AppState {
             sync_settings_to_ui(ui, &self.settings);
         }
         self.sync_cache_ui(ui);
+        self.sync_account_ui(ui);
         if matches!(section, "auto-backup-enabled" | "auto-backup-frequency" | "auto-backup-max-files") {
             if self.settings.backup.auto_backup_enabled {
                 self.maybe_run_auto_backup(ui);
@@ -5687,6 +5851,219 @@ impl AppState {
         ui.set_status_text(format!("Cache cleared ({})", format_cache_bytes(freed)).into());
     }
 
+    /// Seed the multi-account table from the legacy single `settings.account` on first run.
+    fn ensure_account_migrated(&mut self) {
+        if !self.store.google_accounts().unwrap_or_default().is_empty() {
+            return;
+        }
+        if !self.settings.account.logged_in {
+            return;
+        }
+        let cookie = self.settings.account.cookie.trim();
+        let name = self.settings.account.account_name.trim();
+        if cookie.is_empty() && name.is_empty() {
+            return;
+        }
+        let account = GoogleAccount {
+            email: account_key_from_settings(&self.settings),
+            name: name.to_string(),
+            thumbnail_url: self.settings.account.account_thumb_url.clone(),
+            cookie: cookie.to_string(),
+            page_id: self.settings.account.page_id.clone(),
+            is_used: true,
+            added_at: unix_now(),
+        };
+        if let Err(e) = self.store.save_google_account(&account) {
+            eprintln!("[account] migrate single account: {e:#}");
+        }
+    }
+
+    fn request_account_avatar(&mut self, ui: &AppWindow) {
+        let url = self.settings.account.account_thumb_url.trim().to_string();
+        let (image, key) = Self::cover_for(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            if url.is_empty() { None } else { Some(url.as_str()) },
+            96,
+            false,
+        );
+        self.account_thumb_key = key;
+        ui.set_account_thumb(image);
+    }
+
+    fn refresh_accounts_ui(&mut self, ui: &AppWindow) {
+        let accounts = self.store.google_accounts().unwrap_or_default();
+        let mut items = Vec::with_capacity(accounts.len());
+        let mut keys = Vec::with_capacity(accounts.len());
+        for acc in &accounts {
+            let url = acc.thumbnail_url.trim();
+            let (thumb, key) = Self::cover_for(
+                &mut self.image_cache,
+                &mut self.requested_images,
+                &self.image_tx,
+                if url.is_empty() { None } else { Some(url) },
+                96,
+                false,
+            );
+            keys.push(key);
+            items.push(AccountItem {
+                id: acc.email.clone().into(),
+                name: acc.name.clone().into(),
+                email: acc.email.clone().into(),
+                thumb,
+                is_used: acc.is_used,
+            });
+        }
+        self.accounts.set_entries(accounts, items, keys);
+        ui.set_account_items(ModelRc::from(self.accounts.model.clone()));
+    }
+
+    fn sync_account_ui(&mut self, ui: &AppWindow) {
+        self.request_account_avatar(ui);
+        self.refresh_accounts_ui(ui);
+    }
+
+    fn apply_fetched_account_profile(&mut self, ui: &AppWindow, fetched: FetchedAccountProfile) {
+        let primary = fetched.primary.clone();
+        if !primary.name.trim().is_empty() {
+            self.settings.account.account_name = primary.name.clone();
+        }
+        if let Some(thumb) = primary.thumb.clone().filter(|t| !t.trim().is_empty()) {
+            self.settings.account.account_thumb_url = thumb;
+        }
+        if let Some(page_id) = primary
+            .page_id
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+        {
+            self.settings.account.page_id = page_id;
+        }
+        self.catalog
+            .set_page_id_override(&self.settings.account.page_id);
+        let cookie = self.settings.account.cookie.trim().to_string();
+        if self.settings.account.logged_in && !cookie.is_empty() {
+            let primary_key = google_account_key(&primary);
+            let fetched_keys: HashSet<String> = fetched
+                .accounts
+                .iter()
+                .map(google_account_key)
+                .chain(std::iter::once(primary_key.clone()))
+                .collect();
+            // Drop a placeholder row created by legacy migration when the real identity differs.
+            if let Ok(existing) = self.store.google_accounts() {
+                for acc in existing {
+                    if acc.email == primary_key || fetched_keys.contains(&acc.email) {
+                        continue;
+                    }
+                    let same_page = primary
+                        .page_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| acc.page_id == p)
+                        .unwrap_or(false);
+                    let same_name_cookie = acc.name == primary.name && acc.cookie == cookie;
+                    if same_page || same_name_cookie {
+                        let _ = self.store.remove_google_account(&acc.email);
+                    }
+                }
+            }
+            let mut accounts = fetched.accounts.clone();
+            if accounts.is_empty() {
+                accounts.push(primary.clone());
+            }
+            let now = unix_now();
+            for info in accounts {
+                let key = google_account_key(&info);
+                if key.is_empty() {
+                    continue;
+                }
+                let account = GoogleAccount {
+                    email: key.clone(),
+                    name: info.name.clone(),
+                    thumbnail_url: info.thumb.clone().unwrap_or_default(),
+                    cookie: cookie.clone(),
+                    page_id: info.page_id.clone().unwrap_or_default(),
+                    is_used: key == primary_key,
+                    added_at: now,
+                };
+                if let Err(e) = self.store.save_google_account(&account) {
+                    eprintln!("[account] save profile: {e:#}");
+                }
+            }
+            let _ = self.store.set_used_google_account(Some(&primary_key));
+        }
+        let _ = self.settings.save(&self.store);
+        sync_settings_to_ui(ui, &self.settings);
+        self.sync_account_ui(ui);
+    }
+
+    fn switch_account(&mut self, ui: &AppWindow, email: &str) {
+        let Some(acc) = self
+            .store
+            .google_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|a| a.email == email)
+        else {
+            ui.set_status_text("Account not found".into());
+            return;
+        };
+        let _ = self.store.set_used_google_account(Some(&acc.email));
+        self.settings.account.logged_in = true;
+        self.settings.account.cookie = acc.cookie.clone();
+        self.settings.account.page_id = acc.page_id.clone();
+        self.settings.account.account_name = acc.name.clone();
+        self.settings.account.account_thumb_url = acc.thumbnail_url.clone();
+        let _ = self.settings.save(&self.store);
+        self.catalog.prime_auth_cookie(&acc.cookie);
+        self.catalog.set_page_id_override(&acc.page_id);
+        sync_settings_to_ui(ui, &self.settings);
+        ui.set_show_account_dialog(false);
+        self.sync_account_ui(ui);
+        self.refresh_library(ui);
+        self.fetch_home(ui);
+        self.fetch_genres(ui);
+        self.spawn_library_sync();
+        if let Some(track) = self.current_track.clone() {
+            self.request_remote_rating(&track);
+        }
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let cookie = acc.cookie.clone();
+        self.runtime.spawn(async move {
+            let _ = catalog.set_auth_cookie(&cookie).await;
+            let profile = fetch_account_profile(&catalog, &cookie).await;
+            let _ = tx.send(UiEvent::AccountProfile(profile));
+        });
+        ui.set_status_text(format!("Switched account: {}", acc.name).into());
+    }
+
+    fn switch_to_guest(&mut self, ui: &AppWindow) {
+        let _ = self.store.set_used_google_account(None);
+        self.settings.account.logged_in = false;
+        self.settings.account.cookie.clear();
+        self.settings.account.page_id.clear();
+        self.settings.account.data_sync_id.clear();
+        self.settings.account.visitor_data.clear();
+        self.settings.account.account_name.clear();
+        self.settings.account.account_thumb_url.clear();
+        let _ = self.settings.save(&self.store);
+        self.catalog.prime_auth_cookie("");
+        self.catalog.set_page_id_override("");
+        let catalog = self.catalog.clone();
+        self.runtime.spawn(async move {
+            let _ = catalog.auth_logout().await;
+        });
+        sync_settings_to_ui(ui, &self.settings);
+        ui.set_show_account_dialog(false);
+        self.sync_account_ui(ui);
+        self.refresh_library(ui);
+        self.fetch_home(ui);
+        ui.set_status_text("Signed in as guest".into());
+    }
+
     fn queue_snapshot(&self) -> Option<PlaybackQueueState> {
         if self.queue.is_empty() {
             None
@@ -6110,6 +6487,7 @@ impl AppState {
                         }
                         let _ = self.settings.save(&self.store);
                         sync_settings_to_ui(ui, &self.settings);
+                        self.sync_account_ui(ui);
                         ui.set_login_status("Signed in successfully".into());
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
@@ -6146,6 +6524,7 @@ impl AppState {
                         }
                         let _ = self.settings.save(&self.store);
                         sync_settings_to_ui(ui, &self.settings);
+                        self.sync_account_ui(ui);
                         ui.set_login_status("Signed in successfully".into());
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
@@ -6180,10 +6559,17 @@ impl AppState {
                 ui.set_login_busy(false);
                 self.settings.account.logged_in = false;
                 self.settings.account.cookie.clear();
+                self.settings.account.page_id.clear();
+                self.settings.account.data_sync_id.clear();
+                self.settings.account.visitor_data.clear();
                 self.settings.account.account_name.clear();
                 self.settings.account.account_thumb_url.clear();
+                let _ = self.store.clear_google_accounts();
                 let _ = self.settings.save(&self.store);
+                self.catalog.prime_auth_cookie("");
+                self.catalog.set_page_id_override("");
                 sync_settings_to_ui(ui, &self.settings);
+                self.sync_account_ui(ui);
                 ui.set_status_text("Signed out".into());
                 self.refresh_library(ui);
                 self.fetch_home(ui);
@@ -6212,13 +6598,11 @@ impl AppState {
                 }
             }
             UiEvent::AccountProfile(result) => {
-                if let Ok((name, thumb)) = result {
-                    self.settings.account.account_name = name;
-                    if let Some(url) = thumb {
-                        self.settings.account.account_thumb_url = url;
+                match result {
+                    Ok(fetched) => self.apply_fetched_account_profile(ui, fetched),
+                    Err(e) => {
+                        eprintln!("[account] profile refresh failed: {e}");
                     }
-                    let _ = self.settings.save(&self.store);
-                    sync_settings_to_ui(ui, &self.settings);
                 }
             }
             UiEvent::OpenArtist(result) => match result {
@@ -6682,6 +7066,12 @@ impl AppState {
                 self.stats_artists.apply_image(&key, &image);
                 self.stats_albums.apply_image(&key, &image);
                 self.stats_tracks.apply_image(&key, &image);
+                if self.accounts.apply_image(&key, &image) {
+                    ui.set_account_items(ModelRc::from(self.accounts.model.clone()));
+                }
+                if self.account_thumb_key.as_deref() == Some(key.as_str()) {
+                    ui.set_account_thumb(image.clone());
+                }
                 if self.detail_cover_key.as_deref() == Some(key.as_str()) {
                     ui.set_detail_cover(image.clone());
                 }
@@ -8122,6 +8512,7 @@ impl AppState {
                 apply_theme_to_ui(ui, &self.settings);
                 sync_settings_to_ui(ui, &self.settings);
                 self.sync_cache_ui(ui);
+                self.sync_account_ui(ui);
                 apply_dark_titlebar(ui, &self.settings);
                 let _ = platform_win::sync_autostart(
                     self.settings.desktop.launch_at_startup,
@@ -9158,6 +9549,30 @@ mod tests {
         assert_eq!(local_playlist_filter_from_label("Title"), LocalPlaylistFilter::Title);
         assert_eq!(local_playlist_filter_from_label("Newer first"), LocalPlaylistFilter::NewerFirst);
         assert_eq!(local_playlist_filter_label(LocalPlaylistFilter::CustomOrder), "Custom order");
+    }
+
+    #[test]
+    fn account_key_helpers_prefer_email_then_page_id_then_name() {
+        let mut info = AccountProfileInfo {
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            page_id: Some("page-a".into()),
+            thumb: None,
+        };
+        assert_eq!(google_account_key(&info), "alice@example.com");
+        info.email.clear();
+        assert_eq!(google_account_key(&info), "page-a");
+        info.page_id = Some("  ".into());
+        assert_eq!(google_account_key(&info), "Alice");
+        info.name = "   ".into();
+        assert_eq!(google_account_key(&info), "current");
+
+        let mut settings = AppSettings::default();
+        assert_eq!(account_key_from_settings(&settings), "current");
+        settings.account.account_name = "Legacy User".into();
+        assert_eq!(account_key_from_settings(&settings), "Legacy User");
+        settings.account.page_id = "page-legacy".into();
+        assert_eq!(account_key_from_settings(&settings), "page-legacy");
     }
 
     #[test]

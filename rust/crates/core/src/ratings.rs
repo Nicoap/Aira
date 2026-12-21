@@ -304,20 +304,69 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// Parse `account/account_menu`: prefers the active account header, falls back
-/// to the first `accountName` richtext in the response.
-pub fn parse_account_menu(value: &Value) -> Option<(String, Option<String>)> {
+/// Signed-in account identity parsed from the WEB_REMIX account menu or the youtube.com
+/// account switcher endpoint (old `AccountInfo`: name, email/handle, pageId, thumbnail).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountProfileInfo {
+    pub name: String,
+    pub email: String,
+    pub page_id: Option<String>,
+    pub thumb: Option<String>,
+}
+
+fn account_item_info(item: &Value) -> Option<AccountProfileInfo> {
+    let name = item.get("accountName").map(rich_text).unwrap_or_default();
+    let name = if name.is_empty() {
+        item.get("email").map(rich_text).unwrap_or_default()
+    } else {
+        name
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let email = item
+        .get("channelHandle")
+        .map(rich_text)
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.get("email").map(rich_text).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let thumb = item
+        .get("accountPhoto")
+        .or_else(|| item.get("thumbnail"))
+        .and_then(|p| best_thumbnail(Some(p)));
+    let page_id = item
+        .get("onBehalfOfParameter")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            item.pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
+                .and_then(Value::as_array)
+                .and_then(|tokens| {
+                    tokens.iter().find_map(|token| {
+                        token
+                            .pointer("/pageIdToken/pageId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                })
+        });
+    Some(AccountProfileInfo {
+        name,
+        email,
+        page_id,
+        thumb,
+    })
+}
+
+/// Parse `account/account_menu` with the full identity (name, email/handle, thumbnail).
+pub fn parse_account_menu_info(value: &Value) -> Option<AccountProfileInfo> {
     if let Some(header) = find_key(value, "activeAccountHeaderRenderer") {
-        if let Some(name) = header.get("accountName") {
-            let name = rich_text(name);
-            if !name.is_empty() {
-                let thumb = best_thumbnail(header.get("accountPhoto"));
-                return Some((name, thumb));
-            }
-        }
-        let name = rich_text(header);
-        if !name.is_empty() {
-            return Some((name, best_thumbnail(header.get("accountPhoto"))));
+        if let Some(info) = account_item_info(header) {
+            return Some(info);
         }
     }
     let account_name = find_key(value, "accountName")?;
@@ -325,11 +374,70 @@ pub fn parse_account_menu(value: &Value) -> Option<(String, Option<String>)> {
     if name.is_empty() {
         return None;
     }
-    // Look for a thumbnail in the nearest enclosing object in the common layouts.
     let thumb = value
         .pointer("/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer/accountPhoto")
         .and_then(|p| best_thumbnail(Some(p)));
-    Some((name, thumb))
+    Some(AccountProfileInfo {
+        name,
+        email: String::new(),
+        page_id: None,
+        thumb,
+    })
+}
+
+/// Parse all accounts returned by the account switcher endpoint (old
+/// `getAccountListWithPageId` / `toListAccountInfo`). Tolerates the older
+/// `contents.accounts` fixture shape as a single-account fallback.
+pub fn parse_account_switcher_accounts(body: &str) -> Vec<AccountProfileInfo> {
+    let trimmed = body.trim_start();
+    let json_text = trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start();
+    let Ok(value) = serde_json::from_str::<Value>(json_text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(items) = value
+        .pointer(
+            "/data/contents/0/accountSectionListRenderer/contents/0/accountItemSectionRenderer/contents",
+        )
+        .and_then(Value::as_array)
+    {
+        for entry in items {
+            if let Some(info) = entry.get("accountItem").and_then(account_item_info) {
+                out.push(info);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(info) = find_account_entry(&value) {
+            let name = info.0;
+            let thumb = info.1;
+            // Try to enrich the legacy shape with email/pageId if present nearby.
+            let email = find_key(&value, "channelHandle")
+                .map(rich_text)
+                .unwrap_or_default();
+            let page_id = find_key(&value, "onBehalfOfParameter")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            out.push(AccountProfileInfo {
+                name,
+                email,
+                page_id,
+                thumb,
+            });
+        }
+    }
+    out
+}
+
+/// Parse the XSSI-prefixed `getAccountSwitcherEndpoint` response (first account).
+pub fn parse_account_switcher_info(body: &str) -> Option<AccountProfileInfo> {
+    parse_account_switcher_accounts(body).into_iter().next()
+}
+
+/// Parse `account/account_menu`: prefers the active account header, falls back
+/// to the first `accountName` richtext in the response.
+pub fn parse_account_menu(value: &Value) -> Option<(String, Option<String>)> {
+    parse_account_menu_info(value).map(|info| (info.name, info.thumb))
 }
 
 fn find_account_entry(value: &Value) -> Option<(String, Option<String>)> {
@@ -369,10 +477,7 @@ fn find_account_entry(value: &Value) -> Option<(String, Option<String>)> {
 
 /// Parse the XSSI-prefixed `getAccountSwitcherEndpoint` response.
 pub fn parse_account_switcher(body: &str) -> Option<(String, Option<String>)> {
-    let trimmed = body.trim_start();
-    let json_text = trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start();
-    let value: Value = serde_json::from_str(json_text).ok()?;
-    find_account_entry(&value)
+    parse_account_switcher_info(body).map(|info| (info.name, info.thumb))
 }
 
 #[cfg(test)]
@@ -558,5 +663,60 @@ mod tests {
         let (name, thumb) = parse_account_switcher(body).expect("parsed");
         assert_eq!(name, "Switch User");
         assert_eq!(thumb.as_deref(), Some("https://example/a.jpg"));
+    }
+
+    #[test]
+    fn account_menu_info_includes_email_handle_and_photo() {
+        let payload: Value = serde_json::from_str(
+            r#"{"actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{"header":{"activeAccountHeaderRenderer":{"accountName":{"runs":[{"text":"Active User"}]},"channelHandle":{"runs":[{"text":"@active"}]},"accountPhoto":{"thumbnails":[{"url":"https://example/small.jpg","width":64},{"url":"https://example/large.jpg","width":256}]}}}}}}}]}"#,
+        )
+        .unwrap();
+        let info = parse_account_menu_info(&payload).expect("info");
+        assert_eq!(info.name, "Active User");
+        assert_eq!(info.email, "@active");
+        assert_eq!(info.thumb.as_deref(), Some("https://example/large.jpg"));
+        assert!(info.page_id.is_none());
+    }
+
+    #[test]
+    fn account_switcher_accounts_lists_multiple_accounts_with_page_ids() {
+        let payload = json!({
+            "data": { "contents": [{
+                "accountSectionListRenderer": { "contents": [{
+                    "accountItemSectionRenderer": { "contents": [
+                        { "accountItem": {
+                            "accountName": { "simpleText": "Alice" },
+                            "channelHandle": { "simpleText": "alice@example.com" },
+                            "accountPhoto": { "thumbnails": [{ "url": "https://example/alice.jpg" }] },
+                            "onBehalfOfParameter": "page-alice"
+                        }},
+                        { "accountItem": {
+                            "accountName": { "simpleText": "Bob" },
+                            "channelHandle": { "simpleText": "bob@example.com" },
+                            "accountPhoto": { "thumbnails": [{ "url": "https://example/bob.jpg" }] },
+                            "serviceEndpoint": { "selectActiveIdentityEndpoint": {
+                                "supportedTokens": [{ "pageIdToken": { "pageId": "page-bob" } }]
+                            }}
+                        }}
+                    ]}
+                }]}
+            }]}
+        });
+        let body = String::from(")]}'\n") + &payload.to_string();
+        let accounts = parse_account_switcher_accounts(&body);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].name, "Alice");
+        assert_eq!(accounts[0].email, "alice@example.com");
+        assert_eq!(accounts[0].page_id.as_deref(), Some("page-alice"));
+        assert_eq!(
+            accounts[0].thumb.as_deref(),
+            Some("https://example/alice.jpg")
+        );
+        assert_eq!(accounts[1].name, "Bob");
+        assert_eq!(accounts[1].email, "bob@example.com");
+        assert_eq!(accounts[1].page_id.as_deref(), Some("page-bob"));
+        let first = parse_account_switcher_info(&body).expect("first");
+        assert_eq!(first.name, "Alice");
+        assert!(parse_account_switcher_accounts("not json").is_empty());
     }
 }
