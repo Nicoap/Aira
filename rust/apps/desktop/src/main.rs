@@ -40,7 +40,7 @@ use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_
 use aira_core::{
     app_data_dir, create_backup_with_queue_and_downloads, download_to_file_cancellable,
     generate_local_mix, is_cancel_error, restore_backup, AppSettings, Card, CardKind, Catalog,
-    HomeFeed, LikeStatus, ResolvedMedia, Store, Track,
+    HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
 use aira_ui::{
@@ -55,6 +55,7 @@ const ROW_COVER_SIZE: u32 = 96;
 const NOW_COVER_SIZE: u32 = 360;
 const DETAIL_COVER_SIZE: u32 = 320;
 const BACKDROP_SIZE: u32 = 64;
+const AUTHOR_THUMB_SIZE: u32 = 176;
 
 fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
@@ -487,6 +488,8 @@ fn main() -> anyhow::Result<()> {
         queue_index: saved_queue.as_ref().and_then(|q| q.index),
         play_seq: 0,
         rating_status_seq: 0,
+        song_info_seq: 0,
+        song_info_cache: HashMap::new(),
         image_cache: HashMap::new(),
         requested_images: HashSet::new(),
         image_tx: image_queue,
@@ -530,6 +533,7 @@ fn main() -> anyhow::Result<()> {
         ended: false,
         now_cover_key: None,
         now_backdrop_key: None,
+        now_author_key: None,
         detail_cover_key: None,
         last_position_text: restored_pos_text.clone(),
         last_duration_text: restored_dur_text.clone(),
@@ -625,6 +629,7 @@ fn main() -> anyhow::Result<()> {
             ui.set_disliked(st.store.is_disliked(&track.id));
             st.request_now_images(&ui);
             st.request_remote_rating(&track);
+            st.request_song_info(&ui, &track);
         }
         st.refresh_library(&ui);
         st.refresh_local_playlists(&ui);
@@ -3132,6 +3137,11 @@ enum UiEvent {
         rating: LikeStatus,
         result: Result<(), String>,
     },
+    SongInfo {
+        seq: u64,
+        track_id: String,
+        result: Result<SongInfo, String>,
+    },
     LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
 }
@@ -3384,6 +3394,8 @@ struct AppState {
     queue_index: Option<usize>,
     play_seq: u64,
     rating_status_seq: u64,
+    song_info_seq: u64,
+    song_info_cache: HashMap<String, SongInfo>,
     image_cache: HashMap<String, Image>,
     requested_images: HashSet<String>,
     image_tx: Arc<ImageQueue>,
@@ -3427,6 +3439,7 @@ struct AppState {
     ended: bool,
     now_cover_key: Option<String>,
     now_backdrop_key: Option<String>,
+    now_author_key: Option<String>,
     detail_cover_key: Option<String>,
     last_position_text: String,
     last_duration_text: String,
@@ -4920,6 +4933,46 @@ impl AppState {
         });
     }
 
+    /// Fetch YouTube song metadata for the Now Playing Description tab.
+    /// Responses are guarded by `song_info_seq`; session cache hits apply
+    /// immediately without another network round trip.
+    fn request_song_info(&mut self, ui: &AppWindow, track: &Track) {
+        let track_id = track.id.trim().to_string();
+        if track_id.is_empty() {
+            return;
+        }
+        self.song_info_seq += 1;
+        let seq = self.song_info_seq;
+        let artist_unknown = track.artists.trim().is_empty();
+        self.now_author_key = None;
+        if let Some(info) = self.song_info_cache.get(&track_id).cloned() {
+            let (thumb, key) = Self::cover_for(
+                &mut self.image_cache,
+                &mut self.requested_images,
+                &self.image_tx,
+                info.author_thumbnail.as_deref(),
+                AUTHOR_THUMB_SIZE,
+                false,
+            );
+            self.now_author_key = key;
+            apply_song_info_metadata(ui, &info, thumb, artist_unknown);
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .song_info(&track_id)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::SongInfo {
+                seq,
+                track_id,
+                result,
+            });
+        });
+    }
+
     fn push_remote_ratings(&mut self, items: Vec<(Track, LikeStatus)>) {
         if items.is_empty() || !self.account_has_cookie() {
             return;
@@ -5862,6 +5915,46 @@ impl AppState {
                     ui.set_status_text(format!("YouTube Music rating sync failed: {e}").into());
                 }
             }
+            UiEvent::SongInfo {
+                seq,
+                track_id,
+                result,
+            } => {
+                if !song_info_event_is_current(
+                    seq,
+                    self.song_info_seq,
+                    self.current_track.as_ref().map(|t| t.id.as_str()),
+                    &track_id,
+                ) {
+                    return;
+                }
+                match result {
+                    Ok(info) => {
+                        let (thumb, key) = Self::cover_for(
+                            &mut self.image_cache,
+                            &mut self.requested_images,
+                            &self.image_tx,
+                            info.author_thumbnail.as_deref(),
+                            AUTHOR_THUMB_SIZE,
+                            false,
+                        );
+                        self.now_author_key = key;
+                        let artist_unknown = self
+                            .current_track
+                            .as_ref()
+                            .map(|t| t.artists.trim().is_empty())
+                            .unwrap_or(false);
+                        apply_song_info_metadata(ui, &info, thumb, artist_unknown);
+                        if self.song_info_cache.len() >= 256
+                            && !self.song_info_cache.contains_key(&track_id)
+                        {
+                            self.song_info_cache.clear();
+                        }
+                        self.song_info_cache.insert(track_id, info);
+                    }
+                    Err(e) => eprintln!("[songinfo] {track_id}: {e}"),
+                }
+            }
             UiEvent::GenrePage { seq, result } => {
                 if seq != self.genre_seq {
                     return;
@@ -6163,6 +6256,9 @@ impl AppState {
                 self.stats_tracks.apply_image(&key, &image);
                 if self.detail_cover_key.as_deref() == Some(key.as_str()) {
                     ui.set_detail_cover(image.clone());
+                }
+                if self.now_author_key.as_deref() == Some(key.as_str()) {
+                    ui.set_now_author_thumbnail(image.clone());
                 }
                 if self.now_cover_key.as_deref() == Some(key.as_str()) {
                     ui.set_now_cover(image.clone());
@@ -6923,6 +7019,7 @@ impl AppState {
         ui.set_now_title(track.title.clone().into());
         ui.set_now_track_id(now_track_id_for(&track.id).into());
         apply_now_metadata(ui, &track);
+        self.request_song_info(ui, &track);
         let liked = self.store.is_liked(&track.id);
         ui.set_liked(liked);
         ui.set_disliked(self.store.is_disliked(&track.id));
@@ -7623,6 +7720,7 @@ impl AppState {
                         ui.set_disliked(self.store.is_disliked(&track.id));
                         self.request_now_images(ui);
                         self.request_remote_rating(&track);
+                        self.request_song_info(ui, &track);
                     } else {
                         ui.set_now_title("Select a track".into());
                         ui.set_now_track_id("".into());
@@ -8211,6 +8309,44 @@ fn apply_now_metadata(ui: &AppWindow, track: &Track) {
     ui.set_now_description(desc.into());
 }
 
+/// A song-info response is applied only when it belongs to the latest request
+/// and its track is still the current one (stale responses are dropped).
+fn song_info_event_is_current(
+    seq: u64,
+    current_seq: u64,
+    current_track_id: Option<&str>,
+    response_track_id: &str,
+) -> bool {
+    seq == current_seq && current_track_id == Some(response_track_id)
+}
+
+/// Apply real YouTube song metadata to the Now Playing Description / Song info
+/// properties. Unknown fields stay empty (hidden by the UI) instead of fake
+/// placeholders; the track-derived author fallback is only replaced when the
+/// metadata carries an author.
+fn apply_song_info_metadata(
+    ui: &AppWindow,
+    info: &SongInfo,
+    author_thumbnail: Image,
+    track_artist_unknown: bool,
+) {
+    let fields = info.ui_fields();
+    if !fields.author.is_empty() {
+        if track_artist_unknown {
+            ui.set_now_artist(fields.author.clone().into());
+            ui.set_now_subtitle(fields.author.clone().into());
+        }
+        ui.set_now_author(fields.author.into());
+    }
+    ui.set_now_author_subs(fields.author_subs.into());
+    ui.set_now_upload_date(fields.upload_date.into());
+    ui.set_now_view_count(fields.view_count.into());
+    ui.set_now_like_count(fields.like_count.into());
+    ui.set_now_dislike_count(fields.dislike_count.into());
+    ui.set_now_info_description(fields.description.into());
+    ui.set_now_author_thumbnail(author_thumbnail);
+}
+
 fn clear_now_metadata(ui: &AppWindow) {
     ui.set_now_subtitle("Aira".into());
     ui.set_now_artist("".into());
@@ -8301,6 +8437,41 @@ mod tests {
         assert!(!is_current_request(second, first));
         assert!(is_current_request(second, second));
         assert!(!is_current_request(second, third));
+    }
+
+    #[test]
+    fn song_info_events_require_current_sequence_and_track() {
+        assert!(song_info_event_is_current(2, 2, Some("v1"), "v1"));
+        // Older response after a newer request/track change.
+        assert!(!song_info_event_is_current(1, 2, Some("v1"), "v1"));
+        // Same sequence but track changed / playback stopped.
+        assert!(!song_info_event_is_current(2, 2, Some("v2"), "v1"));
+        assert!(!song_info_event_is_current(2, 2, None, "v1"));
+    }
+
+    #[test]
+    fn song_info_ui_fields_format_real_values_only() {
+        let mut info = SongInfo::new("v1");
+        let empty = info.ui_fields();
+        assert!(empty.view_count.is_empty());
+        assert!(empty.like_count.is_empty());
+        assert!(empty.dislike_count.is_empty());
+        assert!(empty.author.is_empty());
+        info.author = Some("Rick Astley".into());
+        info.subscribers = Some("4.57M subscribers".into());
+        info.upload_date = Some("Oct 24, 2009".into());
+        info.description = Some("Official video".into());
+        info.view_count = Some(1_848_531_444);
+        info.likes = Some(19_594_515);
+        info.dislikes = Some(524_304);
+        let ui = info.ui_fields();
+        assert_eq!(ui.author, "Rick Astley");
+        assert_eq!(ui.author_subs, "4.57M subscribers");
+        assert_eq!(ui.upload_date, "Oct 24, 2009");
+        assert_eq!(ui.view_count, "1,848,531,444");
+        assert_eq!(ui.like_count, "19,594,515");
+        assert_eq!(ui.dislike_count, "524,304");
+        assert_eq!(ui.description, "Official video");
     }
 
     #[test]
