@@ -282,6 +282,7 @@ fn main() -> anyhow::Result<()> {
         window_dirty_since: None,
         last_saved_floating: Some(restored_floating),
         pending_search_focus: false,
+        library_refresh_at: None,
         last_tray_toggle: Instant::now() - Duration::from_secs(10),
         last_tray_hide: None,
         scrobble,
@@ -931,9 +932,7 @@ fn install_callbacks(
                 s.current_page = "home".into();
                 ui.set_active_page("home".into());
                 if already_home {
-                    s.fetch_home(&ui);
-                    s.fetch_genres(&ui);
-                    ui.set_status_text("Refreshing Home...".into());
+                    s.begin_refresh_home(&ui);
                 }
             }
         });
@@ -967,8 +966,7 @@ fn install_callbacks(
                 s.refresh_library(&ui);
                 s.refresh_local_playlists(&ui);
                 if already_library {
-                    s.refresh_statistics(&ui);
-                    ui.set_status_text("Library refreshed".into());
+                    s.begin_refresh_library(&ui);
                 }
             }
         });
@@ -2257,9 +2255,7 @@ fn install_callbacks(
         ui.on_refresh_home(move || {
             if let Some(ui) = w.upgrade() {
                 let s = st.borrow();
-                s.fetch_home(&ui);
-                s.fetch_genres(&ui);
-                ui.set_status_text("Refreshing Home...".into());
+                s.begin_refresh_home(&ui);
             }
         });
     }
@@ -2269,10 +2265,7 @@ fn install_callbacks(
         ui.on_refresh_library(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                s.refresh_library(&ui);
-                s.refresh_local_playlists(&ui);
-                s.refresh_statistics(&ui);
-                ui.set_status_text("Library refreshed".into());
+                s.begin_refresh_library(&ui);
             }
         });
     }
@@ -2281,8 +2274,7 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_retry_home(move || {
             if let Some(ui) = w.upgrade() {
-                st.borrow().fetch_home(&ui);
-                st.borrow().fetch_genres(&ui);
+                st.borrow().begin_refresh_home(&ui);
             }
         });
     }
@@ -2880,6 +2872,7 @@ struct AppState {
     window_dirty_since: Option<Instant>,
     last_saved_floating: Option<platform_win::WindowState>,
     pending_search_focus: bool,
+    library_refresh_at: Option<Instant>,
     last_tray_toggle: Instant,
     last_tray_hide: Option<Instant>,
 }
@@ -4011,6 +4004,20 @@ impl AppState {
         ui.set_status_text(if play_next { "Will play next".into() } else { "Added to queue".into() });
     }
 
+    fn begin_refresh_home(&self, ui: &AppWindow) {
+        ui.set_home_refreshing(true);
+        self.fetch_home(ui);
+        self.fetch_genres(ui);
+    }
+
+    fn begin_refresh_library(&mut self, ui: &AppWindow) {
+        self.refresh_library(ui);
+        self.refresh_local_playlists(ui);
+        self.refresh_statistics(ui);
+        self.library_refresh_at = Some(Instant::now());
+        ui.set_library_refreshing(true);
+    }
+
     fn fetch_home(&self, ui: &AppWindow) {
         ui.set_is_loading(true);
         let catalog = self.catalog.clone();
@@ -4409,6 +4416,7 @@ impl AppState {
         match event {
             UiEvent::Home(result) => {
                 ui.set_is_loading(false);
+                ui.set_home_refreshing(false);
                 match result {
                     Ok(feed) => {
                         self.set_card_list(ListRef::Quick, &feed.quick_picks, ROW_COVER_SIZE);
@@ -4920,6 +4928,12 @@ impl AppState {
     }
 
     fn tick_integrations(&mut self, ui: &AppWindow) {
+        if let Some(at) = self.library_refresh_at {
+            if at.elapsed() >= Duration::from_millis(700) {
+                self.library_refresh_at = None;
+                ui.set_library_refreshing(false);
+            }
+        }
         if self.island.is_some() {
             self.sync_island();
         }

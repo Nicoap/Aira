@@ -2378,6 +2378,19 @@ component Spinner inherits Rectangle {
     }
 }
 
+component RefreshIndicator inherits Rectangle {
+    in property <bool> refreshing: false;
+    width: 42px;
+    height: 42px;
+    opacity: root.refreshing ? 1.0 : 0.0;
+    border-radius: 21px;
+    background: Theme.surface-container-high;
+    border-width: 1px;
+    border-color: Theme.outline-variant;
+    clip: false;
+    Spinner { x: 9px; y: 9px; size: 24px; tint: Theme.primary; }
+}
+
 component MiniPlayerBar inherits Rectangle {
     in property <bool> is-playing: false;
     in property <bool> loading: false;
@@ -2830,6 +2843,8 @@ export component AppWindow inherits Window {
     Timer { interval: 3s; running: root.toast-running; triggered => { root.toast-running = false; } }
     in property <string> active-page: "home";
     in property <bool> is-loading: false;
+    in-out property <bool> home-refreshing: false;
+    in-out property <bool> library-refreshing: false;
     in property <bool> is-playing: false;
     in property <bool> liked: false;
     in property <bool> now-visible: false;
@@ -3477,6 +3492,13 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            RefreshIndicator {
+                                x: (parent.width - self.width) / 2;
+                                y: root.home-refreshing ? 12px : -46px;
+                                refreshing: root.home-refreshing;
+                                animate y { duration: 200ms; easing: ease-out; }
+                                animate opacity { duration: 160ms; easing: ease-out; }
+                            }
                             ScrollView {
                                 x: 0; y: 112px;
                                 width: 100%; height: parent.height - 112px;
@@ -4151,6 +4173,13 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            RefreshIndicator {
+                                x: (parent.width - self.width) / 2;
+                                y: root.library-refreshing ? 12px : -46px;
+                                refreshing: root.library-refreshing;
+                                animate y { duration: 200ms; easing: ease-out; }
+                                animate opacity { duration: 160ms; easing: ease-out; }
+                            }
                             ScrollView {
                                 x: 0; y: 104px;
                                 width: 100%; height: parent.height - 104px;
@@ -6905,7 +6934,7 @@ export component IslandWindow inherits Window {
     always-on-top: true;
     width: root.expanded ? 424px : 264px;
     height: root.expanded ? 178px : 36px;
-    background: root.bg-color;
+    background: transparent;
 
     in-out property <bool> expanded: false;
     in-out property <bool> hover-mode: true;
@@ -7017,7 +7046,10 @@ export component IslandWindow inherits Window {
     if !root.expanded : Rectangle {
         x: 0; y: 0; width: 100%; height: 100%;
         background: root.bg-color;
-        border-radius: 18px;
+        border-top-left-radius: 0px;
+        border-top-right-radius: 0px;
+        border-bottom-left-radius: 18px;
+        border-bottom-right-radius: 18px;
 
         HorizontalLayout {
             x: 0; y: 0; width: 100%; height: 100%;
@@ -7087,7 +7119,10 @@ export component IslandWindow inherits Window {
     if root.expanded : Rectangle {
         x: 0; y: 0; width: 100%; height: 100%;
         background: root.bg-color;
-        border-radius: 24px;
+        border-top-left-radius: 0px;
+        border-top-right-radius: 0px;
+        border-bottom-left-radius: 24px;
+        border-bottom-right-radius: 24px;
 
         // Live waveform / bottom accent line.
         Rectangle {
