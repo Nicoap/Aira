@@ -45,6 +45,49 @@ pub struct Catalog {
     direct_stream: AtomicBool,
 }
 
+/// Map a persisted Aira locale code (e.g. `zh-Hant-TW`, `iw-IL`, `ru-RU`) to rustypipe's
+/// [`Language`]. rustypipe cannot parse `zh-Hant-TW` directly (it only knows `zh-TW`), and its
+/// `FromStr` strips subtags from the right, so explicit aliases are needed for the old app's
+/// BCP-47 tags. Unknown locales fall back to English instead of Russian.
+fn parse_content_language(language_code: &str) -> Language {
+    let raw = language_code.trim().replace('_', "-");
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "zh-hant-tw" | "zh-tw" | "zh-hant" | "zh-hk" | "zh-mo" => Language::ZhTw,
+        "zh-cn" | "zh-hans" | "zh-sg" | "zh" => Language::ZhCn,
+        "he-il" | "he" => Language::Iw,
+        "in-id" | "in" => Language::Id,
+        "pt-pt" => Language::PtPt,
+        _ => raw.parse::<Language>().unwrap_or(Language::En),
+    }
+}
+
+/// Map a persisted content-country code (`gl`) to rustypipe's [`Country`]. Falls back to the
+/// legacy default region `VN` only when the value is empty or unknown.
+fn parse_content_country(country_code: &str) -> Country {
+    let normalized = country_code.trim().to_ascii_uppercase();
+    if normalized.is_empty() {
+        return Country::Vn;
+    }
+    normalized.parse::<Country>().unwrap_or(Country::Vn)
+}
+
+/// Compute YouTube Music's `hl` (content language) and `gl` (content region) codes for the
+/// persisted locale/region pair, matching the old Kotlin `YouTubeLocale(location, language[0..2])`.
+pub fn locale_hl_gl(language_code: &str, country_code: &str) -> (String, String) {
+    let hl = language_code
+        .trim()
+        .replace('_', "-")
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hl = if hl.is_empty() { "en".to_string() } else { hl };
+    let gl = country_code.trim().to_ascii_uppercase();
+    let gl = if gl.is_empty() { "VN".to_string() } else { gl };
+    (hl, gl)
+}
+
 impl Catalog {
     pub fn new(storage_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(storage_dir)?;
@@ -89,14 +132,9 @@ impl Catalog {
         country_code: &str,
     ) -> Result<Self> {
         std::fs::create_dir_all(storage_dir)?;
-        let hl = language_code
-            .split(['-', '_'])
-            .next()
-            .unwrap_or(language_code)
-            .to_ascii_lowercase();
-        let gl = country_code.to_ascii_uppercase();
-        let language = language_code.parse::<Language>().unwrap_or(Language::Ru);
-        let country = country_code.parse::<Country>().unwrap_or(Country::Ru);
+        let (hl, gl) = locale_hl_gl(language_code, country_code);
+        let language = parse_content_language(language_code);
+        let country = parse_content_country(country_code);
         let rp = RustyPipe::builder()
             .storage_dir(storage_dir)
             .lang(language)
@@ -1877,5 +1915,41 @@ mod tests {
         catalog.set_direct_stream(false);
         assert!(!catalog.direct_stream_enabled());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_locale_maps_supported_codes_without_falling_back_to_russian() {
+        use crate::settings::SUPPORTED_LANGUAGE_CODES;
+        for code in SUPPORTED_LANGUAGE_CODES {
+            let language = parse_content_language(code);
+            if *code != "ru-RU" {
+                assert_ne!(language, Language::Ru, "{code} must not fall back to Russian");
+            }
+        }
+        assert_eq!(parse_content_language("ru-RU"), Language::Ru);
+        assert_eq!(parse_content_language("en-US"), Language::En);
+        assert_eq!(parse_content_language("zh-Hant-TW"), Language::ZhTw);
+        assert_eq!(parse_content_language("zh-TW"), Language::ZhTw);
+        assert_eq!(parse_content_language("zh-CN"), Language::ZhCn);
+        assert_eq!(parse_content_language("iw-IL"), Language::Iw);
+        assert_eq!(parse_content_language("he-IL"), Language::Iw);
+        assert_eq!(parse_content_language("id-ID"), Language::Id);
+        assert_eq!(parse_content_language("pt-PT"), Language::PtPt);
+        assert_eq!(parse_content_language("xx-YY"), Language::En);
+        assert_eq!(parse_content_language(""), Language::En);
+    }
+
+    #[test]
+    fn content_locale_hl_gl_codes_match_old_youtube_locale() {
+        assert_eq!(locale_hl_gl("ru-RU", "RU"), ("ru".into(), "RU".into()));
+        assert_eq!(locale_hl_gl("en-US", "US"), ("en".into(), "US".into()));
+        assert_eq!(locale_hl_gl("zh-Hant-TW", "TW"), ("zh".into(), "TW".into()));
+        assert_eq!(locale_hl_gl("pt-PT", "PT"), ("pt".into(), "PT".into()));
+        assert_eq!(locale_hl_gl("iw-IL", "IL"), ("iw".into(), "IL".into()));
+        assert_eq!(locale_hl_gl("ru_RU", "ru"), ("ru".into(), "RU".into()));
+        assert_eq!(locale_hl_gl("", ""), ("en".into(), "VN".into()));
+        assert_eq!(parse_content_country("us"), Country::Us);
+        assert_eq!(parse_content_country(""), Country::Vn);
+        assert_eq!(parse_content_country("not-a-country"), Country::Vn);
     }
 }

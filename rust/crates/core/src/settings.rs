@@ -2493,4 +2493,25 @@ mod tests {
         assert_eq!(reset.appearance.background_image, "");
         assert_eq!(reset.appearance.background_opacity, 0.85);
     }
+
+    #[test]
+    fn language_and_content_country_persist_across_save_load() {
+        let (store, dir) = temp_store();
+        let mut s = AppSettings::default();
+        s.content.language = "ru-RU".into();
+        s.content.location = "RU".into();
+        s.save(&store).expect("save");
+        let loaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert_eq!(loaded.content.language, "ru-RU");
+        assert_eq!(loaded.content.location, "RU");
+        // Switching back to English persists too (catalog rebuild relies on this value).
+        s.content.language = "en-US".into();
+        s.content.location = "US".into();
+        s.save(&store).expect("save");
+        let loaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert_eq!(loaded.content.language, "en-US");
+        assert_eq!(loaded.content.location, "US");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
