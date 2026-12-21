@@ -2082,6 +2082,84 @@ component SidePane inherits Rectangle {
     }
 }
 
+// Custom background photo/GIF layer: source aspect + fit mode (cover/contain/tile) + zoom + pan.
+// Mirrors `aira_core::background_fit::background_rect` so slider ticks only update layout
+// (no host-side re-decode/re-blur). Used for both the full-window backdrop and the Settings
+// preview thumbnail so the preview matches the live result, including theme scrim/opacity.
+component BackgroundPhoto inherits Rectangle {
+    in property <image> photo;
+    in property <float> photo-aspect: 1.7777778;
+    in property <string> fit: "cover";
+    in property <float> photo-scale: 1.0;
+    in property <float> offset-x: 0.0;
+    in property <float> offset-y: 0.0;
+    in property <float> photo-opacity: 0.85;
+    in property <color> theme-background: #0F0E27;
+    in property <float> scrim-alpha: 0.5;
+
+    property <float> safe-aspect: root.photo-aspect > 0.01 ? root.photo-aspect : 1.7777778;
+    property <bool> viewport-wider: root.width > root.height * root.safe-aspect;
+    property <length> cover-w: root.viewport-wider ? root.width : root.height * root.safe-aspect;
+    property <length> cover-h: root.viewport-wider ? root.width / root.safe-aspect : root.height;
+    property <length> contain-w: root.viewport-wider ? root.height * root.safe-aspect : root.width;
+    property <length> contain-h: root.viewport-wider ? root.height : root.width / root.safe-aspect;
+    property <length> base-w: root.fit == "contain" ? root.contain-w : root.cover-w;
+    property <length> base-h: root.fit == "contain" ? root.contain-h : root.cover-h;
+    property <length> photo-w: root.base-w * root.photo-scale;
+    property <length> photo-h: root.base-h * root.photo-scale;
+    property <length> photo-x: (root.width - root.photo-w) / 2 + ((root.photo-w - root.width) * root.offset-x) / 2;
+    property <length> photo-y: (root.height - root.photo-h) / 2 + ((root.photo-h - root.height) * root.offset-y) / 2;
+    // Tile grid (8x8, mirrors background_tile_cell): the cell keeps the image aspect and is
+    // clamped so the grid with up to half-cell phase offset still covers the viewport.
+    property <length> tile-w: max(root.contain-w * root.photo-scale, max(root.width / 6.5, (root.height * root.safe-aspect) / 6.5));
+    property <length> tile-h: root.tile-w / root.safe-aspect;
+    property <length> tile-x0: (root.offset-x * root.tile-w) / 2 - root.tile-w;
+    property <length> tile-y0: (root.offset-y * root.tile-h) / 2 - root.tile-h;
+    property <[float]> tile-slots: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+
+    clip: true;
+    background: root.theme-background;
+    if root.fit == "tile" : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: transparent;
+        for ty in root.tile-slots : Rectangle {
+            x: 0;
+            y: root.tile-y0 + ty * root.tile-h;
+            width: 100%;
+            height: root.tile-h;
+            background: transparent;
+            for tx in root.tile-slots : Image {
+                visible: (root.tile-x0 + tx * root.tile-w) < root.width
+                    && (root.tile-x0 + (tx + 1.0) * root.tile-w) > 0px
+                    && (root.tile-y0 + ty * root.tile-h) < root.height
+                    && (root.tile-y0 + (ty + 1.0) * root.tile-h) > 0px;
+                x: root.tile-x0 + tx * root.tile-w;
+                y: 0;
+                width: root.tile-w;
+                height: root.tile-h;
+                source: root.photo;
+                image-fit: fill;
+                opacity: root.photo-opacity;
+            }
+        }
+    }
+    if root.fit != "tile" : Image {
+        x: root.photo-x;
+        y: root.photo-y;
+        width: root.photo-w;
+        height: root.photo-h;
+        source: root.photo;
+        image-fit: fill;
+        opacity: root.photo-opacity;
+    }
+    // Readability scrim over the photo; pages become transparent while bg-active so the image
+    // is composited exactly once underneath the whole shell.
+    Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: root.theme-background.with-alpha(root.scrim-alpha);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Now Playing panel (compact 35% column and maximized content-area overlay).
 // ---------------------------------------------------------------------------
@@ -2112,6 +2190,17 @@ component NowPlayingPanel inherits Rectangle {
     in property <image> cover;
     in property <image> backdrop;
     in property <bool> blur-background: true;
+    // Maximized-only custom photo/GIF backdrop, layered on top of the opaque themed panel base.
+    // Compact mode keeps its transparent root over the shell's full-window background layer.
+    in property <bool> custom-background: false;
+    in property <image> background-photo;
+    in property <float> background-photo-aspect: 1.7777778;
+    in property <string> background-fit: "cover";
+    in property <float> background-photo-scale: 1.0;
+    in property <float> background-offset-x: 0.0;
+    in property <float> background-offset-y: 0.0;
+    in property <float> background-photo-opacity: 0.85;
+    in property <float> background-scrim-alpha: 0.50;
     in property <string> np-tab: "queue";
     in-out property <bool> description-tab: false;
     in property <string> lyrics-text: "";
@@ -2157,9 +2246,17 @@ component NowPlayingPanel inherits Rectangle {
     callback start-radio();
 
     property <string> active-tab: root.description-tab ? "description" : (root.np-tab == "lyrics" ? "lyrics" : "queue");
+    // Maximized body metrics (Kotlin NowPlayingMaximizedScreen): 40 dp horizontal padding,
+    // 56 dp gap and 0.85 / 1.15 weights => 42.5% / 57.5% of the remaining content width.
+    // Computed explicitly so content preferred widths can never collapse the right SidePane.
+    property <length> max-content-w: max(0px, root.width - 136px);
+    property <length> max-left-w: max(0px, root.max-content-w * 0.425);
+    property <length> max-right-w: max(0px, root.max-content-w * 0.575);
     width: 100%;
     height: 100%;
-    background: Theme.bg-active ? #00000000 : Theme.background;
+    // Compact panel keeps the shell's custom background visible through a transparent root;
+    // maximized panel always paints an opaque themed base (Kotlin panel .background(background)).
+    background: root.compact ? (Theme.bg-active ? #00000000 : Theme.background) : Theme.background;
     border-radius: root.compact ? 12px : 0px;
     clip: true;
 
@@ -2176,6 +2273,20 @@ component NowPlayingPanel inherits Rectangle {
         width: 100%;
         height: root.compact ? 46% : 55%;
         background: @radial-gradient(circle, root.glow-color.with-alpha(root.compact ? 0.26 : 0.18) 0%, transparent 70%);
+    }
+    // Custom photo/GIF sits ON TOP of the opaque maximized base (with its own readability scrim),
+    // covering the blurred-cover/glow layers so the user's image is actually visible.
+    if !root.compact && root.custom-background : BackgroundPhoto {
+        x: 0; y: 0; width: 100%; height: 100%;
+        photo: root.background-photo;
+        photo-aspect: root.background-photo-aspect;
+        fit: root.background-fit;
+        photo-scale: root.background-photo-scale;
+        offset-x: root.background-offset-x;
+        offset-y: root.background-offset-y;
+        photo-opacity: root.background-photo-opacity;
+        theme-background: Theme.background;
+        scrim-alpha: root.background-scrim-alpha;
     }
 
     VerticalLayout {
@@ -2426,20 +2537,25 @@ component NowPlayingPanel inherits Rectangle {
         }
 
         // Maximized body: 0.85 left player / 1.15 right side pane, 56 dp gap.
-        if !root.compact : HorizontalLayout {
+        // Positions/widths are explicit (see max-left-w / max-right-w) so long content can never
+        // change the Kotlin Row weights or collapse the SidePane.
+        if !root.compact : Rectangle {
             vertical-stretch: 1;
             width: 100%;
-            padding-left: 40px;
-            padding-right: 40px;
-            padding-bottom: 32px;
-            spacing: 56px;
-            alignment: stretch;
+            background: transparent;
 
-            VerticalLayout {
-                horizontal-stretch: 85;
-                vertical-stretch: 1;
-                min-width: 0px;
-                spacing: 0px;
+            Rectangle {
+                x: 40px;
+                y: 0;
+                width: root.max-left-w;
+                height: 100%;
+                clip: true;
+                background: transparent;
+
+                VerticalLayout {
+                    x: 0; y: 0;
+                    width: 100%; height: 100%;
+                    spacing: 0px;
 
                 Rectangle {
                     width: 100%;
@@ -2647,12 +2763,14 @@ component NowPlayingPanel inherits Rectangle {
                         changed(v) => { root.set-volume(v); }
                     }
                 }
+                }
             }
 
             Rectangle {
-                horizontal-stretch: 115;
-                vertical-stretch: 1;
-                min-width: 0px;
+                x: 40px + root.max-left-w + 56px;
+                y: 0;
+                width: root.max-right-w;
+                height: 100%;
                 border-radius: 12px;
                 background: Theme.surface;
                 clip: true;
@@ -3276,84 +3394,6 @@ component SearchInput inherits TextInput {
     changed focus-tick => { self.focus(); }
 }
 
-// Custom background photo/GIF layer: source aspect + fit mode (cover/contain/tile) + zoom + pan.
-// Mirrors `aira_core::background_fit::background_rect` so slider ticks only update layout
-// (no host-side re-decode/re-blur). Used for both the full-window backdrop and the Settings
-// preview thumbnail so the preview matches the live result, including theme scrim/opacity.
-component BackgroundPhoto inherits Rectangle {
-    in property <image> photo;
-    in property <float> photo-aspect: 1.7777778;
-    in property <string> fit: "cover";
-    in property <float> photo-scale: 1.0;
-    in property <float> offset-x: 0.0;
-    in property <float> offset-y: 0.0;
-    in property <float> photo-opacity: 0.85;
-    in property <color> theme-background: #0F0E27;
-    in property <float> scrim-alpha: 0.5;
-
-    property <float> safe-aspect: root.photo-aspect > 0.01 ? root.photo-aspect : 1.7777778;
-    property <bool> viewport-wider: root.width > root.height * root.safe-aspect;
-    property <length> cover-w: root.viewport-wider ? root.width : root.height * root.safe-aspect;
-    property <length> cover-h: root.viewport-wider ? root.width / root.safe-aspect : root.height;
-    property <length> contain-w: root.viewport-wider ? root.height * root.safe-aspect : root.width;
-    property <length> contain-h: root.viewport-wider ? root.height : root.width / root.safe-aspect;
-    property <length> base-w: root.fit == "contain" ? root.contain-w : root.cover-w;
-    property <length> base-h: root.fit == "contain" ? root.contain-h : root.cover-h;
-    property <length> photo-w: root.base-w * root.photo-scale;
-    property <length> photo-h: root.base-h * root.photo-scale;
-    property <length> photo-x: (root.width - root.photo-w) / 2 + ((root.photo-w - root.width) * root.offset-x) / 2;
-    property <length> photo-y: (root.height - root.photo-h) / 2 + ((root.photo-h - root.height) * root.offset-y) / 2;
-    // Tile grid (8x8, mirrors background_tile_cell): the cell keeps the image aspect and is
-    // clamped so the grid with up to half-cell phase offset still covers the viewport.
-    property <length> tile-w: max(root.contain-w * root.photo-scale, max(root.width / 6.5, (root.height * root.safe-aspect) / 6.5));
-    property <length> tile-h: root.tile-w / root.safe-aspect;
-    property <length> tile-x0: (root.offset-x * root.tile-w) / 2 - root.tile-w;
-    property <length> tile-y0: (root.offset-y * root.tile-h) / 2 - root.tile-h;
-    property <[float]> tile-slots: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-
-    clip: true;
-    background: root.theme-background;
-    if root.fit == "tile" : Rectangle {
-        x: 0; y: 0; width: 100%; height: 100%;
-        background: transparent;
-        for ty in root.tile-slots : Rectangle {
-            x: 0;
-            y: root.tile-y0 + ty * root.tile-h;
-            width: 100%;
-            height: root.tile-h;
-            background: transparent;
-            for tx in root.tile-slots : Image {
-                visible: (root.tile-x0 + tx * root.tile-w) < root.width
-                    && (root.tile-x0 + (tx + 1.0) * root.tile-w) > 0px
-                    && (root.tile-y0 + ty * root.tile-h) < root.height
-                    && (root.tile-y0 + (ty + 1.0) * root.tile-h) > 0px;
-                x: root.tile-x0 + tx * root.tile-w;
-                y: 0;
-                width: root.tile-w;
-                height: root.tile-h;
-                source: root.photo;
-                image-fit: fill;
-                opacity: root.photo-opacity;
-            }
-        }
-    }
-    if root.fit != "tile" : Image {
-        x: root.photo-x;
-        y: root.photo-y;
-        width: root.photo-w;
-        height: root.photo-h;
-        source: root.photo;
-        image-fit: fill;
-        opacity: root.photo-opacity;
-    }
-    // Readability scrim over the photo; pages become transparent while bg-active so the image
-    // is composited exactly once underneath the whole shell.
-    Rectangle {
-        x: 0; y: 0; width: 100%; height: 100%;
-        background: root.theme-background.with-alpha(root.scrim-alpha);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // AppWindow
 // ---------------------------------------------------------------------------
@@ -3438,6 +3478,9 @@ export component AppWindow inherits Window {
     in-out property <float> background-offset-x: 0.0;
     in-out property <float> background-offset-y: 0.0;
     in-out property <float> background-image-aspect: 1.7777778;
+    // A custom background is only layered over the maximized/Zen base when a decoded image/frame
+    // is actually present (enabled-without-image keeps the plain opaque theme/black backdrop).
+    property <bool> custom-bg-photo-ready: root.background-image-enabled && root.background-image.width > 0 && root.background-image.height > 0;
 
     // ---- Mini player custom colors (old "Custom mini player theme") ----
     in-out property <bool> mini-theme-enabled: false;
@@ -7417,6 +7460,15 @@ export component AppWindow inherits Window {
                         cover: root.now-cover;
                         backdrop: root.now-backdrop;
                         blur-background: root.blur-player-background;
+                        custom-background: root.custom-bg-photo-ready;
+                        background-photo: root.background-image;
+                        background-photo-aspect: root.background-image-aspect;
+                        background-fit: root.background-fit;
+                        background-photo-scale: root.background-scale;
+                        background-offset-x: root.background-offset-x;
+                        background-offset-y: root.background-offset-y;
+                        background-photo-opacity: root.background-image-opacity;
+                        background-scrim-alpha: root.theme-dark ? 0.50 : 0.38;
                         np-tab: root.np-tab;
                         description-tab <=> root.np-description-tab;
                         lyrics-text: root.lyrics-text;
@@ -7530,10 +7582,12 @@ fullscreen => { root.enter-fullscreen(); }
     }
 
     // Maximized Now Playing overlay: full window, blocks pointer events underneath.
+    // Opaque themed base ALWAYS (no transparent window/underlying page leak with custom bg);
+    // the panel itself layers the custom photo/GIF on top of its own opaque base.
     Rectangle {
         visible: root.now-visible && root.now-maximized && !root.app-fullscreen;
         x: 0; y: 0; width: 100%; height: 100%;
-        background: Theme.bg-active ? #00000000 : Theme.background;
+        background: Theme.background;
         opacity: root.now-visible && root.now-maximized ? 1.0 : 0.0;
         animate opacity { duration: 190ms; easing: ease-out; }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
@@ -7566,6 +7620,15 @@ fullscreen => { root.enter-fullscreen(); }
             cover: root.now-cover;
             backdrop: root.now-backdrop;
             blur-background: root.blur-player-background;
+            custom-background: root.custom-bg-photo-ready;
+            background-photo: root.background-image;
+            background-photo-aspect: root.background-image-aspect;
+            background-fit: root.background-fit;
+            background-photo-scale: root.background-scale;
+            background-offset-x: root.background-offset-x;
+            background-offset-y: root.background-offset-y;
+            background-photo-opacity: root.background-image-opacity;
+            background-scrim-alpha: root.theme-dark ? 0.50 : 0.38;
             np-tab: root.np-tab;
             description-tab <=> root.np-description-tab;
             lyrics-text: root.lyrics-text;
@@ -7614,10 +7677,23 @@ fullscreen => { root.enter-fullscreen(); }
         x: 0; y: 0; width: 100%; height: 100%;
         background: #000000;
         clip: true;
-        // Solid opaque black base + full-window blocker: the shell and custom photo layer are
-        // hidden while fullscreen, so no settings/desktop pixels can show through the artwork.
+        // Solid opaque black base + full-window blocker: the shell and desktop pixels can never
+        // show through the Zen player. When a custom photo/GIF is enabled it is layered ON TOP of
+        // this opaque base (with its own readability scrim and the Zen gradient overlay below).
         Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #000000; }
-        Image {
+        if root.custom-bg-photo-ready : BackgroundPhoto {
+            x: 0; y: 0; width: 100%; height: 100%;
+            photo: root.background-image;
+            photo-aspect: root.background-image-aspect;
+            fit: root.background-fit;
+            photo-scale: root.background-scale;
+            offset-x: root.background-offset-x;
+            offset-y: root.background-offset-y;
+            photo-opacity: root.background-image-opacity;
+            theme-background: root.theme-background;
+            scrim-alpha: root.theme-dark ? 0.50 : 0.38;
+        }
+        if !root.custom-bg-photo-ready : Image {
             x: 0; y: 0; width: 100%; height: 100%;
             source: root.now-cover;
             image-fit: ImageFit.cover;
@@ -7625,7 +7701,9 @@ fullscreen => { root.enter-fullscreen(); }
         }
         Rectangle {
             x: 0; y: 0; width: 100%; height: 100%;
-            background: @linear-gradient(180deg, #000000E0 0%, #00000080 35%, #00000099 65%, #000000F0 100%);
+            background: root.custom-bg-photo-ready
+                ? @linear-gradient(180deg, #000000C0 0%, #00000059 32%, #00000066 62%, #000000D8 100%)
+                : @linear-gradient(180deg, #000000E0 0%, #00000080 35%, #00000099 65%, #000000F0 100%);
         }
         // Gesture surfaces: fill the empty Zen areas, block click-through to the hidden shell,
         // toggle controls on tap and seek ±5 s on double-tap (old FullscreenPlayer).
