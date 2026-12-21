@@ -808,6 +808,7 @@ fn main() -> anyhow::Result<()> {
         downloaded_tracks: CardList::new(),
         queue_list: CardList::new(),
         local_playlists: CardList::new(),
+        local_mix: CardList::new(),
         detail_tracks: CardList::new(),
         detail_cards: [CardList::new(), CardList::new(), CardList::new()],
         stats_artists: CardList::new(),
@@ -1544,6 +1545,11 @@ fn install_callbacks(
                     ui.set_active_page("detail".into());
                     return;
                 }
+                if target == "more-albums" || target == "recently-added" || target == "local-mix" {
+                    s.current_page = target.clone();
+                    ui.set_active_page(target.into());
+                    return;
+                }
                 s.current_page = target.clone();
                 ui.set_active_page(target.into());
                 if s.current_page == "library" {
@@ -2001,6 +2007,16 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut()
                     .activate_list(&ui, ListRef::Recent, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_local_mix(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::LocalMix, idx.max(0) as usize);
             }
         });
     }
@@ -3912,6 +3928,7 @@ struct AppState {
     downloaded_tracks: CardList,
     queue_list: CardList,
     local_playlists: CardList,
+    local_mix: CardList,
     detail_tracks: CardList,
     detail_cards: [CardList; 3],
     stats_artists: CardList,
@@ -4938,16 +4955,7 @@ impl AppState {
             }
             "home" => match value {
                 "local-mix" => {
-                    let seed = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(1);
-                    let mix = generate_local_mix(&self.store, seed, 25);
-                    if let Some(first) = mix.first().cloned() {
-                        self.play_track(ui, first, mix, 0);
-                    } else {
-                        ui.set_status_text(self.tr("local_mix_not_enough_history").into());
-                    }
+                    self.open_local_mix(ui);
                 }
                 "recent" => {
                     ui.set_active_page("library".into());
@@ -4958,6 +4966,11 @@ impl AppState {
                 }
                 _ => {}
             },
+            "local-mix" => {
+                if value == "refresh" {
+                    self.refresh_local_mix(ui);
+                }
+            }
             "local" => match value {
                 "rename" => {
                     if let Some(id) = self.detail_local_id {
@@ -5480,6 +5493,7 @@ impl AppState {
             "disliked" => Some(&mut self.disliked),
             "downloaded" => Some(&mut self.downloaded_tracks),
             "queue" => Some(&mut self.queue_list),
+            "local-mix" => Some(&mut self.local_mix),
             _ => None,
         }
     }
@@ -5494,6 +5508,7 @@ impl AppState {
             "disliked" => &self.disliked,
             "downloaded" => &self.downloaded_tracks,
             "queue" => &self.queue_list,
+            "local-mix" => &self.local_mix,
             _ => return None,
         };
         cl.entries.get(idx).and_then(|c| c.track.clone())
@@ -5535,6 +5550,7 @@ impl AppState {
         self.downloaded_tracks.sync_liked_from_store(store);
         self.queue_list.sync_liked_from_store(store);
         self.local_playlists.sync_liked_from_store(store);
+        self.local_mix.sync_liked_from_store(store);
         self.detail_tracks.sync_liked_from_store(store);
         for cards in &mut self.detail_cards {
             cards.sync_liked_from_store(store);
@@ -6129,6 +6145,7 @@ impl AppState {
             ListRef::DownloadedTracks => &mut self.downloaded_tracks,
             ListRef::Queue => &mut self.queue_list,
             ListRef::LocalPlaylists => &mut self.local_playlists,
+            ListRef::LocalMix => &mut self.local_mix,
             ListRef::DetailTracks => &mut self.detail_tracks,
             ListRef::DetailCards(i) if i < 3 => &mut self.detail_cards[i],
             ListRef::StatsArtists => &mut self.stats_artists,
@@ -6142,6 +6159,29 @@ impl AppState {
     fn set_track_list(&mut self, which: ListRef, tracks: &[Track], size: u32) {
         let cards: Vec<Card> = tracks.iter().cloned().map(card_from_track).collect();
         self.set_card_list(which, &cards, size);
+    }
+
+    /// (Re)build the local "For you" mix from local play history and show it on the
+    /// dedicated Local mix screen (old LocalMixScreen / LocalMixViewModel).
+    fn refresh_local_mix(&mut self, ui: &AppWindow) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let mix = generate_local_mix(&self.store, seed, 25);
+        self.set_track_list(ListRef::LocalMix, &mix, ROW_COVER_SIZE);
+        if mix.is_empty() {
+            ui.set_status_text(self.tr("local_mix_not_enough_history").into());
+        }
+    }
+
+    fn open_local_mix(&mut self, ui: &AppWindow) {
+        if self.current_page != "local-mix" {
+            self.page_stack.push(self.current_page.clone());
+        }
+        self.current_page = "local-mix".into();
+        self.refresh_local_mix(ui);
+        ui.set_active_page("local-mix".into());
     }
 
     fn refresh_library(&mut self, ui: &AppWindow) {
@@ -6838,6 +6878,7 @@ impl AppState {
             ListRef::DownloadedTracks => self.downloaded_tracks.entries.clone(),
             ListRef::Queue => self.queue_list.entries.clone(),
             ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
+            ListRef::LocalMix => self.local_mix.entries.clone(),
             ListRef::DetailTracks => self.detail_tracks.entries.clone(),
             ListRef::DetailCards(i) if i < 3 => self.detail_cards[i].entries.clone(),
             ListRef::StatsArtists => self.stats_artists.entries.clone(),
@@ -9659,6 +9700,7 @@ enum ListRef {
     DownloadedTracks,
     Queue,
     LocalPlaylists,
+    LocalMix,
     DetailTracks,
     DetailCards(usize),
     StatsArtists,

@@ -1875,3 +1875,9 @@ msgstr "Использовать машинный перевод YouTube timedte
 
 msgid "Weekly"
 msgstr "Еженедельно"
+
+msgid "Local mix"
+msgstr "Локальный микс"
+
+msgid "Not enough history for a local mix"
+msgstr "Недостаточно истории для локального микса"
