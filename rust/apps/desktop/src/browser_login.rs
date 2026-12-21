@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const START_URL: &str = "https://music.youtube.com/";
+// Original Kotlin Config.LOG_IN_URL: open Google's account sign-in directly
+// instead of landing on the YouTube Music home page first.
+const START_URL: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F%26feature%3D__FEATURE__&hl=en";
 // Header (56) + original sign-in hint strip (64) in logical pixels; the
 // embedded Chromium page is positioned inside the Rust login screen below
 // these two rows, like the original Compose WebView below its TopAppBar/hint.
