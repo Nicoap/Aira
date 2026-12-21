@@ -3290,6 +3290,8 @@ export component AppWindow inherits Window {
     in-out property <string> home-chip-id: "";
     in property <[CardItem]> local-playlists;
     in property <[CardItem]> local-mix-items;
+    in property <[CardItem]> more-albums-items;
+    in property <string> more-albums-title: "";
     in property <string> audio-quality: "standard";
     in property <string> repeat-mode: "off";
     in property <bool> shuffle-on: false;
@@ -3543,6 +3545,8 @@ export component AppWindow inherits Window {
     callback open-search-artist(int);
     callback open-search-playlist(int);
     callback open-detail-card(int, int);
+    callback open-more-albums(string);
+    callback open-more-album(int);
     callback play-detail-track(int);
     callback play-detail-all();
     callback play-genre-mix();
@@ -5106,6 +5110,74 @@ export component AppWindow inherits Window {
                         }
 
                         // ===================================================
+                        // MORE ALBUMS / MORE SINGLES (old MoreAlbumsScreen)
+                        // ===================================================
+                        if root.active-page == "more-albums" : Rectangle {
+                            opacity: root.page-enter;
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            background: Theme.bg-active ? #00000000 : Theme.background;
+
+                            Rectangle {
+                                x: 0; y: 0; width: 100%; height: 64px;
+                                background: Theme.bg-active ? #00000000 : Theme.background;
+                                HorizontalLayout {
+                                    x: 0; y: 0; width: 100%; height: 64px;
+                                    padding-left: 10px; padding-right: 12px;
+                                    spacing: 4px;
+                                    alignment: stretch;
+                                    cross-axis-alignment: center;
+                                    IconButton {
+                                        glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px;
+                                        fg: Theme.on-background;
+                                        clicked => { root.nav-back(); }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.more-albums-title == "" ? @tr("More albums") : root.more-albums-title;
+                                        color: Theme.on-background;
+                                        font-family: "Poppins";
+                                        font-size: 20px;
+                                        font-weight: 700;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                        wrap: no-wrap;
+                                    }
+                                }
+                            }
+
+                            if root.is-loading : Spinner {
+                                x: (parent.width - 36px) / 2;
+                                y: 160px;
+                                size: 36px;
+                                tint: Theme.primary;
+                            }
+                            if !root.is-loading && root.more-albums-items.length == 0 : Text {
+                                x: 24px; y: 76px;
+                                width: parent.width - 48px;
+                                text: @tr("No albums found");
+                                color: Theme.on-surface-variant;
+                                font-family: "Poppins";
+                                font-size: 13px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                            }
+                            if !root.is-loading && root.more-albums-items.length > 0 : ScrollView {
+                                x: 0; y: 64px;
+                                width: 100%; height: parent.height - 64px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                content-width: self.width;
+                                content-height: max(self.height, more-albums-grid.preferred-height + 48px);
+                                more-albums-grid := CardGrid {
+                                    x: 16px; y: 8px;
+                                    width: parent.width - 32px;
+                                    items: root.more-albums-items;
+                                    card-clicked(idx) => { root.open-more-album(idx); }
+                                }
+                            }
+                        }
+
+                        // ===================================================
                         // DETAIL (Album / Artist / Playlist / Local playlist)
                         // ===================================================
                         if root.active-page == "detail" : ScrollView {
@@ -5360,6 +5432,12 @@ export component AppWindow inherits Window {
                                     padding-right: 16px;
                                     padding-top: 20px;
                                     spacing: 24px;
+                                    if root.detail-kind == "artist" : HorizontalLayout {
+                                        width: 100%; height: 36px;
+                                        spacing: 8px; alignment: start; cross-axis-alignment: center;
+                                        TextButton { label: @tr("More albums"); small: true; width: 132px; clicked => { root.open-more-albums("album"); } }
+                                        TextButton { label: @tr("More singles"); small: true; width: 132px; clicked => { root.open-more-albums("single"); } }
+                                    }
                                     if root.detail-cards-a.length > 0 : CardRow {
                                         heading: root.detail-title-a;
                                         items: root.detail-cards-a;

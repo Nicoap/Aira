@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod browse;
 pub mod catalog;
 pub mod discord;
 pub mod discovery;

@@ -16,7 +16,7 @@ use rustypipe::param::{Country, Language, StreamFilter};
 pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
     Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus,
-    LyricsData, RemoteCollection, SearchResults, SearchSuggestion, Track,
+    LyricsData, MoreAlbumsPage, RemoteCollection, SearchResults, SearchSuggestion, Track,
 };
 use crate::ratings::{self, SessionScope};
 use crate::song_info;
@@ -2013,6 +2013,68 @@ impl Catalog {
 
     pub async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         Ok(self.artist_details(artist_id).await?.tracks)
+    }
+
+    /// Fetch the "More albums" / "More singles" list for an artist through the
+    /// raw WEB_REMIX browse endpoint (`MPAD<channelId>` + old album/single params).
+    pub async fn album_more(&self, artist_id: &str, kind: &str) -> Result<MoreAlbumsPage> {
+        let more_kind = crate::browse::AlbumMoreKind::parse(kind);
+        let browse_id = crate::browse::browse_id_for_artist(artist_id);
+        if browse_id == "MPAD" {
+            return Err(anyhow!("Cannot load more albums without an artist id"));
+        }
+        let visitor_data = self.session_scope.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|(_, scope)| scope.visitor_data.clone())
+        });
+        let body = crate::browse::build_browse_body(
+            &self.hl,
+            &self.gl,
+            &browse_id,
+            Some(more_kind.params()),
+            None,
+            visitor_data.as_deref(),
+        );
+        let url = format!("{}/browse?prettyPrint=false", ratings::MUSIC_API_BASE);
+        let mut request = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("X-YouTube-Client-Name", ratings::WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", ratings::WEB_REMIX_CLIENT_VERSION)
+            .header("X-Goog-Api-Format-Version", "1");
+        if let Some(cookie) = self.current_auth_cookie() {
+            request = request.header("Cookie", cookie);
+        }
+        let response = request
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music browse request failed: {e}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("YouTube Music browse response read failed: {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            anyhow!("YouTube Music browse response was not JSON (HTTP {status}): {e}")
+        })?;
+        if let Some(message) = ratings::parse_error_message(&value) {
+            return Err(anyhow!("YouTube Music browse error: {message}"));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("YouTube Music browse request returned HTTP {status}"));
+        }
+        let page = crate::browse::parse_album_more(&value);
+        if page.cards.is_empty() {
+            return Err(anyhow!("YouTube Music returned no albums"));
+        }
+        Ok(page)
     }
 }
 

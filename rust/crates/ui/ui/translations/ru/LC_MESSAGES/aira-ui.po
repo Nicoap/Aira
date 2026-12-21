@@ -1896,3 +1896,12 @@ msgstr "Микс жанра"
 
 msgid "Building mix…"
 msgstr "Собираем микс…"
+
+msgid "More albums"
+msgstr "Больше альбомов"
+
+msgid "More singles"
+msgstr "Больше синглов"
+
+msgid "No albums found"
+msgstr "Альбомы не найдены"

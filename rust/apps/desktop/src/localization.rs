@@ -209,6 +209,13 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Genre mix is not available",
         "Микс жанра недоступен",
     ),
+    ("more_albums_title", "More albums", "Больше альбомов"),
+    ("more_singles_title", "More singles", "Больше синглов"),
+    (
+        "error_load_more_albums",
+        "Could not load albums",
+        "Не удалось загрузить альбомы",
+    ),
     (
         "dialog_rename_playlist_title",
         "Rename playlist",

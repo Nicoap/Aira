@@ -417,6 +417,13 @@ pub struct GenrePage {
     pub sections: Vec<GenreSection>,
 }
 
+/// Page returned by the "More albums" / "More singles" browse screen.
+#[derive(Clone, Debug, Default)]
+pub struct MoreAlbumsPage {
+    pub title: String,
+    pub cards: Vec<Card>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SearchSuggestion {
     pub terms: Vec<String>,

@@ -26,8 +26,8 @@ use aira_core::scrobble::{
 };
 use aira_core::models::{
     DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, GoogleAccount,
-    LocalPlaylistSummary, LyricsData, PlaybackQueueState, RemoteAction, RemoteCollection,
-    RemoteTargetKind, SearchResults,
+    LocalPlaylistSummary, LyricsData, MoreAlbumsPage, PlaybackQueueState, RemoteAction,
+    RemoteCollection, RemoteTargetKind, SearchResults,
 };
 use aira_core::lyrics::{
     load_cached, parse_for_provider, save_cached, translated_caption_url, LyricsDocument,
@@ -845,6 +845,10 @@ fn main() -> anyhow::Result<()> {
         queue_list: CardList::new(),
         local_playlists: CardList::new(),
         local_mix: CardList::new(),
+        more_albums: CardList::new(),
+        more_albums_seq: 0,
+        more_albums_kind: String::new(),
+        detail_artist_id: None,
         detail_tracks: CardList::new(),
         detail_cards: [CardList::new(), CardList::new(), CardList::new()],
         stats_artists: CardList::new(),
@@ -2340,6 +2344,25 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_open_more_albums(move |kind| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().open_more_albums(&ui, kind.as_str());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_more_album(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut()
+                    .activate_list(&ui, ListRef::MoreAlbums, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_detail_track(move |idx| {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
@@ -3561,6 +3584,10 @@ enum UiEvent {
         seq: u64,
         result: Result<Vec<Track>, String>,
     },
+    MoreAlbums {
+        seq: u64,
+        result: Result<MoreAlbumsPage, String>,
+    },
     Detail {
         seq: u64,
         result: Result<DetailPage, String>,
@@ -4029,6 +4056,10 @@ struct AppState {
     queue_list: CardList,
     local_playlists: CardList,
     local_mix: CardList,
+    more_albums: CardList,
+    more_albums_seq: u64,
+    more_albums_kind: String,
+    detail_artist_id: Option<String>,
     detail_tracks: CardList,
     detail_cards: [CardList; 3],
     stats_artists: CardList,
@@ -5594,6 +5625,7 @@ impl AppState {
             "downloaded" => Some(&mut self.downloaded_tracks),
             "queue" => Some(&mut self.queue_list),
             "local-mix" => Some(&mut self.local_mix),
+            "more-albums" => Some(&mut self.more_albums),
             _ => None,
         }
     }
@@ -5609,6 +5641,7 @@ impl AppState {
             "downloaded" => &self.downloaded_tracks,
             "queue" => &self.queue_list,
             "local-mix" => &self.local_mix,
+            "more-albums" => &self.more_albums,
             _ => return None,
         };
         cl.entries.get(idx).and_then(|c| c.track.clone())
@@ -5651,6 +5684,7 @@ impl AppState {
         self.queue_list.sync_liked_from_store(store);
         self.local_playlists.sync_liked_from_store(store);
         self.local_mix.sync_liked_from_store(store);
+        self.more_albums.sync_liked_from_store(store);
         self.detail_tracks.sync_liked_from_store(store);
         for cards in &mut self.detail_cards {
             cards.sync_liked_from_store(store);
@@ -6246,6 +6280,7 @@ impl AppState {
             ListRef::Queue => &mut self.queue_list,
             ListRef::LocalPlaylists => &mut self.local_playlists,
             ListRef::LocalMix => &mut self.local_mix,
+            ListRef::MoreAlbums => &mut self.more_albums,
             ListRef::DetailTracks => &mut self.detail_tracks,
             ListRef::DetailCards(i) if i < 3 => &mut self.detail_cards[i],
             ListRef::StatsArtists => &mut self.stats_artists,
@@ -6282,6 +6317,48 @@ impl AppState {
         self.current_page = "local-mix".into();
         self.refresh_local_mix(ui);
         ui.set_active_page("local-mix".into());
+    }
+
+    /// Open the old MoreAlbumsScreen for the current artist detail page.
+    fn open_more_albums(&mut self, ui: &AppWindow, kind: &str) {
+        let Some(artist_id) = self.detail_artist_id.clone() else {
+            ui.set_status_text(self.tr("error_load_more_albums").into());
+            return;
+        };
+        let kind_key = if kind.eq_ignore_ascii_case("single") || kind.eq_ignore_ascii_case("singles")
+        {
+            "single"
+        } else {
+            "album"
+        };
+        self.more_albums_seq = self.more_albums_seq.wrapping_add(1);
+        let seq = self.more_albums_seq;
+        self.more_albums_kind = kind_key.to_string();
+        if self.current_page != "more-albums" {
+            self.page_stack.push(self.current_page.clone());
+        }
+        self.current_page = "more-albums".into();
+        let title_key = if kind_key == "single" {
+            "more_singles_title"
+        } else {
+            "more_albums_title"
+        };
+        ui.set_more_albums_title(self.tr(title_key).into());
+        ui.set_more_albums_items(model_rc(Vec::new()));
+        ui.set_is_loading(true);
+        ui.set_active_page("more-albums".into());
+
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let rt = self.runtime.clone();
+        let kind_req = kind_key.to_string();
+        rt.spawn(async move {
+            let result = catalog
+                .album_more(&artist_id, &kind_req)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::MoreAlbums { seq, result });
+        });
     }
 
     /// Build a shuffled queue from the current mood/genre page's curated playlists
@@ -6803,6 +6880,11 @@ impl AppState {
             playlist_id,
         } = page;
         self.detail_local_id = None;
+        self.detail_artist_id = if kind == CardKind::Artist {
+            Some(id)
+        } else {
+            None
+        };
             self.detail_cover_key = None;
         self.detail_entity = Some(Card {
             key: format!("{}:{}", kind.as_str(), id),
@@ -6880,6 +6962,7 @@ impl AppState {
         self.detail_request = Some((kind, id.clone()));
         self.detail_entity = None;
         self.detail_playlist_id = None;
+        self.detail_artist_id = None;
         self.genre_mix_id = None;
         self.genre_mix_loading = false;
         ui.set_genre_mix_loading(false);
@@ -6926,6 +7009,7 @@ impl AppState {
         self.detail_request = None;
         self.detail_entity = None;
         self.detail_playlist_id = None;
+        self.detail_artist_id = None;
         self.genre_mix_id = None;
         self.genre_mix_loading = false;
         ui.set_genre_mix_loading(false);
@@ -7016,6 +7100,7 @@ impl AppState {
             ListRef::Queue => self.queue_list.entries.clone(),
             ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
             ListRef::LocalMix => self.local_mix.entries.clone(),
+            ListRef::MoreAlbums => self.more_albums.entries.clone(),
             ListRef::DetailTracks => self.detail_tracks.entries.clone(),
             ListRef::DetailCards(i) if i < 3 => self.detail_cards[i].entries.clone(),
             ListRef::StatsArtists => self.stats_artists.entries.clone(),
@@ -7484,6 +7569,7 @@ impl AppState {
                         self.detail_request = None;
                         self.detail_entity = None;
                         self.detail_playlist_id = None;
+                        self.detail_artist_id = None;
                         self.genre_mix_id = Some(page.id.clone());
                         self.genre_mix_loading = false;
                         ui.set_genre_mix_loading(false);
@@ -7529,6 +7615,33 @@ impl AppState {
                     Err(e) => {
                         ui.set_status_text(
                             format!("{}: {e}", self.tr("genre_mix_not_available")).into(),
+                        );
+                    }
+                }
+            }
+            UiEvent::MoreAlbums { seq, result } => {
+                if seq != self.more_albums_seq || self.current_page != "more-albums" {
+                    return;
+                }
+                ui.set_is_loading(false);
+                match result {
+                    Ok(page) => {
+                        let fallback = if self.more_albums_kind == "single" {
+                            self.tr("more_singles_title")
+                        } else {
+                            self.tr("more_albums_title")
+                        };
+                        let title = if page.title.trim().is_empty() {
+                            fallback
+                        } else {
+                            page.title
+                        };
+                        ui.set_more_albums_title(title.into());
+                        self.set_card_list(ListRef::MoreAlbums, &page.cards, COVER_SIZE);
+                    }
+                    Err(e) => {
+                        ui.set_status_text(
+                            format!("{}: {e}", self.tr("error_load_more_albums")).into(),
                         );
                     }
                 }
@@ -9862,6 +9975,7 @@ enum ListRef {
     Queue,
     LocalPlaylists,
     LocalMix,
+    MoreAlbums,
     DetailTracks,
     DetailCards(usize),
     StatsArtists,
