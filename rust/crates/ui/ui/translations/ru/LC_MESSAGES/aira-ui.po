@@ -1881,3 +1881,12 @@ msgstr "Локальный микс"
 
 msgid "Not enough history for a local mix"
 msgstr "Недостаточно истории для локального микса"
+
+msgid "Playback speed & pitch"
+msgstr "Скорость воспроизведения и высота тона"
+
+msgid "Playback speed"
+msgstr "Скорость воспроизведения"
+
+msgid "Pitch"
+msgstr "Высота тона"

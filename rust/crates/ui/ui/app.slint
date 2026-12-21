@@ -3368,6 +3368,8 @@ export component AppWindow inherits Window {
     in-out property <bool> normalize-volume: false;
     in-out property <bool> skip-silent: false;
     in-out property <string> pitch-semitones: "0";
+    in-out property <bool> show-speed-sheet: false;
+    in property <string> playback-speed-label: "x1.0";
     in-out property <string> lyrics-provider: "LRCLIB";
     in-out property <string> subtitle-language: "en";
     in-out property <bool> translation-enabled: false;
@@ -3592,6 +3594,9 @@ export component AppWindow inherits Window {
     callback theme-color-set(string, string);
     // Live background slider preview: ("brightness" | "blur" | "opacity", normalized 0..1).
     callback background-setting-changed(string, float);
+    callback speed-step(float);
+    callback pitch-step(int);
+    callback reset-speed-pitch();
 
     // Sync the root theme API to the Theme global used by components.
     changed theme-background => {
@@ -5789,6 +5794,11 @@ export component AppWindow inherits Window {
                                         toggled(v) => { root.setting-changed("save-last-played", v ? "true" : "false"); }
                                     }
                                     SettingRow {
+                                        title: @tr("Playback speed");
+                                        subtitle: root.playback-speed-label;
+                                        clicked => { root.show-speed-sheet = true; }
+                                    }
+                                    SettingRow {
                                         title: @tr("Direct stream");
                                         subtitle: root.direct-stream ? @tr("Connect directly to the stream URL (no local proxy)") : @tr("Route streams through the local chunk/range proxy");
                                         show-switch: true;
@@ -7242,6 +7252,7 @@ fullscreen => { root.enter-fullscreen(); }
                     root.sleep-pick = root.sleep-timer-end-of-song ? "end" : (root.sleep-timer-on ? root.sleep-timer-value : "");
                     root.show-sleep-sheet = true;
                 } }
+                PopupMenuItem { label: @tr("Playback speed & pitch"); glyph: "clock"; clicked => { root.show-now-menu = false; root.show-speed-sheet = true; } }
                 PopupMenuItem { label: @tr("Equalizer"); glyph: "settings"; clicked => { root.show-now-menu = false; root.settings-page = "equalizer"; root.nav-settings(); } }
                 PopupMenuItem { label: @tr("Song info"); glyph: "info"; clicked => { root.show-now-menu = false; root.show-info-sheet = true; } }
             }
@@ -7343,6 +7354,120 @@ fullscreen => { root.enter-fullscreen(); }
                                 : (root.sleep-pick == "" ? "5" : root.sleep-pick));
                         }
                     }
+                }
+            }
+        }
+    }
+    // ---- Playback speed & pitch sheet (old PlaybackSpeedPitchBottomSheet) ----
+    Rectangle {
+        visible: root.show-speed-sheet;
+        opacity: root.show-speed-sheet ? 1.0 : 0.0;
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #99000000;
+        animate opacity { duration: 180ms; easing: ease-out; }
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-speed-sheet = false; } }
+        Rectangle {
+            x: (parent.width - 440px) / 2;
+            y: parent.height - 340px + (root.show-speed-sheet ? 0px : 340px);
+            width: 440px; height: 340px;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px; border-color: Theme.outline-variant;
+            animate y { duration: 220ms; easing: ease-out; }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+            VerticalLayout {
+                x: 0; y: 0; width: 100%; height: 100%;
+                padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 16px;
+                spacing: 10px;
+                HorizontalLayout {
+                    width: 100%; height: 12px; alignment: center;
+                    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                }
+                HorizontalLayout {
+                    width: 100%; height: 36px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                    Icon { name: "clock"; icon-size: 20px; tint: Theme.primary; }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Playback speed & pitch");
+                        color: Theme.on-surface;
+                        font-family: "Poppins";
+                        font-size: 18px;
+                        font-weight: 600;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                    }
+                    IconButton { glyph: "close"; btn-size: 32px; glyph-size: 16px; fg: Theme.on-surface-variant; clicked => { root.show-speed-sheet = false; } }
+                }
+                Rectangle {
+                    width: 100%; height: 74px; border-radius: 12px;
+                    background: Theme.surface-container-high;
+                    VerticalLayout {
+                        x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
+                        spacing: 4px;
+                        Text {
+                            text: @tr("Playback speed");
+                            color: Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: left;
+                        }
+                        HorizontalLayout {
+                            width: 100%; height: 40px;
+                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            IconButton { glyph: "minus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.speed-step(-0.1); } }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.playback-speed-label;
+                                color: Theme.on-surface;
+                                font-family: "Poppins";
+                                font-size: 22px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            IconButton { glyph: "plus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.speed-step(0.1); } }
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 100%; height: 74px; border-radius: 12px;
+                    background: Theme.surface-container-high;
+                    VerticalLayout {
+                        x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
+                        spacing: 4px;
+                        Text {
+                            text: @tr("Pitch");
+                            color: Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: left;
+                        }
+                        HorizontalLayout {
+                            width: 100%; height: 40px;
+                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            IconButton { glyph: "minus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.pitch-step(-1); } }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: @tr("{} semitones", root.pitch-semitones);
+                                color: Theme.on-surface;
+                                font-family: "Poppins";
+                                font-size: 18px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            IconButton { glyph: "plus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.pitch-step(1); } }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; background: transparent; }
+                HorizontalLayout {
+                    width: 100%; height: 44px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                    TextButton { label: @tr("Reset"); width: 110px; clicked => { root.reset-speed-pitch(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    TextButton { label: @tr("Done"); primary: true; width: 110px; clicked => { root.show-speed-sheet = false; } }
                 }
             }
         }

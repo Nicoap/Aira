@@ -93,6 +93,39 @@ fn track_rating_flags(store: &Store, track_id: &str) -> (bool, bool) {
     (store.is_liked(track_id), store.is_disliked(track_id))
 }
 
+/// Playback speed bounds shared by the speed/pitch sheet (old sheet clamps 0.2x–2.0x in 0.1 steps).
+const MIN_PLAYBACK_SPEED: f32 = 0.2;
+const MAX_PLAYBACK_SPEED: f32 = 2.0;
+
+/// Apply a 0.1x step to the persisted playback speed, clamped to 0.2x..2.0x.
+fn adjusted_playback_speed(current: f32, delta: f32) -> f32 {
+    let current = if current.is_finite() {
+        current.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+    } else {
+        1.0
+    };
+    let current_tenths = (current * 10.0).round() as i32;
+    let delta_tenths = (delta * 10.0).round() as i32;
+    let min_tenths = (MIN_PLAYBACK_SPEED * 10.0).round() as i32;
+    let max_tenths = (MAX_PLAYBACK_SPEED * 10.0).round() as i32;
+    (current_tenths.saturating_add(delta_tenths).clamp(min_tenths, max_tenths) as f32) / 10.0
+}
+
+/// Format the playback speed for the UI (`x1.0`, `x1.3`, ...).
+fn playback_speed_label(speed: f32) -> String {
+    let speed = if speed.is_finite() {
+        speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+    } else {
+        1.0
+    };
+    format!("x{speed:.1}")
+}
+
+/// Apply a whole-semitone pitch step, clamped to -12..+12.
+fn adjusted_pitch_semitones(current: i32, delta: i32) -> i32 {
+    current.saturating_add(delta).clamp(-12, 12)
+}
+
 /// New ordered video ids after moving one track of a local playlist one slot.
 fn reordered_playlist_ids(tracks: &[Track], from: usize, to: usize) -> Option<Vec<String>> {
     if from >= tracks.len() || to >= tracks.len() || from == to {
@@ -1334,6 +1367,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_normalize_volume(settings.playback.normalize_volume);
     ui.set_skip_silent(settings.playback.skip_silent);
     ui.set_pitch_semitones(settings.playback.pitch_semitones.to_string().into());
+    ui.set_playback_speed_label(playback_speed_label(settings.playback.playback_speed).into());
     ui.set_crossfade_duration(
         if settings.playback.crossfade_duration_ms == 0 || settings.playback.automix_enabled {
             "Auto".to_string()
@@ -3442,6 +3476,49 @@ fn install_callbacks(
                 }
                 "like" => s.toggle_like_current(&ui),
                 _ => {}
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_speed_step(move |delta| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let next = adjusted_playback_speed(s.settings.playback.playback_speed, delta as f32);
+                s.settings.playback.playback_speed = next;
+                s.apply_playback_processing();
+                let _ = s.settings.save(&s.store);
+                ui.set_playback_speed_label(playback_speed_label(next).into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_pitch_step(move |delta| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let next = adjusted_pitch_semitones(s.settings.playback.pitch_semitones, delta);
+                s.settings.playback.pitch_semitones = next;
+                s.apply_playback_processing();
+                let _ = s.settings.save(&s.store);
+                ui.set_pitch_semitones(next.to_string().into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_reset_speed_pitch(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.settings.playback.playback_speed = 1.0;
+                s.settings.playback.pitch_semitones = 0;
+                s.apply_playback_processing();
+                let _ = s.settings.save(&s.store);
+                ui.set_playback_speed_label(playback_speed_label(1.0).into());
+                ui.set_pitch_semitones("0".into());
             }
         });
     }
@@ -10609,6 +10686,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn remote_like_reconciliation_applies_remote_removes_stale_and_preserves_local_changes() {
         let (store, dir) = temp_store("reconcile-likes");
         let started = 1_000i64;
@@ -10907,6 +10985,22 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+=======
+    fn playback_speed_and_pitch_controls_clamp_and_format() {
+        assert_eq!(adjusted_playback_speed(1.0, 0.1), 1.1);
+        assert_eq!(playback_speed_label(adjusted_playback_speed(1.0, 0.1)), "x1.1");
+        assert_eq!(playback_speed_label(adjusted_playback_speed(1.0, -0.1)), "x0.9");
+        assert_eq!(playback_speed_label(adjusted_playback_speed(0.2, -0.1)), "x0.2");
+        assert_eq!(playback_speed_label(adjusted_playback_speed(2.0, 0.1)), "x2.0");
+        assert_eq!(playback_speed_label(adjusted_playback_speed(1.0, 5.0)), "x2.0");
+        assert_eq!(playback_speed_label(f32::NAN), "x1.0");
+        assert_eq!(playback_speed_label(10.0), "x2.0");
+
+        assert_eq!(adjusted_pitch_semitones(0, 1), 1);
+        assert_eq!(adjusted_pitch_semitones(-12, -1), -12);
+        assert_eq!(adjusted_pitch_semitones(12, 1), 12);
+        assert_eq!(adjusted_pitch_semitones(3, -5), -2);
+>>>>>>> 874b474 (feat(playback): playback speed and pitch bottom sheet with live mpv apply)
     }
 
     #[test]
