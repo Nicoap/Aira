@@ -1853,7 +1853,7 @@ fn install_callbacks(
                 let Some(track) = s.row_track(&list, idx) else { return; };
                 s.toggle_track_like(&ui, &track);
                 let (liked, disliked) = track_rating_flags(&s.store, &track.id);
-                s.row_apply_liked(&list, idx, liked, disliked);
+                s.row_apply_liked(&list, idx, &track.id, liked, disliked);
             }
         });
     }
@@ -1896,7 +1896,7 @@ fn install_callbacks(
                 s.toggle_track_like(&ui, &track);
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     let (liked, disliked) = track_rating_flags(&s.store, &track.id);
-                    s.row_apply_liked(&list, idx, liked, disliked);
+                    s.row_apply_liked(&list, idx, &track.id, liked, disliked);
                 }
                 s.close_track_menu(&ui);
             }
@@ -1912,7 +1912,7 @@ fn install_callbacks(
                 s.toggle_track_dislike(&ui, &track);
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     let (liked, disliked) = track_rating_flags(&s.store, &track.id);
-                    s.row_apply_liked(&list, idx, liked, disliked);
+                    s.row_apply_liked(&list, idx, &track.id, liked, disliked);
                 }
                 s.close_track_menu(&ui);
             }
@@ -5717,6 +5717,8 @@ impl AppState {
             "liked" => Some(&mut self.liked),
             "disliked" => Some(&mut self.disliked),
             "downloaded" => Some(&mut self.downloaded_tracks),
+            "saved-tracks" => Some(&mut self.saved_tracks),
+            "stats-tracks" => Some(&mut self.stats_tracks),
             "queue" => Some(&mut self.queue_list),
             "local-mix" => Some(&mut self.local_mix),
             "recently-added" => Some(&mut self.recently_added),
@@ -5734,6 +5736,8 @@ impl AppState {
             "liked" => &self.liked,
             "disliked" => &self.disliked,
             "downloaded" => &self.downloaded_tracks,
+            "saved-tracks" => &self.saved_tracks,
+            "stats-tracks" => &self.stats_tracks,
             "queue" => &self.queue_list,
             "local-mix" => &self.local_mix,
             "recently-added" => &self.recently_added,
@@ -5743,8 +5747,25 @@ impl AppState {
         cl.entries.get(idx).and_then(|c| c.track.clone())
     }
 
-    fn row_apply_liked(&mut self, list: &str, idx: usize, liked: bool, disliked: bool) {
+    fn row_apply_liked(
+        &mut self,
+        list: &str,
+        idx: usize,
+        track_id: &str,
+        liked: bool,
+        disliked: bool,
+    ) {
         if let Some(cl) = self.row_card_list_mut(list) {
+            // Rating changes rebuild library lists (liked/disliked rows may disappear or
+            // shift), so only touch the row if the same track still occupies this index.
+            let same_track = cl
+                .entries
+                .get(idx)
+                .map(|card| card.id == track_id)
+                .unwrap_or(false);
+            if !same_track {
+                return;
+            }
             if let Some(mut item) = cl.model.row_data(idx) {
                 item.liked = liked;
                 item.disliked = disliked;
@@ -6540,23 +6561,18 @@ impl AppState {
     }
 
     fn refresh_library(&mut self, ui: &AppWindow) {
-        let liked = self.store.liked_tracks(100).unwrap_or_default();
-        let disliked = self.store.disliked_tracks(100).unwrap_or_default();
-        let recent = self.store.recent_tracks(100).unwrap_or_default();
-        self.set_track_list(ListRef::Liked, &liked, ROW_COVER_SIZE);
-        self.set_track_list(ListRef::Disliked, &disliked, ROW_COVER_SIZE);
-        self.set_track_list(ListRef::Recent, &recent, ROW_COVER_SIZE);
-        let downloaded: Vec<Track> = self
-            .store
-            .downloaded_tracks(100)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|record| record.track)
-            .collect();
-        self.set_track_list(ListRef::DownloadedTracks, &downloaded, ROW_COVER_SIZE);
+        let lists = load_library_track_lists(&self.store);
+        self.set_track_list(ListRef::Liked, &lists.liked, ROW_COVER_SIZE);
+        self.set_track_list(ListRef::Disliked, &lists.disliked, ROW_COVER_SIZE);
+        self.set_track_list(ListRef::Recent, &lists.recent, ROW_COVER_SIZE);
+        self.set_track_list(
+            ListRef::DownloadedTracks,
+            &lists.downloaded,
+            ROW_COVER_SIZE,
+        );
         let followed: Vec<Card> = self
             .store
-            .followed_artists(100)
+            .followed_artists(i64::MAX)
             .unwrap_or_default()
             .into_iter()
             .map(|artist| Card {
@@ -6571,12 +6587,15 @@ impl AppState {
             })
             .collect();
         self.set_card_list(ListRef::FollowedArtists, &followed, COVER_SIZE);
-        let saved_albums = self.store.saved_albums(200).unwrap_or_default();
-        let saved_playlists = self.store.saved_playlists(200).unwrap_or_default();
-        let saved_tracks = self.store.saved_tracks(200).unwrap_or_default();
+        let saved_albums = self.store.saved_albums(i64::MAX).unwrap_or_default();
+        let saved_playlists = self.store.saved_playlists(i64::MAX).unwrap_or_default();
         self.set_card_list(ListRef::SavedAlbums, &saved_albums, COVER_SIZE);
         self.set_card_list(ListRef::SavedPlaylists, &saved_playlists, COVER_SIZE);
-        self.set_track_list(ListRef::SavedTracks, &saved_tracks, ROW_COVER_SIZE);
+        self.set_track_list(
+            ListRef::SavedTracks,
+            &lists.saved_tracks,
+            ROW_COVER_SIZE,
+        );
         self.refresh_statistics(ui);
     }
 
@@ -10115,6 +10134,33 @@ impl AppState {
     }
 }
 
+struct LibraryTrackLists {
+    liked: Vec<Track>,
+    disliked: Vec<Track>,
+    recent: Vec<Track>,
+    downloaded: Vec<Track>,
+    saved_tracks: Vec<Track>,
+}
+
+/// Load every local library track list without the old 100/200 item caps.
+/// Local SQLite queries are cheap enough to return the complete lists (matching Kotlin's
+/// full-library SongFullWidthItems screens instead of silently hiding rows past the cap).
+fn load_library_track_lists(store: &Store) -> LibraryTrackLists {
+    const ALL_ROWS: i64 = i64::MAX;
+    LibraryTrackLists {
+        liked: store.liked_tracks(ALL_ROWS).unwrap_or_default(),
+        disliked: store.disliked_tracks(ALL_ROWS).unwrap_or_default(),
+        recent: store.recent_tracks(ALL_ROWS).unwrap_or_default(),
+        downloaded: store
+            .downloaded_tracks(ALL_ROWS)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| record.track)
+            .collect(),
+        saved_tracks: store.saved_tracks(ALL_ROWS).unwrap_or_default(),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ListRef {
     Quick,
@@ -10775,6 +10821,47 @@ mod tests {
         assert_eq!(track_rating_flags(&store, "v2"), (true, false));
         store.set_rating(&t1, LikeStatus::None).unwrap();
         assert_eq!(track_rating_flags(&store, "v1"), (false, false));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_track_lists_include_more_than_old_100_and_200_caps() {
+        let (store, dir) = temp_store("library-full-lists");
+        let total = 230usize;
+        for i in 0..total {
+            let id = format!("lib-{i:03}");
+            let mut t = track(&id);
+            t.artists = format!("Artist {i}");
+            match i % 3 {
+                0 => store.set_rating(&t, LikeStatus::Like).unwrap(),
+                1 => store.set_rating(&t, LikeStatus::Dislike).unwrap(),
+                _ => {}
+            }
+            store.add_recent_at(&t, 1_000 + i as i64).unwrap();
+            store.set_saved_track(&t, true).unwrap();
+            store
+                .save_download(&DownloadRecord {
+                    track: t.clone(),
+                    file_path: format!("C:/downloads/{id}.webm"),
+                    quality: "High".into(),
+                    downloaded_at: 2_000 + i as i64,
+                })
+                .unwrap();
+        }
+        let lists = load_library_track_lists(&store);
+        let liked_count = (0..total).filter(|i| i % 3 == 0).count();
+        let disliked_count = (0..total).filter(|i| i % 3 == 1).count();
+        assert_eq!(lists.liked.len(), liked_count);
+        assert_eq!(lists.disliked.len(), disliked_count);
+        assert!(lists.liked.len() > 0 && lists.disliked.len() > 0);
+        assert_eq!(lists.recent.len(), total);
+        assert_eq!(lists.downloaded.len(), total);
+        assert_eq!(lists.saved_tracks.len(), total);
+        assert!(lists.recent.len() > 100);
+        assert!(lists.downloaded.len() > 100);
+        assert!(lists.saved_tracks.len() > 200);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

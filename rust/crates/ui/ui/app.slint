@@ -4758,9 +4758,20 @@ export component AppWindow inherits Window {
                                                 font-weight: 700;
                                                 horizontal-alignment: left;
                                             }
-                                            if root.recent-items.length > 0 : CardGrid {
-                                                items: root.recent-items;
-                                                card-clicked(idx) => { root.play-recent(idx); }
+                                            if root.recent-items.length > 0 : VerticalLayout {
+                                                width: 100%;
+                                                spacing: 0px;
+                                                for item[idx] in root.recent-items : TrackRow {
+                                                    item: item;
+                                                    index: idx;
+                                                    liked: item.liked;
+                                                    disliked: item.disliked;
+                                                    clicked => { root.play-recent(idx); }
+                                                    like => { root.row-like("recent", idx); }
+                                                    more => { root.row-more("recent", idx); }
+                                                    context-menu => { root.row-context("recent", idx); }
+                                                    artist-clicked => { root.open-artist(item.artists); }
+                                                }
                                             }
                                             if root.recent-items.length == 0 : Rectangle {
                                                 width: 100%; height: 64px;
@@ -4795,9 +4806,20 @@ export component AppWindow inherits Window {
                                                 horizontal-alignment: left;
                                             }
                                         }
-                                        if root.liked-items.length > 0 : CardGrid {
-                                            items: root.liked-items;
-                                            card-clicked(idx) => { root.play-liked(idx); }
+                                        if root.liked-items.length > 0 : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 0px;
+                                            for item[idx] in root.liked-items : TrackRow {
+                                                item: item;
+                                                index: idx;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-liked(idx); }
+                                                like => { root.row-like("liked", idx); }
+                                                more => { root.row-more("liked", idx); }
+                                                context-menu => { root.row-context("liked", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
                                         }
                                         if root.liked-items.length == 0 : Text {
                                             text: @tr("Songs you like will appear here");
@@ -4824,9 +4846,20 @@ export component AppWindow inherits Window {
                                                 horizontal-alignment: left;
                                             }
                                         }
-                                        if root.disliked-items.length > 0 : CardGrid {
-                                            items: root.disliked-items;
-                                            card-clicked(idx) => { root.play-disliked(idx); }
+                                        if root.disliked-items.length > 0 : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 0px;
+                                            for item[idx] in root.disliked-items : TrackRow {
+                                                item: item;
+                                                index: idx;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-disliked(idx); }
+                                                like => { root.row-like("disliked", idx); }
+                                                more => { root.row-more("disliked", idx); }
+                                                context-menu => { root.row-context("disliked", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
                                         }
                                         if root.disliked-items.length == 0 : Text {
                                             text: @tr("Songs you dislike will appear here");
@@ -4854,9 +4887,20 @@ export component AppWindow inherits Window {
                                             }
                                             TextButton { label: @tr("Clear"); small: true; width: 74px; clicked => { root.clear-recent(); } }
                                         }
-                                        if root.recent-items.length > 0 : CardGrid {
-                                            items: root.recent-items;
-                                            card-clicked(idx) => { root.play-recent(idx); }
+                                        if root.recent-items.length > 0 : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 0px;
+                                            for item[idx] in root.recent-items : TrackRow {
+                                                item: item;
+                                                index: idx;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-recent(idx); }
+                                                like => { root.row-like("recent", idx); }
+                                                more => { root.row-more("recent", idx); }
+                                                context-menu => { root.row-context("recent", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
                                         }
                                         if root.recent-items.length == 0 : Text {
                                             text: @tr("Nothing played yet");
@@ -4912,9 +4956,20 @@ export component AppWindow inherits Window {
                                                 horizontal-alignment: left;
                                             }
                                         }
-                                        if root.stats-tracks.length > 0 : CardGrid {
-                                            items: root.stats-tracks;
-                                            card-clicked(idx) => { root.play-stats-track(idx); }
+                                        if root.stats-tracks.length > 0 : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 0px;
+                                            for item[idx] in root.stats-tracks : TrackRow {
+                                                item: item;
+                                                index: idx;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-stats-track(idx); }
+                                                like => { root.row-like("stats-tracks", idx); }
+                                                more => { root.row-more("stats-tracks", idx); }
+                                                context-menu => { root.row-context("stats-tracks", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
                                         }
                                         if root.stats-tracks.length == 0 : Text {
                                             text: @tr("Play some songs to build your top tracks");
@@ -5000,9 +5055,20 @@ export component AppWindow inherits Window {
                                         if root.saved-albums.length == 0 : Text { text: @tr("No saved albums"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                         Rectangle { height: 8px; }
                                         Text { text: @tr("Saved songs"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
-                                        if root.saved-tracks.length > 0 : CardGrid {
-                                            items: root.saved-tracks;
-                                            card-clicked(idx) => { root.play-saved-track(idx); }
+                                        if root.saved-tracks.length > 0 : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 0px;
+                                            for item[idx] in root.saved-tracks : TrackRow {
+                                                item: item;
+                                                index: idx;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-saved-track(idx); }
+                                                like => { root.row-like("saved-tracks", idx); }
+                                                more => { root.row-more("saved-tracks", idx); }
+                                                context-menu => { root.row-context("saved-tracks", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
                                         }
                                         if root.saved-tracks.length == 0 : Text { text: @tr("No saved songs"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                     }
@@ -5010,9 +5076,20 @@ export component AppWindow inherits Window {
                                     if root.library-tab == "downloaded" : VerticalLayout {
                                         spacing: 8px;
                                         Text { text: @tr("Downloaded songs"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
-                                        if root.library-downloaded.length > 0 : CardGrid {
-                                            items: root.library-downloaded;
-                                            card-clicked(idx) => { root.play-downloaded-track(idx); }
+                                        if root.library-downloaded.length > 0 : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 0px;
+                                            for item[idx] in root.library-downloaded : TrackRow {
+                                                item: item;
+                                                index: idx;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-downloaded-track(idx); }
+                                                like => { root.row-like("downloaded", idx); }
+                                                more => { root.row-more("downloaded", idx); }
+                                                context-menu => { root.row-context("downloaded", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
                                         }
                                         if root.library-downloaded.length == 0 : Text { text: @tr("No downloaded songs"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                     }
