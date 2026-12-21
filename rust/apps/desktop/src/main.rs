@@ -173,6 +173,19 @@ fn configure_catalog_network(catalog: &mut Catalog, settings: &AppSettings) {
 
 /// Explicit-content filter shared by playback start and prefetch. The scraper `Track` model has
 /// no explicit flag, so this uses title/album markers (best effort, documented).
+/// `playback.save_state_of_playback` gates restoring shuffle/repeat from saved settings.
+fn restored_playback_state(
+    save_state: bool,
+    shuffle: bool,
+    repeat: SettingsRepeatMode,
+) -> (bool, SettingsRepeatMode) {
+    if save_state {
+        (shuffle, repeat)
+    } else {
+        (false, SettingsRepeatMode::Off)
+    }
+}
+
 fn explicit_track_blocked(settings: &AppSettings, track: &Track) -> bool {
     !settings.content.explicit_content_enabled
         && playback_effects::looks_explicit(&track.title, track.album.as_deref())
@@ -542,8 +555,13 @@ fn main() -> anyhow::Result<()> {
     let catalog = Arc::new(catalog);
     let volume = settings.playback.player_volume.clamp(0.0, 1.0);
     let audio_quality = settings.playback.audio_quality.as_str().to_string();
-    let repeat_mode = settings.playback.repeat_mode.as_str().to_string();
-    let shuffle_on = settings.playback.shuffle;
+    let (saved_shuffle, saved_repeat) = restored_playback_state(
+        settings.playback.save_state_of_playback,
+        settings.playback.shuffle,
+        settings.playback.repeat_mode,
+    );
+    let repeat_mode = saved_repeat.as_str().to_string();
+    let shuffle_on = saved_shuffle;
 
     let ui = AppWindow::new()?;
     apply_theme_to_ui(&ui, &settings);
@@ -2307,8 +2325,10 @@ fn install_callbacks(
                 } else {
                     let cur = s.queue_index.unwrap_or(0);
                     s.shuffle_on = !s.shuffle_on;
-                    s.settings.playback.shuffle = s.shuffle_on;
-                    let _ = s.settings.save(&s.store);
+                    if s.settings.playback.save_state_of_playback {
+                        s.settings.playback.shuffle = s.shuffle_on;
+                        let _ = s.settings.save(&s.store);
+                    }
                     ui.set_shuffle_on(s.shuffle_on);
                     if s.shuffle_on {
                         let seed = std::time::SystemTime::now()
@@ -2556,9 +2576,11 @@ fn install_callbacks(
                     s.shuffle_order.clear();
                     s.shuffle_cursor = 0;
                 }
-                s.settings.playback.shuffle = s.shuffle_on;
-                let _ = s.store.set_setting("shuffle", if s.shuffle_on { "1" } else { "0" });
-                let _ = s.settings.save(&s.store);
+                if s.settings.playback.save_state_of_playback {
+                    s.settings.playback.shuffle = s.shuffle_on;
+                    let _ = s.store.set_setting("shuffle", if s.shuffle_on { "1" } else { "0" });
+                    let _ = s.settings.save(&s.store);
+                }
                 ui.set_shuffle_on(s.shuffle_on);
             }
         });
@@ -2575,13 +2597,15 @@ fn install_callbacks(
                     _ => "off",
                 };
                 s.repeat_mode = next.to_string();
-                s.settings.playback.repeat_mode = match next {
-                    "all" => SettingsRepeatMode::All,
-                    "one" => SettingsRepeatMode::One,
-                    _ => SettingsRepeatMode::Off,
-                };
-                let _ = s.store.set_setting("repeat_mode", next);
-                let _ = s.settings.save(&s.store);
+                if s.settings.playback.save_state_of_playback {
+                    s.settings.playback.repeat_mode = match next {
+                        "all" => SettingsRepeatMode::All,
+                        "one" => SettingsRepeatMode::One,
+                        _ => SettingsRepeatMode::Off,
+                    };
+                    let _ = s.store.set_setting("repeat_mode", next);
+                    let _ = s.settings.save(&s.store);
+                }
                 ui.set_repeat_mode(next.into());
             }
         });
@@ -2909,6 +2933,11 @@ fn install_callbacks(
                 ui.set_app_language(language_label_from_code(&s.settings.content.language).into());
                 let _ = s.settings.save(&s.store);
                 ui.set_show_onboarding(false);
+                if let Err(e) = s.rebuild_catalog() {
+                    eprintln!("[catalog] onboarding rebuild failed: {e}");
+                }
+                s.fetch_genres(&ui);
+                s.fetch_home(&ui);
             }
         });
     }
@@ -4525,7 +4554,17 @@ impl AppState {
                 // field; the Rust dialog intentionally starts blank, so blank means clear).
                 self.settings.network.proxy_password = value.to_string();
             }
-            "save-playback-state" => self.settings.playback.save_state_of_playback = bool_val,
+            "save-playback-state" => {
+                self.settings.playback.save_state_of_playback = bool_val;
+                if !bool_val {
+                    // Turning the toggle off clears saved shuffle/repeat state so the next
+                    // launch starts from defaults (old "Save shuffle and repeat mode").
+                    self.settings.playback.shuffle = false;
+                    self.settings.playback.repeat_mode = SettingsRepeatMode::Off;
+                    let _ = self.store.set_setting("shuffle", "0");
+                    let _ = self.store.set_setting("repeat_mode", "off");
+                }
+            }
             "save-last-played" => self.settings.playback.save_recent_song_and_queue = bool_val,
             "endless-queue" => self.settings.playback.endless_queue = bool_val,
             "direct-stream" => {
@@ -7623,8 +7662,11 @@ impl AppState {
 
     fn toggle_shuffle_state(&mut self, ui: &AppWindow) {
         self.shuffle_on = !self.shuffle_on;
-        self.settings.playback.shuffle = self.shuffle_on;
-        let _ = self.settings.save(&self.store);
+        if self.settings.playback.save_state_of_playback {
+            self.settings.playback.shuffle = self.shuffle_on;
+            let _ = self.store.set_setting("shuffle", if self.shuffle_on { "1" } else { "0" });
+            let _ = self.settings.save(&self.store);
+        }
         ui.set_shuffle_on(self.shuffle_on);
     }
 
@@ -7635,8 +7677,11 @@ impl AppState {
             _ => SettingsRepeatMode::Off,
         };
         self.repeat_mode = next.as_str().to_string();
-        self.settings.playback.repeat_mode = next;
-        let _ = self.settings.save(&self.store);
+        if self.settings.playback.save_state_of_playback {
+            self.settings.playback.repeat_mode = next;
+            let _ = self.store.set_setting("repeat_mode", next.as_str());
+            let _ = self.settings.save(&self.store);
+        }
         ui.set_repeat_mode(self.repeat_mode.clone().into());
     }
 
@@ -8556,9 +8601,16 @@ impl AppState {
                     }
                     self.shuffle_on = queue.shuffle;
                     self.repeat_mode = queue.repeat_mode;
-                    self.settings.playback.shuffle = queue.shuffle;
-                    self.settings.playback.repeat_mode =
-                        SettingsRepeatMode::from_str_lossy(&self.repeat_mode);
+                    if self.settings.playback.save_state_of_playback {
+                        self.settings.playback.shuffle = queue.shuffle;
+                        self.settings.playback.repeat_mode =
+                            SettingsRepeatMode::from_str_lossy(&self.repeat_mode);
+                    } else {
+                        self.shuffle_on = false;
+                        self.repeat_mode = "off".into();
+                        self.settings.playback.shuffle = false;
+                        self.settings.playback.repeat_mode = SettingsRepeatMode::Off;
+                    }
                     let _ = self.settings.save(&self.store);
                     ui.set_shuffle_on(self.shuffle_on);
                     ui.set_repeat_mode(self.repeat_mode.clone().into());
@@ -9549,6 +9601,22 @@ mod tests {
         assert_eq!(local_playlist_filter_from_label("Title"), LocalPlaylistFilter::Title);
         assert_eq!(local_playlist_filter_from_label("Newer first"), LocalPlaylistFilter::NewerFirst);
         assert_eq!(local_playlist_filter_label(LocalPlaylistFilter::CustomOrder), "Custom order");
+    }
+
+    #[test]
+    fn restored_playback_state_respects_save_playback_state() {
+        assert_eq!(
+            restored_playback_state(true, true, SettingsRepeatMode::All),
+            (true, SettingsRepeatMode::All)
+        );
+        assert_eq!(
+            restored_playback_state(false, true, SettingsRepeatMode::All),
+            (false, SettingsRepeatMode::Off)
+        );
+        assert_eq!(
+            restored_playback_state(false, false, SettingsRepeatMode::One),
+            (false, SettingsRepeatMode::Off)
+        );
     }
 
     #[test]
