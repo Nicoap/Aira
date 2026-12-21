@@ -1709,6 +1709,9 @@ fn install_callbacks(
                 return;
             }
             s.genre_seq += 1;
+            s.genre_mix_seq = s.genre_mix_seq.wrapping_add(1);
+            s.genre_mix_loading = false;
+            ui.set_genre_mix_loading(false);
             let seq = s.genre_seq;
             let catalog = s.catalog.clone();
             let tx = s.event_tx.clone();
@@ -7043,6 +7046,7 @@ impl AppState {
         self.detail_playlist_id = None;
         self.detail_artist_id = None;
         self.genre_mix_id = None;
+        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
         self.genre_mix_loading = false;
         ui.set_genre_mix_loading(false);
         ui.set_is_loading(true);
@@ -7090,6 +7094,7 @@ impl AppState {
         self.detail_playlist_id = None;
         self.detail_artist_id = None;
         self.genre_mix_id = None;
+        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
         self.genre_mix_loading = false;
         ui.set_genre_mix_loading(false);
         ui.set_detail_kind("local".into());
@@ -7651,6 +7656,7 @@ impl AppState {
                         self.detail_playlist_id = None;
                         self.detail_artist_id = None;
                         self.genre_mix_id = Some(page.id.clone());
+                        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
                         self.genre_mix_loading = false;
                         ui.set_genre_mix_loading(false);
                         ui.set_active_page("detail".into());
@@ -7684,6 +7690,9 @@ impl AppState {
                 }
                 self.genre_mix_loading = false;
                 ui.set_genre_mix_loading(false);
+                if self.current_page != "detail" || self.genre_mix_id.is_none() {
+                    return;
+                }
                 match result {
                     Ok(tracks) => {
                         if let Some(first) = tracks.first().cloned() {
@@ -7700,10 +7709,13 @@ impl AppState {
                 }
             }
             UiEvent::MoreAlbums { seq, result } => {
-                if seq != self.more_albums_seq || self.current_page != "more-albums" {
+                if seq != self.more_albums_seq {
                     return;
                 }
                 ui.set_is_loading(false);
+                if self.current_page != "more-albums" {
+                    return;
+                }
                 match result {
                     Ok(page) => {
                         let fallback = if self.more_albums_kind == "single" {
