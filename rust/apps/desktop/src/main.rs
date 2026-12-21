@@ -19,7 +19,7 @@ use aira_core::scrobble::{
     ScrobbleTrack,
 };
 use aira_core::models::{
-    DetailPage, DownloadRecord, GenreItem, GenrePage, LocalPlaylistSummary, LyricsData,
+    DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, LocalPlaylistSummary, LyricsData,
     PlaybackQueueState, SearchResults,
 };
 use aira_core::lyrics::{
@@ -2613,6 +2613,11 @@ enum UiEvent {
     },
     SessionRestore(Result<(), String>),
     AccountProfile(Result<(String, Option<String>), String>),
+    RemoteLibrary {
+        liked: Result<Vec<Track>, String>,
+        history: Result<Vec<Track>, String>,
+        artists: Result<Vec<(String, String, Option<String>)>, String>,
+    },
     LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
 }
@@ -4015,7 +4020,25 @@ impl AppState {
         self.fetch_genres(ui);
     }
 
+    fn spawn_library_sync(&self) {
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let liked = catalog.liked_remote().await.map_err(|e| format!("{e:#}"));
+            let history = catalog.history_tracks().await.map_err(|e| format!("{e:#}"));
+            let artists = catalog
+                .saved_artists()
+                .await
+                .map(|v| v.into_iter().map(|c| (c.id, c.title, c.thumbnail)).collect::<Vec<_>>())
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::RemoteLibrary { liked, history, artists });
+        });
+    }
+
     fn begin_refresh_library(&mut self, ui: &AppWindow) {
+        if !self.settings.account.cookie.trim().is_empty() {
+            self.spawn_library_sync();
+        }
         self.refresh_library(ui);
         self.refresh_local_playlists(ui);
         self.refresh_statistics(ui);
@@ -4543,6 +4566,9 @@ impl AppState {
                         ui.set_show_login(false);
                         ui.set_status_text("Вход выполнен".into());
                         self.refresh_library(ui);
+                        self.fetch_home(ui);
+                        self.fetch_genres(ui);
+                        self.spawn_library_sync();
                     }
                     Err(e) => {
                         let msg = format!("Sign-in failed: {e}");
@@ -4571,6 +4597,9 @@ impl AppState {
                             let profile = catalog.account_profile().await.map_err(|e| format!("{e:#}"));
                             let _ = tx.send(UiEvent::AccountProfile(profile));
                         });
+                        if !self.settings.account.cookie.trim().is_empty() {
+                            self.spawn_library_sync();
+                        }
                     }
                     Err(e) => eprintln!("[auth] saved session could not be applied: {e}"),
                 }
@@ -4584,6 +4613,26 @@ impl AppState {
                     let _ = self.settings.save(&self.store);
                     sync_settings_to_ui(ui, &self.settings);
                 }
+            }
+            UiEvent::RemoteLibrary { liked, history, artists } => {
+                if let Ok(tracks) = liked {
+                    for track in tracks {
+                        let _ = self.store.set_liked(&track, true);
+                    }
+                }
+                if let Ok(tracks) = history {
+                    for track in tracks.into_iter().rev() {
+                        let _ = self.store.add_recent(&track);
+                    }
+                }
+                if let Ok(items) = artists {
+                    for (id, name, thumbnail) in items {
+                        let artist = FollowedArtist { id, name, thumbnail };
+                        let _ = self.store.set_followed_artist(&artist, true);
+                    }
+                }
+                self.refresh_library(ui);
+                self.refresh_statistics(ui);
             }
             UiEvent::GenrePage { seq, result } => {
                 if seq != self.genre_seq {

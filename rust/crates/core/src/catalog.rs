@@ -134,17 +134,21 @@ impl Catalog {
         // Signed-in Home: pull the user's own YouTube Music data (history, likes, saved
         // albums/artists/playlists) so recommendations/listen-again reflect the actual account.
         let auth_query = self.rp.query();
+        // YouTube Music user data (history/liked/saved) is a WEB_REMIX endpoint that
+        // requires browser cookie auth. TV OAuth tokens are only valid for TV/account APIs.
         let authenticated = auth_query.auth_enabled(ClientType::Desktop)
-            || auth_query.auth_enabled(ClientType::DesktopMusic)
-            || auth_query.auth_enabled(ClientType::Tv);
+            || auth_query.auth_enabled(ClientType::DesktopMusic);
+        if authenticated {
+            // make sure every user-data call below uses the cookie session
+        }
         let mut personal_sections: Vec<HomeSection> = Vec::new();
         let mut personal_picks: Vec<Card> = Vec::new();
         if authenticated {
-            let qh = self.rp.query();
-            let ql = self.rp.query();
-            let qa = self.rp.query();
-            let qr = self.rp.query();
-            let qp = self.rp.query();
+            let qh = self.rp.query().authenticated();
+            let ql = self.rp.query().authenticated();
+            let qa = self.rp.query().authenticated();
+            let qr = self.rp.query().authenticated();
+            let qp = self.rp.query().authenticated();
             let (hist_res, liked_res, albums_res, artists_res, playlists_res) = tokio::join!(
                 qh.music_history(),
                 ql.music_liked_tracks(),
@@ -529,6 +533,7 @@ impl Catalog {
         let playlist = self
             .rp
             .query()
+            .authenticated()
             .music_liked_tracks()
             .await
             .map_err(|e| anyhow!("{e}"))?;
@@ -536,27 +541,27 @@ impl Catalog {
     }
 
     pub async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        let p = self.rp.query().music_saved_tracks().await.map_err(|e| anyhow!("{e}"))?;
+        let p = self.rp.query().authenticated().music_saved_tracks().await.map_err(|e| anyhow!("{e}"))?;
         Ok(p.items.iter().map(track_from_item).collect())
     }
 
     pub async fn saved_albums(&self) -> Result<Vec<Card>> {
-        let p = self.rp.query().music_saved_albums().await.map_err(|e| anyhow!("{e}"))?;
+        let p = self.rp.query().authenticated().music_saved_albums().await.map_err(|e| anyhow!("{e}"))?;
         Ok(p.items.iter().map(album_card).collect())
     }
 
     pub async fn saved_artists(&self) -> Result<Vec<Card>> {
-        let p = self.rp.query().music_saved_artists().await.map_err(|e| anyhow!("{e}"))?;
+        let p = self.rp.query().authenticated().music_saved_artists().await.map_err(|e| anyhow!("{e}"))?;
         Ok(p.items.iter().map(artist_card).collect())
     }
 
     pub async fn saved_playlists(&self) -> Result<Vec<Card>> {
-        let p = self.rp.query().music_saved_playlists().await.map_err(|e| anyhow!("{e}"))?;
+        let p = self.rp.query().authenticated().music_saved_playlists().await.map_err(|e| anyhow!("{e}"))?;
         Ok(p.items.iter().map(playlist_card).collect())
     }
 
     pub async fn history_tracks(&self) -> Result<Vec<Track>> {
-        let p = self.rp.query().music_history().await.map_err(|e| anyhow!("{e}"))?;
+        let p = self.rp.query().authenticated().music_history().await.map_err(|e| anyhow!("{e}"))?;
         Ok(p.items.iter().map(|h| track_from_item(&h.item)).collect())
     }
 
