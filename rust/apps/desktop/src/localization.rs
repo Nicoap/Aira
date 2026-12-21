@@ -205,6 +205,11 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Недостаточно истории для локального микса",
     ),
     (
+        "genre_mix_not_available",
+        "Genre mix is not available",
+        "Микс жанра недоступен",
+    ),
+    (
         "dialog_rename_playlist_title",
         "Rename playlist",
         "Переименовать плейлист",

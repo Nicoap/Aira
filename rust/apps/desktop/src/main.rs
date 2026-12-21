@@ -43,8 +43,8 @@ use aira_core::settings::{
 use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
 use aira_core::{
     app_data_dir, create_backup_with_queue_and_downloads, download_to_file_cancellable,
-    generate_local_mix, is_cancel_error, restore_backup, AppSettings, Card, CardKind, Catalog,
-    HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
+    generate_genre_mix, generate_local_mix, is_cancel_error, restore_backup, AppSettings, Card,
+    CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
 use aira_ui::{
@@ -831,6 +831,9 @@ fn main() -> anyhow::Result<()> {
         suggest_seq: 0,
         search_seq: 0,
         genre_seq: 0,
+        genre_mix_seq: 0,
+        genre_mix_id: None,
+        genre_mix_loading: false,
         liked: CardList::new(),
         disliked: CardList::new(),
         recent: CardList::new(),
@@ -2361,6 +2364,10 @@ fn install_callbacks(
         ui.on_play_detail_all(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                if s.genre_mix_id.is_some() {
+                    s.start_genre_mix(&ui);
+                    return;
+                }
                 let tracks: Vec<Track> = s
                     .detail_tracks
                     .entries
@@ -2370,6 +2377,15 @@ fn install_callbacks(
                 if let Some(first) = tracks.first().cloned() {
                     s.play_track(&ui, first, tracks, 0);
                 }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_genre_mix(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().start_genre_mix(&ui);
             }
         });
     }
@@ -3541,6 +3557,10 @@ enum UiEvent {
         seq: u64,
         result: Result<GenrePage, String>,
     },
+    GenreMix {
+        seq: u64,
+        result: Result<Vec<Track>, String>,
+    },
     Detail {
         seq: u64,
         result: Result<DetailPage, String>,
@@ -3995,6 +4015,9 @@ struct AppState {
     suggest_seq: u64,
     search_seq: u64,
     genre_seq: u64,
+    genre_mix_seq: u64,
+    genre_mix_id: Option<String>,
+    genre_mix_loading: bool,
     liked: CardList,
     disliked: CardList,
     recent: CardList,
@@ -6261,6 +6284,34 @@ impl AppState {
         ui.set_active_page("local-mix".into());
     }
 
+    /// Build a shuffled queue from the current mood/genre page's curated playlists
+    /// (old MoodViewModel.playGenreMix / MoodScreen shuffle action).
+    fn start_genre_mix(&mut self, ui: &AppWindow) {
+        if self.genre_mix_loading {
+            return;
+        }
+        let Some(genre_id) = self.genre_mix_id.clone() else {
+            return;
+        };
+        self.genre_mix_loading = true;
+        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
+        let seq = self.genre_mix_seq;
+        ui.set_genre_mix_loading(true);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 | 1)
+            .unwrap_or(1);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let rt = self.runtime.clone();
+        rt.spawn(async move {
+            let result = generate_genre_mix(&catalog, &genre_id, seed, 40)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::GenreMix { seq, result });
+        });
+    }
+
     fn refresh_library(&mut self, ui: &AppWindow) {
         let liked = self.store.liked_tracks(100).unwrap_or_default();
         let disliked = self.store.disliked_tracks(100).unwrap_or_default();
@@ -6770,6 +6821,9 @@ impl AppState {
                 let _ = self.store.update_saved_album_playlist_id(&id, pid);
             }
         }
+        self.genre_mix_id = None;
+        self.genre_mix_loading = false;
+        ui.set_genre_mix_loading(false);
         ui.set_detail_kind(kind.as_str().into());
         ui.set_detail_title(title.into());
         ui.set_detail_subtitle(subtitle.into());
@@ -6826,6 +6880,9 @@ impl AppState {
         self.detail_request = Some((kind, id.clone()));
         self.detail_entity = None;
         self.detail_playlist_id = None;
+        self.genre_mix_id = None;
+        self.genre_mix_loading = false;
+        ui.set_genre_mix_loading(false);
         ui.set_is_loading(true);
         ui.set_detail_kind(kind.as_str().into());
         ui.set_detail_title(self.tr("detail_loading").into());
@@ -6869,6 +6926,9 @@ impl AppState {
         self.detail_request = None;
         self.detail_entity = None;
         self.detail_playlist_id = None;
+        self.genre_mix_id = None;
+        self.genre_mix_loading = false;
+        ui.set_genre_mix_loading(false);
         ui.set_detail_kind("local".into());
         ui.set_detail_title(summary.name.into());
         let lang = self.settings.content.language.clone();
@@ -7424,6 +7484,9 @@ impl AppState {
                         self.detail_request = None;
                         self.detail_entity = None;
                         self.detail_playlist_id = None;
+                        self.genre_mix_id = Some(page.id.clone());
+                        self.genre_mix_loading = false;
+                        ui.set_genre_mix_loading(false);
                         ui.set_active_page("detail".into());
                         ui.set_detail_kind("genre".into());
                         ui.set_detail_title(page.title.clone().into());
@@ -7446,6 +7509,27 @@ impl AppState {
                     }
                     Err(e) => {
                         ui.set_status_text(format!("{}: {e}", self.tr("error_genre")).into());
+                    }
+                }
+            }
+            UiEvent::GenreMix { seq, result } => {
+                if seq != self.genre_mix_seq {
+                    return;
+                }
+                self.genre_mix_loading = false;
+                ui.set_genre_mix_loading(false);
+                match result {
+                    Ok(tracks) => {
+                        if let Some(first) = tracks.first().cloned() {
+                            self.play_track(ui, first, tracks, 0);
+                        } else {
+                            ui.set_status_text(self.tr("genre_mix_not_available").into());
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_status_text(
+                            format!("{}: {e}", self.tr("genre_mix_not_available")).into(),
+                        );
                     }
                 }
             }
@@ -10686,7 +10770,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn remote_like_reconciliation_applies_remote_removes_stale_and_preserves_local_changes() {
         let (store, dir) = temp_store("reconcile-likes");
         let started = 1_000i64;
@@ -10985,7 +11068,9 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
-=======
+    }
+
+    #[test]
     fn playback_speed_and_pitch_controls_clamp_and_format() {
         assert_eq!(adjusted_playback_speed(1.0, 0.1), 1.1);
         assert_eq!(playback_speed_label(adjusted_playback_speed(1.0, 0.1)), "x1.1");
@@ -11000,7 +11085,6 @@ mod tests {
         assert_eq!(adjusted_pitch_semitones(-12, -1), -12);
         assert_eq!(adjusted_pitch_semitones(12, 1), 12);
         assert_eq!(adjusted_pitch_semitones(3, -5), -2);
->>>>>>> 874b474 (feat(playback): playback speed and pitch bottom sheet with live mpv apply)
     }
 
     #[test]

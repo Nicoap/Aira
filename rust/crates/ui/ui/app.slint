@@ -3330,6 +3330,7 @@ export component AppWindow inherits Window {
     in-out property <string> settings-page: "";
     in-out property <bool> show-theme-dialog: false;
     in-out property <bool> show-sleep-sheet: false;
+    in-out property <bool> genre-mix-loading: false;
     in-out property <bool> show-libraries-sheet: false;
     in-out property <bool> show-info-sheet: false;
     in-out property <bool> show-notifications: false;
@@ -3544,6 +3545,7 @@ export component AppWindow inherits Window {
     callback open-detail-card(int, int);
     callback play-detail-track(int);
     callback play-detail-all();
+    callback play-genre-mix();
     callback detail-download();
     callback detail-toggle-like();
     callback detail-start-radio();
@@ -5198,7 +5200,33 @@ export component AppWindow inherits Window {
                                             prominent: true;
                                             clicked => { root.play-detail-all(); }
                                         }
-                                        IconButton {
+                                        if root.detail-kind == "genre" : Rectangle {
+                                            width: 142px; height: 40px;
+                                            border-radius: 20px;
+                                            background: mix-ta.pressed ? Theme.primary.with-alpha(0.8) : (mix-ta.has-hover ? Theme.accent-gradient-start : Theme.primary);
+                                            animate background { duration: 140ms; easing: ease-out; }
+                                            HorizontalLayout {
+                                                x: 0; y: 0; width: 100%; height: 100%;
+                                                spacing: 6px; alignment: center; cross-axis-alignment: center;
+                                                Icon {
+                                                    name: root.genre-mix-loading ? "spinner" : "shuffle";
+                                                    icon-size: 18px;
+                                                    tint: Theme.on-primary;
+                                                }
+                                                Text {
+                                                    text: root.genre-mix-loading ? @tr("Building mix…") : @tr("Genre mix");
+                                                    color: Theme.on-primary;
+                                                    font-family: "Poppins";
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            mix-ta := TouchArea {
+                                                clicked => { if !root.genre-mix-loading { root.play-genre-mix(); } }
+                                            }
+                                        }
+                                        if root.detail-kind != "genre" : IconButton {
                                             glyph: "download"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
                                             clicked => { root.detail-download(); }
@@ -5210,7 +5238,7 @@ export component AppWindow inherits Window {
                                             width: 116px;
                                             clicked => { root.detail-toggle-like(); }
                                         }
-                                        if root.detail-kind != "artist" : IconButton {
+                                        if root.detail-kind != "artist" && root.detail-kind != "genre" : IconButton {
                                             glyph: root.detail-liked ? "heart" : "heart-o";
                                             btn-size: 40px; glyph-size: 22px;
                                             fg: root.detail-liked ? Theme.primary : Theme.on-background;
@@ -5236,18 +5264,18 @@ export component AppWindow inherits Window {
                                             fg: Theme.on-background;
                                             clicked => { root.setting-changed("local", "delete"); }
                                         }
-                                        if root.detail-kind != "artist" && root.detail-kind != "local" : IconButton {
+                                        if root.detail-kind != "artist" && root.detail-kind != "local" && root.detail-kind != "genre" : IconButton {
                                             glyph: "sensors"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
                                             clicked => { root.detail-start-radio(); }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
-                                        IconButton {
+                                        if root.detail-kind != "genre" : IconButton {
                                             glyph: "shuffle"; btn-size: 40px; glyph-size: 24px;
                                             fg: root.shuffle-on ? Theme.primary : Theme.on-background;
                                             clicked => { root.detail-toggle-shuffle(); }
                                         }
-                                        IconButton {
+                                        if root.detail-kind != "genre" : IconButton {
                                             glyph: "more-vert"; btn-size: 40px; glyph-size: 22px;
                                             fg: Theme.on-background;
                                             clicked => { root.open-now-playing-menu(); }
@@ -5313,7 +5341,7 @@ export component AppWindow inherits Window {
                                         VerticalLayout { horizontal-stretch: 1; spacing: 6px; Rectangle { width: 45%; height: 12px; border-radius: 4px; background: Theme.surface-container-high; } Rectangle { width: 28%; height: 10px; border-radius: 4px; background: Theme.surface-container; } }
                                     }
                                 }
-                                if !root.is-loading && root.detail-tracks.length == 0 : Rectangle {
+                                if !root.is-loading && root.detail-tracks.length == 0 && root.detail-kind != "genre" : Rectangle {
                                     width: 100%; height: 90px; background: transparent;
                                     Text {
                                         x: 32px; y: 20px;

@@ -1890,3 +1890,9 @@ msgstr "Скорость воспроизведения"
 
 msgid "Pitch"
 msgstr "Высота тона"
+
+msgid "Genre mix"
+msgstr "Микс жанра"
+
+msgid "Building mix…"
+msgstr "Собираем микс…"
