@@ -3428,9 +3428,82 @@ component LibraryCard inherits Rectangle {
     }
 }
 
+// Shared editable single-line field.
+//
+// Slint's built-in shortcut matching only understands ASCII/Latin key text, so on a
+// Russian (or other Cyrillic) layout Ctrl+V/C/X/A/Z produces Cyrillic `event.text` and the
+// native TextInput handlers silently ignore it. Handle the standard editing chords here before
+// the native handler runs, matching both Latin and Cyrillic letters produced by the same
+// physical keys on the standard RU/UA/BY layout. Return `accept` after handling so Slint does
+// not run the same edit a second time (no double paste/cut). All operations go through
+// TextInput's own edit APIs so cursor, selection, undo/redo, password guards and edited
+// callbacks behave exactly as native editing. Normal typing and layout-dependent keys fall
+// through with `reject`.
+component EditTextInput inherits TextInput {
+    key-pressed(event) => {
+        if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+            if (event.modifiers.shift) {
+                // Ctrl+Shift+Z / Cmd+Shift+Z redo (EN: z, RU: я).
+                if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                    self.redo();
+                    return accept;
+                }
+                return reject;
+            }
+            // Paste: V / М.
+            if (event.text == "v" || event.text == "V" || event.text == "м" || event.text == "М") {
+                self.paste();
+                return accept;
+            }
+            // Copy: C / С.
+            if (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С") {
+                self.copy();
+                return accept;
+            }
+            // Cut: X / Ч.
+            if (event.text == "x" || event.text == "X" || event.text == "ч" || event.text == "Ч") {
+                self.cut();
+                return accept;
+            }
+            // Select all: A / Ф.
+            if (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                self.select-all();
+                return accept;
+            }
+            // Undo: Z / Я.
+            if (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+                self.undo();
+                return accept;
+            }
+            // Redo: Y / Н (Windows convention; macOS uses Ctrl+Shift+Z above).
+            if (event.text == "y" || event.text == "Y" || event.text == "н" || event.text == "Н") {
+                self.redo();
+                return accept;
+            }
+            // Legacy Windows editing keys: Ctrl+Insert = copy.
+            if (event.text == Key.Insert) {
+                self.copy();
+                return accept;
+            }
+        }
+        if (event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+            // Insert = paste, Delete = cut (layout-independent named keys).
+            if (event.text == Key.Insert) {
+                self.paste();
+                return accept;
+            }
+            if (event.text == Key.Delete) {
+                self.cut();
+                return accept;
+            }
+        }
+        return reject;
+    }
+}
+
 // Search box input: old Ctrl+K/Ctrl+F focuses the field immediately after page switch.
 // A dedicated component keeps the `focus()` call in the same component as the id.
-component SearchInput inherits TextInput {
+component SearchInput inherits EditTextInput {
     in property <int> focus-tick: 0;
     changed focus-tick => { self.focus(); }
 }
@@ -7125,13 +7198,13 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             width: 100%; height: 52px; border-radius: 4px;
                                             background: Theme.surface; border-width: 1px; border-color: Theme.outline;
-                                            TextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.lastfm-username; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; }
+                                            EditTextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.lastfm-username; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; }
                                         }
                                         Text { text: @tr("Password"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; }
                                         Rectangle {
                                             width: 100%; height: 52px; border-radius: 4px;
                                             background: Theme.surface; border-width: 1px; border-color: Theme.outline;
-                                            TextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.lastfm-password; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; input-type: InputType.password; }
+                                            EditTextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.lastfm-password; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; input-type: InputType.password; }
                                         }
                                         HorizontalLayout {
                                             spacing: 10px; alignment: start; cross-axis-alignment: center;
@@ -7159,7 +7232,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         width: 100%; height: 52px; border-radius: 4px;
                                         background: Theme.surface; border-width: 1px; border-color: Theme.outline;
-                                        TextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.listenbrainz-token; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; }
+                                        EditTextInput { x: 12px; y: 0; width: parent.width - 24px; height: 100%; text <=> root.listenbrainz-token; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; vertical-alignment: center; }
                                     }
                                     Text { text: @tr("Get yours at listenbrainz.org/settings"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; }
                                     TextButton { label: @tr("Connect"); primary: true; width: 120px; clicked => { root.setting-changed("listenbrainz-token", root.listenbrainz-token); root.setting-changed("listenbrainz", "connect"); } }
@@ -8262,7 +8335,7 @@ fullscreen => { root.enter-fullscreen(); }
                     border-radius: 8px;
                     background: Theme.surface-container;
                     border-width: 1px; border-color: Theme.outline-variant;
-                    TextInput {
+                    EditTextInput {
                         x: 12px; y: 4px; width: parent.width - 64px; height: 36px;
                         text <=> root.sleep-custom-minutes;
                         color: Theme.on-surface;
@@ -8983,7 +9056,7 @@ fullscreen => { root.enter-fullscreen(); }
                             background: Theme.surface-container-high;
                             border-width: 1px;
                             border-color: Theme.outline-variant;
-                            TextInput {
+                            EditTextInput {
                                 x: 14px; y: 6px;
                                 width: parent.width - 28px;
                                 height: 34px;
@@ -9471,7 +9544,7 @@ fullscreen => { root.enter-fullscreen(); }
                         border-width: 1px;
                         border-color: Theme.outline;
                     }
-                    TextInput {
+                    EditTextInput {
                         x: root.dlg-kind == "color" ? 48px : 14px;
                         y: 6px;
                         width: parent.width - (root.dlg-kind == "color" ? 62px : 28px);
