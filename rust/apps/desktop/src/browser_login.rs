@@ -19,9 +19,44 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const START_URL: &str = "https://music.youtube.com/";
+// Header (56) + original sign-in hint strip (64) in logical pixels; the
+// embedded Chromium page is positioned inside the Rust login screen below
+// these two rows, like the original Compose WebView below its TopAppBar/hint.
+const LOGIN_TOP_INSET_LOGICAL: f64 = 120.0;
+
+static LOGIN_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+
+/// Abort an in-progress embedded browser sign-in (back button, switching to
+/// manual cookies, closing the window). Safe to call when none is running.
+pub fn cancel_browser_login() {
+    if let Some(lock) = LOGIN_CANCEL.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn register_cancel(flag: Arc<AtomicBool>) {
+    let lock = LOGIN_CANCEL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(flag);
+    }
+}
+
+fn clear_cancel() {
+    if let Some(lock) = LOGIN_CANCEL.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
 
 pub fn find_browser() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AIRA_BROWSER") {
@@ -112,6 +147,9 @@ pub fn run_browser_login(
     let start_arg = format!("--app={START_URL}");
 
     let mut child = Command::new(&browser)
+        .arg("--kiosk")
+        .arg("--disable-gpu")
+        .arg("--disable-direct-composition")
         .arg(&start_arg)
         .arg(&profile_arg)
         .arg(&port_arg)
@@ -130,29 +168,32 @@ pub fn run_browser_login(
         .spawn()
         .map_err(|e| format!("cannot start browser: {e}"))?;
 
+    let cancel = Arc::new(AtomicBool::new(false));
+    register_cancel(cancel.clone());
     let mut embedded = None;
     let mut browser_pid = None;
+    let mut top_inset = 0;
     if let Some(host) = host_hwnd {
         if host != 0 && cfg!(target_os = "windows") {
+            top_inset = embed::top_inset(host);
             let seen = embed::visible_browser_windows();
             if let Some(edge_hwnd) =
-                wait_for_browser_window(child.id(), &seen, Duration::from_secs(15))
+                wait_for_browser_window(child.id(), &seen, Duration::from_secs(15), &cancel)
             {
                 browser_pid = Some(embed::window_pid(edge_hwnd));
-                if embed::embed_browser_window(edge_hwnd, host) {
+                if !cancel.load(Ordering::SeqCst)
+                    && embed::embed_browser_window(edge_hwnd, host, top_inset)
+                {
                     embedded = Some(edge_hwnd);
                 }
             }
         }
     }
-    let result = wait_for_login(port, &mut child, timeout, host_hwnd, embedded);
-    cleanup_browser(
-        &mut child,
-        profile_dir,
-        embedded,
-        host_hwnd,
-        browser_pid,
+    let result = wait_for_login(
+        port, &mut child, timeout, host_hwnd, embedded, top_inset, &cancel,
     );
+    cleanup_browser(&mut child, profile_dir, embedded, host_hwnd, browser_pid);
+    clear_cancel();
     result
 }
 
@@ -161,9 +202,13 @@ fn wait_for_browser_window(
     pid: u32,
     seen: &std::collections::HashSet<isize>,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Option<isize> {
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
         if let Some(hwnd) = embed::find_window_for_pid(pid, seen) {
             return Some(hwnd);
         }
@@ -179,6 +224,7 @@ fn wait_for_browser_window(
     _pid: u32,
     _seen: &std::collections::HashSet<isize>,
     _timeout: Duration,
+    _cancel: &AtomicBool,
 ) -> Option<isize> {
     None
 }
@@ -189,6 +235,8 @@ fn wait_for_login(
     timeout: Duration,
     host_hwnd: Option<isize>,
     embedded: Option<isize>,
+    top_inset: i32,
+    cancel: &AtomicBool,
 ) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3))
@@ -199,6 +247,9 @@ fn wait_for_login(
     let list_url = format!("http://127.0.0.1:{port}/json");
     let mut last_status = Instant::now();
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("browser sign-in cancelled".to_string());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!(
                 "browser window was closed before sign-in completed ({status})"
@@ -208,7 +259,7 @@ fn wait_for_login(
             return Err("timed out waiting for sign-in in the browser".to_string());
         }
         if let (Some(host), Some(edge_hwnd)) = (host_hwnd, embedded) {
-            if !embed::resize_browser_window(edge_hwnd, host) {
+            if !embed::resize_browser_window(edge_hwnd, host, top_inset) {
                 return Err("browser sign-in window was closed".to_string());
             }
         }
@@ -616,6 +667,7 @@ mod embed {
         ) -> i32;
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     }
 
     const GWL_STYLE: i32 = -16;
@@ -670,10 +722,15 @@ mod embed {
         if ctx.seen.contains(&hwnd_i) {
             return 1;
         }
-        let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         GetWindowRect(hwnd, &mut rect);
-        let area = ((rect.right - rect.left).max(0) as i64)
-            * ((rect.bottom - rect.top).max(0) as i64);
+        let area =
+            ((rect.right - rect.left).max(0) as i64) * ((rect.bottom - rect.top).max(0) as i64);
         if area <= 40_000 {
             return 1;
         }
@@ -711,10 +768,7 @@ mod embed {
         ctx.windows
     }
 
-    pub fn find_window_for_pid(
-        pid: u32,
-        seen: &std::collections::HashSet<isize>,
-    ) -> Option<isize> {
+    pub fn find_window_for_pid(pid: u32, seen: &std::collections::HashSet<isize>) -> Option<isize> {
         let mut ctx = EnumCtx {
             pid,
             seen,
@@ -758,7 +812,19 @@ mod embed {
         }
     }
 
-    pub fn embed_browser_window(edge_hwnd: isize, host_hwnd: isize) -> bool {
+    pub fn top_inset(host_hwnd: isize) -> i32 {
+        let dpi = unsafe {
+            let d = GetDpiForWindow(host_hwnd as Hwnd);
+            if d == 0 {
+                96
+            } else {
+                d
+            }
+        };
+        (crate::browser_login::LOGIN_TOP_INSET_LOGICAL * dpi as f64 / 96.0).round() as i32
+    }
+
+    pub fn embed_browser_window(edge_hwnd: isize, host_hwnd: isize, top_inset: i32) -> bool {
         let child = edge_hwnd as Hwnd;
         let host = host_hwnd as Hwnd;
         unsafe {
@@ -788,11 +854,11 @@ mod embed {
                 0,
                 SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
-            resize_browser_window(edge_hwnd, host_hwnd)
+            resize_browser_window(edge_hwnd, host_hwnd, top_inset)
         }
     }
 
-    pub fn resize_browser_window(edge_hwnd: isize, host_hwnd: isize) -> bool {
+    pub fn resize_browser_window(edge_hwnd: isize, host_hwnd: isize, top_inset: i32) -> bool {
         let child = edge_hwnd as Hwnd;
         let host = host_hwnd as Hwnd;
         unsafe {
@@ -809,12 +875,14 @@ mod embed {
                 return false;
             }
             let w = (rect.right - rect.left).max(1);
-            let h = (rect.bottom - rect.top).max(1);
+            let total_h = (rect.bottom - rect.top).max(1);
+            let top = top_inset.max(0).min(total_h.saturating_sub(1));
+            let h = (total_h - top).max(1);
             SetWindowPos(
                 child,
                 std::ptr::null_mut(),
                 0,
-                0,
+                top,
                 w,
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -839,7 +907,10 @@ mod embed {
     pub fn visible_browser_windows() -> std::collections::HashSet<isize> {
         std::collections::HashSet::new()
     }
-    pub fn resize_browser_window(_edge_hwnd: isize, _host_hwnd: isize) -> bool {
+    pub fn top_inset(_host_hwnd: isize) -> i32 {
+        0
+    }
+    pub fn resize_browser_window(_edge_hwnd: isize, _host_hwnd: isize, _top_inset: i32) -> bool {
         true
     }
     pub fn focus_host(_host_hwnd: isize) {}

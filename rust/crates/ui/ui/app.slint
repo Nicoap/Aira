@@ -3203,6 +3203,7 @@ export component AppWindow inherits Window {
     callback login-close();
     callback login-start-oauth();
     callback login-browser();
+    callback login-cancel-browser();
     callback login-open-url();
     callback login-copy-code();
     callback dlg-check-toggle(string);
@@ -6541,11 +6542,19 @@ fullscreen => { root.enter-fullscreen(); }
                 }
                 TextButton {
                     x: parent.width - 196px; y: 11px;
-                    label: root.login-manual ? "Use browser sign-in" : "Paste cookies instead";
+                    label: root.login-kind == "discord" ? "Enter manually" : (root.login-manual ? "Use browser sign-in" : "Enter manually");
                     small: true; width: 180px;
                     clicked => {
-                        root.login-manual = !root.login-manual;
-                        if (!root.login-manual && root.login-kind != "discord") { root.login-browser(); }
+                        if (root.login-kind == "discord") {
+                            root.login-manual = true;
+                        } else {
+                            root.login-manual = !root.login-manual;
+                            if (root.login-manual) {
+                                root.login-cancel-browser();
+                            } else {
+                                root.login-browser();
+                            }
+                        }
                     }
                 }
             }
@@ -6562,7 +6571,7 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: root.login-kind == "discord" ? "Log in to Discord to enable Rich Presence and show what you're listening to." : "Sign in with your Google account in the browser window. Aira captures the YouTube Music session to sync your likes, history, playlists and recommendations. Your session is stored only on this device.";
+                        text: root.login-kind == "discord" ? "Log in to Discord to enable Rich Presence and show what you're listening to." : "Sign in to your YouTube Music account in the window below. It closes by itself as soon as you are signed in. If the page does not work, use \"Enter manually\".";
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -6570,6 +6579,11 @@ fullscreen => { root.enter-fullscreen(); }
                         wrap: word-wrap;
                         horizontal-alignment: left;
                     }
+                }
+                if root.login-busy && root.login-kind != "discord" : Rectangle {
+                    x: 0; y: parent.height - 3px;
+                    width: 36%; height: 3px;
+                    background: Theme.primary;
                 }
             }
             Rectangle {
@@ -6587,74 +6601,17 @@ fullscreen => { root.enter-fullscreen(); }
                         width: 100%;
                         alignment: center; cross-axis-alignment: center;
                         spacing: 14px;
-                        Rectangle {
-                            width: 76px; height: 76px; border-radius: 38px;
-                            background: Theme.primary-container;
-                            Icon { name: root.login-kind == "discord" ? "sensors" : "lock"; icon-size: 34px; tint: Theme.primary; x: 21px; y: 21px; }
-                        }
-                        Text {
-                            text: root.login-kind == "discord" ? "Connect Discord" : "Sign in to YouTube Music";
-                            color: Theme.on-surface;
-                            font-family: "Poppins";
-                            font-size: 20px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            width: 460px;
-                            text: root.login-kind == "discord" ? "Paste your Discord token to enable Rich Presence." : "The YouTube Music sign-in opens in a browser window. Sign in with your Google account there; Aira will capture the session and close the window automatically.";
-                            color: Theme.on-surface-variant;
-                            font-family: "Poppins";
-                            font-size: 13px;
-                            font-weight: 500;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
-                        if !root.login-busy && root.login-oauth-code == "" : TextButton {
-                            label: "Sign in with browser"; primary: true; width: 220px;
-                            clicked => { root.login-browser(); }
-                        }
-                        if root.login-busy && root.login-oauth-code == "" : HorizontalLayout {
+                        if root.login-busy : HorizontalLayout {
                             width: 100%; height: 48px;
                             alignment: center; cross-axis-alignment: center; spacing: 12px;
                             Spinner { size: 26px; }
-                            Text { text: "Waiting for sign-in in the browser..."; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 14px; font-weight: 500; }
+                            Text { text: "Opening YouTube Music..."; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 14px; font-weight: 500; }
                         }
-                        if root.login-oauth-code == "" : TextButton {
-                            label: "Use verification code instead"; small: true; width: 230px;
-                            clicked => { root.login-start-oauth(); }
+                        if !root.login-busy : TextButton {
+                            label: "Sign in with browser"; primary: true; width: 220px;
+                            clicked => { root.login-browser(); }
                         }
-                        if root.login-oauth-code != "" : HorizontalLayout {
-                            spacing: 10px; alignment: center; cross-axis-alignment: center;
-                            Rectangle {
-                                width: 300px; height: 72px;
-                                border-radius: 12px;
-                                background: Theme.surface-container-high;
-                                border-width: 1px; border-color: Theme.outline-variant;
-                                Text {
-                                    x: 0; y: 0; width: 100%; height: 100%;
-                                    text: root.login-oauth-code;
-                                    color: Theme.primary;
-                                    font-family: "Poppins";
-                                    font-size: 26px;
-                                    font-weight: 700;
-                                    letter-spacing: 3px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            TextButton {
-                                label: "Copy code";
-                                width: 116px;
-                                height: 44px;
-                                clicked => { root.login-copy-code(); }
-                            }
-                        }
-                        if root.login-oauth-code != "" : HorizontalLayout {
-                            spacing: 10px; alignment: center; cross-axis-alignment: center;
-                            TextButton { label: "Open verification page"; primary: true; width: 220px; clicked => { root.login-open-url(); } }
-                        }
-                        if root.login-status != "" : Text {
+                        if !root.login-busy && root.login-status != "" : Text {
                             width: 460px;
                             text: root.login-status;
                             color: Theme.on-surface-variant;
@@ -6663,13 +6620,6 @@ fullscreen => { root.enter-fullscreen(); }
                             font-weight: 500;
                             horizontal-alignment: center;
                             wrap: word-wrap;
-                        }
-                        if root.login-oauth-code != "" && !root.login-busy : Text {
-                            text: "Waiting for you to finish signing in…";
-                            color: Theme.on-surface-variant.with-alpha(0.7);
-                            font-family: "Poppins";
-                            font-size: 12px;
-                            font-weight: 500;
                         }
                     }
                     if root.login-manual : VerticalLayout {
@@ -7138,7 +7088,6 @@ fullscreen => { root.enter-fullscreen(); }
                                     root.login-status = "";
                                     root.show-login = true;
                                     if (root.login-kind != "discord") { root.login-browser(); }
-                                    root.login-start-oauth();
                                 }
                             } else if (root.dlg-section == "home-chips") {
                                 root.home-chips-save();

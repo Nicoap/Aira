@@ -2310,6 +2310,9 @@ fn install_callbacks(
         let w = weak.clone();
         ui.on_login_close(move || {
             if let Some(ui) = w.upgrade() {
+                browser_login::cancel_browser_login();
+                ui.set_login_busy(false);
+                ui.set_login_status("".into());
                 ui.set_show_login(false);
             }
         });
@@ -2519,7 +2522,7 @@ fn install_callbacks(
             };
             ui.set_login_busy(true);
             ui.set_login_oauth_code("".into());
-            ui.set_login_status("Waiting for sign-in in the browser window...".into());
+            ui.set_login_status("".into());
             let profile_dir = app_data_dir().join("browser-login-profile");
             let host_hwnd = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -2561,6 +2564,11 @@ fn install_callbacks(
                     }
                 }
             });
+        });
+    }
+    {
+        ui.on_login_cancel_browser(move || {
+            browser_login::cancel_browser_login();
         });
     }
     {
@@ -4725,9 +4733,14 @@ impl AppState {
                         });
                     }
                     Err(e) => {
-                        let msg = format!("Sign-in failed: {e}");
-                        ui.set_login_status(msg.clone().into());
-                        ui.set_status_text(format!("Ошибка входа: {e}").into());
+                        let es = e.to_string();
+                        if es.contains("cancelled") {
+                            ui.set_login_status("".into());
+                        } else {
+                            let msg = format!("Sign-in failed: {e}");
+                            ui.set_login_status(msg.clone().into());
+                            ui.set_status_text(format!("Ошибка входа: {e}").into());
+                        }
                     }
                 }
             }
