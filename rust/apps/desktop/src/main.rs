@@ -15005,6 +15005,7 @@ mod tests {
                 thumbnail: None,
                 round: false,
                 track: None,
+                playlist_id: None,
             })
             .collect();
         let items: Vec<CardItem> = (0..3)
@@ -16472,9 +16473,7 @@ mod tests {
         assert!(src.contains("if root.active && root.tab == \"description\" : ScrollView {"));
         // Drag ghost is one conditional row, not a second full copy of the queue model.
         assert!(!src.contains("for item2[jdx] in root.queue-items"));
-        assert!(src.contains(
-            "if root.queue-drag-index >= 0 && root.queue-drag-index < root.queue-items.length : QueueRow {"
-        ));
+        assert!(src.contains("if root.queue-drag-index >= 0 && root.queue-drag-index < root.queue-items.length : QueueDragGhost {"));
         assert!(src.contains("item: root.queue-items[root.queue-drag-index];"));
     }
 

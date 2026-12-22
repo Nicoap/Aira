@@ -3559,6 +3559,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         };
         let mut sections = Vec::new();
         let mut seen = HashSet::new();

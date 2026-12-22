@@ -315,8 +315,8 @@ fn scenario_home_chip_and_explore_shortcut_replace_home_in_place_while_header_st
     );
     assert_eq!(ui.get_home_chip_id().as_str(), "genre-0");
     assert_eq!(ui.get_active_page().as_str(), "home");
-    // Let the selected-chip width/background animation settle before comparing the header.
-    advance(240);
+    // Let the selected-chip width/background/motion spring settle before comparing the header.
+    advance(1200);
     let base_after_chip = snapshot(&ui);
 
     // Host starts an in-place genre filter: header top 112 px stays identical while the body
@@ -328,15 +328,18 @@ fn scenario_home_chip_and_explore_shortcut_replace_home_in_place_while_header_st
     advance(120);
     let loading_shot = snapshot(&ui);
     let w = base_shot.width() as usize;
-    let header_unchanged = (0..112 * w).all(|i| {
+    let mut changed_header = Vec::new();
+    for i in 0..112 * w {
         let a = &base_after_chip.as_slice()[i];
         let b = &loading_shot.as_slice()[i];
-        a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
-    }) && loading_shot.width() == base_shot.width();
-    // The base feed is hidden while the filtered Home body loads; the header region remains.
+        if a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a {
+            changed_header.push((i % w, i / w, *a, *b));
+            if changed_header.len() >= 8 { break; }
+        }
+    }
     assert!(
-        header_unchanged,
-        "Home header/title/chips must stay mounted while genre feed loads in place"
+        changed_header.is_empty() && loading_shot.width() == base_shot.width(),
+        "Home header/title/chips must stay mounted while genre feed loads in place; changed={changed_header:?}"
     );
     assert_ne!(
         base_after_chip.as_slice(),

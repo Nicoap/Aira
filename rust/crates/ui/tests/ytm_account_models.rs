@@ -87,12 +87,10 @@ fn account_home_explore_and_mix_models_render() {
         "dynamic Home shelves must render cards (not an empty page)"
     );
 
-    let (_, base_explore) = snapshot(|ui| {
-        ui.set_active_page("explore".into());
-    });
-    let (_, with_explore) = snapshot(|ui| {
-        ui.set_active_page("explore".into());
-        ui.set_explore_shortcuts(model(vec![
+    let (_, with_embedded_explore) = snapshot(|ui| {
+        ui.set_active_page("home".into());
+        ui.set_quick_title("Quick picks".into());
+        ui.set_home_shortcuts(model(vec![
             GenreChip {
                 id: "0".into(),
                 name: "New releases".into(),
@@ -102,16 +100,16 @@ fn account_home_explore_and_mix_models_render() {
                 name: "Charts".into(),
             },
         ]));
-        ui.set_explore_rows(model(vec![row(
+        ui.set_home_rows(model(vec![row(
             "New albums & singles",
-            "explore-row1",
+            "home-row1",
             vec![card("Fresh Album", "Artist")],
         )]));
     });
-    let explore_diff = differing_pixels(&base_explore, &with_explore);
+    let explore_diff = differing_pixels(&base_home, &with_embedded_explore);
     assert!(
         explore_diff > 100,
-        "Explore page must render shortcuts and dynamic shelves (diff={explore_diff})"
+        "embedded Explore shortcuts and shelves must render in Home (diff={explore_diff})"
     );
 
     let (_, base_library) = snapshot(|ui| {
