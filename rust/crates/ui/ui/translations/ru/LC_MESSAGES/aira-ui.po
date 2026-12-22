@@ -1971,3 +1971,39 @@ msgstr "Быстрый выбор"
 
 msgid "Radio"
 msgstr "Радио"
+msgid "Sound & remix"
+msgstr "Звук и ремикс"
+
+msgid "Speed {} · Pitch {} st"
+msgstr "Скорость {} · Тон {} пт"
+
+msgid "{} active"
+msgstr "Активно: {}"
+
+msgid "Direct"
+msgstr "Оригинал"
+
+msgid "Speed"
+msgstr "Скорость"
+
+msgid "base {}"
+msgstr "база {}"
+
+msgid "base {} st"
+msgstr "база {} пт"
+
+msgid "Remix modes"
+msgstr "Режимы ремикса"
+
+msgid "Tap to combine any number of effects"
+msgstr "Нажимайте, чтобы совмещать эффекты"
+
+msgid "Speed & pitch"
+msgstr "Скорость и тон"
+
+msgid "Space & tone"
+msgstr "Пространство и тембр"
+
+msgid "Reset EQ"
+msgstr "Сброс эквалайзера"
+

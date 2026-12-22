@@ -58,6 +58,13 @@ export struct AccountItem {
     is-used: bool,
 }
 
+// One toggleable remix/effect preset chip (label already localized by the host).
+export struct RemixEffectItem {
+    id: string,
+    label: string,
+    active: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Theme tokens. Defaults are the old Kotlin app's "Graphite" preset, derived
 // with the same rules as AppTheme() in ui/theme/Theme.kt.
@@ -905,6 +912,181 @@ component ChipStrip inherits Rectangle {
                 scroll-area.content-x = max(-root.max-scroll, scroll-area.content-x - step);
             }
         }
+    }
+}
+
+// Custom FX popover horizontal slider: thick inset track, gradient fill (from the centre when
+// bipolar), bordered accent thumb with inner dot. Replaces bare default sliders in the FX sheet.
+component FxSlider inherits Rectangle {
+    in property <float> value: 0.5;
+    in property <bool> bipolar: false;
+    in property <color> active-color: Theme.primary;
+    in property <color> active-color2: Theme.accent-gradient-end;
+    callback changed(float);
+
+    height: 28px;
+    background: transparent;
+    property <float> v: max(0.0, min(1.0, root.value));
+    property <length> inset: 10px;
+    property <length> usable: max(1px, root.width - 2 * root.inset);
+
+    Rectangle {
+        x: root.inset; y: (parent.height - 6px) / 2;
+        width: root.usable; height: 6px; border-radius: 3px;
+        background: Theme.surface-container-highest;
+        border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.45);
+    }
+    Rectangle {
+        x: root.bipolar ? root.inset + root.usable * (root.v < 0.5 ? root.v : 0.5) : root.inset;
+        y: (parent.height - 6px) / 2;
+        width: root.bipolar ? root.usable * Math.abs(root.v - 0.5) : root.usable * root.v;
+        height: 6px; border-radius: 3px;
+        background: @linear-gradient(90deg, root.active-color 0%, root.active-color2 100%);
+    }
+    if root.bipolar : Rectangle {
+        x: root.inset + root.usable * 0.5 - 1px; y: (parent.height - 10px) / 2;
+        width: 2px; height: 10px; border-radius: 1px;
+        background: Theme.on-surface-variant.with-alpha(0.55);
+    }
+    Rectangle {
+        x: root.inset + root.usable * root.v - 9px;
+        y: (parent.height - 18px) / 2;
+        width: 18px; height: 18px; border-radius: 9px;
+        background: Theme.surface-bright;
+        border-width: 2px; border-color: Theme.primary;
+        Rectangle {
+            x: 5px; y: 5px; width: 4px; height: 4px; border-radius: 2px;
+            background: Theme.primary;
+        }
+    }
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        moved => {
+            if (ta.pressed) {
+                root.changed(max(0.0, min(1.0, (ta.mouse-x - root.inset) / root.usable)));
+            }
+        }
+        clicked => {
+            root.changed(max(0.0, min(1.0, (ta.mouse-x - root.inset) / root.usable)));
+        }
+    }
+}
+
+// Classic vertical graphic-EQ fader: dB badge, 14 px recessed well with 5 ticks and centre 0 dB
+// notch, gradient fill from the centre to a pill handle, frequency label. Value is 0..1
+// (-20 dB..+20 dB, 0.5 = 0 dB) matching the existing `eq-bandN` properties.
+component EqFader inherits Rectangle {
+    in property <float> value: 0.5;
+    in property <string> freq: "";
+    in property <bool> enabled: true;
+    callback changed(float);
+
+    height: 170px;
+    background: transparent;
+    property <float> v: max(0.0, min(1.0, root.value));
+    property <float> db: root.value * 40.0 - 20.0;
+    property <length> track-top: 22px;
+    property <length> track-h: max(1px, root.height - 44px);
+    property <length> thumb-y: root.track-top + (1.0 - root.v) * root.track-h;
+
+    Text {
+        x: 0; y: 0; width: parent.width; height: 18px;
+        text: (root.db >= 0.05 ? "+" : "") + Math.round(root.db * 10) / 10;
+        color: !root.enabled ? Theme.on-surface-variant.with-alpha(0.55) : (Math.abs(root.db) > 0.05 ? Theme.primary : Theme.on-surface-variant);
+        font-family: "Poppins"; font-size: 10px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Rectangle {
+        x: (parent.width - 14px) / 2; y: root.track-top;
+        width: 14px; height: root.track-h;
+        border-radius: 7px;
+        background: root.enabled ? Theme.surface-container-highest : Theme.surface-container;
+        border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.55);
+    }
+    for i in 5 : Rectangle {
+        x: (parent.width - 14px) / 2 - 4px;
+        y: root.track-top + root.track-h * (i / 4.0);
+        width: 22px; height: 1px;
+        background: i == 2 ? Theme.on-surface-variant.with-alpha(0.6) : Theme.outline-variant.with-alpha(0.5);
+    }
+    if root.enabled : Rectangle {
+        x: (parent.width - 6px) / 2;
+        y: min(root.track-top + root.track-h * 0.5, root.thumb-y);
+        width: 6px;
+        height: max(2px, Math.abs(root.thumb-y - (root.track-top + root.track-h * 0.5)));
+        border-radius: 3px;
+        background: @linear-gradient(180deg, Theme.primary 0%, Theme.accent-gradient-end 100%);
+    }
+    Rectangle {
+        x: (parent.width - 30px) / 2;
+        y: root.thumb-y - 7px;
+        width: 30px; height: 14px; border-radius: 6px;
+        background: root.enabled ? Theme.surface-bright : Theme.surface-variant;
+        border-width: 2px; border-color: root.enabled ? Theme.primary : Theme.on-surface-variant.with-alpha(0.6);
+        Rectangle {
+            x: 13px; y: 3px; width: 4px; height: 4px; border-radius: 2px;
+            background: root.enabled ? Theme.primary : Theme.on-surface-variant;
+        }
+    }
+    Text {
+        x: 0; y: parent.height - 20px; width: parent.width; height: 18px;
+        text: root.freq;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins"; font-size: 9px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    ta := TouchArea {
+        x: 0; y: 20px; width: 100%; height: parent.height - 40px;
+        moved => {
+            if (ta.pressed) {
+                root.changed(max(0.0, min(1.0, 1.0 - (ta.mouse-y - 2px) / max(1px, ta.height - 4px))));
+            }
+        }
+        clicked => {
+            root.changed(max(0.0, min(1.0, 1.0 - (ta.mouse-y - 2px) / max(1px, ta.height - 4px))));
+        }
+    }
+}
+
+// Toggleable remix preset chip: tinted accent pill with check mark when active, so several can be
+// combined and stay visibly distinct from plain EQ preset pills.
+component RemixChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> selected: false;
+    callback clicked();
+
+    property <length> press-grow: ta.pressed ? 4px : 0px;
+    width: rl.preferred-width + (root.selected ? 50px : 28px) + root.press-grow;
+    height: 32px + root.press-grow * 0.6;
+    border-radius: self.height / 2;
+    background: root.selected
+        ? Theme.primary.with-alpha(0.18)
+        : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high);
+    border-width: 1px;
+    border-color: root.selected ? Theme.primary : Theme.outline-variant.with-alpha(0.7);
+    animate background { duration: 140ms; easing: ease-out; }
+    animate border-color { duration: 140ms; easing: ease-out; }
+
+    HorizontalLayout {
+        x: 0; y: 0; width: 100%; height: 100%;
+        alignment: center; cross-axis-alignment: center;
+        spacing: 5px;
+        if root.selected : Icon {
+            name: "check"; icon-size: 13px; tint: Theme.primary;
+        }
+        rl := Text {
+            text: root.label;
+            color: root.selected ? Theme.primary : Theme.on-surface;
+            font-family: "Poppins";
+            font-size: 12px;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
     }
 }
 
@@ -4517,7 +4699,17 @@ export component AppWindow inherits Window {
     in-out property <bool> skip-silent: false;
     in-out property <string> pitch-semitones: "0";
     in-out property <bool> show-speed-sheet: false;
-    in property <string> playback-speed-label: "x1.0";
+    // Effective (manual base composed with all active remix presets) and manual base values.
+    in property <string> playback-speed-label: "x1.00";
+    in property <string> effective-speed-label: "x1.00";
+    in property <string> effective-pitch-label: "0.0";
+    in property <string> base-speed-label: "x1.0";
+    in property <float> base-speed: 1.0;
+    in property <float> base-pitch: 0.0;
+    in property <int> remix-active-count: 0;
+    in property <string> remix-active-names: "";
+    in property <[RemixEffectItem]> remix-speed-effects: [];
+    in property <[RemixEffectItem]> remix-tone-effects: [];
     in-out property <string> lyrics-provider: "LRCLIB";
     in-out property <string> subtitle-language: "en";
     in-out property <bool> translation-enabled: false;
@@ -4790,6 +4982,12 @@ export component AppWindow inherits Window {
     callback speed-step(float);
     callback pitch-step(int);
     callback reset-speed-pitch();
+    // FX popover: manual base speed (normalized 0..1 -> 0.2x..2.0x), manual base pitch in
+    // semitones (float, rounded/clamped by host), combinable remix preset toggles and clear.
+    callback speed-set(float);
+    callback pitch-set(float);
+    callback toggle-remix-effect(string);
+    callback clear-remix-effects();
 
     // Sync the root theme API to the Theme global used by components.
     changed theme-background => {
@@ -8495,7 +8693,7 @@ fullscreen => { root.enter-fullscreen(); }
             toggle-shuffle => { root.toggle-shuffle(); }
             cycle-repeat => { root.cycle-repeat(); }
             toggle-mini-player => { root.toggle-mini-player(); }
-            playback-modified: root.playback-speed-label != "x1.0" || root.pitch-semitones != "0" || root.eq-enabled;
+            playback-modified: root.effective-speed-label != "x1.00" || root.remix-active-count > 0 || root.pitch-semitones != "0" || root.eq-enabled;
             show-speed-hint: root.show-speed-sheet;
             open-playback-controls => { root.show-speed-sheet = !root.show-speed-sheet; }
         }
@@ -9428,9 +9626,10 @@ fullscreen => { root.enter-fullscreen(); }
             }
         }
     }
-    // ---- Playback controls context popover anchored above the bottom player ----
-    // Replaces the old MiniPlayer close X: shows speed, semitone pitch and equalizer
-    // directly over Home/Library without leaving the player bar.
+    // ---- Playback FX popover anchored above the bottom mini-player bar ----
+    // Replaces the old close X on the MiniPlayerBar: one compact card with manual speed/pitch,
+    // a combinable remix preset library (two horizontally scrollable chip rows) and a 10-band
+    // graphic equalizer. Closed by clicking outside, Close, or the bottom tune button again.
     Rectangle {
         visible: root.show-speed-sheet;
         opacity: root.show-speed-sheet ? 1.0 : 0.0;
@@ -9439,187 +9638,279 @@ fullscreen => { root.enter-fullscreen(); }
         animate opacity { duration: 160ms; easing: ease-out; }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-speed-sheet = false; } }
         Rectangle {
-            x: parent.width - 500px - 20px;
-            y: parent.height - 84px - 12px - 580px + (root.show-speed-sheet ? 0px : 24px);
-            width: 500px; height: 580px;
-            border-radius: 16px;
+            x: parent.width - 620px - 16px;
+            y: parent.height - 84px - 10px - 680px + (root.show-speed-sheet ? 0px : 24px);
+            width: 620px; height: 680px;
+            border-radius: 20px;
             background: Theme.surface-container-high;
             border-width: 1px; border-color: Theme.outline-variant;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #99000000;
             animate y { duration: 180ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
             TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
             VerticalLayout {
                 x: 0; y: 0; width: 100%; height: 100%;
-                padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 12px;
+                padding-left: 18px; padding-right: 18px; padding-top: 8px; padding-bottom: 10px;
                 spacing: 8px;
+
                 HorizontalLayout {
-                    width: 100%; height: 12px; alignment: center;
-                    Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                    width: 100%; height: 8px; alignment: center;
+                    Rectangle { width: 42px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
                 }
+
+                // Header: icon, title + applied combined speed/pitch, active count, reset, close.
                 HorizontalLayout {
-                    width: 100%; height: 36px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                    Icon { name: "tune"; icon-size: 20px; tint: Theme.primary; }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: @tr("Playback speed & pitch");
-                        color: Theme.on-surface;
-                        font-family: "Poppins";
-                        font-size: 18px;
-                        font-weight: 600;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
+                    width: 100%; height: 34px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                    Rectangle {
+                        width: 34px; height: 34px; border-radius: 11px;
+                        background: Theme.primary.with-alpha(0.16);
+                        Icon { name: "tune"; icon-size: 19px; tint: Theme.primary; x: 7.5px; y: 7.5px; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 0px; alignment: center;
+                        Text {
+                            text: @tr("Sound & remix");
+                            color: Theme.on-surface;
+                            font-family: "Poppins"; font-size: 16px; font-weight: 600;
+                            horizontal-alignment: left; vertical-alignment: center;
+                        }
+                        Text {
+                            text: @tr("Speed {} · Pitch {} st", root.effective-speed-label, root.effective-pitch-label);
+                            color: Theme.on-surface-variant;
+                            font-family: "Poppins"; font-size: 10px; font-weight: 500;
+                            horizontal-alignment: left; vertical-alignment: center;
+                        }
+                    }
+                    Rectangle {
+                        height: 28px; border-radius: 14px;
+                        width: active-count-text.preferred-width + 22px;
+                        background: root.remix-active-count > 0 ? Theme.primary.with-alpha(0.16) : Theme.surface-container;
+                        border-width: 1px;
+                        border-color: root.remix-active-count > 0 ? Theme.primary.with-alpha(0.55) : Theme.outline-variant;
+                        active-count-text := Text {
+                            x: 11px; y: 0; height: 100%;
+                            text: root.remix-active-count > 0 ? @tr("{} active", root.remix-active-count) : @tr("Direct");
+                            color: root.remix-active-count > 0 ? Theme.primary : Theme.on-surface-variant;
+                            font-family: "Poppins"; font-size: 10px; font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                    IconButton {
+                        glyph: "refresh"; btn-size: 30px; glyph-size: 15px; fg: Theme.on-surface-variant;
+                        clicked => { root.reset-speed-pitch(); }
+                    }
+                    IconButton {
+                        glyph: "close"; btn-size: 30px; glyph-size: 14px; fg: Theme.on-surface-variant;
+                        clicked => { root.show-speed-sheet = false; }
                     }
                 }
-                Rectangle {
-                    width: 100%; height: 74px; border-radius: 12px;
-                    background: Theme.surface-container;
-                    VerticalLayout {
-                        x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
-                        spacing: 4px;
-                        Text { text: @tr("Playback speed"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; horizontal-alignment: left; }
-                        HorizontalLayout {
-                            width: 100%; height: 40px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                            IconButton { glyph: "minus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.speed-step(-0.1); } }
-                            Text { horizontal-stretch: 1; text: root.playback-speed-label; color: Theme.on-surface; font-family: "Poppins"; font-size: 22px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                            IconButton { glyph: "plus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.speed-step(0.1); } }
+
+                // Manual base speed + pitch: combined value on top, slider + steppers below.
+                HorizontalLayout {
+                    width: 100%; height: 90px; spacing: 10px; alignment: stretch;
+                    Rectangle {
+                        horizontal-stretch: 1; border-radius: 14px;
+                        background: Theme.surface-container;
+                        border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
+                        VerticalLayout {
+                            x: 12px; y: 8px; width: parent.width - 24px; height: parent.height - 16px;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                width: 100%; height: 22px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                Text { text: @tr("Speed"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: @tr("base {}", root.base-speed-label); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
+                                Text { text: root.effective-speed-label; color: Theme.primary; font-family: "Poppins"; font-size: 17px; font-weight: 700; vertical-alignment: center; }
+                            }
+                            HorizontalLayout {
+                                width: 100%; height: 38px; spacing: 2px; alignment: stretch; cross-axis-alignment: center;
+                                IconButton { glyph: "minus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.speed-step(-0.1); } }
+                                FxSlider {
+                                    horizontal-stretch: 1; height: 28px;
+                                    value: (root.base-speed - 0.2) / 1.8;
+                                    changed(v) => { root.speed-set(v); }
+                                }
+                                IconButton { glyph: "plus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.speed-step(0.1); } }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1; border-radius: 14px;
+                        background: Theme.surface-container;
+                        border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
+                        VerticalLayout {
+                            x: 12px; y: 8px; width: parent.width - 24px; height: parent.height - 16px;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                width: 100%; height: 22px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
+                                Text { text: @tr("Pitch"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: @tr("base {} st", root.pitch-semitones); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
+                                Text { text: root.effective-pitch-label + " st"; color: Theme.primary; font-family: "Poppins"; font-size: 17px; font-weight: 700; vertical-alignment: center; }
+                            }
+                            HorizontalLayout {
+                                width: 100%; height: 38px; spacing: 2px; alignment: stretch; cross-axis-alignment: center;
+                                IconButton { glyph: "minus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.pitch-step(-1); } }
+                                FxSlider {
+                                    horizontal-stretch: 1; height: 28px; bipolar: true;
+                                    value: (root.base-pitch + 12.0) / 24.0;
+                                    changed(v) => { root.pitch-set(v * 24.0 - 12.0); }
+                                }
+                                IconButton { glyph: "plus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.pitch-step(1); } }
+                            }
                         }
                     }
                 }
+
+                // Combinable remix presets grouped in two horizontally scrollable chip rows.
                 Rectangle {
-                    width: 100%; height: 74px; border-radius: 12px;
+                    width: 100%; height: 146px; border-radius: 14px;
                     background: Theme.surface-container;
+                    border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
                     VerticalLayout {
-                        x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
-                        spacing: 4px;
-                        Text { text: @tr("Pitch"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; horizontal-alignment: left; }
-                        HorizontalLayout {
-                            width: 100%; height: 40px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                            IconButton { glyph: "minus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.pitch-step(-1); } }
-                            Text { horizontal-stretch: 1; text: @tr("{} semitones", root.pitch-semitones); color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                            IconButton { glyph: "plus"; btn-size: 36px; glyph-size: 20px; fg: Theme.on-surface; clicked => { root.pitch-step(1); } }
-                        }
-                    }
-                }
-                Rectangle {
-                    width: 100%; height: 268px; border-radius: 12px;
-                    background: Theme.surface-container;
-                    VerticalLayout {
-                        x: 14px; y: 8px; width: parent.width - 28px; height: parent.height - 16px;
+                        x: 12px; y: 10px; width: parent.width - 24px; height: parent.height - 20px;
                         spacing: 6px;
                         HorizontalLayout {
-                            width: 100%; height: 32px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                            Text { horizontal-stretch: 1; text: @tr("Equalizer"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: left; vertical-alignment: center; }
-                            GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
-                        }
-                        ChipStrip {
-                            width: 100%; height: 38px;
-                            row-height: 38px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
-                            show-check: false;
-                            chips: [
-                                { id: "Flat", name: @tr("Flat") },
-                                { id: "Bass Boost", name: @tr("Bass Boost") },
-                                { id: "Vocal Boost", name: @tr("Vocal Boost") },
-                                { id: "Treble Boost", name: @tr("Treble Boost") },
-                                { id: "V-Shape", name: @tr("V-Shape") },
-                                { id: "Podcast", name: @tr("Podcast") },
-                                { id: "Rock", name: @tr("Rock") },
-                                { id: "Pop", name: @tr("Pop") },
-                                { id: "Electronic", name: @tr("Electronic") },
-                                { id: "Acoustic", name: @tr("Acoustic") }
-                            ];
-                            selected-id: root.eq-preset;
-                            chip-clicked(id) => { root.setting-changed("eq-preset", id); }
-                        }
-                        Rectangle {
-                            opacity: root.eq-enabled ? 1.0 : 0.5;
-                            width: 100%; height: 24px;
-                            HorizontalLayout {
-                                width: 100%; height: 100%; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                Text { width: 46px; text: @tr("Preamp"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-preamp; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-preamp = v; root.eq-preset = "Custom 1"; root.eq-value-changed("preamp", v); } }
-                                Text { width: 48px; text: ((root.eq-preamp * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-preamp * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
+                            width: 100%; height: 20px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            Text { text: @tr("Remix modes"); color: Theme.on-surface; font-family: "Poppins"; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.remix-active-count > 0 ? root.remix-active-names : @tr("Tap to combine any number of effects");
+                                color: root.remix-active-count > 0 ? Theme.primary : Theme.on-surface-variant;
+                                font-family: "Poppins"; font-size: 10px; font-weight: 500;
+                                horizontal-alignment: left; vertical-alignment: center;
+                                overflow: elide; wrap: no-wrap;
+                            }
+                            if root.remix-active-count > 0 : Rectangle {
+                                height: 20px; width: clear-text.preferred-width + 14px; border-radius: 10px;
+                                background: clear-hit.has-hover ? Theme.primary.with-alpha(0.16) : transparent;
+                                clear-text := Text {
+                                    x: 7px; y: 0; height: 100%;
+                                    text: @tr("Clear"); color: Theme.primary;
+                                    font-family: "Poppins"; font-size: 10px; font-weight: 600; vertical-alignment: center;
+                                }
+                                clear-hit := TouchArea { clicked => { root.clear-remix-effects(); } }
                             }
                         }
-                        Rectangle {
-                            opacity: root.eq-enabled ? 1.0 : 0.55;
-                            width: 100%; height: 128px;
-                            HorizontalLayout {
-                                width: 100%; height: 100%; spacing: 14px; alignment: stretch;
-                                VerticalLayout {
-                                    horizontal-stretch: 1; spacing: 2px;
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "31"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band1; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band1 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band1", v); } }
-                                            Text { width: 48px; text: ((root.eq-band1 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band1 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "62"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band2; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band2 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band2", v); } }
-                                            Text { width: 48px; text: ((root.eq-band2 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band2 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "125"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band3; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band3 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band3", v); } }
-                                            Text { width: 48px; text: ((root.eq-band3 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band3 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "250"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band4; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band4 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band4", v); } }
-                                            Text { width: 48px; text: ((root.eq-band4 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band4 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "500"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band5; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band5 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band5", v); } }
-                                            Text { width: 48px; text: ((root.eq-band5 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band5 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
+                        HorizontalLayout {
+                            width: 100%; height: 36px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            Text { width: 70px; text: @tr("Speed & pitch"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 600; vertical-alignment: center; }
+                            ScrollView {
+                                horizontal-stretch: 1; height: 36px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-width: max(self.width, remix-speed-row.preferred-width);
+                                content-height: 36px;
+                                remix-speed-row := HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for effect in root.remix-speed-effects : RemixChip {
+                                        label: effect.label;
+                                        selected: effect.active;
+                                        clicked => { root.toggle-remix-effect(effect.id); }
+                                    }
                                 }
-                                VerticalLayout {
-                                    horizontal-stretch: 1; spacing: 2px;
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "1K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band6; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band6 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band6", v); } }
-                                            Text { width: 48px; text: ((root.eq-band6 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band6 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "2K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band7; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band7 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band7", v); } }
-                                            Text { width: 48px; text: ((root.eq-band7 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band7 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "4K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band8; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band8 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band8", v); } }
-                                            Text { width: 48px; text: ((root.eq-band8 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band8 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "8K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band9; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band9 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band9", v); } }
-                                            Text { width: 48px; text: ((root.eq-band9 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band9 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; height: 24px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 30px; text: "16K"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; horizontal-alignment: left; }
-                                            SeekBar { horizontal-stretch: 1; height: 20px; value: root.eq-band10; active-color: Theme.primary; active-color2: Theme.accent-gradient-end; track-color: Theme.outline-variant; thumb-color: Theme.on-surface; thumb-size: 8px; changed(v) => { root.eq-band10 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band10", v); } }
-                                            Text { width: 48px; text: ((root.eq-band10 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band10 * 40 - 20) * 10) / 10; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: right; }
-                                        }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%; height: 36px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            Text { width: 70px; text: @tr("Space & tone"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 600; vertical-alignment: center; }
+                            ScrollView {
+                                horizontal-stretch: 1; height: 36px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-width: max(self.width, remix-tone-row.preferred-width);
+                                content-height: 36px;
+                                remix-tone-row := HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for effect in root.remix-tone-effects : RemixChip {
+                                        label: effect.label;
+                                        selected: effect.active;
+                                        clicked => { root.toggle-remix-effect(effect.id); }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                Rectangle { vertical-stretch: 1; background: transparent; }
-                HorizontalLayout {
-                    width: 100%; height: 44px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                    TextButton { label: @tr("Reset"); base-width: 110px; clicked => { root.reset-speed-pitch(); } }
-                    Rectangle { horizontal-stretch: 1; }
-                    TextButton { label: @tr("Done"); primary: true; base-width: 110px; clicked => { root.show-speed-sheet = false; } }
+
+                // Equalizer: presets, preamp and a classic 10-band vertical graphic EQ.
+                Rectangle {
+                    width: 100%; vertical-stretch: 1; border-radius: 14px;
+                    background: Theme.surface-container;
+                    border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
+                    VerticalLayout {
+                        x: 14px; y: 10px; width: parent.width - 28px; height: parent.height - 20px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            width: 100%; height: 32px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                            Text { text: @tr("Equalizer"); color: Theme.on-surface; font-family: "Poppins"; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: root.eq-preset; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
+                            Rectangle {
+                                height: 24px; width: eq-reset-text.preferred-width + 16px; border-radius: 12px;
+                                background: eq-reset-hit.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
+                                eq-reset-text := Text { x: 8px; y: 0; height: 100%; text: @tr("Reset EQ"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; vertical-alignment: center; }
+                                eq-reset-hit := TouchArea { clicked => { root.setting-changed("eq-reset", ""); } }
+                            }
+                            GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
+                        }
+                        ScrollView {
+                            width: 100%; height: 34px;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                            content-width: max(self.width, fx-eq-presets.preferred-width);
+                            content-height: 34px;
+                            fx-eq-presets := HorizontalLayout {
+                                spacing: 6px; alignment: start;
+                                FilterChip { label: @tr("Flat"); show-check: false; selected: root.eq-preset == "Flat"; clicked => { root.setting-changed("eq-preset", "Flat"); } }
+                                FilterChip { label: @tr("Bass Boost"); show-check: false; selected: root.eq-preset == "Bass Boost"; clicked => { root.setting-changed("eq-preset", "Bass Boost"); } }
+                                FilterChip { label: @tr("Vocal Boost"); show-check: false; selected: root.eq-preset == "Vocal Boost"; clicked => { root.setting-changed("eq-preset", "Vocal Boost"); } }
+                                FilterChip { label: @tr("Treble Boost"); show-check: false; selected: root.eq-preset == "Treble Boost"; clicked => { root.setting-changed("eq-preset", "Treble Boost"); } }
+                                FilterChip { label: @tr("V-Shape"); show-check: false; selected: root.eq-preset == "V-Shape"; clicked => { root.setting-changed("eq-preset", "V-Shape"); } }
+                                FilterChip { label: @tr("Podcast"); show-check: false; selected: root.eq-preset == "Podcast"; clicked => { root.setting-changed("eq-preset", "Podcast"); } }
+                                FilterChip { label: @tr("Rock"); show-check: false; selected: root.eq-preset == "Rock"; clicked => { root.setting-changed("eq-preset", "Rock"); } }
+                                FilterChip { label: @tr("Pop"); show-check: false; selected: root.eq-preset == "Pop"; clicked => { root.setting-changed("eq-preset", "Pop"); } }
+                                FilterChip { label: @tr("Electronic"); show-check: false; selected: root.eq-preset == "Electronic"; clicked => { root.setting-changed("eq-preset", "Electronic"); } }
+                                FilterChip { label: @tr("Acoustic"); show-check: false; selected: root.eq-preset == "Acoustic"; clicked => { root.setting-changed("eq-preset", "Acoustic"); } }
+                            }
+                        }
+                        Rectangle {
+                            width: 100%; height: 232px;
+                            opacity: root.eq-enabled ? 1.0 : 0.55;
+                            VerticalLayout {
+                                x: 0; y: 0; width: 100%; height: 100%;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    width: 100%; height: 28px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                    Text { width: 46px; text: @tr("Preamp"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; vertical-alignment: center; }
+                                    FxSlider {
+                                        horizontal-stretch: 1; height: 28px; bipolar: true;
+                                        value: root.eq-preamp;
+                                        changed(v) => { root.eq-preamp = v; root.eq-preset = "Custom 1"; root.eq-value-changed("preamp", v); }
+                                    }
+                                    Text {
+                                        width: 48px;
+                                        text: ((root.eq-preamp * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-preamp * 40 - 20) * 10) / 10 + " dB";
+                                        color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600;
+                                        horizontal-alignment: right; vertical-alignment: center;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    width: 100%; vertical-stretch: 1; spacing: 2px; alignment: stretch;
+                                    EqFader { freq: "31Hz"; enabled: root.eq-enabled; value: root.eq-band1; changed(v) => { root.eq-band1 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band1", v); } }
+                                    EqFader { freq: "62Hz"; enabled: root.eq-enabled; value: root.eq-band2; changed(v) => { root.eq-band2 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band2", v); } }
+                                    EqFader { freq: "125Hz"; enabled: root.eq-enabled; value: root.eq-band3; changed(v) => { root.eq-band3 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band3", v); } }
+                                    EqFader { freq: "250Hz"; enabled: root.eq-enabled; value: root.eq-band4; changed(v) => { root.eq-band4 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band4", v); } }
+                                    EqFader { freq: "500Hz"; enabled: root.eq-enabled; value: root.eq-band5; changed(v) => { root.eq-band5 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band5", v); } }
+                                    EqFader { freq: "1kHz"; enabled: root.eq-enabled; value: root.eq-band6; changed(v) => { root.eq-band6 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band6", v); } }
+                                    EqFader { freq: "2kHz"; enabled: root.eq-enabled; value: root.eq-band7; changed(v) => { root.eq-band7 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band7", v); } }
+                                    EqFader { freq: "4kHz"; enabled: root.eq-enabled; value: root.eq-band8; changed(v) => { root.eq-band8 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band8", v); } }
+                                    EqFader { freq: "8kHz"; enabled: root.eq-enabled; value: root.eq-band9; changed(v) => { root.eq-band9 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band9", v); } }
+                                    EqFader { freq: "16kHz"; enabled: root.eq-enabled; value: root.eq-band10; changed(v) => { root.eq-band10 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band10", v); } }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
