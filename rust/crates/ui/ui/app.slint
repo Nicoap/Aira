@@ -80,6 +80,10 @@ export global Theme {
     in-out property <color> surface-container: #14131D;
     in-out property <color> surface-container-high: #1B1A23;
     in-out property <color> surface-container-highest: #25242D;
+    // Home loading shimmer (old Kotlin Color.kt shimmerBackground / shimmerLine).
+    // Defaults are the original constants; the desktop host retints them per theme.
+    in-out property <color> shimmer-base: #3837377E;
+    in-out property <color> shimmer-highlight: #4D4848;
     in-out property <color> surface-tint: #FDC5E2;
     in-out property <color> primary: #FDC5E2;
     in-out property <color> on-primary: #1B1B1F;
@@ -1488,6 +1492,8 @@ component FilterChip inherits Rectangle {
     in property <string> label: "";
     in property <bool> selected: false;
     in property <bool> show-check: true;
+    // Old Chip(isAnimated = loading && isSelected): rotating sweep-gradient border.
+    in property <bool> loading: false;
     callback clicked();
 
     property <length> press-grow: (ta.pressed && Motion.enabled) ? 4px : 0px;
@@ -1495,14 +1501,30 @@ component FilterChip inherits Rectangle {
     width: tl.preferred-width + ((root.selected && root.show-check) ? 44px : 28px) + root.press-grow;
     height: 34px + root.press-grow * 0.75;
     border-radius: (self.height / 2) - (self.height / 2 - 11px) * root.press-shape;
+    background: transparent;
     animate width { duration: 280ms; easing: spring(0.5); }
     animate height { duration: 280ms; easing: spring(0.5); }
     animate press-shape { duration: 280ms; easing: spring(0.5); }
-    background: root.selected ? Theme.primary : (ta.pressed ? Theme.on-surface.with-alpha(0.12) : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high));
-    border-width: root.selected ? 0px : 1px;
-    border-color: Theme.outline-variant;
-    animate background { duration: 160ms; easing: ease-out; }
-    animate border-color { duration: 160ms; easing: ease-out; }
+
+    // Old Chip(isAnimated = loading && isSelected): rotating sweep-gradient border.
+    if root.loading : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        border-radius: (root.height / 2) - (root.height / 2 - 11px) * root.press-shape;
+        property <float> ring-turn: mod(animation-tick(), 2500ms) / 2500ms * 360.0;
+        background: @conic-gradient(from 90deg + self.ring-turn * 1deg, Theme.primary 0deg, Theme.accent-gradient-end 180deg, Theme.primary 360deg);
+    }
+    Rectangle {
+        x: root.loading ? 1px : 0px;
+        y: root.loading ? 1px : 0px;
+        width: parent.width - (root.loading ? 2px : 0px);
+        height: parent.height - (root.loading ? 2px : 0px);
+        border-radius: (root.height / 2) - (root.height / 2 - 11px) * root.press-shape;
+        background: root.selected ? Theme.primary : (ta.pressed ? Theme.on-surface.with-alpha(0.12) : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high));
+        border-width: root.selected || root.loading ? 0px : 1px;
+        border-color: Theme.outline-variant;
+        animate background { duration: 160ms; easing: ease-out; }
+        animate border-color { duration: 160ms; easing: ease-out; }
+    }
 
     HorizontalLayout {
         x: 0; y: 0; width: 100%; height: 100%;
@@ -1537,6 +1559,7 @@ component ChipStrip inherits Rectangle {
     in property <[GenreChip]> chips;
     in property <string> selected-id: "";
     in property <bool> show-check: true;
+    in property <bool> loading: false;
     in property <length> row-height: 44px;
     in property <length> pad-left: 15px;
     in property <length> pad-right: 15px;
@@ -1574,6 +1597,7 @@ component ChipStrip inherits Rectangle {
                     label: chip.name;
                     selected: root.selected-id == chip.id;
                     show-check: root.show-check;
+                    loading: root.loading && root.selected-id == chip.id;
                     clicked => { root.chip-clicked(chip.id); }
                 }
             }
@@ -2457,11 +2481,40 @@ component AccountAvatar inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    if root.initials == "" : Icon {
+        name: "person";
+        icon-size: root.avatar-size * 0.5;
+        tint: root.fg;
+        x: (root.avatar-size - self.width) / 2;
+        y: (root.avatar-size - self.height) / 2;
+    }
     Image {
         x: 0; y: 0; width: 100%; height: 100%;
         source: root.avatar;
         image-fit: cover;
     }
+}
+
+// Compact Home top-bar account button: signed-in account avatar with hover/press halo.
+// User-approved move of the signed-in avatar from the left rail into the Home header.
+component TopBarAvatar inherits Rectangle {
+    in property <image> avatar;
+    in property <string> initials: "";
+    callback clicked();
+
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: ta.pressed ? Theme.on-surface.with-alpha(0.14) : (ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent);
+    animate background { duration: 140ms; easing: ease-out; }
+
+    AccountAvatar {
+        x: 4px; y: 4px;
+        avatar-size: 36px;
+        avatar: root.avatar;
+        initials: root.initials;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
 }
 
 // Settings row matching old SettingItem: 24dp inset, 16sp bold title,
@@ -4786,6 +4839,155 @@ component RefreshIndicator inherits Rectangle {
     Spinner { x: 9px; y: 9px; size: 24px; tint: Theme.primary; running: root.refreshing; }
 }
 
+// ---------------------------------------------------------------------------
+// Home loading animation ported from the Kotlin/Compose original:
+//  - HomeShimmer: home_screen.kt `HomeShimmer()` + Shimmer.kt skeleton blocks
+//    animated by UIExt.kt `Modifier.shimmer()` (Color.kt shimmerBackground /
+//    shimmerLine, diagonal linear gradient, -2w..+2w over 1000 ms,
+//    FastOutSlowInEasing, RepeatMode.Restart).
+//  - CenterLoadingBox: CenterLoadingBox.kt Material3 Expressive
+//    ContainedLoadingIndicator (56 dp, surfaceVariant container, primary
+//    indicator, shape changes every 500 ms).
+// ---------------------------------------------------------------------------
+component ShimmerBlock inherits Rectangle {
+    // Eased sweep progress 0..1 shared from the single HomeShimmer ticker.
+    in property <float> sweep: 0.0;
+    in property <angle> gradient-angle: 135deg;
+    // width^2 / (width^2 + height^2) of this block: maps the -2w..+2w X offset
+    // of Compose's gradient vector onto the 0..1 diagonal coordinate below.
+    in property <float> width-weight: 0.5;
+    in property <color> base: Theme.shimmer-base;
+    in property <color> highlight: Theme.shimmer-highlight;
+
+    // Compose Brush.linearGradient(base, highlight, base) with
+    // start=(offsetX, 0), end=(offsetX + width, height): along the block
+    // diagonal u (0 = top-left, 1 = bottom-right) the colour ramp is sampled at
+    // t = u - shift. The stops below are that base -> highlight -> base ramp
+    // translated by shift and clamped to [0, 1]. Painting it directly as the
+    // rounded block background guarantees exact rounded corners and halves the
+    // number of scene nodes compared with a moving gradient overlay.
+    property <float> shift: root.width-weight * (-2.0 + 4.0 * root.sweep);
+    property <float> stop-head: root.shift;
+    property <float> stop-peak: root.shift + 0.5;
+    property <float> stop-tail: root.shift + 1.0;
+    background: root.shift < -0.5 ? root.base
+        : root.shift <= 0.0 ? @linear-gradient(root.gradient-angle,
+            root.base.mix(root.highlight, 1.0 + 2.0 * root.shift) 0.0,
+            root.highlight root.stop-peak,
+            root.base root.stop-tail,
+            root.base 1.0)
+        : root.shift < 0.5 ? @linear-gradient(root.gradient-angle,
+            root.base 0.0,
+            root.base root.stop-head,
+            root.highlight root.stop-peak,
+            root.base.mix(root.highlight, 1.0 - 2.0 * root.shift) 1.0)
+        : root.shift < 1.0 ? @linear-gradient(root.gradient-angle,
+            root.base 0.0,
+            root.base root.stop-head,
+            root.base.mix(root.highlight, 2.0 * root.shift - 1.0) 1.0)
+        : root.base;
+}
+
+component HomeShimmer inherits VerticalLayout {
+    // Active only while this component is rendered: animation-tick() requests
+    // frames only while a visible binding reads it, so loading keeps one ticker
+    // for every skeleton block and nothing runs once the feed is loaded.
+    property <float> sweep: root.fast-out-slow-in(mod(animation-tick(), 1000ms) / 1000ms);
+    spacing: 0px;
+
+    // Compose FastOutSlowInEasing = CubicBezierEasing(0.4, 0.0, 0.2, 1.0):
+    // x(t) = 1.2t - 1.8t^2 + 1.6t^3, y(t) = 3t^2 - 2t^3. Four Newton steps
+    // solve x(t) = progress, then y(t) is evaluated.
+    pure function fast-out-slow-in(progress: float) -> float {
+        let target = clamp(progress, 0.0, 1.0);
+        let t0 = target;
+        let t1 = t0 - (((1.6 * t0 - 1.8) * t0 + 1.2) * t0 - target) / ((4.8 * t0 - 3.6) * t0 + 1.2);
+        let t2 = t1 - (((1.6 * t1 - 1.8) * t1 + 1.2) * t1 - target) / ((4.8 * t1 - 3.6) * t1 + 1.2);
+        let t3 = t2 - (((1.6 * t2 - 1.8) * t2 + 1.2) * t2 - target) / ((4.8 * t2 - 3.6) * t2 + 1.2);
+        let t4 = t3 - (((1.6 * t3 - 1.8) * t3 + 1.2) * t3 - target) / ((4.8 * t3 - 3.6) * t3 + 1.2);
+        return t4 * t4 * (3.0 - 2.0 * t4);
+    }
+
+    // QuickPicksShimmer: title pill (150x36 with 8 px vertical padding ->
+    // visible 150x20) + 4 QuickPicksShimmerItem rows (70 high, 10 padding):
+    // 50x50 thumbnail, 300x21 and 260x21 text bars, 3 px apart, 10 px gap.
+    Rectangle {
+        width: 150px; height: 36px;
+        background: transparent;
+        ShimmerBlock { x: 0; y: 8px; width: 150px; height: 20px; width-weight: 0.9825328; border-radius: 10px; gradient-angle: 97.595deg; sweep: root.sweep; }
+    }
+    for i in 4 : Rectangle {
+        width: 100%; height: 70px;
+        background: transparent;
+        clip: true;
+        ShimmerBlock { x: 10px; y: 10px; width: 50px; height: 50px; width-weight: 0.5; border-radius: 10px; gradient-angle: 135deg; sweep: root.sweep; }
+        ShimmerBlock { x: 70px; y: 12.5px; width: 300px; height: 21px; width-weight: 0.9951246; border-radius: 10px; gradient-angle: 94.004deg; sweep: root.sweep; }
+        ShimmerBlock { x: 70px; y: 36.5px; width: 260px; height: 21px; width-weight: 0.9935192; border-radius: 10px; gradient-angle: 94.619deg; sweep: root.sweep; }
+    }
+
+    // 4 HomeItemShimmer rows: title pill + LazyRow of 10 PlaylistShimmer
+    // (270 high, 10 padding: 160x160 cover, 130x18 title, 130x18 subtitle,
+    // 10 px gaps, step 180 px). Compose's LazyColumn only composed visible
+    // rows; 4 rows fill every viewport up to ~1500 px without building the
+    // remaining off-screen 6 rows (same look, far fewer animated layers).
+    for i in 4 : VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: 150px; height: 36px;
+            background: transparent;
+            ShimmerBlock { x: 0; y: 8px; width: 150px; height: 20px; width-weight: 0.9825328; border-radius: 10px; gradient-angle: 97.595deg; sweep: root.sweep; }
+        }
+        Rectangle {
+            width: 100%; height: 270px;
+            background: transparent;
+            clip: true;
+            for j in 10 : Rectangle {
+                x: j * 180px; y: 0;
+                width: 180px; height: 270px;
+                background: transparent;
+                ShimmerBlock { x: 10px; y: 10px; width: 160px; height: 160px; width-weight: 0.5; border-radius: 10px; gradient-angle: 135deg; sweep: root.sweep; }
+                ShimmerBlock { x: 10px; y: 180px; width: 130px; height: 18px; width-weight: 0.9811886; border-radius: 10px; gradient-angle: 97.882deg; sweep: root.sweep; }
+                ShimmerBlock { x: 10px; y: 208px; width: 130px; height: 18px; width-weight: 0.9811886; border-radius: 10px; gradient-angle: 97.882deg; sweep: root.sweep; }
+            }
+        }
+    }
+}
+
+// Old CenterLoadingBox.kt: 56 dp contained expressive loader, surfaceVariant
+// container, primary indicator; container shape changes every 500 ms among the
+// indeterminate polygons while the inner primary shape rotates/morphs.
+component CenterLoadingBox inherits Rectangle {
+    in property <bool> running: true;
+    width: 56px; height: 56px;
+    background: transparent;
+    property <float> elapsed-ms: root.running ? mod(animation-tick() / 1ms, 4000.0) : 0.0;
+    property <int> shape-step: Math.floor(root.elapsed-ms / 500.0);
+    property <float> spin-deg: root.elapsed-ms * 0.18;
+    property <length> container-radius: root.shape-step == 0 ? 28px : root.shape-step == 1 ? 16px : root.shape-step == 2 ? 24px : root.shape-step == 3 ? 12px : root.shape-step == 4 ? 28px : root.shape-step == 5 ? 18px : root.shape-step == 6 ? 22px : 14px;
+    property <length> blob-w: (root.shape-step == 2 || root.shape-step == 6) ? 26px : (root.shape-step == 3 ? 20px : 24px);
+    property <length> blob-h: (root.shape-step == 2 || root.shape-step == 6) ? 22px : (root.shape-step == 3 ? 26px : 24px);
+    property <length> blob-radius: root.shape-step == 0 ? 12px : root.shape-step == 1 ? 7px : root.shape-step == 2 ? 13px : root.shape-step == 3 ? 5px : root.shape-step == 4 ? 12px : root.shape-step == 5 ? 6px : root.shape-step == 6 ? 11px : 8px;
+
+    Rectangle {
+        x: 0; y: 0; width: 56px; height: 56px;
+        background: Theme.surface-variant;
+        border-radius: root.container-radius;
+        animate border-radius { duration: 420ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: root.blob-w;
+            height: root.blob-h;
+            background: Theme.primary;
+            border-radius: root.blob-radius;
+            transform-rotation: root.spin-deg * 1deg;
+            animate width { duration: 420ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+            animate height { duration: 420ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+            animate border-radius { duration: 420ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+        }
+    }
+}
+
 component MiniPlayerBar inherits Rectangle {
     in property <bool> is-playing: false;
     in property <bool> loading: false;
@@ -5466,6 +5668,8 @@ export component AppWindow inherits Window {
     in-out property <color> theme-surface-container: #14131D;
     in-out property <color> theme-surface-container-high: #1B1A23;
     in-out property <color> theme-surface-container-highest: #25242D;
+    in-out property <color> theme-shimmer-base: #3837377E;
+    in-out property <color> theme-shimmer-highlight: #4D4848;
     in-out property <color> theme-surface-tint: #FDC5E2;
     in-out property <color> theme-primary: #FDC5E2;
     in-out property <color> theme-on-primary: #1B1B1F;
@@ -6023,6 +6227,8 @@ export component AppWindow inherits Window {
     changed theme-surface-container => { Theme.surface-container = root.theme-surface-container; }
     changed theme-surface-container-high => { Theme.surface-container-high = root.theme-surface-container-high; }
     changed theme-surface-container-highest => { Theme.surface-container-highest = root.theme-surface-container-highest; }
+    changed theme-shimmer-base => { Theme.shimmer-base = root.theme-shimmer-base; }
+    changed theme-shimmer-highlight => { Theme.shimmer-highlight = root.theme-shimmer-highlight; }
     changed theme-surface-tint => { Theme.surface-tint = root.theme-surface-tint; }
     changed theme-primary => { Theme.primary = root.theme-primary; }
     changed theme-on-primary => { Theme.on-primary = root.theme-on-primary; }
@@ -6088,6 +6294,8 @@ export component AppWindow inherits Window {
         Theme.surface-container = root.theme-surface-container;
         Theme.surface-container-high = root.theme-surface-container-high;
         Theme.surface-container-highest = root.theme-surface-container-highest;
+        Theme.shimmer-base = root.theme-shimmer-base;
+        Theme.shimmer-highlight = root.theme-shimmer-highlight;
         Theme.surface-tint = root.theme-surface-tint;
         Theme.primary = root.theme-primary;
         Theme.on-primary = root.theme-on-primary;
@@ -6329,18 +6537,13 @@ export component AppWindow inherits Window {
                     spacing: 0px;
                     alignment: stretch;
 
-                    // 48 dp surfaceVariant logo circle; signed-in users see their account
-                    // avatar (with initials fallback) in the same slot.
+                    // 48 dp surfaceVariant circle with the Aira app mark, always (old AppNavigationRail:
+                    // the left rail never showed the account avatar).
                     HorizontalLayout {
                         width: 100%;
                         height: 48px;
                         alignment: center; cross-axis-alignment: center;
-                        if root.account-logged-in : AccountAvatar {
-                            avatar-size: 48px;
-                            avatar: root.account-thumb;
-                            initials: root.account-initials;
-                        }
-                        if !root.account-logged-in : Rectangle {
+                        Rectangle {
                             width: 48px; height: 48px;
                             border-radius: 24px;
                             background: Theme.surface-variant;
@@ -6435,6 +6638,15 @@ export component AppWindow inherits Window {
                                     IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.show-notifications = true; } }
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
+                                    // Signed-in account avatar in the Home top bar (user-approved move from the rail).
+                                    if root.account-logged-in : TopBarAvatar {
+                                        avatar: root.account-thumb;
+                                        initials: root.account-initials;
+                                        clicked => {
+                                            root.account-dialog-open();
+                                            root.show-account-dialog = true;
+                                        }
+                                    }
                                 }
                                 ChipStrip {
                                     x: 0; y: 64px;
@@ -6442,6 +6654,7 @@ export component AppWindow inherits Window {
                                     row-height: 46px; pad-left: 15px; pad-right: 15px; chip-gap: 4px;
                                     chips: root.home-chips;
                                     selected-id: root.home-chip-id;
+                                    loading: root.is-loading;
                                     chip-clicked(id) => {
                                         root.home-chip-id = id;
                                         root.home-genre-selected(id);
@@ -6476,28 +6689,10 @@ export component AppWindow inherits Window {
                                     padding-bottom: 32px;
                                     spacing: 28px;
 
-                                    // Loading skeleton
-                                    if root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0 : VerticalLayout {
-                                        spacing: 14px;
-                                        Rectangle { width: 160px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 8px;
-                                            for i in 4 : Rectangle { horizontal-stretch: 1; height: 156px; border-radius: 10px; background: Theme.surface-container; }
-                                        }
-                                        Rectangle { width: 190px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 8px;
-                                            alignment: stretch;
-                                            for i in 4 : VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                spacing: 8px;
-                                                Rectangle { width: 100%; height: 156px; border-radius: 10px; background: Theme.surface-container; }
-                                                Rectangle { width: 70%; height: 13px; border-radius: 4px; background: Theme.surface-container-high; }
-                                                Rectangle { width: 50%; height: 11px; border-radius: 4px; background: Theme.surface-container; }
-                                            }
-                                        }
+                                    // Loading shimmer ported from old HomeShimmer() (Shimmer.kt).
+                                    // home-col's 15 px horizontal padding matches the original Column padding.
+                                    if root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0 : HomeShimmer {
+                                        width: 100%;
                                     }
 
                                     // Offline / empty state
@@ -6603,6 +6798,20 @@ export component AppWindow inherits Window {
                                                 root.home-chip-id = id;
                                                 root.home-genre-selected(id);
                                             }
+                                        }
+                                    }
+
+                                    // Old Home pagination footer (CenterLoadingBox inside a 200 dp item).
+                                    // Rust Home has no continuation paging yet, so the same indicator is
+                                    // shown for the real in-place chip/genre fetch over existing content.
+                                    if root.is-loading && !root.home-refreshing && (root.quick-items.length > 0 || root.home-rows.length > 0) : Rectangle {
+                                        width: 100%;
+                                        height: 200px;
+                                        background: transparent;
+                                        CenterLoadingBox {
+                                            x: (parent.width - 56px) / 2;
+                                            y: 72px;
+                                            running: root.is-loading;
                                         }
                                     }
 

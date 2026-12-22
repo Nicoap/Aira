@@ -1530,6 +1530,15 @@ fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_theme_surface_container(slint_color(c.surface_container));
     ui.set_theme_surface_container_high(slint_color(c.surface_container_high));
     ui.set_theme_surface_container_highest(slint_color(c.surface_container_highest));
+    // Old Kotlin shimmerBackground was #7E383737 (49% alpha basalt) and shimmerLine #4D4848.
+    // Keep the same alpha/contrast recipe but derive the hue from the active theme's
+    // surfaceVariant/onSurface so light, custom and photo backgrounds stay coherent.
+    ui.set_theme_shimmer_base(slint_color(c.surface_variant.with_alpha(0x7E)));
+    ui.set_theme_shimmer_highlight(slint_color(aira_core::theme::lerp_color(
+        c.surface_variant,
+        c.on_surface,
+        0.16,
+    )));
     ui.set_theme_surface_tint(slint_color(c.surface_tint));
     ui.set_theme_primary(slint_color(c.primary));
     ui.set_theme_on_primary(slint_color(c.on_primary));
