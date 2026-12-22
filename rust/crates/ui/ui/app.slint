@@ -2301,6 +2301,7 @@ component LyricsList inherits Rectangle {
 // Right-hand SidePane: Lyrics / Queue / Description tabs.
 // ---------------------------------------------------------------------------
 component SidePane inherits Rectangle {
+    in property <bool> active: true;
     in property <string> tab: "queue";
     in property <string> lyrics-text: "";
     in property <bool> lyrics-loading: false;
@@ -2433,7 +2434,9 @@ component SidePane inherits Rectangle {
 
             // Lyrics tab (old NowPlayingMaximizedScreen LyricsTab): sync/provider meta header,
             // full scrollable LyricsView with 24 px horizontal padding and tap-to-seek.
-            if root.tab == "lyrics" : VerticalLayout {
+            // Only instantiated while the hosting NowPlaying panel is actually visible, so the
+            // always-present hidden compact/maximized panels don't build duplicate lists.
+            if root.active && root.tab == "lyrics" : VerticalLayout {
                 x: 0; y: 0; width: 100%; height: 100%;
                 spacing: 0px;
                 HorizontalLayout {
@@ -2525,7 +2528,7 @@ component SidePane inherits Rectangle {
             }
 
             // Queue tab
-            if root.tab == "queue" : VerticalLayout {
+            if root.active && root.tab == "queue" : VerticalLayout {
                 x: 0; y: 0; width: 100%; height: 100%;
                 spacing: 0px;
                 HorizontalLayout {
@@ -2668,16 +2671,17 @@ component SidePane inherits Rectangle {
                         }
 
                         // Elevated drag ghost drawn on top of the live-reordered siblings.
-                        for item2[jdx] in root.queue-items : QueueRow {
-                            visible: jdx == root.queue-drag-index;
+                        // A single conditional row replaces the old N-item duplicate repeater
+                        // (which kept a second complete queue of rows alive for every drag).
+                        if root.queue-drag-index >= 0 && root.queue-drag-index < root.queue-items.length : QueueRow {
                             x: 0;
-                            y: jdx * root.queue-row-h + root.queue-drag-dy;
+                            y: root.queue-drag-index * root.queue-row-h + root.queue-drag-dy;
                             width: 100%;
                             height: root.queue-row-h;
-                            item: item2;
-                            current: item2.id == root.current-id;
-                            liked: item2.liked;
-                            disliked: item2.disliked;
+                            item: root.queue-items[root.queue-drag-index];
+                            current: root.queue-items[root.queue-drag-index].id == root.current-id;
+                            liked: root.queue-items[root.queue-drag-index].liked;
+                            disliked: root.queue-items[root.queue-drag-index].disliked;
                             interactive: false;
                             dragging: true;
                             clicked => { }
@@ -2692,7 +2696,7 @@ component SidePane inherits Rectangle {
 
             // Description tab (old NowPlayingMaximizedScreen AboutTab): artist card,
             // stats and expandable description; metadata rows hidden until known.
-            if root.tab == "description" : ScrollView {
+            if root.active && root.tab == "description" : ScrollView {
                 x: 0; y: 0; width: 100%; height: 100%;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -3223,6 +3227,9 @@ component VolumeTrigger inherits Rectangle {
 // ---------------------------------------------------------------------------
 component NowPlayingPanel inherits Rectangle {
     in property <bool> compact: true;
+    /// True while this panel is the visible compact/maximized Now Playing surface.
+    /// Hidden panels keep their shell but skip building heavy SidePane tab content.
+    in property <bool> panel-active: true;
     in property <bool> is-playing: false;
     in property <bool> liked: false;
     in property <bool> disliked: false;
@@ -3597,6 +3604,7 @@ component NowPlayingPanel inherits Rectangle {
                 clip: true;
                 SidePane {
                     width: 100%; height: 100%;
+                    active: root.panel-active;
                     tab: root.active-tab;
                     lyrics-text: root.lyrics-text;
                     lyrics-loading: root.lyrics-loading;
@@ -3928,6 +3936,7 @@ component NowPlayingPanel inherits Rectangle {
                 clip: true;
                 SidePane {
                     width: 100%; height: 100%;
+                    active: root.panel-active;
                     tab: root.active-tab;
                     lyrics-text: root.lyrics-text;
                     lyrics-loading: root.lyrics-loading;
@@ -8743,6 +8752,7 @@ export component AppWindow inherits Window {
                     np-compact := NowPlayingPanel {
                         x: 0; y: 0; width: 100%; height: 100%;
                             compact: true;
+                            panel-active: root.compact-panel;
                             video-mode: root.video-active;
                             compact-art-size: root.compact-art-size;
                             glow-color: root.now-glow-color;
@@ -8930,6 +8940,7 @@ export component AppWindow inherits Window {
         np-max := NowPlayingPanel {
             x: 0; y: 0; width: 100%; height: 100%;
             compact: false;
+            panel-active: root.now-visible && root.now-maximized;
             video-mode: root.video-active;
             glow-color: root.now-glow-color;
             is-playing: root.is-playing;
