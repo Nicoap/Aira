@@ -2319,6 +2319,7 @@ component SidePane inherits Rectangle {
     in property <string> author: "";
     in property <string> author-subs: "";
     in property <string> album: "";
+    in property <string> album-id: "";
     in property <string> upload-date: "";
     in property <string> view-count: "";
     in property <string> like-count: "";
@@ -2335,6 +2336,7 @@ component SidePane inherits Rectangle {
     callback move-queue(int, int);
     callback queue-context(int);
     callback open-artist(string);
+    callback open-album(string);
     callback dedupe-queue();
     callback endless-changed(bool);
     callback lyrics-seek(int);
@@ -2761,15 +2763,25 @@ component SidePane inherits Rectangle {
                         }
                     }
 
-                    if root.album != "" : Text {
+                    if root.album != "" : Rectangle {
                         width: 100%;
-                        text: @tr("Album: ") + root.album;
-                        color: Theme.on-surface-variant;
-                        font-family: "Poppins";
-                        font-size: 13px;
-                        font-weight: 500;
-                        horizontal-alignment: left;
-                        wrap: word-wrap;
+                        height: side-album-text.preferred-height;
+                        background: transparent;
+                        side-album-text := Text {
+                            width: 100%;
+                            text: @tr("Album: ") + root.album;
+                            color: side-album-ta.has-hover && root.album-id != "" ? Theme.primary : Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 13px;
+                            font-weight: 500;
+                            horizontal-alignment: left;
+                            wrap: word-wrap;
+                        }
+                        side-album-ta := TouchArea {
+                            width: 100%; height: 100%;
+                            visible: root.album-id != "";
+                            clicked => { root.open-album(root.album-id); }
+                        }
                     }
                     if root.upload-date != "" : Text {
                         width: 100%;
@@ -3605,6 +3617,7 @@ component NowPlayingPanel inherits Rectangle {
                     author: root.author;
                     author-subs: root.author-subs;
                     album: root.album;
+                    album-id: root.album-id;
                     upload-date: root.upload-date;
                     view-count: root.view-count;
                     like-count: root.like-count;
@@ -3617,6 +3630,7 @@ component NowPlayingPanel inherits Rectangle {
                     move-queue(from, to) => { root.queue-move(from, to); }
                     queue-context(idx) => { root.queue-context(idx); }
                     open-artist(name) => { root.open-artist(name); }
+                    open-album(id) => { root.open-album(id); }
                     dedupe-queue => { root.queue-dedupe(); }
                     select-tab(t) => {
                         if (t == "description") { root.description-tab = true; }
@@ -3934,6 +3948,7 @@ component NowPlayingPanel inherits Rectangle {
                     author: root.author;
                     author-subs: root.author-subs;
                     album: root.album;
+                    album-id: root.album-id;
                     upload-date: root.upload-date;
                     view-count: root.view-count;
                     like-count: root.like-count;
@@ -3946,6 +3961,7 @@ component NowPlayingPanel inherits Rectangle {
                     move-queue(from, to) => { root.queue-move(from, to); }
                     queue-context(idx) => { root.queue-context(idx); }
                     open-artist(name) => { root.open-artist(name); }
+                    open-album(id) => { root.open-album(id); }
                     dedupe-queue => { root.queue-dedupe(); }
                     select-tab(t) => {
                         if (t == "description") { root.description-tab = true; }
