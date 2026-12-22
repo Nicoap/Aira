@@ -18,6 +18,7 @@ pub mod stream_proxy;
 pub mod theme;
 pub mod yt_media;
 pub mod yt_tv;
+pub mod ytmusic_account;
 
 pub use backup::{
     create_backup, create_backup_with_queue, create_backup_with_queue_and_downloads,
@@ -32,8 +33,8 @@ pub use downloads::{
 };
 pub use lyrics::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
 pub use models::{
-    Card, CardKind, HomeFeed, HomeSection, LikeStatus, RemoteAction, RemoteCollection,
-    RemoteOutboxEntry, RemoteTargetKind, Track, outbox_backoff_secs,
+    Card, CardKind, ExploreFeed, ExploreShortcut, HomeFeed, HomeSection, LikeStatus, RemoteAction,
+    RemoteCollection, RemoteOutboxEntry, RemoteTargetKind, Track, outbox_backoff_secs,
 };
 pub use scrobble::{ScrobbleManager, ScrobbleSettings};
 pub use settings::AppSettings;

@@ -15,9 +15,9 @@ use rustypipe::param::{Country, Language, StreamFilter};
 
 pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
-    Card, CardKind, DetailPage, GenreItem, GenrePage, GenreSection, HomeFeed, HomeSection, LikeStatus,
-    LyricsData, MoreAlbumsPage, PlaylistPage, RemoteCollection, SearchResults, SearchSuggestion,
-    Track,
+    Card, CardKind, DetailPage, ExploreFeed, GenreItem, GenrePage, GenreSection, HomeFeed,
+    HomeSection, LikeStatus, LyricsData, MoreAlbumsPage, PlaylistPage, RemoteCollection,
+    SearchResults, SearchSuggestion, Track,
 };
 use crate::ratings::{self, SessionScope};
 use crate::song_info;
@@ -371,6 +371,136 @@ impl Catalog {
         self.home_with_preferences(&self.chart_key, self.home_limit).await
     }
 
+    /// POST a raw WEB_REMIX `/browse` request. Signed-in cookies (with
+    /// `SAPISIDHASH` + delegated page id) are used when available; feeds that
+    /// also exist logged out (`FEmusic_home`, `FEmusic_explore`) fall back to an
+    /// anonymous request when the cookie session cannot be used.
+    async fn fetch_web_browse(
+        &self,
+        browse_id: Option<&str>,
+        params: Option<&str>,
+        continuation: Option<&str>,
+        require_auth: bool,
+    ) -> Result<serde_json::Value> {
+        let url = crate::ytmusic_account::browse_url();
+        if let Some(cookie) = self.current_auth_cookie() {
+            match self.ensure_session_scope(&cookie).await {
+                Ok(scope) if scope.logged_in => {
+                    let body = crate::ytmusic_account::build_authenticated_browse_body(
+                        &self.hl,
+                        &self.gl,
+                        &scope,
+                        browse_id,
+                        params,
+                        continuation,
+                    );
+                    let request = self.music_web_request(&url, &cookie, &scope, &body)?;
+                    match request.send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            let text = response.text().await.unwrap_or_default();
+                            match parse_web_browse_text(status, &text) {
+                                Ok(value) => return Ok(value),
+                                Err(e) if require_auth => return Err(e),
+                                Err(_) => {}
+                            }
+                        }
+                        Err(e) => {
+                            let err = anyhow!("YouTube Music browse request failed: {e}");
+                            if require_auth {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                Ok(_) if require_auth => {
+                    return Err(anyhow!(
+                        "YouTube Music session is not signed in (cookie may have expired)"
+                    ));
+                }
+                Err(e) if require_auth => return Err(e),
+                _ => {}
+            }
+        } else if require_auth {
+            return Err(anyhow!("Sign in to YouTube Music to load account data"));
+        }
+
+        let visitor_data = self.session_scope.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|(_, scope)| scope.visitor_data.clone())
+        });
+        let body = crate::ytmusic_account::build_anonymous_browse_body(
+            &self.hl,
+            &self.gl,
+            visitor_data.as_deref(),
+            browse_id,
+            params,
+            continuation,
+        );
+        let request = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("X-YouTube-Client-Name", ratings::WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", ratings::WEB_REMIX_CLIENT_VERSION)
+            .header("X-Goog-Api-Format-Version", "1");
+        let response = request
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music browse request failed: {e}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("YouTube Music browse response read failed: {e}"))?;
+        parse_web_browse_text(status, &text)
+    }
+
+    /// Signed-in YouTube Music "Mixed for you" shelves (`FEmusic_mixed_for_you`,
+    /// old Kotlin `getMixedForYou`). Personalized mixes are real playlist ids
+    /// (`RDCLAK...`), playable through the normal playlist detail screen.
+    pub async fn account_mixes(&self) -> Result<Vec<Card>> {
+        let value = self
+            .fetch_web_browse(
+                Some(crate::ytmusic_account::MIXED_FOR_YOU_BROWSE_ID),
+                None,
+                None,
+                true,
+            )
+            .await?;
+        Ok(crate::ytmusic_account::parse_playlist_grid(&value).cards)
+    }
+
+    /// YouTube Music Explore feed (`FEmusic_explore`): new albums/singles,
+    /// trending, new music videos, plus category shortcuts.
+    pub async fn explore(&self) -> Result<ExploreFeed> {
+        self.explore_browse(crate::ytmusic_account::EXPLORE_BROWSE_ID, None)
+            .await
+    }
+
+    /// Load one of the Explore category feeds (New releases, Charts, Moods &
+    /// genres, or a mood/genre grid) through the same raw WEB_REMIX parser.
+    pub async fn explore_browse(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+    ) -> Result<ExploreFeed> {
+        let value = self
+            .fetch_web_browse(Some(browse_id), params, None, false)
+            .await?;
+        let feed = crate::ytmusic_account::parse_explore(&value);
+        if feed.is_empty() {
+            return Err(anyhow!("YouTube Music returned no shelves for {browse_id}"));
+        }
+        Ok(feed)
+    }
+
     /// Loads the home feed using explicit `chart_key` (`"ZZ"` = Global) and
     /// section `home_limit` values without mutating the catalog.
     pub async fn home_with_preferences(&self, chart_key: &str, home_limit: u32) -> Result<HomeFeed> {
@@ -454,7 +584,13 @@ impl Catalog {
         };
         let q_albums = self.rp.query();
         let q_videos = self.rp.query();
-        let (charts_res, albums_res, videos_res) = tokio::join!(
+        let (raw_home_res, charts_res, albums_res, videos_res) = tokio::join!(
+            self.fetch_web_browse(
+                Some(crate::ytmusic_account::HOME_BROWSE_ID),
+                None,
+                None,
+                false
+            ),
             charts_fut,
             q_albums.music_new_albums(),
             q_videos.music_new_videos()
@@ -484,7 +620,32 @@ impl Catalog {
         };
 
         let mut quick_picks: Vec<Card> = Vec::new();
+        let mut quick_title: String = String::new();
         let mut sections: Vec<HomeSection> = Vec::new();
+        let mut seen_titles: HashSet<String> = HashSet::new();
+        let mut push_section = |sections: &mut Vec<HomeSection>, section: HomeSection| {
+            if section.cards.is_empty() {
+                return;
+            }
+            let key = section.title.trim().to_lowercase();
+            if !key.is_empty() && !seen_titles.insert(key) {
+                return;
+            }
+            sections.push(section);
+        };
+
+        // Raw YouTube Music Home shelves first (signed-in account mixes,
+        // Quick picks, Listen again, moods, etc.; logged-out home shelves too).
+        if let Ok(value) = raw_home_res {
+            let parsed = crate::ytmusic_account::parse_home(&value);
+            if !parsed.quick_picks.is_empty() {
+                quick_picks = parsed.quick_picks;
+                quick_title = parsed.quick_title;
+            }
+            for section in parsed.sections {
+                push_section(&mut sections, section);
+            }
+        }
 
         if let Some(charts) = &charts {
             let picks = if charts.trending_tracks.is_empty() {
@@ -492,22 +653,24 @@ impl Catalog {
             } else {
                 &charts.trending_tracks
             };
-            quick_picks = picks.iter().take(8).map(|t| card_from_track(track_from_item(t))).collect();
+            if quick_picks.is_empty() {
+                quick_picks = picks.iter().take(8).map(|t| card_from_track(track_from_item(t))).collect();
+            }
 
             if !charts.top_tracks.is_empty() {
-                sections.push(HomeSection {
+                push_section(&mut sections, HomeSection {
                     title: "Top tracks".into(),
                     cards: charts.top_tracks.iter().take(18).map(track_card).collect(),
                 });
             }
             if !charts.artists.is_empty() {
-                sections.push(HomeSection {
+                push_section(&mut sections, HomeSection {
                     title: "Popular artists".into(),
                     cards: charts.artists.iter().take(16).map(artist_card).collect(),
                 });
             }
             if !charts.playlists.is_empty() {
-                sections.push(HomeSection {
+                push_section(&mut sections, HomeSection {
                     title: "Top playlists".into(),
                     cards: charts.playlists.iter().take(16).map(playlist_card).collect(),
                 });
@@ -516,7 +679,7 @@ impl Catalog {
 
         if let Some(albums) = &albums {
             if !albums.is_empty() {
-                sections.push(HomeSection {
+                push_section(&mut sections, HomeSection {
                     title: "New releases".into(),
                     cards: albums.iter().take(18).map(album_card).collect(),
                 });
@@ -528,26 +691,28 @@ impl Catalog {
                 if quick_picks.is_empty() {
                     quick_picks = videos.iter().take(8).map(track_card).collect();
                 }
-                sections.push(HomeSection {
-            title: "New videos".into(),
+                push_section(&mut sections, HomeSection {
+                    title: "New videos".into(),
                     cards: videos.iter().take(18).map(track_card).collect(),
                 });
             }
         }
 
-        if !personal_sections.is_empty() {
-            personal_sections.append(&mut sections);
-            sections = personal_sections;
+        for section in personal_sections {
+            push_section(&mut sections, section);
         }
-        if !personal_picks.is_empty() {
+        if quick_picks.is_empty() && !personal_picks.is_empty() {
             quick_picks = personal_picks;
         }
         if sections.is_empty() {
             return Err(anyhow!("Не удалось загрузить главную страницу: {}", errors.join("; ")));
         }
-        sections.truncate(normalize_home_limit(home_limit) as usize);
+        // Show every shelf YouTube Music returned (signed-in Home regularly has
+        // more than the legacy home_limit of 5), capped only as a sanity guard.
+        let _ = home_limit;
+        sections.truncate(30);
 
-        Ok(HomeFeed { quick_picks, sections })
+        Ok(HomeFeed { quick_picks, quick_title, sections })
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Card>> {
@@ -2032,6 +2197,34 @@ impl Catalog {
     }
 
     pub async fn playlist_details(&self, playlist_id: &str) -> Result<DetailPage> {
+        // Song/artist radio mixes (`RDAMVM<videoId>`, from Home/Explore "Start mix"
+        // cards) are generated by `/next`; `VL RDAMVM...` browse returns no tracks.
+        let normalized = ratings::normalize_playlist_id(playlist_id);
+        if normalized.starts_with("RDAMVM") && normalized.len() > "RDAMVM".len() {
+            let playlist = self
+                .rp
+                .query()
+                .music_radio(&normalized)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let tracks: Vec<Track> = playlist.items.iter().map(track_from_item).collect();
+            if tracks.is_empty() {
+                return Err(anyhow!("YouTube Music radio returned no tracks"));
+            }
+            let cover = tracks.first().and_then(|t| t.thumbnail.clone());
+            return Ok(DetailPage {
+                kind: CardKind::Playlist,
+                id: normalized.clone(),
+                title: "Radio".into(),
+                subtitle: "YouTube Music".into(),
+                description: format!("{} tracks", tracks.len()),
+                cover,
+                tracks,
+                sections: Vec::new(),
+                playlist_id: Some(normalized),
+                continuation: playlist.ctoken,
+            });
+        }
         let playlist = self.rp.query().music_playlist(playlist_id).await.map_err(|e| anyhow!("{e}"))?;
         let tracks: Vec<Track> = playlist.tracks.items.iter().map(track_from_item).collect();
         let mut sections = Vec::new();
@@ -2083,21 +2276,22 @@ impl Catalog {
     /// preserved from `playlist_details` or a previous page.
     pub async fn playlist_continuation(
         &self,
-        _playlist_id: &str,
+        playlist_id: &str,
         continuation: &str,
     ) -> Result<PlaylistPage> {
         let token = continuation.trim();
         if token.is_empty() {
             return Err(anyhow!("empty playlist continuation token"));
         }
+        let endpoint = if ratings::normalize_playlist_id(playlist_id).starts_with("RDAMVM") {
+            rustypipe::model::paginator::ContinuationEndpoint::MusicNext
+        } else {
+            rustypipe::model::paginator::ContinuationEndpoint::MusicBrowse
+        };
         let page = self
             .rp
             .query()
-            .continuation::<TrackItem, _>(
-                token,
-                rustypipe::model::paginator::ContinuationEndpoint::MusicBrowse,
-                None,
-            )
+            .continuation::<TrackItem, _>(token, endpoint, None)
             .await
             .map_err(|e| anyhow!("{e}"))?;
         let tracks: Vec<Track> = page.items.iter().map(track_from_item).collect();
@@ -2228,6 +2422,22 @@ impl Catalog {
         }
         Ok(page)
     }
+}
+
+fn parse_web_browse_text(status: reqwest::StatusCode, text: &str) -> Result<serde_json::Value> {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(text).ok();
+    if let Some(value) = &parsed {
+        if let Some(message) = ratings::parse_error_message(value) {
+            return Err(anyhow!("YouTube Music browse error: {message}"));
+        }
+    }
+    if !status.is_success() {
+        let preview: String = text.chars().take(160).collect();
+        return Err(anyhow!(
+            "YouTube Music browse request returned HTTP {status}: {preview}"
+        ));
+    }
+    parsed.ok_or_else(|| anyhow!("YouTube Music browse response was not JSON"))
 }
 
 fn album_artist_names(artists: &[rustypipe::model::ArtistId]) -> String {

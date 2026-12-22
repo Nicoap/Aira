@@ -257,7 +257,32 @@ pub struct HomeSection {
 #[derive(Clone, Debug, Default)]
 pub struct HomeFeed {
     pub quick_picks: Vec<Card>,
+    /// Heading supplied by YouTube Music for the quick-picks shelf ("Quick picks",
+    /// "Быстрый выбор", ...). Empty when the host should use its default label.
+    pub quick_title: String,
     pub sections: Vec<HomeSection>,
+}
+
+/// Clickable category tile returned by the Explore feed (old `musicNavigationButtonRenderer`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExploreShortcut {
+    pub title: String,
+    pub browse_id: String,
+    pub params: Option<String>,
+    pub color: Option<u32>,
+}
+
+/// YouTube Music Explore (`FEmusic_explore`) shelves and category tiles.
+#[derive(Clone, Debug, Default)]
+pub struct ExploreFeed {
+    pub sections: Vec<HomeSection>,
+    pub shortcuts: Vec<ExploreShortcut>,
+}
+
+impl ExploreFeed {
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty() && self.shortcuts.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
