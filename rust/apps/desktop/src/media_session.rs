@@ -361,6 +361,57 @@ const RANDOM_ACCESS_STREAM_REFERENCE_CLASS: &str =
 /// taskbar keeps Aira.exe's embedded icon).
 const SMTC_APP_MEDIA_ID: &str = "Aira";
 
+/// Explicit AppUserModelID used by Windows to map the unpackaged process and its media
+/// session to an application name/icon instead of showing "Unknown app" in the media flyout.
+pub const APP_USER_MODEL_ID: &str = "Aira.Desktop.Music";
+
+/// Register the per-user AppUserModelId metadata and set it as the process identity.
+/// Must be called before creating the main window. Failures are harmless: SMTC still works,
+/// Windows may just fall back to its generic application label.
+pub fn initialize_windows_app_identity() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_default();
+        let key = format!("HKCU\\Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}");
+        let _ = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                &key,
+                "/v",
+                "DisplayName",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "Aira",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if !exe.is_empty() {
+            let _ = std::process::Command::new("reg.exe")
+                .args([
+                    "add", &key, "/v", "IconUri", "/t", "REG_SZ", "/d", &exe, "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        let mut wide: Vec<u16> = APP_USER_MODEL_ID.encode_utf16().collect();
+        wide.push(0);
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Cross-platform session shell / artwork worker (only spawned on Windows)
 // ---------------------------------------------------------------------------------------------

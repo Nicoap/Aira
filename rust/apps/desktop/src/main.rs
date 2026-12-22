@@ -861,6 +861,7 @@ fn main() -> anyhow::Result<()> {
             let _ = settings.save(&store);
         }
     }
+    media_session::initialize_windows_app_identity();
     if shell_integration_allowed() {
         let _ = platform_win::register_aira_protocol();
         let _ = platform_win::sync_autostart(
