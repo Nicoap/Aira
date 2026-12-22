@@ -34,9 +34,6 @@ msgstr "1"
 msgid "1 hour"
 msgstr "1 час"
 
-msgid "1 kHz"
-msgstr "1 kHz"
-
 msgid "1 track"
 msgstr "1 трек"
 
@@ -49,9 +46,6 @@ msgstr "1080p"
 msgid "10s"
 msgstr "10s"
 
-msgid "125 Hz"
-msgstr "125 Hz"
-
 msgid "12s"
 msgstr "12s"
 
@@ -61,23 +55,14 @@ msgstr "15 мин"
 msgid "15s"
 msgstr "15s"
 
-msgid "16 kHz"
-msgstr "16 kHz"
-
 msgid "1s"
 msgstr "1s"
 
 msgid "2"
 msgstr "2"
 
-msgid "2 kHz"
-msgstr "2 kHz"
-
 msgid "20s"
 msgstr "20s"
-
-msgid "250 Hz"
-msgstr "250 Hz"
 
 msgid "2s"
 msgstr "2s"
@@ -91,9 +76,6 @@ msgstr "30 мин"
 msgid "30s"
 msgstr "30s"
 
-msgid "31.25 Hz"
-msgstr "31.25 Hz"
-
 msgid "360p"
 msgstr "360p"
 
@@ -102,9 +84,6 @@ msgstr "3s"
 
 msgid "4"
 msgstr "4"
-
-msgid "4 kHz"
-msgstr "4 kHz"
 
 msgid "45 min"
 msgstr "45 мин"
@@ -115,20 +94,11 @@ msgstr "5"
 msgid "5 min"
 msgstr "5 мин"
 
-msgid "500 Hz"
-msgstr "500 Hz"
-
 msgid "5s"
 msgstr "5s"
 
-msgid "62.5 Hz"
-msgstr "62.5 Hz"
-
 msgid "720p"
 msgstr "720p"
-
-msgid "8 kHz"
-msgstr "8 kHz"
 
 msgid "8s"
 msgstr "8s"
@@ -175,6 +145,9 @@ msgstr "Добавить в плейлист"
 msgid "Add to a playlist"
 msgstr "Добавить в плейлист"
 
+msgid "Click the island to expand it"
+msgstr "Нажмите на остров, чтобы развернуть его"
+
 msgid "Delete playlist"
 msgstr "Удалить плейлист"
 
@@ -183,6 +156,12 @@ msgstr "Удалить этот трек из плейлиста"
 
 msgid "Downloading"
 msgstr "Загрузка"
+
+msgid "Expand Dynamic Island on hover"
+msgstr "Разворачивать динамический остров при наведении"
+
+msgid "Hover over the island to expand it"
+msgstr "Наведите курсор на остров, чтобы развернуть его"
 
 msgid "Liked"
 msgstr "Нравится"
@@ -308,7 +287,7 @@ msgid "Background color (HEX)"
 msgstr "Цвет фона (HEX)"
 
 msgid "Background fit"
-msgstr "Режим фона"
+msgstr "Вписывание фона"
 
 msgid "Background image or animated GIF"
 msgstr "Фоновое изображение или GIF-анимация"
@@ -397,9 +376,6 @@ msgstr "Очистить"
 msgid "Clear search history"
 msgstr "Очистить историю поиска"
 
-msgid "Click"
-msgstr "Клик"
-
 msgid "Clipboard integration (copy code, links and logs)."
 msgstr "Интеграция с буфером обмена (копирование кода, ссылок и журналов)."
 
@@ -416,7 +392,7 @@ msgid "Connected as "
 msgstr "Вы вошли как "
 
 msgid "Contain"
-msgstr "Вместить"
+msgstr "Вписать"
 
 msgid "Content"
 msgstr "Контент"
@@ -456,12 +432,6 @@ msgstr "Длительность кроссфейда"
 
 msgid "Custom"
 msgstr "Пользовательская"
-
-msgid "Custom 1"
-msgstr "Своя 1"
-
-msgid "Custom 2"
-msgstr "Своя 2"
 
 msgid "Custom mini player theme"
 msgstr "Своя тема мини-плеера"
@@ -577,9 +547,6 @@ msgstr "Электроника"
 msgid "Enable SponsorBlock"
 msgstr "Включить SponsorBlock"
 
-msgid "Enable equalizer"
-msgstr "Включить эквалайзер"
-
 msgid "Enable rich presence"
 msgstr "Включить Rich Presence"
 
@@ -595,9 +562,6 @@ msgstr "Введите двухбуквенный код языка (напри�
 msgid "Enter manually"
 msgstr "Вручную"
 
-msgid "Enter semitones from -12 to +12 (0 = original pitch)."
-msgstr "Введите полутона от -12 до +12 (0 = исходная высота тона)."
-
 msgid "Enter the folder path where downloaded tracks will be saved."
 msgstr "Введите путь к папке для сохранения скачанных треков."
 
@@ -612,9 +576,6 @@ msgstr "Введите значение"
 
 msgid "Equalizer"
 msgstr "Эквалайзер"
-
-msgid "Equalizer presets"
-msgstr "Пресеты эквалайзера"
 
 msgid "Even out loudness between quiet and loud tracks"
 msgstr "Выравнивать громкость тихих и громких треков"
@@ -729,9 +690,6 @@ msgstr "Важный момент"
 
 msgid "Home"
 msgstr "Главная"
-
-msgid "Hover"
-msgstr "Наведение"
 
 msgid "ID"
 msgstr "ID"
@@ -1167,9 +1125,6 @@ msgstr "Вставьте заголовок cookie"
 
 msgid "Pick the crossfade length automatically (BPM-aware when metadata is available)"
 msgstr "Подбирать длительность кроссфейда автоматически (с учётом BPM, если есть данные)"
-
-msgid "Pitch shift"
-msgstr "Сдвиг тона"
 
 msgid "Play explicit content"
 msgstr "Воспроизводить явный контент"
@@ -1771,9 +1726,6 @@ msgstr "мин"
 msgid "{} like(s), {} dislike(s)"
 msgstr "Лайков: {}, дизлайков: {}"
 
-msgid "{} semitones"
-msgstr "Полутонов: {}"
-
 msgid "{} tracks"
 msgstr "Треков: {}"
 
@@ -1950,9 +1902,6 @@ msgstr "Недостаточно истории для локального ми
 
 msgid "Playback speed & pitch"
 msgstr "Скорость воспроизведения и высота тона"
-
-msgid "Playback speed"
-msgstr "Скорость воспроизведения"
 
 msgid "Pitch"
 msgstr "Высота тона"

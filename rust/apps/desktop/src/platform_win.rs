@@ -71,6 +71,9 @@ pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_APPCOMMAND: u32 = 0x0319;
+pub const WM_XBUTTONDOWN: u32 = 0x020B;
+pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_USER: u32 = 0x0400;
 pub const WM_APP: u32 = 0x8000;
 
@@ -1279,6 +1282,35 @@ impl Default for TrayMenuLabels {
 // Events emitted by the hidden message window
 // ---------------------------------------------------------------------------------------------
 
+/// Browser-style navigation direction triggered by mouse back/forward buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseNavDirection {
+    Back,
+    Forward,
+}
+
+/// Decode `WM_XBUTTONDOWN` / `WM_XBUTTONUP`'s `HIWORD(wParam)`: XBUTTON1 = Back, XBUTTON2 = Forward.
+pub fn parse_xbutton_navigation(msg: u32, wparam: usize) -> Option<MouseNavDirection> {
+    if msg != WM_XBUTTONDOWN && msg != WM_XBUTTONUP {
+        return None;
+    }
+    match ((wparam >> 16) & 0xFFFF) as u16 {
+        0x0001 => Some(MouseNavDirection::Back),
+        0x0002 => Some(MouseNavDirection::Forward),
+        _ => None,
+    }
+}
+
+/// Decode `WM_APPCOMMAND`'s `lParam` (`GET_APPCOMMAND_LPARAM`): browser backward/forward.
+pub fn parse_appcommand_navigation(lparam: isize) -> Option<MouseNavDirection> {
+    let command = (((lparam >> 16) as u16) & 0x0FFF) as u32;
+    match command {
+        1 => Some(MouseNavDirection::Back), // APPCOMMAND_BROWSER_BACKWARD
+        2 => Some(MouseNavDirection::Forward), // APPCOMMAND_BROWSER_FORWARD
+        _ => None,
+    }
+}
+
 /// Event delivered by [`MessageWindow`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowEvent {
@@ -1288,6 +1320,8 @@ pub enum WindowEvent {
     Tray(TrayCallback),
     /// `WM_COPYDATA` payload with [`COPYDATA_MAGIC`] from another instance.
     CopyData(String),
+    /// Browser-style mouse Back/Forward button (Windows XBUTTON1/2 or APPCOMMAND).
+    MouseNav(MouseNavDirection),
     /// The message window was destroyed.
     Destroyed,
 }
@@ -2799,6 +2833,89 @@ unsafe fn dispatch_window_event(hwnd: WinHwnd, event: WindowEvent) {
 }
 
 #[cfg(windows)]
+fn mouse_nav_prev_procs() -> &'static Mutex<HashMap<Hwnd, isize>> {
+    static PREV: OnceLock<Mutex<HashMap<Hwnd, isize>>> = OnceLock::new();
+    PREV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Intercept Windows browser-style mouse navigation messages on an existing window (the main
+/// Slint/winit window): `WM_XBUTTONDOWN` with XBUTTON1/XBUTTON2 and `WM_APPCOMMAND` with
+/// `APPCOMMAND_BROWSER_BACKWARD`/`FORWARD`. Winit only maps XBUTTON to a pointer event that
+/// Slint has no focused control for, so handling it at the native window proc gives reliable
+/// navigation from any hovered widget. Returns `false` when the window could not be subclassed.
+#[cfg(windows)]
+pub fn install_mouse_navigation_hook<F>(hwnd: Hwnd, handler: F) -> bool
+where
+    F: Fn(WindowEvent) + Send + Sync + 'static,
+{
+    if hwnd == 0 {
+        return false;
+    }
+    match window_handlers().lock() {
+        Ok(mut map) => {
+            map.insert(hwnd, Arc::new(handler));
+        }
+        Err(_) => return false,
+    }
+    let Ok(mut prev_map) = mouse_nav_prev_procs().lock() else {
+        return false;
+    };
+    if prev_map.contains_key(&hwnd) {
+        return true;
+    }
+    const GWLP_WNDPROC: i32 = -4;
+    unsafe {
+        SetLastError(0);
+        let prev = SetWindowLongPtrW(
+            hwnd as WinHwnd,
+            GWLP_WNDPROC,
+            main_window_mouse_nav_proc as *const () as usize as isize,
+        );
+        if prev == 0 && GetLastError() != 0 {
+            return false;
+        }
+        prev_map.insert(hwnd, prev);
+    }
+    true
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn main_window_mouse_nav_proc(
+    hwnd: WinHwnd,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    let direction = match msg {
+        WM_XBUTTONDOWN => parse_xbutton_navigation(msg, wparam),
+        WM_XBUTTONUP => {
+            if parse_xbutton_navigation(msg, wparam).is_some() {
+                return 1;
+            }
+            None
+        }
+        WM_APPCOMMAND => parse_appcommand_navigation(lparam),
+        _ => None,
+    };
+    if let Some(direction) = direction {
+        dispatch_window_event(hwnd, WindowEvent::MouseNav(direction));
+        return 1;
+    }
+    let prev = mouse_nav_prev_procs()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(hwnd as Hwnd)).copied());
+    match prev {
+        Some(prev) if prev != 0 => {
+            let prev_proc: unsafe extern "system" fn(WinHwnd, u32, usize, isize) -> isize =
+                std::mem::transmute(prev);
+            prev_proc(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(windows)]
 unsafe fn copy_data_payload(lparam: isize) -> Option<String> {
     if lparam == 0 {
         return None;
@@ -4218,6 +4335,16 @@ pub struct MessageWindow {
     _handler: Option<Box<dyn Fn(WindowEvent) + Send + Sync>>,
 }
 
+/// Non-Windows stub: native XBUTTON subclassing is Windows-only; Alt+Left/Right still works
+/// through the Slint shortcut handler on every platform.
+#[cfg(not(windows))]
+pub fn install_mouse_navigation_hook<F>(_hwnd: Hwnd, _handler: F) -> bool
+where
+    F: Fn(WindowEvent) + Send + Sync + 'static,
+{
+    false
+}
+
 #[cfg(not(windows))]
 impl MessageWindow {
     pub fn new<F>(handler: F) -> Result<Self, PlatformError>
@@ -5582,6 +5709,42 @@ mod tests {
             );
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn mouse_navigation_messages_decode_xbuttons_and_appcommands() {
+        use super::{parse_appcommand_navigation, parse_xbutton_navigation, MouseNavDirection};
+        assert_eq!(
+            parse_xbutton_navigation(super::WM_XBUTTONDOWN, 0x0001_0000),
+            Some(MouseNavDirection::Back)
+        );
+        assert_eq!(
+            parse_xbutton_navigation(super::WM_XBUTTONUP, 0x0002_0000),
+            Some(MouseNavDirection::Forward)
+        );
+        assert_eq!(
+            parse_xbutton_navigation(super::WM_XBUTTONDOWN, 0x0003_0000),
+            None
+        );
+        assert_eq!(
+            parse_xbutton_navigation(super::WM_LBUTTONUP, 0x0001_0000),
+            None
+        );
+        assert_eq!(
+            parse_appcommand_navigation(1isize << 16),
+            Some(MouseNavDirection::Back)
+        );
+        assert_eq!(
+            parse_appcommand_navigation(2isize << 16),
+            Some(MouseNavDirection::Forward)
+        );
+        // High flag nibble (FAPPCOMMAND_MASK) is ignored; command lives in the low 12 bits.
+        assert_eq!(
+            parse_appcommand_navigation((2isize | (0xF << 12)) << 16),
+            Some(MouseNavDirection::Forward)
+        );
+        assert_eq!(parse_appcommand_navigation(3isize << 16), None);
+        assert_eq!(parse_appcommand_navigation(0), None);
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]

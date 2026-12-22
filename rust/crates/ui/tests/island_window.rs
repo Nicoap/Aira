@@ -183,7 +183,7 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     slint::select_bundled_translation("ru").expect("select ru catalog");
     island.set_shown(true);
     island.set_has_track(true);
-    island.set_track_title("Midnight City Lights Extended Mix".into());
+    island.set_track_title("Midnight City Lights Extended Mix (Deluxe Remastered Edition)".into());
     island.set_track_subtitle("M83 and Friends".into());
     island.set_is_playing(true);
     island.set_position_text("1:34".into());
@@ -201,42 +201,55 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     let (w, h, expanded_playing) = snapshot(&island);
     assert_eq!((w, h), (424, 186));
 
-    // Localized mode pill / empty state (Kotlin island_mode_hover/click/nothing_playing).
+    // Localized empty state (Kotlin island_nothing_playing); hover/click labels now live in
+    // Settings rather than on the island. Keep hover-mode untouched here so the expanded
+    // island stays open for the pixel checks below (changing the mode while the pointer is
+    // outside intentionally collapses it in the app).
     slint::select_bundled_translation("ru").expect("select ru catalog");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
-    assert_eq!(island.get_mode_label().as_str(), "Наведение");
     assert_eq!(island.get_empty_label().as_str(), "Ничего не играет");
-    island.set_hover_mode(false);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
-    assert_eq!(island.get_mode_label().as_str(), "Клик");
-    island.set_hover_mode(true);
     slint::select_bundled_translation("en").expect("select en catalog");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
-    assert_eq!(island.get_mode_label().as_str(), "Hover");
     assert_eq!(island.get_empty_label().as_str(), "Nothing playing");
-    island.set_hover_mode(false);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
-    assert_eq!(island.get_mode_label().as_str(), "Click");
-    island.set_hover_mode(true);
     slint::select_bundled_translation("ru").expect("select ru catalog");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
 
-    // Title + artist text must be present in the text column (x 99..329, y 23..65), including
-    // the right half of the column where the old collapsed layout left only floating icons.
-    let text_right = bright_pixels(w, &expanded_playing, 180, 20, 320, 66, 110);
+    // Title + artist text must be present across the widened metadata column (x 99..378,
+    // y 23..65), including the right half where the old action column used to sit.
+    let text_right = bright_pixels(w, &expanded_playing, 180, 20, 378, 66, 110);
     assert!(
         text_right > 250,
         "title/artist text missing from expanded header (bright pixels={text_right})"
     );
-    // Gap between text column (ends x=329) and action column (starts x=341) stays empty.
-    let gap = bright_pixels(w, &expanded_playing, 330, 14, 340, 76, 60);
-    assert_eq!(gap, 0, "header text overlaps action controls");
-    // Action icons still render in the right column (close/like/dislike).
-    let actions = bright_pixels(w, &expanded_playing, 341, 12, 401, 76, 110);
+    // Like + dislike now sit in the transport row's right (former volume) slot around
+    // x 341..401, y 122..152. Toggling liked changes those pixels.
+    island.set_liked(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    let (_, _, liked_shot) = snapshot(&island);
+    let like_diff = region_diff(w, &expanded_playing, &liked_shot, 341, 120, 401, 154);
     assert!(
-        actions > 100,
-        "island action icons missing (pixels={actions})"
+        like_diff > 20,
+        "like/dislike buttons were not rendered in the transport row right slot (diff={like_diff})"
     );
+    island.set_liked(false);
+    // Volume now sits in the transport row's left slot x 23..105, y 122..152; changing volume
+    // updates the slider fill there (and the left-side volume icon/slider pixels).
+    let vol_pixels = bright_pixels(w, &expanded_playing, 23, 122, 105, 152, 90);
+    assert!(
+        vol_pixels > 10,
+        "volume control missing from the transport row left slot (pixels={vol_pixels})"
+    );
+    island.set_volume(0.1);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    let (_, _, low_vol) = snapshot(&island);
+    let vol_diff = region_diff(w, &expanded_playing, &low_vol, 23, 120, 105, 154);
+    assert!(
+        vol_diff > 10,
+        "volume slider did not redraw in the left transport slot (diff={vol_diff})"
+    );
+    island.set_volume(0.7);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    let (_, _, expanded_playing) = snapshot(&island);
 
     // Bottom silhouette edge itself is the waveform: while playing it fills pixels
     // BELOW the 178 baseline (downward bulge); paused it relaxes to a thin straight edge.
@@ -319,9 +332,11 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     island
         .window()
         .set_size(slint::LogicalSize::new(424.0, 186.0));
+    // Keep hover-mode off (it was disabled before the compact checks): switching to hover mode
+    // while the pointer is outside intentionally collapses an expanded island, which is tested
+    // by the Settings-driven behavior, not needed for this accent-contour pixel check.
     island.set_expanded(true);
     island.set_window_expanded(true);
-    island.set_hover_mode(true);
     set_wave(&island, true, true, 0.4);
     island.set_accent_color(slint::Color::from_rgb_u8(255, 0, 170));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));

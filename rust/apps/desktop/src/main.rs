@@ -271,6 +271,40 @@ fn restored_playback_state(
     }
 }
 
+/// Browser-style Back transition: pop the back stack (falling back to `back_page`) and move the
+/// current page onto the forward stack. Returns the page to activate, or `None` when already at
+/// the fallback with an empty back stack.
+fn history_back_step(
+    page_stack: &mut Vec<String>,
+    forward_stack: &mut Vec<String>,
+    current: &str,
+    back_page: &str,
+) -> Option<String> {
+    let target = match page_stack.pop() {
+        Some(target) => target,
+        None => {
+            if back_page == current {
+                return None;
+            }
+            back_page.to_string()
+        }
+    };
+    forward_stack.push(current.to_string());
+    Some(target)
+}
+
+/// Browser-style Forward transition: undo a Back step and push the current page onto the back
+/// stack so repeated Back/Forward cycles stay symmetric.
+fn history_forward_step(
+    page_stack: &mut Vec<String>,
+    forward_stack: &mut Vec<String>,
+    current: &str,
+) -> Option<String> {
+    let target = forward_stack.pop()?;
+    page_stack.push(current.to_string());
+    Some(target)
+}
+
 /// A stream that has never started producing playback is retried as a load stall after 8s.
 /// Once mpv has actually started playing, reaching EOF resets `time-pos` to 0 and makes the
 /// player idle; treating that idle state as an initial load stall would replay the finished
@@ -963,6 +997,7 @@ fn main() -> anyhow::Result<()> {
         background_seq: 0,
         background_pending_spec: None,
         background_error_reported: None,
+        background_save_at: None,
         island_wave_timer: None,
         island_wave_cache: None,
         lyrics_cache_bytes,
@@ -1073,6 +1108,7 @@ fn main() -> anyhow::Result<()> {
         current_page: "home".to_string(),
         back_page: "home".to_string(),
         page_stack: Vec::new(),
+        forward_stack: Vec::new(),
         detail_seq: 0,
         detail_local_id: None,
         detail_request: None,
@@ -1327,6 +1363,14 @@ fn main() -> anyhow::Result<()> {
         // Main window must behave like a normal window; never inherit topmost styling.
         st.ensure_main_window_normal(&ui);
     }
+    if let Some(hwnd) = main_window_hwnd(&ui) {
+        let nav_tx = event_tx.clone();
+        if !platform_win::install_mouse_navigation_hook(hwnd, move |event| {
+            let _ = nav_tx.send(UiEvent::Platform(event));
+        }) {
+            eprintln!("[platform] failed to install mouse back/forward hook");
+        }
+    }
     {
         let scale = ui.window().scale_factor().max(1.0);
         let logical = restored_window.physical_to_logical(scale);
@@ -1374,6 +1418,7 @@ fn main() -> anyhow::Result<()> {
         let mut st = state.borrow_mut();
         st.persist_queue_state();
         st.save_window_state_now(&ui);
+        st.flush_background_save();
     }
     drop(timer);
     Ok(())
@@ -1726,6 +1771,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_update_channel(update_channel_label(settings.updates.channel).into());
     ui.set_blur_player_background(settings.appearance.blur_player_background);
     ui.set_blur_fullscreen_lyrics(settings.appearance.blur_fullscreen_lyrics);
+    ui.set_island_expand_on_hover(settings.desktop.mini_player.island_expand_on_hover);
     ui.set_discord_enabled(settings.discord.rich_presence_enabled);
     ui.set_discord_button_1_label(settings.discord.button_one_label.clone().into());
     ui.set_discord_button_1_url(settings.discord.button_one_url.clone().into());
@@ -1934,6 +1980,7 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let already_home = s.current_page == "home";
+                s.forward_stack.clear();
                 s.current_page = "home".into();
                 ui.set_active_page("home".into());
                 if already_home {
@@ -1948,6 +1995,7 @@ fn install_callbacks(
         ui.on_nav_search(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                s.forward_stack.clear();
                 s.current_page = "search".into();
                 ui.set_active_page("search".into());
                 s.refresh_search_history(&ui);
@@ -1966,6 +2014,7 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let already_library = s.current_page == "library";
+                s.forward_stack.clear();
                 s.current_page = "library".into();
                 ui.set_active_page("library".into());
                 s.refresh_library(&ui);
@@ -1984,6 +2033,7 @@ fn install_callbacks(
         ui.on_nav_settings(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                s.forward_stack.clear();
                 s.current_page = "settings".into();
                 ui.set_active_page("settings".into());
                 ui.set_audio_quality(
@@ -2004,24 +2054,16 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_nav_back(move || {
             if let Some(ui) = w.upgrade() {
-                let mut s = st.borrow_mut();
-                let target = s.page_stack.pop().unwrap_or_else(|| s.back_page.clone());
-                if target == "detail" {
-                    s.current_page = "detail".into();
-                    ui.set_active_page("detail".into());
-                    return;
-                }
-                if target == "more-albums" || target == "recently-added" || target == "local-mix" {
-                    s.current_page = target.clone();
-                    ui.set_active_page(target.into());
-                    return;
-                }
-                s.current_page = target.clone();
-                ui.set_active_page(target.into());
-                if s.current_page == "library" {
-                    s.refresh_library(&ui);
-                    s.refresh_local_playlists(&ui);
-                }
+                st.borrow_mut().go_back(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_nav_forward(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().go_forward(&ui);
             }
         });
     }
@@ -2041,6 +2083,7 @@ fn install_callbacks(
             ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
             ui.set_is_loading(true);
             let mut s = st.borrow_mut();
+            s.forward_stack.clear();
             s.current_page = "search".into();
             s.suggest_seq += 1;
             let seq = next_request_seq(&mut s.search_seq);
@@ -2120,6 +2163,7 @@ fn install_callbacks(
             if id.is_empty() {
                 if s.current_page != "home" {
                     s.page_stack.clear();
+                    s.forward_stack.clear();
                     s.current_page = "home".into();
                     s.back_page = "home".into();
                     ui.set_active_page("home".into());
@@ -3603,6 +3647,7 @@ fn install_callbacks(
         ui.on_nav_statistics(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                s.forward_stack.clear();
                 s.current_page = "statistics".into();
                 ui.set_active_page("statistics".into());
                 s.refresh_library(&ui);
@@ -3663,7 +3708,10 @@ fn install_callbacks(
                 }
                 _ => return,
             }
-            let _ = s.settings.save(&s.store);
+            // Debounce persistence during slider drags: pointer-move callbacks can arrive at
+            // display rate, and saving SQLite settings synchronously on every tick stuttered the
+            // live background transform. tick_background flushes shortly after the drag pauses.
+            s.background_save_at = Some(Instant::now() + Duration::from_millis(220));
         });
     }
     {
@@ -4262,6 +4310,7 @@ fn install_callbacks(
             let mut s = st.borrow_mut();
             match action.as_str() {
                 "search" => {
+                    s.forward_stack.clear();
                     s.current_page = "search".into();
                     ui.set_active_page("search".into());
                     s.refresh_search_history(&ui);
@@ -4294,6 +4343,12 @@ fn install_callbacks(
                     }
                 }
                 "like" => s.toggle_like_current(&ui),
+                "nav-back" => {
+                    s.go_back(&ui);
+                }
+                "nav-forward" => {
+                    s.go_forward(&ui);
+                }
                 _ => {}
             }
         });
@@ -5361,6 +5416,9 @@ struct AppState {
     lyrics_cache_bytes: u64,
     cache_ui_dirty: bool,
     recorded_queue_albums: HashSet<String>,
+    /// Debounced persistence for background slider drags (avoids a synchronous SQLite/settings
+    /// save on every pointer-move tick, which made size/offset drags stutter).
+    background_save_at: Option<Instant>,
     fade_stage: playback_effects::FadeStage,
     fade_in_started: Option<Instant>,
     last_filter_signature: String,
@@ -5466,6 +5524,7 @@ struct AppState {
     current_page: String,
     back_page: String,
     page_stack: Vec<String>,
+    forward_stack: Vec<String>,
     detail_seq: u64,
     detail_local_id: Option<i64>,
     detail_request: Option<(CardKind, String)>,
@@ -5623,7 +5682,14 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
         .store
         .get_setting("island_expand_on_hover")
         .map(|v| v != "false")
-        .unwrap_or(true);
+        .unwrap_or(state.borrow().settings.desktop.mini_player.island_expand_on_hover);
+    state
+        .borrow_mut()
+        .settings
+        .desktop
+        .mini_player
+        .island_expand_on_hover = hover;
+    ui.set_island_expand_on_hover(hover);
     island.set_hover_mode(hover);
     {
         let st = state.clone();
@@ -5642,21 +5708,6 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 s.island_shrink_at =
                     Some(Instant::now() + Duration::from_millis(ISLAND_SHRINK_DELAY_MS));
             }
-        });
-    }
-    {
-        let st = state.clone();
-        island.on_close_island(move || {
-            let mut s = st.borrow_mut();
-            if let Some(isl) = s.island.clone() {
-                let _ = isl.hide();
-                isl.set_expanded(false);
-                isl.set_window_expanded(false);
-                isl.set_shown(false);
-            }
-            s.island_open = false;
-            s.island_expanded = false;
-            s.island_shrink_at = None;
         });
     }
     {
@@ -5750,16 +5801,6 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let _ = s.store.set_setting("volume", &format!("{v:.4}"));
             s.settings.playback.player_volume = v;
             let _ = s.settings.save(&s.store);
-        });
-    }
-    {
-        let st = state.clone();
-        island.on_mode_changed(move |hover_mode| {
-            let s = st.borrow();
-            let _ = s.store.set_setting(
-                "island_expand_on_hover",
-                if hover_mode { "true" } else { "false" },
-            );
         });
     }
     state.borrow_mut().island = Some(Rc::new(island));
@@ -5975,6 +6016,8 @@ impl AppState {
             island.set_disliked(false);
         }
         island.set_is_playing(island_playing(self.last_is_playing, has_track));
+        let hover_mode = self.settings.desktop.mini_player.island_expand_on_hover;
+        island.set_hover_mode(hover_mode);
         island.set_loading(false);
         island.set_position(self.position_frac);
         island.set_position_text(format_duration_short(self.current_time.max(0.0) as u32).into());
@@ -6168,7 +6211,27 @@ impl AppState {
         }
     }
 
+    fn flush_background_save(&mut self) {
+        if self.background_save_at.take().is_some() {
+            let _ = self.settings.save(&self.store);
+        }
+    }
+
     fn tick_background(&mut self, ui: &AppWindow) {
+        let now = Instant::now();
+        if let Some(at) = self.background_save_at {
+            if now >= at {
+                self.background_save_at = None;
+                let _ = self.settings.save(&self.store);
+            }
+        }
+        if let Some(at) = self.background_dirty_at {
+            if now >= at {
+                self.background_dirty_at = None;
+                self.reload_background(ui);
+                return;
+            }
+        }
         // Pause GIF animation while the main window is hidden to tray or minimised.
         if !main_window_native_visible(ui) || ui.window().is_minimized() {
             return;
@@ -6364,6 +6427,7 @@ impl AppState {
     fn on_close_requested(&mut self, ui: &AppWindow) -> slint::CloseRequestResponse {
         self.persist_queue_state();
         self.save_window_state_now(ui);
+        self.flush_background_save();
         if self.tray.is_none() {
             let _ = slint::quit_event_loop();
         }
@@ -6373,6 +6437,7 @@ impl AppState {
     fn hide_main_window(&mut self, ui: &AppWindow) {
         self.persist_queue_state();
         self.save_window_state_now(ui);
+        self.flush_background_save();
         self.last_tray_hide = Some(Instant::now());
         set_main_window_native_visible(ui, false);
         let _ = ui.hide();
@@ -6951,6 +7016,7 @@ impl AppState {
                     let _ = self.store.delete_playlist(id);
                     ui.set_show_track_menu(false);
                     self.refresh_local_playlists(ui);
+                    self.forward_stack.clear();
                     self.current_page = "library".into();
                     ui.set_library_tab("local".into());
                     ui.set_active_page("library".into());
@@ -6965,6 +7031,17 @@ impl AppState {
             "mini-theme-enabled" => {
                 self.settings.desktop.mini_player.theme_enabled = bool_val;
                 apply_theme_to_ui(ui, &self.settings);
+            }
+            "island-expand-on-hover" => {
+                self.settings.desktop.mini_player.island_expand_on_hover = bool_val;
+                let _ = self.store.set_setting(
+                    "island_expand_on_hover",
+                    if bool_val { "true" } else { "false" },
+                );
+                ui.set_island_expand_on_hover(bool_val);
+                if let Some(island) = self.island.clone() {
+                    island.set_hover_mode(bool_val);
+                }
             }
             "stats-range" => {
                 if let Ok(days) = value.parse::<u32>() {
@@ -8525,6 +8602,7 @@ impl AppState {
         if self.current_page != "explore" {
             self.page_stack.push(self.current_page.clone());
         }
+        self.forward_stack.clear();
         self.current_page = "explore".into();
         ui.set_active_page("explore".into());
         self.fetch_explore(ui);
@@ -8827,6 +8905,7 @@ impl AppState {
         if self.current_page != "local-mix" {
             self.page_stack.push(self.current_page.clone());
         }
+        self.forward_stack.clear();
         self.current_page = "local-mix".into();
         self.refresh_local_mix(ui);
         ui.set_active_page("local-mix".into());
@@ -8850,6 +8929,7 @@ impl AppState {
         if self.current_page != "recently-added" {
             self.page_stack.push(self.current_page.clone());
         }
+        self.forward_stack.clear();
         self.current_page = "recently-added".into();
         self.refresh_recently_added(ui);
         ui.set_active_page("recently-added".into());
@@ -8902,6 +8982,7 @@ impl AppState {
         if self.current_page != "more-albums" {
             self.page_stack.push(self.current_page.clone());
         }
+        self.forward_stack.clear();
         self.current_page = "more-albums".into();
         let title_key = if kind_key == "single" {
             "more_singles_title"
@@ -9705,6 +9786,50 @@ impl AppState {
         });
     }
 
+    fn apply_history_target(&mut self, ui: &AppWindow, target: String) {
+        if target == "detail" {
+            self.current_page = "detail".into();
+            ui.set_active_page("detail".into());
+            return;
+        }
+        if target == "more-albums" || target == "recently-added" || target == "local-mix" {
+            self.current_page = target.clone();
+            ui.set_active_page(target.into());
+            return;
+        }
+        self.current_page = target.clone();
+        ui.set_active_page(target.into());
+        if self.current_page == "library" {
+            self.refresh_library(ui);
+            self.refresh_local_playlists(ui);
+        }
+    }
+
+    /// Browser-style Back: pop the page stack, move the current page onto the Forward stack.
+    fn go_back(&mut self, ui: &AppWindow) -> bool {
+        let current = self.current_page.clone();
+        let back_page = self.back_page.clone();
+        let Some(target) =
+            history_back_step(&mut self.page_stack, &mut self.forward_stack, &current, &back_page)
+        else {
+            return false;
+        };
+        self.apply_history_target(ui, target);
+        true
+    }
+
+    /// Browser-style Forward: undo a Back step; moves the current page back onto the Back stack.
+    fn go_forward(&mut self, ui: &AppWindow) -> bool {
+        let current = self.current_page.clone();
+        let Some(target) =
+            history_forward_step(&mut self.page_stack, &mut self.forward_stack, &current)
+        else {
+            return false;
+        };
+        self.apply_history_target(ui, target);
+        true
+    }
+
     fn open_detail(&mut self, ui: &AppWindow, kind: CardKind, id: String) {
         if kind == CardKind::Track {
             return;
@@ -9712,6 +9837,7 @@ impl AppState {
         if self.current_page != "detail" {
             self.back_page = self.current_page.clone();
         }
+        self.forward_stack.clear();
         self.page_stack.push(self.current_page.clone());
         self.current_page = "detail".into();
         self.detail_local_id = None;
@@ -9854,6 +9980,7 @@ impl AppState {
         if self.current_page != "detail" {
             self.back_page = self.current_page.clone();
         }
+        self.forward_stack.clear();
         self.page_stack.push(self.current_page.clone());
         self.current_page = "detail".into();
         self.detail_seq += 1;
@@ -10422,6 +10549,7 @@ impl AppState {
                 match result {
                     Ok(page) => {
                         self.page_stack.clear();
+                        self.forward_stack.clear();
                         self.back_page = "home".into();
                         self.current_page = "detail".into();
                         self.detail_request = None;
@@ -11536,6 +11664,14 @@ impl AppState {
                     _ => {}
                 }
             }
+            platform_win::WindowEvent::MouseNav(direction) => match direction {
+                platform_win::MouseNavDirection::Back => {
+                    self.go_back(ui);
+                }
+                platform_win::MouseNavDirection::Forward => {
+                    self.go_forward(ui);
+                }
+            },
             platform_win::WindowEvent::CopyData(payload) => {
                 self.handle_forwarded_payload(ui, &payload)
             }
@@ -11595,6 +11731,7 @@ impl AppState {
             }
             HotkeyAction::Like => self.toggle_like_current(ui),
             HotkeyAction::Search => {
+                self.forward_stack.clear();
                 self.current_page = "search".into();
                 ui.set_active_page("search".into());
                 self.refresh_search_history(ui);
@@ -15556,6 +15693,56 @@ mod tests {
     }
 
     #[test]
+    fn browser_navigation_history_back_forward_steps_are_symmetric() {
+        let mut back = vec!["home".to_string(), "library".to_string()];
+        let mut fwd: Vec<String> = Vec::new();
+        let target = history_back_step(&mut back, &mut fwd, "detail", "home");
+        assert_eq!(target.as_deref(), Some("library"));
+        assert_eq!(fwd, vec!["detail".to_string()]);
+        let target = history_back_step(&mut back, &mut fwd, "library", "home");
+        assert_eq!(target.as_deref(), Some("home"));
+        assert_eq!(fwd, vec!["detail".to_string(), "library".to_string()]);
+        // Forward undoes Back in reverse order and restores the back stack.
+        let target = history_forward_step(&mut back, &mut fwd, "home");
+        assert_eq!(target.as_deref(), Some("library"));
+        assert_eq!(back, vec!["home".to_string()]);
+        let target = history_forward_step(&mut back, &mut fwd, "library");
+        assert_eq!(target.as_deref(), Some("detail"));
+        assert_eq!(back, vec!["home".to_string(), "library".to_string()]);
+        assert!(history_forward_step(&mut back, &mut fwd, "detail").is_none());
+        // Empty back stack falls back to back_page once, then stops.
+        let mut back = Vec::new();
+        let mut fwd = Vec::new();
+        assert_eq!(
+            history_back_step(&mut back, &mut fwd, "detail", "home").as_deref(),
+            Some("home")
+        );
+        assert!(history_back_step(&mut back, &mut fwd, "home", "home").is_none());
+        assert_eq!(fwd, vec!["detail".to_string()]);
+    }
+
+    #[test]
+    fn browser_history_shortcuts_and_mouse_nav_are_wired() {
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        assert!(src.contains("callback nav-forward();"));
+        assert!(src.contains("root.nav-forward();"));
+        assert!(src.contains("root.nav-back();"));
+        assert!(src.contains("event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta"));
+        assert!(src.contains("event.text == Key.LeftArrow"));
+        assert!(src.contains("event.text == Key.RightArrow"));
+        // Settings no longer duplicates playback speed / pitch / equalizer sub-page; the quick
+        // Sound & remix popover still owns all controls.
+        assert!(!src.contains("root.settings-page == \"equalizer\""));
+        assert!(!src.contains("title: @tr(\"Playback speed\")"));
+        assert!(!src.contains("title: @tr(\"Pitch shift\")"));
+        assert!(src.contains("component RemixChip inherits Rectangle"));
+        assert!(src.contains("component EqFader inherits Rectangle"));
+        let main = include_str!("main.rs");
+        assert!(main.contains("on_nav_forward"));
+        assert!(main.contains("install_mouse_navigation_hook"));
+    }
+
+    #[test]
     fn island_window_geometry_matches_kotlin_sizes_top_center_and_shrink_delay() {
         assert_eq!(island_logical_size(false), (264.0, 44.0));
         assert_eq!(island_logical_size(true), (424.0, 186.0));
@@ -15654,21 +15841,29 @@ mod tests {
         assert!(island.contains("viewbox-width: 264.0; viewbox-height: 44.0;"));
         assert!(island.contains("viewbox-width: 424.0; viewbox-height: 186.0;"));
         assert!(!island.contains("IslandWave {"));
-        // Explicit metadata/header layout: title and artist column is 230 px wide next to the
-        // 64 px vinyl and 60 px action column, so it can no longer collapse to zero width.
+        // Explicit metadata/header layout: title and artist use the full width next to the
+        // 64 px vinyl (the old header action column was moved to the transport row).
         assert!(!island.contains("VerticalLayout"));
         assert!(island.contains("x: 76px; y: 11px;"));
-        assert!(island.contains("width: 230px; height: 22px;"));
+        assert!(island.contains("width: parent.width - 76px; height: 22px;"));
         assert!(island.contains("x: 76px; y: 35px;"));
-        assert!(island.contains("width: 230px; height: 18px;"));
-        assert!(island.contains("x: 318px; y: 0;"));
+        assert!(island.contains("width: parent.width - 76px; height: 18px;"));
+        assert!(!island.contains("x: 318px; y: 0;"));
         assert!(island.contains("x: 50px; y: 0;"));
         assert!(island.contains("width: 160px; height: 36px;"));
         assert!(island.contains("x: 219px; y: 6px;"));
-        // Localized labels exposed for tests (Kotlin island_mode_hover/click/nothing_playing).
-        assert!(island.contains("out property <string> mode-label:"));
+        // User batch: close X removed, Click/Hover moved to Settings, volume moved to the left
+        // slot and like/dislike to the right (former volume) slot.
+        assert!(!island.contains("close-island"));
+        assert!(!island.contains("mode-changed"));
+        assert!(!island.contains("mode-label"));
+        assert!(!island.contains("name: \"close\""));
+        assert!(island.contains("changed hover-mode =>"));
+        assert!(island.contains("// Volume control (moved into the former mode-pill slot)."));
+        assert!(island.contains("x: parent.width - 23px - 60px; y: 8px;"));
+        assert!(island.contains("x: 30px; y: 0; width: 30px; height: 30px;"));
+        // Localized empty state retained (Kotlin island_nothing_playing).
         assert!(island.contains("out property <string> empty-label:"));
-        assert!(island.contains("text: root.mode-label;"));
         assert!(island.contains("text: root.empty-label;"));
         assert!(island.contains("property <bool> shown: false;"));
         assert!(!island.contains("root.phase"));
@@ -15681,6 +15876,11 @@ mod tests {
         assert!(!island.contains("width: 64px; height: 64px;"));
         assert!(island.contains("x: 23px; y: 86px;"));
         assert!(island.contains("x: 0; y: 114px; width: 100%; height: 46px;"));
+        // App Settings owns the hover/click preference and persists/localizes it.
+        let app_src = include_str!("../../../crates/ui/ui/app.slint");
+        assert!(app_src.contains("in-out property <bool> island-expand-on-hover: true;"));
+        assert!(app_src.contains("root.setting-changed(\"island-expand-on-hover\""));
+        assert!(app_src.contains("title: @tr(\"Expand Dynamic Island on hover\");"));
 
         // 320 ms FastOutSlowIn morph, flush top edge, 24 dp bottom corners, fades.
         assert!(island.contains("duration: 320ms;"));

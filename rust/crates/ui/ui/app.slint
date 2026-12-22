@@ -791,6 +791,36 @@ component GradientSwitch inherits Rectangle {
     }
 }
 
+// Background fit selector segment: fixed-stretch pill (no horizontal overflow/arrow buttons).
+component BackgroundFitOption inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 18px;
+    background: root.selected
+        ? Theme.primary
+        : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high);
+    border-width: root.selected ? 0px : 1px;
+    border-color: Theme.outline-variant;
+    animate background { duration: 140ms; easing: ease-out; }
+
+    Text {
+        x: 0; y: 0; width: 100%; height: 100%;
+        text: root.label;
+        color: root.selected ? Theme.on-primary : Theme.on-surface-variant;
+        font-family: "Poppins";
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
 // ElevatedFilterChip replacement.
 component FilterChip inherits Rectangle {
     in property <string> label: "";
@@ -1958,7 +1988,11 @@ component ThemeOptionRow inherits Rectangle {
             if root.selected : Rectangle {
                 width: 10px; height: 10px;
                 border-radius: 5px;
-                x: 3px; y: 3px;
+                // Center inside the 20x20 ring; border-width is painted inside the box and does
+                // not shift child coordinates in Slint, so explicit 5 px insets keep the dot
+                // mathematically centered (old 3 px insets pushed it 2 px up-left).
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
                 background: Theme.primary;
             }
         }
@@ -2979,16 +3013,27 @@ component BackgroundPhoto inherits Rectangle {
     property <length> contain-h: root.viewport-wider ? root.height : root.width / root.safe-aspect;
     property <length> base-w: root.fit == "contain" ? root.contain-w : root.cover-w;
     property <length> base-h: root.fit == "contain" ? root.contain-h : root.cover-h;
-    property <length> photo-w: root.base-w * root.photo-scale;
-    property <length> photo-h: root.base-h * root.photo-scale;
-    property <length> photo-x: (root.width - root.photo-w) / 2 + ((root.photo-w - root.width) * root.offset-x) / 2;
-    property <length> photo-y: (root.height - root.photo-h) / 2 + ((root.photo-h - root.height) * root.offset-y) / 2;
+    // Slider drags arrive at pointer-event speed; interpolate the scalar inputs once and derive
+    // all geometry from the smoothed values, so size/offset changes stay fluid at display refresh
+    // rate without touching the decoded frame buffer (works for animated GIFs and the preview).
+    property <float> smooth-scale: root.photo-scale;
+    property <float> smooth-offset-x: root.offset-x;
+    property <float> smooth-offset-y: root.offset-y;
+    property <float> smooth-opacity: root.photo-opacity;
+    animate smooth-scale { duration: 90ms; easing: ease-out; }
+    animate smooth-offset-x { duration: 90ms; easing: ease-out; }
+    animate smooth-offset-y { duration: 90ms; easing: ease-out; }
+    animate smooth-opacity { duration: 80ms; easing: ease-out; }
+    property <length> photo-w: root.base-w * root.smooth-scale;
+    property <length> photo-h: root.base-h * root.smooth-scale;
+    property <length> photo-x: (root.width - root.photo-w) / 2 + ((root.photo-w - root.width) * root.smooth-offset-x) / 2;
+    property <length> photo-y: (root.height - root.photo-h) / 2 + ((root.photo-h - root.height) * root.smooth-offset-y) / 2;
     // Tile grid (8x8, mirrors background_tile_cell): the cell keeps the image aspect and is
     // clamped so the grid with up to half-cell phase offset still covers the viewport.
-    property <length> tile-w: max(root.contain-w * root.photo-scale, max(root.width / 6.5, (root.height * root.safe-aspect) / 6.5));
+    property <length> tile-w: max(root.contain-w * root.smooth-scale, max(root.width / 6.5, (root.height * root.safe-aspect) / 6.5));
     property <length> tile-h: root.tile-w / root.safe-aspect;
-    property <length> tile-x0: (root.offset-x * root.tile-w) / 2 - root.tile-w;
-    property <length> tile-y0: (root.offset-y * root.tile-h) / 2 - root.tile-h;
+    property <length> tile-x0: (root.smooth-offset-x * root.tile-w) / 2 - root.tile-w;
+    property <length> tile-y0: (root.smooth-offset-y * root.tile-h) / 2 - root.tile-h;
     property <[float]> tile-slots: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
 
     clip: true;
@@ -3013,7 +3058,7 @@ component BackgroundPhoto inherits Rectangle {
                 height: root.tile-h;
                 source: root.photo;
                 image-fit: fill;
-                opacity: root.photo-opacity;
+                opacity: root.smooth-opacity;
             }
         }
     }
@@ -3024,7 +3069,7 @@ component BackgroundPhoto inherits Rectangle {
         height: root.photo-h;
         source: root.photo;
         image-fit: fill;
-        opacity: root.photo-opacity;
+        opacity: root.smooth-opacity;
     }
     // Readability scrim over the photo; pages become transparent while bg-active so the image
     // is composited exactly once underneath the whole shell.
@@ -4344,7 +4389,11 @@ component DialogCheckBox inherits Rectangle {
             background: root.checked ? Theme.primary : transparent;
             border-width: 2px;
             border-color: root.checked ? Theme.primary : Theme.outline;
-            if root.checked : Icon { name: "check"; icon-size: 14px; tint: Theme.on-primary; x: 0; y: 0; }
+            if root.checked : Icon {
+                name: "check"; icon-size: 14px; tint: Theme.on-primary;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
         }
         Text {
             text: root.label;
@@ -4810,6 +4859,9 @@ export component AppWindow inherits Window {
     in-out property <color> mini-player-accent: #FDC5E2;
     in-out property <string> mini-player-background-hex: "#06050F";
     in-out property <string> mini-player-accent-hex: "#FDC5E2";
+    // Dynamic Island expansion behavior (old Java Preferences islandExpandOnHover), edited in
+    // Settings now instead of a pill on the island itself.
+    in-out property <bool> island-expand-on-hover: true;
 
     // ---- Existing host API ----
     in-out property <string> search-text;
@@ -5212,6 +5264,7 @@ export component AppWindow inherits Window {
     callback detail-start-radio();
     callback detail-toggle-shuffle();
     callback nav-back();
+    callback nav-forward();
     callback open-lyrics();
     callback lyrics-seek(int);
     callback open-queue-tab();
@@ -5494,6 +5547,20 @@ export component AppWindow inherits Window {
             if (root.app-fullscreen && event.text == Key.Escape) {
                 root.exit-fullscreen();
                 return accept;
+            }
+            // Browser-style history shortcuts: Alt+Left = Back, Alt+Right = Forward. Handled in
+            // the capture phase so a focused text field cannot swallow them; text editing uses
+            // Ctrl+Left/Right for word jumps and is explicitly excluded here.
+            if (!root.show-onboarding && !root.show-login && !root.dlg-visible
+                && event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta) {
+                if (event.text == Key.LeftArrow) {
+                    root.nav-back();
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.nav-forward();
+                    return accept;
+                }
             }
             // Keyboard-layout independent letters: physical K/F map to Cyrillic л/а on RU layout.
             if (!root.show-onboarding && !root.show-login && !root.dlg-visible
@@ -7175,8 +7242,12 @@ export component AppWindow inherits Window {
                         // ===================================================
                         // DETAIL (Album / Artist / Playlist / Local playlist)
                         // ===================================================
-                        if root.active-page == "detail" : ScrollView {
+                        if root.active-page == "detail" : Rectangle {
                             opacity: root.page-enter;
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            background: Theme.bg-active ? #00000000 : Theme.background;
+
+                            detail-scroll := ScrollView {
                             x: 0; y: 0; width: 100%; height: 100%;
                             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                             vertical-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -7187,24 +7258,18 @@ export component AppWindow inherits Window {
                                 spacing: 0px;
                                 padding-bottom: 32px;
 
-                                // Hero: glow + back button + centered 240 dp art
+                                // Hero: glow + centered 240 dp art (back button lives in the fixed top nav)
                                 Rectangle {
                                     width: 100%;
-                                    height: 336px;
+                                    height: 346px;
                                     background: transparent;
                                     Rectangle {
                                         x: 0; y: 0; width: 100%; height: 300px;
                                         background: @radial-gradient(circle, Theme.primary.with-alpha(0.30) 0%, Theme.primary.with-alpha(0.10) 38%, transparent 72%);
                                     }
-                                    IconButton {
-                                        x: 10px; y: 10px;
-                                        glyph: "arrow-back"; btn-size: 48px; glyph-size: 24px;
-                                        fg: Theme.on-background;
-                                        clicked => { root.nav-back(); }
-                                    }
                                     Rectangle {
                                         x: (parent.width - 240px) / 2;
-                                        y: 62px;
+                                        y: 72px;
                                         width: 240px; height: 240px;
                                         border-radius: root.detail-kind == "artist" ? 120px : 8px;
                                         clip: true;
@@ -7463,6 +7528,41 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                            } // detail-scroll
+
+                            // Fixed detail navigation bar: the back button stays on screen at every
+                            // scroll position; title + readable background fade in once scrolled
+                            // (Kotlin Album/Playlist TopAppBar, transparent over the hero at rest,
+                            // translucent over a custom photo background, solid theme bg otherwise).
+                            Rectangle {
+                                x: 0; y: 0; width: 100%; height: 64px;
+                                background: (-detail-scroll.content-y > 6px)
+                                    ? (Theme.bg-active ? Theme.surface.with-alpha(0.82) : Theme.background)
+                                    : transparent;
+                                animate background { duration: 140ms; easing: ease-out; }
+                                IconButton {
+                                    x: 8px; y: 12px;
+                                    glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px;
+                                    fg: Theme.on-background;
+                                    clicked => { root.nav-back(); }
+                                }
+                                MarqueeText {
+                                    x: 56px; y: 0;
+                                    width: max(0px, parent.width - 72px); height: 64px;
+                                    opacity: -detail-scroll.content-y > 6px ? 1.0 : 0.0;
+                                    animate opacity { duration: 140ms; easing: ease-out; }
+                                    text: root.detail-title;
+                                    text-color: Theme.on-surface;
+                                    font-size: 18px;
+                                    font-weight: 600;
+                                }
+                                Rectangle {
+                                    visible: -detail-scroll.content-y > 6px;
+                                    x: 0; y: parent.height - 1px;
+                                    width: 100%; height: 1px;
+                                    background: Theme.outline-variant.with-alpha(0.55);
+                                }
+                            }
                         }
 
                         // ===================================================
@@ -7487,7 +7587,7 @@ export component AppWindow inherits Window {
                                     x: root.settings-page != "" ? 60px : 16px;
                                     y: 0;
                                     height: 100%;
-                                    text: root.settings-page == "equalizer" ? @tr("Equalizer") : root.settings-page == "scrobbling" ? @tr("Scrobbling") : root.settings-page == "about" ? @tr("About Aira") : @tr("Settings");
+                                    text: root.settings-page == "scrobbling" ? @tr("Scrobbling") : root.settings-page == "about" ? @tr("About Aira") : @tr("Settings");
                                     color: Theme.on-surface;
                                     font-family: "Poppins";
                                     font-size: 18px;
@@ -7609,23 +7709,34 @@ export component AppWindow inherits Window {
                                     }
                                     if root.background-image-enabled : Rectangle {
                                         background: transparent;
-                                        height: 48px;
-                                        HorizontalLayout {
+                                        height: 82px;
+                                        VerticalLayout {
                                             x: 16px; y: 4px;
-                                            width: parent.width - 32px; height: 42px;
-                                            spacing: 8px; alignment: start; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background fit"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            ChipStrip {
-                                                horizontal-stretch: 1;
-                                                height: 42px;
-                                                row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 8px;
-                                                chips: [
-                                                    { id: "cover", name: @tr("Cover") },
-                                                    { id: "contain", name: @tr("Contain") },
-                                                    { id: "tile", name: @tr("Tile") }
-                                                ];
-                                                selected-id: root.background-fit;
-                                                chip-clicked(id) => { root.background-fit = id; root.setting-changed("background-fit", id); }
+                                            width: parent.width - 32px;
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text { width: 100%; text: @tr("Background fit"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
+                                            HorizontalLayout {
+                                                width: 100%; height: 36px;
+                                                spacing: 8px; alignment: stretch;
+                                                BackgroundFitOption {
+                                                    horizontal-stretch: 1;
+                                                    label: @tr("Cover");
+                                                    selected: root.background-fit == "cover";
+                                                    clicked => { root.background-fit = "cover"; root.setting-changed("background-fit", "cover"); }
+                                                }
+                                                BackgroundFitOption {
+                                                    horizontal-stretch: 1;
+                                                    label: @tr("Contain");
+                                                    selected: root.background-fit == "contain";
+                                                    clicked => { root.background-fit = "contain"; root.setting-changed("background-fit", "contain"); }
+                                                }
+                                                BackgroundFitOption {
+                                                    horizontal-stretch: 1;
+                                                    label: @tr("Tile");
+                                                    selected: root.background-fit == "tile";
+                                                    clicked => { root.background-fit = "tile"; root.setting-changed("background-fit", "tile"); }
+                                                }
                                             }
                                         }
                                     }
@@ -7775,6 +7886,13 @@ export component AppWindow inherits Window {
     root.dlg-message = ""; root.dlg-input = root.mini-player-accent-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
     root.dlg-visible = true;
 }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Expand Dynamic Island on hover");
+                                        subtitle: root.island-expand-on-hover ? @tr("Hover over the island to expand it") : @tr("Click the island to expand it");
+                                        show-switch: true;
+                                        checked <=> root.island-expand-on-hover;
+                                        toggled(v) => { root.setting-changed("island-expand-on-hover", v ? "true" : "false"); }
                                     }
                                     SettingRow {
                                         title: @tr("Reset theme");
@@ -8011,11 +8129,6 @@ export component AppWindow inherits Window {
                                         toggled(v) => { root.setting-changed("save-last-played", v ? "true" : "false"); }
                                     }
                                     SettingRow {
-                                        title: @tr("Playback speed");
-                                        subtitle: root.playback-speed-label;
-                                        clicked => { root.show-speed-sheet = true; }
-                                    }
-                                    SettingRow {
                                         title: @tr("Direct stream");
                                         subtitle: root.direct-stream ? @tr("Connect directly to the stream URL (no local proxy)") : @tr("Route streams through the local chunk/range proxy");
                                         show-switch: true;
@@ -8060,16 +8173,6 @@ export component AppWindow inherits Window {
                                         checked <=> root.skip-silent;
                                         toggled(v) => { root.setting-changed("skip-silent", v ? "true" : "false"); }
                                     }
-                                    SettingRow {
-                                        title: @tr("Pitch shift");
-                                        subtitle: @tr("{} semitones", root.pitch-semitones);
-                                        clicked => {
-    root.dlg-kind = "text"; root.dlg-section = "pitch-semitones"; root.dlg-title = @tr("Pitch shift");
-    root.dlg-message = @tr("Enter semitones from -12 to +12 (0 = original pitch)."); root.dlg-input = root.pitch-semitones; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
-                                    }
-
                                     // --- Crossfade ---
                                     SettingRow {
                                         title: @tr("Crossfade (BETA)");
@@ -8323,12 +8426,7 @@ export component AppWindow inherits Window {
                                         clicked => { root.setting-changed("backup", "restore"); }
                                     }
 
-                                    // --- Equalizer / Scrobbling ---
-                                    SettingRow {
-                                        title: @tr("Equalizer");
-                                        subtitle: @tr("Enable equalizer");
-                                        clicked => { root.settings-page = "equalizer"; }
-                                    }
+                                    // --- Scrobbling ---
                                     SettingRow {
                                         title: @tr("Scrobbling");
                                         subtitle: @tr("Last.fm / ListenBrainz");
@@ -8394,135 +8492,6 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: center;
                                         }
                                     }
-                                }
-                            }
-
-                            // ---- Equalizer sub-page ----
-                            if root.settings-page == "equalizer" : ScrollView {
-                                x: 0; y: 56px;
-                                width: 100%; height: parent.height - 56px;
-                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                content-width: self.width;
-                                content-height: eq-col.preferred-height;
-                                eq-col := VerticalLayout {
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    padding-top: 8px;
-                                    padding-bottom: 32px;
-                                    spacing: 16px;
-
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 12px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { horizontal-stretch: 1; text: @tr("Enable equalizer"); color: Theme.on-surface; font-family: "Poppins"; font-size: 18px; font-weight: 500; }
-                                        GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                        ChipStrip {
-                                            horizontal-stretch: 1;
-                                            height: 42px;
-                                            row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 8px;
-                                            show-check: false;
-                                            chips: [
-                                                { id: "Custom 1", name: @tr("Custom 1") },
-                                                { id: "Custom 2", name: @tr("Custom 2") }
-                                            ];
-                                            selected-id: root.eq-preset;
-                                            chip-clicked(id) => { root.setting-changed("eq-preset", id); }
-                                        }
-                                        TextButton { label: @tr("Reset"); small: true; base-width: 76px; clicked => { root.setting-changed("eq-reset", "reset"); } }
-                                    }
-                                    Text { text: @tr("Equalizer presets"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
-                                    ChipStrip {
-                                        width: 100%; height: 42px;
-                                        row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 8px;
-                                        show-check: false;
-                                        chips: [
-                                            { id: "Flat", name: @tr("Flat") },
-                                            { id: "Bass Boost", name: @tr("Bass Boost") },
-                                            { id: "Vocal Boost", name: @tr("Vocal Boost") },
-                                            { id: "Treble Boost", name: @tr("Treble Boost") },
-                                            { id: "V-Shape", name: @tr("V-Shape") },
-                                            { id: "Podcast", name: @tr("Podcast") },
-                                            { id: "Rock", name: @tr("Rock") },
-                                            { id: "Pop", name: @tr("Pop") },
-                                            { id: "Electronic", name: @tr("Electronic") },
-                                            { id: "Acoustic", name: @tr("Acoustic") }
-                                        ];
-                                        selected-id: root.eq-preset;
-                                        chip-clicked(id) => { root.setting-changed("eq-preset", id); }
-                                    }
-                                    Rectangle { opacity: root.eq-enabled ? 1.0 : 0.55; height: eq-sliders.preferred-height; background: transparent;
-                                    eq-sliders := VerticalLayout { spacing: 10px; width: 100%;
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("Preamp"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-preamp; changed(v) => { root.eq-preamp = v; root.eq-preset = "Custom 1"; root.eq-value-changed("preamp", v); } }
-                                        Text { width: 68px; text: ((root.eq-preamp * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-preamp * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("31.25 Hz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band1; changed(v) => { root.eq-band1 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band1", v); } }
-                                        Text { width: 68px; text: ((root.eq-band1 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band1 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("62.5 Hz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band2; changed(v) => { root.eq-band2 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band2", v); } }
-                                        Text { width: 68px; text: ((root.eq-band2 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band2 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("125 Hz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band3; changed(v) => { root.eq-band3 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band3", v); } }
-                                        Text { width: 68px; text: ((root.eq-band3 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band3 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("250 Hz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band4; changed(v) => { root.eq-band4 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band4", v); } }
-                                        Text { width: 68px; text: ((root.eq-band4 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band4 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("500 Hz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band5; changed(v) => { root.eq-band5 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band5", v); } }
-                                        Text { width: 68px; text: ((root.eq-band5 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band5 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("1 kHz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band6; changed(v) => { root.eq-band6 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band6", v); } }
-                                        Text { width: 68px; text: ((root.eq-band6 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band6 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("2 kHz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band7; changed(v) => { root.eq-band7 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band7", v); } }
-                                        Text { width: 68px; text: ((root.eq-band7 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band7 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("4 kHz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band8; changed(v) => { root.eq-band8 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band8", v); } }
-                                        Text { width: 68px; text: ((root.eq-band8 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band8 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("8 kHz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band9; changed(v) => { root.eq-band9 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band9", v); } }
-                                        Text { width: 68px; text: ((root.eq-band9 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band9 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    HorizontalLayout {
-                                        width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                        Text { width: 72px; text: @tr("16 kHz"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        SeekBar { horizontal-stretch: 1; value: root.eq-band10; changed(v) => { root.eq-band10 = v; root.eq-preset = "Custom 1"; root.eq-value-changed("band10", v); } }
-                                        Text { width: 68px; text: ((root.eq-band10 * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-band10 * 40 - 20) * 10) / 10 + " dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                    }
-                                    } }
                                 }
                             }
 
@@ -9934,7 +9903,7 @@ fullscreen => { root.enter-fullscreen(); }
                     root.show-sleep-sheet = true;
                 } }
                 PopupMenuItem { label: @tr("Playback speed & pitch"); glyph: "clock"; clicked => { root.show-now-menu = false; root.show-speed-sheet = true; } }
-                PopupMenuItem { label: @tr("Equalizer"); glyph: "settings"; clicked => { root.show-now-menu = false; root.settings-page = "equalizer"; root.nav-settings(); } }
+                PopupMenuItem { label: @tr("Equalizer"); glyph: "settings"; clicked => { root.show-now-menu = false; root.show-speed-sheet = true; } }
                 PopupMenuItem { label: @tr("Song info"); glyph: "info"; clicked => { root.show-now-menu = false; root.show-info-sheet = true; } }
             }
         }
@@ -11680,12 +11649,11 @@ export component IslandWindow inherits Window {
     // Open bottom-edge contours stroked with the theme accent over the filled silhouette.
     in property <string> edge-path-compact: "";
     in property <string> edge-path-expanded: "";
-    // Localized island labels (Kotlin island_mode_hover / island_mode_click / island_nothing_playing).
-    out property <string> mode-label: root.hover-mode ? @tr("Hover") : @tr("Click");
+    // Localized island label (Kotlin island_nothing_playing). Hover/click behavior is configured
+    // in app Settings (island-expand-on-hover) and pushed into hover-mode by the host.
     out property <string> empty-label: @tr("Nothing playing");
 
     callback expand-changed(bool);
-    callback close-island();
     callback toggle-play();
     callback prev-track();
     callback next-track();
@@ -11693,7 +11661,6 @@ export component IslandWindow inherits Window {
     callback toggle-dislike();
     callback seek(float);
     callback set-volume(float);
-    callback mode-changed(bool);
 
     // Kotlin: animateFloatAsState(tween(320, FastOutSlowInEasing)) driving width, height,
     // and the compact/expanded cross-fade from one progress value.
@@ -11761,6 +11728,18 @@ export component IslandWindow inherits Window {
                     click-close-timer.running = true;
                 }
             }
+        }
+    }
+
+    // Host-driven hover/click mode changes (Settings switch) cancel pending one-shot timers and
+    // collapse an expanded island when switching to hover mode with the pointer outside.
+    changed hover-mode => {
+        open-timer.running = false;
+        close-timer.running = false;
+        click-close-timer.running = false;
+        if (root.hover-mode && root.expanded && !root.pointer-inside) {
+            root.expanded = false;
+            root.expand-changed(false);
         }
     }
 
@@ -11927,10 +11906,8 @@ export component IslandWindow inherits Window {
                 x: 0; y: 0; width: 100%; height: 100%;
                 background: transparent;
 
-                // Header: spinning vinyl + title/artist + close/like/dislike.
-                // Explicit positions mirror Kotlin: cover 64, gap 12, text column weight 1,
-                // gap 12, right action column 60. Nested stretch layouts previously collapsed
-                // the text column to 0 px, hiding the track title and artist completely.
+                // Header: spinning vinyl + title/artist (actions moved to transport row).
+                // Explicit positions mirror Kotlin: cover 64, gap 12, remaining width for text.
                 Rectangle {
                     x: 23px; y: 12px;
                     width: parent.width - 46px; height: 64px;
@@ -11947,7 +11924,7 @@ export component IslandWindow inherits Window {
                     }
                     MarqueeText {
                         x: 76px; y: 11px;
-                        width: 230px; height: 22px;
+                        width: parent.width - 76px; height: 22px;
                         text: root.track-title;
                         text-color: root.text-color;
                         font-size: 15px;
@@ -11955,50 +11932,11 @@ export component IslandWindow inherits Window {
                     }
                     MarqueeText {
                         x: 76px; y: 35px;
-                        width: 230px; height: 18px;
+                        width: parent.width - 76px; height: 18px;
                         text: root.track-subtitle;
                         text-color: root.secondary-color;
                         font-size: 12px;
                         font-weight: 500;
-                    }
-                    Rectangle {
-                        x: 318px; y: 0;
-                        width: 60px; height: 64px;
-                        background: transparent;
-                        Rectangle {
-                            x: 0; y: 0; width: 22px; height: 22px;
-                            border-radius: 11px;
-                            background: close-ta.has-hover ? root.text-color.with-alpha(0.10) : transparent;
-                            animate background { duration: 140ms; easing: ease-out; }
-                            Icon { name: "close"; icon-size: 14px; tint: root.secondary-color; x: 4px; y: 4px; }
-                            close-ta := TouchArea { clicked => { root.close-island(); } }
-                        }
-                        Rectangle {
-                            x: 0; y: 34px; width: 30px; height: 30px;
-                            border-radius: 15px;
-                            background: like-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                            animate background { duration: 140ms; easing: ease-out; }
-                            Icon {
-                                name: root.liked ? "heart" : "heart-o";
-                                icon-size: 20px;
-                                tint: root.liked ? root.accent-color : root.text-color;
-                                x: 5px; y: 5px;
-                            }
-                            like-ta := TouchArea { enabled: !root.loading; clicked => { root.toggle-like(); } }
-                        }
-                        Rectangle {
-                            x: 30px; y: 34px; width: 30px; height: 30px;
-                            border-radius: 15px;
-                            background: dislike-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                            animate background { duration: 140ms; easing: ease-out; }
-                            Icon {
-                                name: "heart-dislike";
-                                icon-size: 17px;
-                                tint: root.disliked ? root.accent-color : root.text-color;
-                                x: 6px; y: 6px;
-                            }
-                            dislike-ta := TouchArea { enabled: !root.loading; clicked => { root.toggle-dislike(); } }
-                        }
                     }
                 }
 
@@ -12044,40 +11982,50 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                // Transport row: mode pill, centered controls, volume.
+                // Transport row: volume (left), centered controls, like/dislike (right).
+                // The old close X and hover/click mode pill were removed: hover/click behavior
+                // now lives in app Settings, like/dislike moved from the header into the
+                // volume slot, and volume took the free left slot.
                 Rectangle {
                     x: 0; y: 114px; width: 100%; height: 46px;
                     background: transparent;
 
-                    // Hover / Click mode pill (fits longer localized labels such as "Наведение").
+                    // Volume control (moved into the former mode-pill slot).
                     Rectangle {
                         x: 23px; y: 13px;
-                        width: max(48px, mode-text.preferred-width + 16px);
-                        height: 20px;
-                        border-radius: 10px;
-                        background: root.text-color.with-alpha(0.12);
-                        animate background { duration: 140ms; easing: ease-out; }
-                        mode-text := Text {
+                        width: 82px; height: 20px;
+                        background: transparent;
+                        HorizontalLayout {
                             x: 0; y: 0; width: 100%; height: 100%;
-                            text: root.mode-label;
-                            color: root.secondary-color;
-                            font-family: "Poppins";
-                            font-size: 10px;
-                            font-weight: 500;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        mode-ta := TouchArea {
-                            clicked => {
-                                root.hover-mode = !root.hover-mode;
-                                open-timer.running = false;
-                                close-timer.running = false;
-                                click-close-timer.running = false;
-                                root.mode-changed(root.hover-mode);
-                                if (root.hover-mode && !root.pointer-inside) {
-                                    root.expanded = false;
-                                    root.expand-changed(false);
+                            spacing: 6px;
+                            alignment: start;
+                            cross-axis-alignment: center;
+                            Rectangle {
+                                width: 18px; height: 18px;
+                                background: vol-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                                animate background { duration: 140ms; easing: ease-out; }
+                                Icon {
+                                    name: root.volume <= 0.001 ? "volume-off" : "volume";
+                                    icon-size: 18px;
+                                    tint: root.secondary-color;
                                 }
+                                vol-ta := TouchArea {
+                                    clicked => {
+                                        if (root.volume > 0.001) { root.set-volume(0); } else { root.set-volume(root.last-vol); }
+                                    }
+                                }
+                            }
+                            SeekBar {
+                                width: 58px; height: 18px;
+                                value: root.volume;
+                                active-color: root.text-color;
+                                active-color2: root.text-color;
+                                track-color: root.text-color.with-alpha(0.18);
+                                thumb-color: root.accent-color;
+                                thumb-size: 8px;
+                                hover-thumb: true;
+                                track-height: 3px;
+                                changed(v) => { root.set-volume(v); }
                             }
                         }
                     }
@@ -12120,43 +12068,36 @@ export component IslandWindow inherits Window {
                         }
                     }
 
-                    // Volume.
+                    // Like / dislike (moved into the former volume slot on the right).
                     Rectangle {
-                        x: parent.width - 23px - 82px; y: 13px;
-                        width: 82px; height: 20px;
+                        x: parent.width - 23px - 60px; y: 8px;
+                        width: 60px; height: 30px;
                         background: transparent;
-                        HorizontalLayout {
-                            x: 0; y: 0; width: 100%; height: 100%;
-                            spacing: 6px;
-                            alignment: start;
-                            cross-axis-alignment: center;
-                            Rectangle {
-                                width: 18px; height: 18px;
-                                background: vol-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
-                                animate background { duration: 140ms; easing: ease-out; }
-                                Icon {
-                                    name: root.volume <= 0.001 ? "volume-off" : "volume";
-                                    icon-size: 18px;
-                                    tint: root.secondary-color;
-                                }
-                                vol-ta := TouchArea {
-                                    clicked => {
-                                        if (root.volume > 0.001) { root.set-volume(0); } else { root.set-volume(root.last-vol); }
-                                    }
-                                }
+                        Rectangle {
+                            x: 0; y: 0; width: 30px; height: 30px;
+                            border-radius: 15px;
+                            background: like-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon {
+                                name: root.liked ? "heart" : "heart-o";
+                                icon-size: 20px;
+                                tint: root.liked ? root.accent-color : root.text-color;
+                                x: 5px; y: 5px;
                             }
-                            SeekBar {
-                                width: 58px; height: 18px;
-                                value: root.volume;
-                                active-color: root.text-color;
-                                active-color2: root.text-color;
-                                track-color: root.text-color.with-alpha(0.18);
-                                thumb-color: root.accent-color;
-                                thumb-size: 8px;
-                                hover-thumb: true;
-                                track-height: 3px;
-                                changed(v) => { root.set-volume(v); }
+                            like-ta := TouchArea { enabled: !root.loading; clicked => { root.toggle-like(); } }
+                        }
+                        Rectangle {
+                            x: 30px; y: 0; width: 30px; height: 30px;
+                            border-radius: 15px;
+                            background: dislike-ta.has-hover ? root.text-color.with-alpha(0.08) : transparent;
+                            animate background { duration: 140ms; easing: ease-out; }
+                            Icon {
+                                name: "heart-dislike";
+                                icon-size: 17px;
+                                tint: root.disliked ? root.accent-color : root.text-color;
+                                x: 6px; y: 6px;
                             }
+                            dislike-ta := TouchArea { enabled: !root.loading; clicked => { root.toggle-dislike(); } }
                         }
                     }
                 }
