@@ -260,6 +260,18 @@ component Icon inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.9px;
     }
+    if root.name == "volume-low" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 9 L 7 9 L 12 4 L 12 20 L 7 15 L 3 15 Z";
+        fill: root.tint;
+    }
+    if root.name == "volume-low" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 8.5 C 16.7 10.2 16.7 13.8 15 15.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
     if root.name == "shuffle" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 10.59 9.17 L 5.41 4 L 4 5.41 L 9.17 10.59 Z M 14.5 4 L 16.54 6.04 L 4 18.59 L 5.41 20 L 17.96 7.46 L 20 9.5 L 20 4 Z M 14.83 13.41 L 13.41 14.83 L 16.54 17.96 L 14.5 20 L 20 20 L 20 14.5 L 17.96 16.54 Z";
@@ -3005,6 +3017,194 @@ component BackgroundPhoto inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// Vertical volume popover (user screenshot reference): translucent pill track with a white
+// level fill + thumb and round dark buttons beneath (volume down / mute / volume up).
+// Reusable across panels; host wires callback set-volume to the real player.
+// ---------------------------------------------------------------------------
+component VolumeRoundButton inherits Rectangle {
+    in property <string> glyph: "volume";
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+    width: 28px; height: 28px;
+    border-radius: 14px;
+    background: ta.pressed ? #383744 : (ta.has-hover ? #2E2D3A : #1F1E29F2);
+    border-width: 1px;
+    border-color: #FFFFFF26;
+    accessible-role: button;
+    accessible-label: root.label;
+    Icon {
+        name: root.glyph;
+        icon-size: 16px;
+        tint: root.active ? Theme.primary : #F2F2F2;
+        x: (parent.width - 16px) / 2;
+        y: (parent.height - 16px) / 2;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component VolumePopover inherits Rectangle {
+    in property <float> volume: 0.5;
+    in property <color> track-color: #FFFFFF26;
+    in property <color> fill-color: #FFFFFF;
+    in property <string> volume-label: @tr("Volume");
+    in property <string> mute-label: @tr("Mute");
+    in property <string> unmute-label: @tr("Unmute");
+    in property <string> down-label: @tr("Volume down");
+    in property <string> up-label: @tr("Volume up");
+    callback set-volume(float);
+
+    property <float> last-vol: 0.5;
+    property <float> level: max(0.0, min(1.0, root.volume));
+    changed volume => {
+        if (root.volume > 0.001) { root.last-vol = root.volume; }
+    }
+
+    width: 100px;
+    height: 204px;
+    background: transparent;
+
+    // Absorb clicks on the popover body so only outside clicks reach the dismiss scrim.
+    TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
+
+    // Tall vertical pill: translucent rounded track, white filled portion + white thumb.
+    Rectangle {
+        x: 28px; y: 0;
+        width: 44px; height: 164px;
+        background: transparent;
+
+        Rectangle {
+            x: 0; y: 0;
+            width: 100%; height: 100%;
+            border-radius: 22px;
+            background: root.track-color;
+            border-width: 1px;
+            border-color: #FFFFFF24;
+            clip: true;
+            Rectangle {
+                visible: root.level > 0.001;
+                x: 0;
+                y: parent.height * (1.0 - root.level);
+                width: 100%;
+                height: parent.height * root.level;
+                border-radius: 22px;
+                background: root.fill-color;
+            }
+        }
+        Rectangle {
+            x: -4px;
+            y: max(0px, min(parent.height - self.height, parent.height * (1.0 - root.level) - self.height / 2));
+            width: 52px; height: 10px;
+            border-radius: 5px;
+            background: root.fill-color;
+            drop-shadow-blur: 6px;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-color: #55000000;
+        }
+        slider-ta := TouchArea {
+            x: -6px; y: 0;
+            width: 56px; height: 164px;
+            mouse-cursor: pointer;
+            accessible-role: slider;
+            accessible-label: root.volume-label;
+            accessible-value: "" + Math.round(root.level * 100) + "%";
+            moved => {
+                if (self.pressed) {
+                    root.set-volume(max(0.0, min(1.0, 1.0 - self.mouse-y / self.height)));
+                }
+            }
+            clicked => {
+                root.set-volume(max(0.0, min(1.0, 1.0 - self.mouse-y / self.height)));
+            }
+            scroll-event(ev) => {
+                if (ev.delta-y < 0px) {
+                    root.set-volume(min(1.0, root.volume + 0.05));
+                    return accept;
+                }
+                if (ev.delta-y > 0px) {
+                    root.set-volume(max(0.0, root.volume - 0.05));
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+
+    // Round dark buttons beneath the pill: volume down, mute/unmute, volume up.
+    HorizontalLayout {
+        x: 4px; y: 176px;
+        width: 92px; height: 28px;
+        spacing: 4px;
+        alignment: center;
+        cross-axis-alignment: center;
+        VolumeRoundButton {
+            glyph: "volume-low";
+            label: root.down-label;
+            clicked => { root.set-volume(max(0.0, root.volume - 0.05)); }
+        }
+        VolumeRoundButton {
+            glyph: root.level > 0.001 ? "volume-off" : "volume";
+            label: root.level > 0.001 ? root.mute-label : root.unmute-label;
+            active: root.level <= 0.001;
+            clicked => {
+                if (root.volume > 0.001) {
+                    root.set-volume(0.0);
+                } else {
+                    root.set-volume(root.last-vol > 0.001 ? root.last-vol : 0.5);
+                }
+            }
+        }
+        VolumeRoundButton {
+            glyph: "volume";
+            label: root.up-label;
+            clicked => { root.set-volume(min(1.0, root.volume + 0.05)); }
+        }
+    }
+}
+
+component VolumeTrigger inherits Rectangle {
+    in property <float> volume: 0.5;
+    in property <bool> open: false;
+    in property <length> size: 38px;
+    in property <string> label: @tr("Volume");
+    callback clicked();
+    callback adjust-volume(float);
+    width: root.size; height: root.size;
+    border-radius: root.size / 2;
+    background: root.open ? Theme.primary-container : (ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent);
+    border-width: root.open ? 1px : 0px;
+    border-color: Theme.primary.with-alpha(0.6);
+    animate background { duration: 140ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.label;
+    Icon {
+        name: root.volume <= 0.001 ? "volume-off" : "volume";
+        icon-size: 21px;
+        tint: root.volume <= 0.001 ? Theme.primary : (root.open ? Theme.primary : Theme.on-surface);
+        x: (parent.width - 21px) / 2;
+        y: (parent.height - 21px) / 2;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        scroll-event(ev) => {
+            if (ev.delta-y < 0px) {
+                root.adjust-volume(0.05);
+                return accept;
+            }
+            if (ev.delta-y > 0px) {
+                root.adjust-volume(-0.05);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Now Playing panel (compact 35% column and maximized content-area overlay).
 // ---------------------------------------------------------------------------
 component NowPlayingPanel inherits Rectangle {
@@ -3048,6 +3248,8 @@ component NowPlayingPanel inherits Rectangle {
     in property <float> background-scrim-alpha: 0.50;
     in property <string> np-tab: "queue";
     in-out property <bool> description-tab: false;
+    // Maximized volume button -> anchored vertical volume popover open state (two-way with host).
+    in-out property <bool> volume-popover-open: false;
     in property <string> lyrics-text: "";
     in property <bool> lyrics-loading: false;
     in property <string> lyrics-meta: "";
@@ -3437,7 +3639,9 @@ component NowPlayingPanel inherits Rectangle {
                 x: 40px;
                 y: 0;
                 width: root.max-left-w;
-                height: 100%;
+                // Kotlin NowPlayingPanel body bottom padding: 32 dp (WavoraSpace.xxl) so the
+                // track info/controls block never sits flush against the window bottom edge.
+                height: parent.height - 32px;
                 clip: true;
                 background: transparent;
 
@@ -3678,27 +3882,20 @@ component NowPlayingPanel inherits Rectangle {
 
                 Rectangle { height: 8px; }
 
+                // Compact volume button: opens the anchored vertical pill popover (replaces the
+                // old horizontal volume slider; wheel over the button also adjusts the level).
                 HorizontalLayout {
                     width: 100%;
                     alignment: start;
                     cross-axis-alignment: center;
                     spacing: 12px;
-                    Icon {
-                        name: root.volume <= 0.001 ? "volume-off" : "volume";
-                        icon-size: 20px;
-                        tint: Theme.on-surface-variant;
-                    }
-                    SeekBar {
-                        width: 160px;
-                        height: 20px;
-                        value: root.volume;
-                        active-color: Theme.on-surface;
-                        active-color2: Theme.on-surface;
-                        track-color: Theme.outline-variant;
-                        thumb-color: Theme.on-surface;
-                        thumb-size: 12px;
-                        hover-thumb: true;
-                        changed(v) => { root.set-volume(v); }
+                    VolumeTrigger {
+                        volume: root.volume;
+                        open: root.volume-popover-open;
+                        clicked => { root.volume-popover-open = !root.volume-popover-open; }
+                        adjust-volume(delta) => {
+                            root.set-volume(max(0.0, min(1.0, root.volume + delta)));
+                        }
                     }
                 }
                 }
@@ -3708,7 +3905,7 @@ component NowPlayingPanel inherits Rectangle {
                 x: 40px + root.max-left-w + 56px;
                 y: 0;
                 width: root.max-right-w;
-                height: 100%;
+                height: parent.height - 32px;
                 border-radius: 12px;
                 background: Theme.surface;
                 clip: true;
@@ -3757,6 +3954,26 @@ component NowPlayingPanel inherits Rectangle {
                     play-queue(idx) => { root.play-queue(idx); }
                 }
             }
+        }
+    }
+
+    // Maximized volume popover: anchored above the compact volume trigger in the left column
+    // (trigger center x = 40 + 19 = 59; popover width 100 -> x = 9). A full-panel scrim closes
+    // it on any outside click; the host key handler closes it on Esc.
+    if !root.compact && root.volume-popover-open : Rectangle {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        background: transparent;
+        TouchArea {
+            x: 0; y: 0;
+            width: 100%; height: 100%;
+            clicked => { root.volume-popover-open = false; }
+        }
+        VolumePopover {
+            x: 9px;
+            y: root.height - 282px;
+            volume: root.volume;
+            set-volume(v) => { root.set-volume(v); }
         }
     }
 }
@@ -3827,13 +4044,11 @@ component MiniPlayerBar inherits Rectangle {
     callback cycle-repeat();
     callback toggle-mini-player();
     callback open-playback-controls();
+    callback toggle-volume-popover();
 
     in property <bool> playback-modified: false;
     in property <bool> show-speed-hint: false;
-    property <float> last-vol: 0.5;
-    changed volume => {
-        if (root.volume > 0.001) { root.last-vol = root.volume; }
-    }
+    in property <bool> volume-open: false;
 
     width: 100%;
     height: 84px;
@@ -4029,24 +4244,14 @@ component MiniPlayerBar inherits Rectangle {
                 fg: Theme.on-surface-variant;
                 clicked => { root.toggle-mini-player(); }
             }
-            IconButton {
-                glyph: root.volume <= 0.001 ? "volume-off" : "volume";
-                btn-size: 36px; glyph-size: 20px;
-                fg: Theme.on-surface-variant;
-                clicked => {
-                    if (root.volume > 0.001) { root.set-volume(0); } else { root.set-volume(root.last-vol); }
+            VolumeTrigger {
+                size: 36px;
+                volume: root.volume;
+                open: root.volume-open;
+                clicked => { root.toggle-volume-popover(); }
+                adjust-volume(delta) => {
+                    root.set-volume(max(0.0, min(1.0, root.volume + delta)));
                 }
-            }
-            SeekBar {
-                width: 96px;
-                height: 24px;
-                value: root.volume;
-                active-color: root.accent;
-                active-color2: root.accent;
-                track-color: Theme.surface-variant;
-                thumb-color: root.accent;
-                thumb-size: 8px;
-                changed(v) => { root.set-volume(v); }
             }
             IconButton {
                 glyph: "tune";
@@ -4699,6 +4904,10 @@ export component AppWindow inherits Window {
     in-out property <bool> skip-silent: false;
     in-out property <string> pitch-semitones: "0";
     in-out property <bool> show-speed-sheet: false;
+    // Maximized Now Playing vertical volume popover visibility (Esc / outside click closes it).
+    in-out property <bool> volume-popover-open: false;
+    // Bottom MiniPlayerBar vertical volume popover visibility (same reusable popover component).
+    in-out property <bool> mini-volume-open: false;
     // Effective (manual base composed with all active remix presets) and manual base values.
     in property <string> playback-speed-label: "x1.00";
     in property <string> effective-speed-label: "x1.00";
@@ -5113,7 +5322,12 @@ export component AppWindow inherits Window {
     }
 
     changed now-visible => {
-        if (!root.now-visible) { root.now-maximized = false; }
+        if (!root.now-visible) { root.now-maximized = false; root.mini-volume-open = false; }
+    }
+
+    changed now-maximized => {
+        if (!root.now-maximized) { root.volume-popover-open = false; }
+        if (root.now-maximized) { root.mini-volume-open = false; }
     }
 
     changed detail-title => {
@@ -5200,7 +5414,12 @@ export component AppWindow inherits Window {
         width: 100%; height: 100%;
 
         capture-key-pressed(event) => {
-            // Esc exits Zen/fullscreen even while controls are hidden.
+            // Esc closes the vertical volume popovers first, then exits Zen/fullscreen.
+            if ((root.volume-popover-open || root.mini-volume-open) && event.text == Key.Escape) {
+                root.volume-popover-open = false;
+                root.mini-volume-open = false;
+                return accept;
+            }
             if (root.app-fullscreen && event.text == Key.Escape) {
                 root.exit-fullscreen();
                 return accept;
@@ -8694,7 +8913,35 @@ fullscreen => { root.enter-fullscreen(); }
             toggle-mini-player => { root.toggle-mini-player(); }
             playback-modified: root.effective-speed-label != "x1.00" || root.remix-active-count > 0 || root.pitch-semitones != "0" || root.eq-enabled;
             show-speed-hint: root.show-speed-sheet;
-            open-playback-controls => { root.show-speed-sheet = !root.show-speed-sheet; }
+            volume-open: root.mini-volume-open;
+            open-playback-controls => {
+                root.show-speed-sheet = !root.show-speed-sheet;
+                if (root.show-speed-sheet) { root.mini-volume-open = false; }
+            }
+            toggle-volume-popover => {
+                root.mini-volume-open = !root.mini-volume-open;
+                if (root.mini-volume-open) { root.show-speed-sheet = false; }
+            }
+        }
+    }
+
+    // Bottom MiniPlayerBar vertical volume popover: anchored above the compact volume button
+    // (button center = window width - 72 px -> popover x = width - 122 px, bottom 10 px above
+    // the 84 px bar). Full-window scrim dismisses on outside click; Esc handled by keys-scope.
+    if root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen && root.mini-volume-open : Rectangle {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        background: transparent;
+        TouchArea {
+            x: 0; y: 0;
+            width: 100%; height: 100%;
+            clicked => { root.mini-volume-open = false; }
+        }
+        VolumePopover {
+            x: root.width - 122px;
+            y: root.height - 298px;
+            volume: root.volume;
+            set-volume(v) => { root.set-volume(v); }
         }
     }
 
@@ -8782,6 +9029,7 @@ fullscreen => { root.enter-fullscreen(); }
             background-scrim-alpha: root.theme-dark ? 0.50 : 0.38;
             np-tab: root.np-tab;
             description-tab <=> root.np-description-tab;
+            volume-popover-open <=> root.volume-popover-open;
             lyrics-text: root.lyrics-text;
             lyrics-loading: root.lyrics-loading;
             lyrics-meta: root.lyrics-meta;
