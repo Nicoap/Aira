@@ -10861,9 +10861,24 @@ export component AppWindow inherits Window {
                                             width: 100%; height: 46px; padding-left: 24px; padding-right: 16px;
                                             alignment: stretch; cross-axis-alignment: center;
                                             Text { horizontal-stretch: 1; text: @tr("Your recently played"); color: Theme.on-surface; font-family: "Poppins"; font-size: 16px; font-weight: 700; horizontal-alignment: left; }
-                                            TextButton { label: @tr("More"); small: true; base-width: 76px; clicked => { root.setting-changed("home", "recent"); } }
+                                            TextButton { label: @tr("Open all"); small: true; base-width: 108px; clicked => { root.nav-library(); root.library-tab = "recent"; } }
                                         }
-                                        for item[idx] in root.recent-items : TrackRow { item: item; liked: item.liked; disliked: item.disliked; clicked => { root.play-recent(idx); } like => { root.row-like("recent", idx); } more => { root.row-more("recent", idx); } context-menu => { root.row-context("recent", idx); } artist-clicked => { root.open-artist(item.artists); } }
+                                        for item[idx] in root.recent-items : Rectangle {
+                                            width: 100%;
+                                            height: idx < 5 ? 58px : 0px;
+                                            background: transparent;
+                                            if idx < 5 : TrackRow {
+                                                width: 100%;
+                                                item: item;
+                                                liked: item.liked;
+                                                disliked: item.disliked;
+                                                clicked => { root.play-recent(idx); }
+                                                like => { root.row-like("recent", idx); }
+                                                more => { root.row-more("recent", idx); }
+                                                context-menu => { root.row-context("recent", idx); }
+                                                artist-clicked => { root.open-artist(item.artists); }
+                                            }
+                                        }
                                     }
 
                                     // Top artists

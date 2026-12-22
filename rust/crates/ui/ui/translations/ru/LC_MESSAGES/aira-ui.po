@@ -2079,3 +2079,6 @@ msgstr "Прозрачность нижней панели плеера"
 
 msgid "Right panel opacity (full player)"
 msgstr "Прозрачность правой панели в полном плеере"
+
+msgid "Open all"
+msgstr "Открыть все"
