@@ -1967,3 +1967,18 @@ msgstr "Пространство и тембр"
 
 msgid "Reset EQ"
 msgstr "Сброс EQ"
+
+msgid "Mute"
+msgstr "Без звука"
+
+msgid "Unmute"
+msgstr "Включить звук"
+
+msgid "Volume"
+msgstr "Громкость"
+
+msgid "Volume down"
+msgstr "Тише"
+
+msgid "Volume up"
+msgstr "Громче"

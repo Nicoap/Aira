@@ -16272,7 +16272,8 @@ mod tests {
         assert!(island.contains("changed hover-mode =>"));
         assert!(island.contains("// Volume control (moved into the former mode-pill slot)."));
         assert!(island.contains("x: parent.width - 23px - 60px; y: 8px;"));
-        assert!(island.contains("x: 30px; y: 0; width: 30px; height: 30px;"));
+        assert!(island.contains("x: 23px; y: 13px;"));
+        assert!(island.contains("width: 82px; height: 20px;"));
         // Localized empty state retained (Kotlin island_nothing_playing).
         assert!(island.contains("out property <string> empty-label:"));
         assert!(island.contains("text: root.empty-label;"));

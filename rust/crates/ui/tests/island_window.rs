@@ -6,6 +6,8 @@
 use std::sync::Once;
 use std::time::Duration;
 
+use aira_ui::motion::{ControlState, RepeatMode};
+use aira_ui::motion_host::MotionHost;
 use aira_ui::{island_bottom_edge_path, island_silhouette_path, IslandWindow};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalPosition};
@@ -180,6 +182,22 @@ fn island_silhouette_bottom_edge_is_downward_wave() {
 fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     init_backend();
     let island = IslandWindow::new().expect("create IslandWindow");
+    // Like/dislike use the shared motion engine; in the app MotionHost is attached to both
+    // windows. Attach it here too so state changes drive the accent fill animation.
+    let host = MotionHost::new();
+    host.attach_island(&island);
+    let state = |liked: bool| ControlState {
+        is_playing: true,
+        repeat: RepeatMode::Off,
+        shuffle: false,
+        liked,
+        disliked: false,
+        track_id: "island-motion-test".into(),
+    };
+    host.sync_state(state(false));
+    for _ in 0..30 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    }
     slint::select_bundled_translation("ru").expect("select ru catalog");
     island.set_shown(true);
     island.set_has_track(true);
@@ -197,6 +215,11 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     island.set_window_expanded(true);
     island.set_expanded(true);
     island.show().expect("show island");
+    // The real host calls reposition_island -> Window::set_size when expansion changes;
+    // the testing backend does not resize from the Slint width/height binding alone.
+    island
+        .window()
+        .set_size(slint::LogicalSize::new(424.0, 186.0));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let (w, h, expanded_playing) = snapshot(&island);
     assert_eq!((w, h), (424, 186));
@@ -224,7 +247,10 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     // Like + dislike now sit in the transport row's right (former volume) slot around
     // x 341..401, y 122..152. Toggling liked changes those pixels.
     island.set_liked(true);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    host.sync_state(state(true));
+    for _ in 0..9 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    }
     let (_, _, liked_shot) = snapshot(&island);
     let like_diff = region_diff(w, &expanded_playing, &liked_shot, 341, 120, 401, 154);
     assert!(
@@ -232,6 +258,10 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         "like/dislike buttons were not rendered in the transport row right slot (diff={like_diff})"
     );
     island.set_liked(false);
+    host.sync_state(state(false));
+    for _ in 0..25 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    }
     // Volume now sits in the transport row's left slot x 23..105, y 122..152; changing volume
     // updates the slider fill there (and the left-side volume icon/slider pixels).
     let vol_pixels = bright_pixels(w, &expanded_playing, 23, 122, 105, 152, 90);

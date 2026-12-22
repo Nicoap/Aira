@@ -624,10 +624,11 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
     let accent = ui.global::<Theme>().get_primary();
     let _ = accent;
     let rest = shot(ui);
-    // Like button in the mini-player's right zone.
-    let like_x = w - 284;
+    // Like / dislike are the first two 36px controls in the right-aligned five-button
+    // cluster of Zone 3 at width 1280: content ends at x=1264, cluster width=188.
+    let like_x = w - 186;
     let like_y = 780 - 42;
-    let dislike_x = w - 246;
+    let dislike_x = w - 148;
 
     click(ui, like_x as f32, like_y as f32);
     assert!(ui.get_liked(), "like callback toggled the state");
@@ -1002,7 +1003,7 @@ fn every_theme_uses_its_own_tokens_for_play_button_and_like_particles() {
     );
     advance(16);
     let burst = shot(ui);
-    let like_x = 1280 - 284;
+    let like_x = 1280 - 186;
     let like_y = 780 - 42;
     let mut teal_family = 0;
     let mut foreign = 0;

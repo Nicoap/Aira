@@ -438,7 +438,10 @@ fn maximized_now_playing_layout_and_opaque_backgrounds() {
     );
     ui.set_background_fit("cover".into());
     ui.set_background_image_opacity(0.45);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+    // The rendered opacity eases over 80 ms; let the mock clock settle the transition.
+    for _ in 0..8 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    }
     let (wo, _, pxo) = snapshot(&ui);
     let dim_gap = at(&pxo, wo, gap_x, 200);
     println!("max bg: opacity .45 gap pixel = {dim_gap:?} vs opacity 1.0 {gap:?}");

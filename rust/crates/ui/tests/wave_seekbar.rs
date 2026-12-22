@@ -989,7 +989,10 @@ fn check_thumb(
     frac: f32,
     center: f32,
 ) {
-    let pts = thumb_band(px, w, h, region, geom, frac);
+    let mut pts = thumb_band(px, w, h, region, geom, frac);
+    // The bar region may include other accent controls below/above (e.g. the Play FAB);
+    // restrict to the thumb's own vertical band around the wave baseline.
+    pts.retain(|(_, y)| (*y as f32 - center).abs() <= geom.thumb_r + 2.4);
     assert!(pts.len() > 30, "thumb accent pixels: {}", pts.len());
     let (min_x, max_x) = x_extent(&pts);
     let cx = geom.thumb_cx(frac);
@@ -1004,9 +1007,11 @@ fn check_thumb(
         "thumb right edge {max_x} vs {exp_max}"
     );
     let dev = max_dev(&pts, center);
+    let min_y = pts.iter().map(|p| p.1).min().unwrap_or(0);
+    let max_y = pts.iter().map(|p| p.1).max().unwrap_or(0);
     assert!(
         dev >= geom.thumb_r - 1.8 && dev <= geom.thumb_r + 2.4,
-        "thumb radius {dev} vs {}",
+        "thumb radius {dev} vs {} at cx={cx} y=[{min_y}..{max_y}] center={center} region={region:?}",
         geom.thumb_r
     );
 }
