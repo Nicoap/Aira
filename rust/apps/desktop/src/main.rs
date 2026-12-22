@@ -25,7 +25,7 @@ use aira_core::scrobble::{
     ScrobbleTrack,
 };
 use aira_core::models::{
-    DetailPage, DownloadRecord, FollowedArtist, GenreItem, GenrePage, GoogleAccount,
+    DetailPage, DownloadRecord, ExploreFeed, ExploreShortcut, FollowedArtist, GenreItem, GenrePage, GoogleAccount,
     LocalPlaylistSummary, LyricsData, MoreAlbumsPage, PlaybackQueueState, PlaylistPage,
     RemoteAction, RemoteCollection, RemoteTargetKind, SearchResults,
 };
@@ -49,7 +49,7 @@ use aira_core::{
 use aira_player::MpvPlayer;
 use aira_ui::{
     island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
-    GenreChip, IslandWindow,
+    GenreChip, HomeRowItem, IslandWindow,
     LyricLineItem, LyricWordItem, TrayPopupWindow,
 };
 use slint::{
@@ -64,6 +64,9 @@ const BACKDROP_SIZE: u32 = 64;
 const AUTHOR_THUMB_SIZE: u32 = 176;
 /// Old RecentlySongsViewModel PagingConfig pageSize.
 const RECENT_PAGE_SIZE: usize = 20;
+/// Maximum YouTube Music Home / Explore shelves rendered as horizontal rows.
+const MAX_HOME_ROWS: usize = 16;
+const MAX_EXPLORE_ROWS: usize = 12;
 
 fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
@@ -78,6 +81,16 @@ fn next_request_seq(counter: &mut u64) -> u64 {
 
 fn is_current_request(current: u64, seq: u64) -> bool {
     current == seq
+}
+
+/// Parse keys like `home-row3` / `explore-row2` into a zero-based row index.
+fn parse_numbered_row_key(list: &str, prefix: &str, max: usize) -> Option<usize> {
+    let n: usize = list.strip_prefix(prefix)?.parse().ok()?;
+    if (1..=max).contains(&n) {
+        Some(n - 1)
+    } else {
+        None
+    }
 }
 
 /// Stable id linking the Now Playing UI (`root.now-track-id`) and queue rows.
@@ -912,7 +925,15 @@ fn main() -> anyhow::Result<()> {
         image_proxy,
         event_tx: event_tx.clone(),
         quick: CardList::new(),
-        rows: [CardList::new(), CardList::new(), CardList::new(), CardList::new()],
+        rows: std::array::from_fn(|_| CardList::new()),
+        home_row_titles: std::array::from_fn(|_| String::new()),
+        explore_rows: std::array::from_fn(|_| CardList::new()),
+        explore_row_titles: std::array::from_fn(|_| String::new()),
+        explore_seq: 0,
+        explore_loaded: false,
+        explore_shortcuts: Vec::new(),
+        account_mixes: CardList::new(),
+        mixes_seq: 0,
         search: CardList::new(),
         search_videos: CardList::new(),
         search_suggestions: CardList::new(),
@@ -1646,12 +1667,49 @@ fn open_external_url(url: &str) {
     }
 }
 
+/// Publish the current Home shelves to Slint. Each row keeps a reference to the
+/// same `VecModel<CardItem>` stored in `AppState.rows`, so asynchronous artwork
+/// updates and like/dislike row updates keep working without rebuilding.
+fn sync_home_rows_ui(ui: &AppWindow, st: &AppState) {
+    let rows: Vec<HomeRowItem> = (0..MAX_HOME_ROWS)
+        .filter(|&i| !st.rows[i].entries.is_empty())
+        .map(|i| HomeRowItem {
+            title: st.home_row_titles[i].clone().into(),
+            list_key: format!("home-row{}", i + 1).into(),
+            items: ModelRc::from(st.rows[i].model.clone()),
+        })
+        .collect();
+    ui.set_home_rows(model_rc(rows));
+}
+
+/// Publish the current Explore shelves (same shared-model guarantee as Home).
+fn sync_explore_rows_ui(ui: &AppWindow, st: &AppState) {
+    let rows: Vec<HomeRowItem> = (0..MAX_EXPLORE_ROWS)
+        .filter(|&i| !st.explore_rows[i].entries.is_empty())
+        .map(|i| HomeRowItem {
+            title: st.explore_row_titles[i].clone().into(),
+            list_key: format!("explore-row{}", i + 1).into(),
+            items: ModelRc::from(st.explore_rows[i].model.clone()),
+        })
+        .collect();
+    ui.set_explore_rows(model_rc(rows));
+    let chips: Vec<GenreChip> = st
+        .explore_shortcuts
+        .iter()
+        .enumerate()
+        .map(|(i, shortcut)| GenreChip {
+            id: i.to_string().into(),
+            name: shortcut.title.clone().into(),
+        })
+        .collect();
+    ui.set_explore_shortcuts(model_rc(chips));
+}
+
 fn install_models(ui: &AppWindow, st: &AppState) {
     ui.set_quick_items(ModelRc::from(st.quick.model.clone()));
-    ui.set_row1_items(ModelRc::from(st.rows[0].model.clone()));
-    ui.set_row2_items(ModelRc::from(st.rows[1].model.clone()));
-    ui.set_row3_items(ModelRc::from(st.rows[2].model.clone()));
-    ui.set_row4_items(ModelRc::from(st.rows[3].model.clone()));
+    sync_home_rows_ui(ui, st);
+    sync_explore_rows_ui(ui, st);
+    ui.set_account_mixes(ModelRc::from(st.account_mixes.model.clone()));
     ui.set_search_items(ModelRc::from(st.search.model.clone()));
     ui.set_search_videos(ModelRc::from(st.search_videos.model.clone()));
     ui.set_search_suggestion_cards(ModelRc::from(st.search_suggestions.model.clone()));
@@ -1729,6 +1787,8 @@ fn install_callbacks(
                 s.refresh_local_playlists(&ui);
                 if already_library {
                     s.begin_refresh_library(&ui);
+                } else if s.account_has_cookie() && s.account_mixes.entries.is_empty() {
+                    s.fetch_account_mixes(&ui);
                 }
             }
         });
@@ -1931,14 +1991,82 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_play_row(move |row, idx| {
             if let Some(ui) = w.upgrade() {
-                if (1..=4).contains(&row) {
+                if (1..=MAX_HOME_ROWS as i32).contains(&row) {
                     st.borrow_mut().activate_list(
                         &ui,
-                        ListRef::Row(row as usize - 1),
+                        ListRef::Row(row.max(1) as usize - 1),
                         idx.max(0) as usize,
                     );
                 }
             }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_explore(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().open_explore(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_refresh_explore(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().fetch_explore(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_play_explore_row(move |row, idx| {
+            if let Some(ui) = w.upgrade() {
+                let row = row.max(0) as usize;
+                if row < MAX_EXPLORE_ROWS {
+                    st.borrow_mut().activate_list(
+                        &ui,
+                        ListRef::ExploreRow(row),
+                        idx.max(0) as usize,
+                    );
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_account_mix(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().activate_list(
+                    &ui,
+                    ListRef::AccountMixes,
+                    idx.max(0) as usize,
+                );
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_explore_shortcut_selected(move |id| {
+            let Some(ui) = w.upgrade() else { return };
+            let idx = id.trim().parse::<usize>().ok();
+            let shortcut = idx.and_then(|i| {
+                let s = st.borrow();
+                s.explore_shortcuts.get(i).cloned()
+            });
+            let Some(shortcut) = shortcut else { return };
+            if shortcut.browse_id == "FEmusic_moods_and_genres_category" {
+                if let Some(params) = shortcut.params {
+                    ui.invoke_home_genre_selected(params.into());
+                }
+                return;
+            }
+            let mut s = st.borrow_mut();
+            s.fetch_explore_browse(&ui, shortcut.browse_id, shortcut.params);
         });
     }
     {
@@ -3340,6 +3468,7 @@ fn install_callbacks(
                 }
                 s.fetch_genres(&ui);
                 s.fetch_home(&ui);
+                s.fetch_account_mixes(&ui);
             }
         });
     }
@@ -3364,7 +3493,7 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_refresh_home(move || {
             if let Some(ui) = w.upgrade() {
-                let s = st.borrow();
+                let mut s = st.borrow_mut();
                 s.begin_refresh_home(&ui);
             }
         });
@@ -3384,7 +3513,7 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_retry_home(move || {
             if let Some(ui) = w.upgrade() {
-                st.borrow().begin_refresh_home(&ui);
+                st.borrow_mut().begin_refresh_home(&ui);
             }
         });
     }
@@ -3834,6 +3963,14 @@ fn install_callbacks(
 #[derive(Debug)]
 enum UiEvent {
     Home(Result<HomeFeed, String>),
+    Explore {
+        seq: u64,
+        result: Result<ExploreFeed, String>,
+    },
+    AccountMixes {
+        seq: u64,
+        result: Result<Vec<Card>, String>,
+    },
     Search {
         seq: u64,
         result: Result<SearchResults, String>,
@@ -4528,7 +4665,15 @@ struct AppState {
     image_proxy: Arc<Mutex<Option<String>>>,
     event_tx: Sender<UiEvent>,
     quick: CardList,
-    rows: [CardList; 4],
+    rows: [CardList; MAX_HOME_ROWS],
+    home_row_titles: [String; MAX_HOME_ROWS],
+    explore_rows: [CardList; MAX_EXPLORE_ROWS],
+    explore_row_titles: [String; MAX_EXPLORE_ROWS],
+    explore_seq: u64,
+    explore_loaded: bool,
+    explore_shortcuts: Vec<ExploreShortcut>,
+    account_mixes: CardList,
+    mixes_seq: u64,
     search: CardList,
     search_videos: CardList,
     search_suggestions: CardList,
@@ -6389,12 +6534,16 @@ impl AppState {
     }
 
     fn row_card_list_mut(&mut self, list: &str) -> Option<&mut CardList> {
+        if list == "home-quick" {
+            return Some(&mut self.quick);
+        }
+        if let Some(i) = parse_numbered_row_key(list, "home-row", MAX_HOME_ROWS) {
+            return Some(&mut self.rows[i]);
+        }
+        if let Some(i) = parse_numbered_row_key(list, "explore-row", MAX_EXPLORE_ROWS) {
+            return Some(&mut self.explore_rows[i]);
+        }
         match list {
-            "home-quick" => Some(&mut self.quick),
-            "home-row1" => Some(&mut self.rows[0]),
-            "home-row2" => Some(&mut self.rows[1]),
-            "home-row3" => Some(&mut self.rows[2]),
-            "home-row4" => Some(&mut self.rows[3]),
             "search" => Some(&mut self.search),
             "search-videos" => Some(&mut self.search_videos),
             "detail" => Some(&mut self.detail_tracks),
@@ -6413,12 +6562,14 @@ impl AppState {
     }
 
     fn row_track(&self, list: &str, idx: usize) -> Option<Track> {
-        let cl = match list {
-            "home-quick" => &self.quick,
-            "home-row1" => &self.rows[0],
-            "home-row2" => &self.rows[1],
-            "home-row3" => &self.rows[2],
-            "home-row4" => &self.rows[3],
+        let cl = if list == "home-quick" {
+            &self.quick
+        } else if let Some(i) = parse_numbered_row_key(list, "home-row", MAX_HOME_ROWS) {
+            &self.rows[i]
+        } else if let Some(i) = parse_numbered_row_key(list, "explore-row", MAX_EXPLORE_ROWS) {
+            &self.explore_rows[i]
+        } else {
+            match list {
             "search" => &self.search,
             "search-videos" => &self.search_videos,
             "detail" => &self.detail_tracks,
@@ -6433,6 +6584,7 @@ impl AppState {
             "recently-added" => &self.recently_added,
             "more-albums" => &self.more_albums,
             _ => return None,
+            }
         };
         cl.entries.get(idx).and_then(|c| c.track.clone())
     }
@@ -6474,6 +6626,10 @@ impl AppState {
         for row in &mut self.rows {
             row.sync_liked_from_store(store);
         }
+        for row in &mut self.explore_rows {
+            row.sync_liked_from_store(store);
+        }
+        self.account_mixes.sync_liked_from_store(store);
         self.search.sync_liked_from_store(store);
         self.search_videos.sync_liked_from_store(store);
         self.search_suggestions.sync_liked_from_store(store);
@@ -6976,10 +7132,73 @@ impl AppState {
         ui.set_status_text(self.tr(if play_next { "will_play_next" } else { "added_to_queue" }).into());
     }
 
-    fn begin_refresh_home(&self, ui: &AppWindow) {
+    fn begin_refresh_home(&mut self, ui: &AppWindow) {
         ui.set_home_refreshing(true);
         self.fetch_home(ui);
         self.fetch_genres(ui);
+        self.fetch_account_mixes(ui);
+    }
+
+    fn fetch_account_mixes(&mut self, ui: &AppWindow) {
+        if !self.account_has_cookie() {
+            self.mixes_seq = self.mixes_seq.wrapping_add(1);
+            self.set_card_list(ListRef::AccountMixes, &[], COVER_SIZE);
+            ui.set_account_mixes(model_rc(Vec::<CardItem>::new()));
+            return;
+        }
+        self.mixes_seq = self.mixes_seq.wrapping_add(1);
+        let seq = self.mixes_seq;
+        // Never keep the previous account's mixes visible while the new cookie
+        // is being queried or if that request fails.
+        self.set_card_list(ListRef::AccountMixes, &[], COVER_SIZE);
+        ui.set_account_mixes(model_rc(Vec::<CardItem>::new()));
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog.account_mixes().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::AccountMixes { seq, result });
+        });
+    }
+
+    fn fetch_explore(&mut self, ui: &AppWindow) {
+        self.explore_seq = self.explore_seq.wrapping_add(1);
+        let seq = self.explore_seq;
+        ui.set_is_loading(true);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog.explore().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Explore { seq, result });
+        });
+    }
+
+    fn fetch_explore_browse(
+        &mut self,
+        ui: &AppWindow,
+        browse_id: String,
+        params: Option<String>,
+    ) {
+        self.explore_seq = self.explore_seq.wrapping_add(1);
+        let seq = self.explore_seq;
+        ui.set_is_loading(true);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .explore_browse(&browse_id, params.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Explore { seq, result });
+        });
+    }
+
+    fn open_explore(&mut self, ui: &AppWindow) {
+        if self.current_page != "explore" {
+            self.page_stack.push(self.current_page.clone());
+        }
+        self.current_page = "explore".into();
+        ui.set_active_page("explore".into());
+        self.fetch_explore(ui);
     }
 
     fn spawn_library_sync(&mut self) {
@@ -6993,6 +7212,7 @@ impl AppState {
         if !self.settings.account.cookie.trim().is_empty() {
             self.spawn_library_sync();
         }
+        self.fetch_account_mixes(ui);
         self.refresh_library(ui);
         self.refresh_local_playlists(ui);
         self.refresh_statistics(ui);
@@ -7172,7 +7392,9 @@ impl AppState {
         let (items, keys) = self.build_cards(cards, size);
         let target = match which {
             ListRef::Quick => &mut self.quick,
-            ListRef::Row(i) if i < 4 => &mut self.rows[i],
+            ListRef::Row(i) if i < MAX_HOME_ROWS => &mut self.rows[i],
+            ListRef::ExploreRow(i) if i < MAX_EXPLORE_ROWS => &mut self.explore_rows[i],
+            ListRef::AccountMixes => &mut self.account_mixes,
             ListRef::Search => &mut self.search,
             ListRef::SearchVideos => &mut self.search_videos,
             ListRef::SearchSuggestions => &mut self.search_suggestions,
@@ -7714,6 +7936,7 @@ impl AppState {
         self.refresh_library(ui);
         self.fetch_home(ui);
         self.fetch_genres(ui);
+        self.fetch_account_mixes(ui);
         self.spawn_library_sync();
         if let Some(track) = self.current_track.clone() {
             self.request_remote_rating(&track);
@@ -7747,6 +7970,7 @@ impl AppState {
         self.sync_account_ui(ui);
         self.refresh_library(ui);
         self.fetch_home(ui);
+        self.fetch_account_mixes(ui);
         ui.set_status_text("Signed in as guest".into());
     }
 
@@ -8193,7 +8417,9 @@ impl AppState {
     fn activate_list(&mut self, ui: &AppWindow, list: ListRef, index: usize) {
         let entries: Vec<Card> = match list {
             ListRef::Quick => self.quick.entries.clone(),
-            ListRef::Row(i) if i < 4 => self.rows[i].entries.clone(),
+            ListRef::Row(i) if i < MAX_HOME_ROWS => self.rows[i].entries.clone(),
+            ListRef::ExploreRow(i) if i < MAX_EXPLORE_ROWS => self.explore_rows[i].entries.clone(),
+            ListRef::AccountMixes => self.account_mixes.entries.clone(),
             ListRef::Search => self.search.entries.clone(),
             ListRef::SearchVideos => self.search_videos.entries.clone(),
             ListRef::SearchSuggestions => self.search_suggestions.entries.clone(),
@@ -8270,29 +8496,60 @@ impl AppState {
                 match result {
                     Ok(feed) => {
                         self.set_card_list(ListRef::Quick, &feed.quick_picks, ROW_COVER_SIZE);
-                        let titles = [
-                            "row1_title",
-                            "row2_title",
-                            "row3_title",
-                            "row4_title",
-                        ];
-                        let rows = feed.sections;
-                        for i in 0..4 {
-                            let section = rows.get(i).cloned();
-                            let title = section.as_ref().map(|s| s.title.clone()).unwrap_or_default();
-                            let cards = section.map(|s| s.cards).unwrap_or_default();
+                        let quick_title = if feed.quick_title.trim().is_empty() {
+                            self.tr("listen_again")
+                        } else {
+                            feed.quick_title.clone()
+                        };
+                        ui.set_quick_title(quick_title.into());
+                        for i in 0..MAX_HOME_ROWS {
+                            let section = feed.sections.get(i);
+                            let title = section.map(|s| s.title.clone()).unwrap_or_default();
+                            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
+                            self.home_row_titles[i] = title;
                             self.set_card_list(ListRef::Row(i), &cards, COVER_SIZE);
-                            match i {
-                                0 => ui.set_row1_title(title.into()),
-                                1 => ui.set_row2_title(title.into()),
-                                2 => ui.set_row3_title(title.into()),
-                                _ => ui.set_row4_title(title.into()),
-                            }
                         }
-                        let _ = titles;
+                        sync_home_rows_ui(ui, self);
                     }
                     Err(e) => {
                         ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
+                    }
+                }
+            }
+            UiEvent::Explore { seq, result } => {
+                if seq != self.explore_seq {
+                    return;
+                }
+                ui.set_is_loading(false);
+                match result {
+                    Ok(feed) => {
+                        self.explore_loaded = true;
+                        self.explore_shortcuts = feed.shortcuts.clone();
+                        for i in 0..MAX_EXPLORE_ROWS {
+                            let section = feed.sections.get(i);
+                            let title = section.map(|s| s.title.clone()).unwrap_or_default();
+                            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
+                            self.explore_row_titles[i] = title;
+                            self.set_card_list(ListRef::ExploreRow(i), &cards, COVER_SIZE);
+                        }
+                        sync_explore_rows_ui(ui, self);
+                    }
+                    Err(e) => {
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
+                    }
+                }
+            }
+            UiEvent::AccountMixes { seq, result } => {
+                if seq != self.mixes_seq {
+                    return;
+                }
+                match result {
+                    Ok(cards) => {
+                        self.set_card_list(ListRef::AccountMixes, &cards, COVER_SIZE);
+                        ui.set_account_mixes(ModelRc::from(self.account_mixes.model.clone()));
+                    }
+                    Err(e) => {
+                        eprintln!("[mixes] {e}");
                     }
                 }
             }
@@ -8362,6 +8619,7 @@ impl AppState {
                         self.refresh_library(ui);
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
+                        self.fetch_account_mixes(ui);
                         self.spawn_account_profile_refresh(false);
                         if let Some(track) = self.current_track.clone() {
                             self.request_remote_rating(&track);
@@ -8398,6 +8656,7 @@ impl AppState {
                         self.refresh_library(ui);
                         self.fetch_home(ui);
                         self.fetch_genres(ui);
+                        self.fetch_account_mixes(ui);
                         self.spawn_library_sync();
                         self.spawn_account_profile_refresh(false);
                         if let Some(track) = self.current_track.clone() {
@@ -8438,6 +8697,7 @@ impl AppState {
                 ui.set_status_text(self.tr("signed_out").into());
                 self.refresh_library(ui);
                 self.fetch_home(ui);
+                self.fetch_account_mixes(ui);
             }
             UiEvent::SessionRestore(result) => {
                 match result {
@@ -8445,6 +8705,7 @@ impl AppState {
                         self.spawn_account_profile_refresh(false);
                         if !self.settings.account.cookie.trim().is_empty() {
                             self.spawn_library_sync();
+                            self.fetch_account_mixes(ui);
                         }
                         if let Some(track) = self.current_track.clone() {
                             self.request_remote_rating(&track);
@@ -9146,6 +9407,10 @@ impl AppState {
                 for row in &mut self.rows {
                     row.apply_image(&key, &image);
                 }
+                for row in &mut self.explore_rows {
+                    row.apply_image(&key, &image);
+                }
+                self.account_mixes.apply_image(&key, &image);
                 self.search.apply_image(&key, &image);
                 self.search_videos.apply_image(&key, &image);
                 self.search_suggestions.apply_image(&key, &image);
@@ -11458,6 +11723,8 @@ fn load_library_track_lists(store: &Store) -> LibraryTrackLists {
 enum ListRef {
     Quick,
     Row(usize),
+    ExploreRow(usize),
+    AccountMixes,
     Search,
     SearchVideos,
     SearchSuggestions,
@@ -12055,6 +12322,17 @@ fn reconcile_remote_saved_tracks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_home_and_explore_row_keys_parse_with_bounds() {
+        assert_eq!(parse_numbered_row_key("home-row1", "home-row", MAX_HOME_ROWS), Some(0));
+        assert_eq!(parse_numbered_row_key("home-row16", "home-row", MAX_HOME_ROWS), Some(15));
+        assert_eq!(parse_numbered_row_key("home-row17", "home-row", MAX_HOME_ROWS), None);
+        assert_eq!(parse_numbered_row_key("home-row0", "home-row", MAX_HOME_ROWS), None);
+        assert_eq!(parse_numbered_row_key("explore-row3", "explore-row", MAX_EXPLORE_ROWS), Some(2));
+        assert_eq!(parse_numbered_row_key("explore-rowx", "explore-row", MAX_EXPLORE_ROWS), None);
+        assert_eq!(parse_numbered_row_key("search", "home-row", MAX_HOME_ROWS), None);
+    }
 
     fn temp_store(tag: &str) -> (Store, PathBuf) {
         let nanos = std::time::SystemTime::now()

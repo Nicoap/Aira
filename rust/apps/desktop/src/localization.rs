@@ -334,6 +334,7 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Could not open link",
         "Не удалось открыть ссылку",
     ),
+    ("listen_again", "Listen again", "Слушайте снова"),
     ("radio_not_found", "Radio not found", "Радио не найдено"),
     (
         "radio_start_failed",

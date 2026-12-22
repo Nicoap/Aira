@@ -1935,3 +1935,12 @@ msgstr "Альбомы не найдены"
 
 msgid "Load more"
 msgstr "Загрузить ещё"
+
+msgid "Explore"
+msgstr "Обзор"
+
+msgid "Quick picks"
+msgstr "Быстрый выбор"
+
+msgid "Radio"
+msgstr "Радио"

@@ -14,6 +14,12 @@ export struct CardItem {
     disliked: bool,
 }
 
+export struct HomeRowItem {
+    title: string,
+    list-key: string,
+    items: [CardItem],
+}
+
 export struct DialogOption {
     label: string,
     value: string,
@@ -3727,14 +3733,10 @@ export component AppWindow inherits Window {
     in property <bool> show-playlist-picker: false;
 
     in property <[CardItem]> quick-items;
-    in property <string> row1-title;
-    in property <[CardItem]> row1-items;
-    in property <string> row2-title;
-    in property <[CardItem]> row2-items;
-    in property <string> row3-title;
-    in property <[CardItem]> row3-items;
-    in property <string> row4-title;
-    in property <[CardItem]> row4-items;
+    in property <string> quick-title: @tr("Listen again");
+    in property <[HomeRowItem]> home-rows;
+    in property <[HomeRowItem]> explore-rows;
+    in property <[GenreChip]> explore-shortcuts;
     in property <[CardItem]> search-items;
     in property <[CardItem]> liked-items;
     in property <[CardItem]> disliked-items;
@@ -3742,6 +3744,7 @@ export component AppWindow inherits Window {
     in property <[CardItem]> followed-artists;
     in property <[CardItem]> saved-albums;
     in property <[CardItem]> saved-playlists;
+    in property <[CardItem]> account-mixes;
     in property <[CardItem]> saved-tracks;
     in property <[CardItem]> library-downloaded;
     in property <[CardItem]> queue-items;
@@ -3946,7 +3949,12 @@ export component AppWindow inherits Window {
     callback open-library-artist(int);
     callback open-saved-album(int);
     callback open-saved-playlist(int);
+    callback open-account-mix(int);
     callback play-saved-track(int);
+    callback open-explore();
+    callback refresh-explore();
+    callback play-explore-row(int, int);
+    callback explore-shortcut-selected(string);
     callback play-queue(int);
     callback queue-like(int);
     callback queue-remove(int);
@@ -4106,7 +4114,7 @@ export component AppWindow inherits Window {
     property <bool> compact-panel: root.now-visible && !root.now-maximized;
     property <length> compact-art-size: max(120px, min((root.height - 84px - 64px - 32px) * 0.4, (root.width - 80px) * 0.345 - 32px));
     property <float> grid-cols-f: max(2, Math.floor((page-host.width - 32px) / 184px));
-    property <bool> home-is-empty: !root.is-loading && root.quick-items.length == 0 && root.row1-items.length == 0 && root.row2-items.length == 0 && root.row3-items.length == 0 && root.row4-items.length == 0;
+    property <bool> home-is-empty: !root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0;
     property <bool> detail-artist-clickable: (root.detail-kind == "album" || root.detail-kind == "playlist") && root.detail-subtitle != "" && root.detail-subtitle != "Artist" && root.detail-subtitle != "Playlist";
     property <bool> search-has-results:
         (root.search-tab == "tracks" || root.search-tab == "songs") ? root.search-items.length > 0
@@ -4446,6 +4454,7 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: left;
                                         }
                                     }
+                                    IconButton { glyph: "sparkle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.open-explore(); } }
                                     IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.show-notifications = true; } }
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
@@ -4501,7 +4510,7 @@ export component AppWindow inherits Window {
                                     spacing: 28px;
 
                                     // Loading skeleton
-                                    if root.is-loading && root.quick-items.length == 0 && root.row1-items.length == 0 && root.row2-items.length == 0 : VerticalLayout {
+                                    if root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0 : VerticalLayout {
                                         spacing: 14px;
                                         Rectangle { width: 160px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
                                         HorizontalLayout {
@@ -4567,28 +4576,23 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // First home shelf (old "Listen again" / HomeShelf horizontal carousel).
+                                    // First home shelf (Quick picks / Listen again horizontal carousel).
                                     if root.quick-items.length > 0 : CardRow {
-                                        heading: @tr("Listen again");
+                                        heading: root.quick-title;
                                         items: root.quick-items;
                                         card-clicked(idx) => { root.play-quick(idx); }
                                         artist-clicked(name) => { root.open-artist(name); }
                                         context-menu(idx) => { root.row-context("home-quick", idx); }
                                     }
 
-                                    if root.row1-items.length > 0 : CardRow {
-                                        heading: root.row1-title;
-                                        items: root.row1-items;
-                                        card-clicked(idx) => { root.play-row(1, idx); }
+                                    // Every shelf from YouTube Music Home (Mixes, Listen again, moods,
+                                    // charts, new releases, ...): dynamic list, no 4-row cap.
+                                    for row[idx] in root.home-rows : CardRow {
+                                        heading: row.title;
+                                        items: row.items;
+                                        card-clicked(ci) => { root.play-row(idx + 1, ci); }
                                         artist-clicked(name) => { root.open-artist(name); }
-                                        context-menu(idx) => { root.row-context("home-row1", idx); }
-                                    }
-                                    if root.row2-items.length > 0 : CardRow {
-                                        heading: root.row2-title;
-                                        items: root.row2-items;
-                                        card-clicked(idx) => { root.play-row(2, idx); }
-                                        artist-clicked(name) => { root.open-artist(name); }
-                                        context-menu(idx) => { root.row-context("home-row2", idx); }
+                                        context-menu(ci) => { root.row-context(row.list-key, ci); }
                                     }
 
                                     // Moods & moments (old 3-row horizontal grid, 160x50 tiles)
@@ -4655,19 +4659,103 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.row3-items.length > 0 : CardRow {
-                                        heading: root.row3-title;
-                                        items: root.row3-items;
-                                        card-clicked(idx) => { root.play-row(3, idx); }
-                                        artist-clicked(name) => { root.open-artist(name); }
-                                        context-menu(idx) => { root.row-context("home-row3", idx); }
+                                }
+                            }
+                        }
+
+                        // ===================================================
+                        // EXPLORE (YouTube Music FEmusic_explore shelves)
+                        // ===================================================
+                        if root.active-page == "explore" : Rectangle {
+                            opacity: root.page-enter;
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            background: Theme.bg-active ? #00000000 : Theme.background;
+
+                            VerticalLayout {
+                                x: 0; y: 0; width: 100%; height: 100%;
+                                spacing: 0px;
+
+                                Rectangle {
+                                    width: 100%; height: 66px;
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        width: 100%; height: 100%;
+                                        padding-left: 16px; padding-right: 14px;
+                                        alignment: stretch; cross-axis-alignment: center;
+                                        spacing: 8px;
+                                        TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.nav-home(); } }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: @tr("Explore");
+                                            color: Theme.on-background;
+                                            font-family: "Poppins";
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            horizontal-alignment: left;
+                                        }
+                                        IconButton { glyph: "refresh"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.refresh-explore(); } }
                                     }
-                                    if root.row4-items.length > 0 : CardRow {
-                                        heading: root.row4-title;
-                                        items: root.row4-items;
-                                        card-clicked(idx) => { root.play-row(4, idx); }
-                                        artist-clicked(name) => { root.open-artist(name); }
-                                        context-menu(idx) => { root.row-context("home-row4", idx); }
+                                }
+
+                                if root.explore-shortcuts.length > 0 : ScrollView {
+                                    width: 100%; height: 44px;
+                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    content-width: max(self.width, explore-chips.preferred-width + 30px);
+                                    content-height: 44px;
+                                    explore-chips := HorizontalLayout {
+                                        x: 15px; y: 4px;
+                                        spacing: 4px;
+                                        alignment: start;
+                                        for chip in root.explore-shortcuts : FilterChip {
+                                            label: chip.name;
+                                            selected: false;
+                                            clicked => { root.explore-shortcut-selected(chip.id); }
+                                        }
+                                    }
+                                }
+
+                                ScrollView {
+                                    width: 100%;
+                                    vertical-stretch: 1;
+                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    content-width: self.width;
+                                    content-height: explore-col.preferred-height;
+                                    explore-col := VerticalLayout {
+                                        padding-left: 15px;
+                                        padding-right: 15px;
+                                        padding-top: 6px;
+                                        padding-bottom: 32px;
+                                        spacing: 28px;
+
+                                        if root.is-loading && root.explore-rows.length == 0 : VerticalLayout {
+                                            spacing: 14px;
+                                            Rectangle { width: 160px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 8px;
+                                                for i in 4 : Rectangle { horizontal-stretch: 1; height: 156px; border-radius: 10px; background: Theme.surface-container; }
+                                            }
+                                            Rectangle { width: 190px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 8px;
+                                                for i in 4 : Rectangle { horizontal-stretch: 1; height: 156px; border-radius: 10px; background: Theme.surface-container; }
+                                            }
+                                        }
+                                        if !root.is-loading && root.explore-rows.length == 0 : Text {
+                                            text: @tr("Can't connect");
+                                            color: Theme.on-surface-variant;
+                                            font-family: "Poppins";
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                        for row[idx] in root.explore-rows : CardRow {
+                                            heading: row.title;
+                                            items: row.items;
+                                            card-clicked(ci) => { root.play-explore-row(idx, ci); }
+                                            artist-clicked(name) => { root.open-artist(name); }
+                                            context-menu(ci) => { root.row-context(row.list-key, ci); }
+                                        }
                                     }
                                 }
                             }
@@ -5476,7 +5564,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // ---- Mixes for you ----
+                                    // ---- Mixes for you (YouTube Music FEmusic_mixed_for_you) ----
                                     if root.library-tab == "mixes" : VerticalLayout {
                                         spacing: 10px;
                                         Text {
@@ -5487,11 +5575,12 @@ export component AppWindow inherits Window {
                                             font-weight: 700;
                                             horizontal-alignment: left;
                                         }
-                                        if root.local-playlists.length > 0 : CardGrid {
-                                            items: root.local-playlists;
-                                            card-clicked(idx) => { root.open-local-playlist(idx); }
+                                        if root.account-mixes.length > 0 : CardGrid {
+                                            items: root.account-mixes;
+                                            card-clicked(idx) => { root.open-account-mix(idx); }
+                                            artist-clicked(name) => { root.open-artist(name); }
                                         }
-                                        if root.local-playlists.length == 0 : Text {
+                                        if root.account-mixes.length == 0 : Text {
                                             text: @tr("Create an account or add playlists to get personal mixes");
                                             color: Theme.on-surface-variant;
                                             font-family: "Poppins";
