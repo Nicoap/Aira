@@ -761,7 +761,7 @@ impl Catalog {
         };
 
         let (
-            (mut personal_sections, personal_picks),
+            (personal_sections, personal_picks),
             (raw_home_res, charts_res, albums_res, videos_res),
         ) = tokio::join!(personal_fut, public_fut);
 
