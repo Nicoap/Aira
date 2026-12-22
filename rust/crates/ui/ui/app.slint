@@ -6416,7 +6416,7 @@ export component AppWindow inherits Window {
                                     padding-bottom: 32px;
                                     spacing: 18px;
 
-                                    // ---- Your library: 4 tiling cards + Recently added ----
+                                    // ---- Your library: 6 tiling cards (3x2) + Recently added ----
                                     if root.library-tab == "your" : VerticalLayout {
                                         spacing: 18px;
                                         Rectangle {
@@ -6450,16 +6450,30 @@ export component AppWindow inherits Window {
                                                 meta: root.disliked-items.length > 0 ? @tr("{} tracks", root.disliked-items.length) : @tr("Disliked songs");
                                                 clicked => { root.library-tab = "disliked"; }
                                             }
+                                            TilingCard {
+                                                x: (parent.width + 10px) / 2; y: 176px; width: (parent.width - 10px) / 2; height: 78px;
+                                                label: @tr("Recently played"); glyph: "history"; meta: @tr("Your listening history");
+                                                clicked => { root.library-tab = "recent"; }
+                                            }
                                         }
                                         VerticalLayout {
                                             spacing: 8px;
-                                            Text {
-                                                text: @tr("Recently added");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
+                                            HorizontalLayout {
+                                                width: 100%; height: 32px;
+                                                spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: @tr("Recently added");
+                                                    color: Theme.on-background;
+                                                    font-family: "Poppins";
+                                                    font-size: 20px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: left;
+                                                }
+                                                TextButton {
+                                                    label: @tr("More"); small: true; base-width: 76px;
+                                                    clicked => { root.setting-changed("home", "recent"); }
+                                                }
                                             }
                                             if root.recent-items.length > 0 : VerticalLayout {
                                                 width: 100%;

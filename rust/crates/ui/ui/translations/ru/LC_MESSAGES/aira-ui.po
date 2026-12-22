@@ -1732,6 +1732,9 @@ msgstr "Ваши локальные плейлисты"
 msgid "Your library"
 msgstr "Ваша библиотека"
 
+msgid "Your listening history"
+msgstr "История прослушивания"
+
 msgid "Your local playlists"
 msgstr "Ваши локальные плейлисты"
 
