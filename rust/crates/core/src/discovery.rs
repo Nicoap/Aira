@@ -355,6 +355,7 @@ mod tests {
             title: format!("Title {id}"),
             artists: artist.to_string(),
             album: album.map(str::to_string),
+            album_id: album.map(|a| format!("MPREb_{a}")),
             duration_secs: Some(180),
             thumbnail: None,
         }

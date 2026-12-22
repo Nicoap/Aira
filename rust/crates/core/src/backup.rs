@@ -956,6 +956,7 @@ mod tests {
             title: title.to_string(),
             artists: "Artist".to_string(),
             album: Some("Album".to_string()),
+            album_id: Some("MPREb_TEST".to_string()),
             duration_secs: Some(180),
             thumbnail: Some("https://example.invalid/thumb.jpg".to_string()),
         }

@@ -146,6 +146,12 @@ impl Store {
                 playlist_id TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS track_albums (
+                video_id TEXT PRIMARY KEY,
+                album TEXT,
+                album_id TEXT,
+                updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS saved_playlists (
                 playlist_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -194,6 +200,105 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Remember the album name/id discovered for a track (from catalog parsing or
+    /// YouTube Music watch-next enrichment). Existing non-empty values are kept when
+    /// the new value is empty, so partial updates never erase a known album.
+    pub fn remember_track_album(&self, track: &Track) -> Result<()> {
+        self.remember_track_album_parts(
+            &track.id,
+            track.album.as_deref(),
+            track.album_id.as_deref(),
+        )
+    }
+
+    pub fn remember_track_album_parts(
+        &self,
+        video_id: &str,
+        album: Option<&str>,
+        album_id: Option<&str>,
+    ) -> Result<()> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Ok(());
+        }
+        let album = album.map(str::trim).filter(|s| !s.is_empty());
+        let album_id = album_id.map(str::trim).filter(|s| !s.is_empty());
+        if album.is_none() && album_id.is_none() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO track_albums (video_id, album, album_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(video_id) DO UPDATE SET
+                album = COALESCE(NULLIF(TRIM(excluded.album), ''), track_albums.album),
+                album_id = COALESCE(NULLIF(TRIM(excluded.album_id), ''), track_albums.album_id),
+                updated_at = excluded.updated_at",
+            params![video_id, album, album_id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Fill missing `album` / `album_id` fields of a track from the local album map.
+    /// Returns true when at least one field changed.
+    pub fn hydrate_track_album(&self, track: &mut Track) -> bool {
+        let album_missing = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .map(str::is_empty)
+            .unwrap_or(true);
+        let album_id_missing = track
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .map(str::is_empty)
+            .unwrap_or(true);
+        if !album_missing && !album_id_missing {
+            return false;
+        }
+        let Ok(Some((album, album_id))) = self.track_album_lookup(&track.id) else {
+            return false;
+        };
+        let mut changed = false;
+        if album_missing {
+            if let Some(album) = album {
+                track.album = Some(album);
+                changed = true;
+            }
+        }
+        if album_id_missing {
+            if let Some(album_id) = album_id {
+                track.album_id = Some(album_id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn hydrate_tracks(&self, tracks: &mut [Track]) {
+        for track in tracks {
+            self.hydrate_track_album(track);
+        }
+    }
+
+    fn track_album_lookup(
+        &self,
+        video_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT NULLIF(TRIM(album), ''), NULLIF(TRIM(album_id), '') FROM track_albums WHERE video_id = ?1",
+                params![video_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn is_liked(&self, video_id: &str) -> bool {
         self.rating_of(video_id) == LikeStatus::Like
     }
@@ -225,6 +330,7 @@ impl Store {
     pub fn set_rating_at(&self, track: &Track, rating: LikeStatus, updated_at: i64) -> Result<()> {
         match rating.as_storage_str() {
             Some(stored) => {
+                let _ = self.remember_track_album(track);
                 self.conn.execute(
                     "INSERT INTO liked (video_id, title, artists, album, duration_secs, thumbnail, rating, liked_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -279,6 +385,7 @@ impl Store {
         for row in rows {
             out.push(row?);
         }
+        self.hydrate_tracks(&mut out);
         Ok(out)
     }
 
@@ -320,6 +427,7 @@ impl Store {
         for row in rows {
             out.push(row?);
         }
+        self.hydrate_tracks(&mut out);
         Ok(out)
     }
 
@@ -611,6 +719,7 @@ impl Store {
 
     pub fn set_saved_track(&self, track: &Track, saved: bool) -> Result<()> {
         if saved {
+            let _ = self.remember_track_album(track);
             self.conn.execute(
                 "INSERT INTO saved_tracks
                     (video_id, title, artists, album, duration_secs, thumbnail, position, saved_at)
@@ -646,6 +755,7 @@ impl Store {
         position: i64,
         saved_at: i64,
     ) -> Result<()> {
+        let _ = self.remember_track_album(track);
         self.conn.execute(
             "INSERT INTO saved_tracks
                 (video_id, title, artists, album, duration_secs, thumbnail, position, saved_at)
@@ -707,6 +817,7 @@ impl Store {
         for row in rows {
             out.push(row?);
         }
+        self.hydrate_tracks(&mut out);
         Ok(out)
     }
 
@@ -920,6 +1031,7 @@ impl Store {
     /// Insert/update a recent track with an explicit timestamp (history sync
     /// preserves the remote newest-first order).
     pub fn add_recent_at(&self, track: &Track, played_at: i64) -> Result<()> {
+        let _ = self.remember_track_album(track);
         self.conn.execute(
             "INSERT INTO recent (video_id, title, artists, album, duration_secs, thumbnail, played_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -958,6 +1070,7 @@ impl Store {
         for row in rows {
             out.push(row?);
         }
+        self.hydrate_tracks(&mut out);
         Ok(out)
     }
 
@@ -1096,10 +1209,12 @@ impl Store {
         for row in rows {
             out.push(row?);
         }
+        self.hydrate_tracks(&mut out);
         Ok(out)
     }
 
     pub fn add_track_to_playlist(&self, playlist_id: i64, track: &Track) -> Result<bool> {
+        let _ = self.remember_track_album(track);
         let exists: Option<i64> = self
             .conn
             .query_row(
@@ -1256,6 +1371,7 @@ impl Store {
     }
 
     pub fn record_play(&self, track: &Track, played_ms: i64) -> Result<()> {
+        let _ = self.remember_track_album(track);
         self.conn.execute(
             "INSERT INTO play_history
                 (video_id, title, artists, album, duration_secs, thumbnail, played_at, played_ms)
@@ -1302,6 +1418,9 @@ impl Store {
             for row in rows {
                 out.push(row?);
             }
+        }
+        for (track, _) in &mut out {
+            self.hydrate_track_album(track);
         }
         Ok(out)
     }
@@ -1396,6 +1515,7 @@ impl Store {
     }
 
     pub fn save_download(&self, record: &DownloadRecord) -> Result<()> {
+        let _ = self.remember_track_album(&record.track);
         self.conn.execute(
             "INSERT INTO downloads
                 (video_id, title, artists, album, duration_secs, thumbnail, file_path, quality, downloaded_at)
@@ -1460,6 +1580,7 @@ impl Store {
                             title: r.get(1)?,
                             artists: r.get(2)?,
                             album: r.get(3)?,
+                            album_id: None,
                             duration_secs: r.get(4)?,
                             thumbnail: r.get(5)?,
                         },
@@ -1470,7 +1591,10 @@ impl Store {
                 },
             )
             .optional()?;
-        Ok(row)
+        Ok(row.map(|mut record| {
+            self.hydrate_track_album(&mut record.track);
+            record
+        }))
     }
 
     pub fn downloaded_tracks(&self, limit: i64) -> Result<Vec<DownloadRecord>> {
@@ -1486,6 +1610,7 @@ impl Store {
                     title: r.get(1)?,
                     artists: r.get(2)?,
                     album: r.get(3)?,
+                    album_id: None,
                     duration_secs: r.get(4)?,
                     thumbnail: r.get(5)?,
                 },
@@ -1497,6 +1622,9 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        for record in &mut out {
+            self.hydrate_track_album(&mut record.track);
         }
         Ok(out)
     }
@@ -1670,6 +1798,9 @@ impl Store {
         for row in rows {
             out.push(row?);
         }
+        for (track, _, _) in &mut out {
+            self.hydrate_track_album(track);
+        }
         Ok(out)
     }
 
@@ -1679,6 +1810,7 @@ impl Store {
         played_at: i64,
         played_ms: i64,
     ) -> Result<()> {
+        let _ = self.remember_track_album(track);
         self.conn.execute(
             "INSERT INTO play_history
                 (video_id, title, artists, album, duration_secs, thumbnail, played_at, played_ms)
@@ -1729,6 +1861,7 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         title: r.get(1)?,
         artists: r.get(2)?,
         album: r.get(3)?,
+        album_id: None,
         duration_secs: r.get(4)?,
         thumbnail: r.get(5)?,
     })
@@ -1760,9 +1893,58 @@ mod tests {
             title: format!("Title {id}"),
             artists: "Artist".into(),
             album: None,
+            album_id: None,
             duration_secs: Some(180),
             thumbnail: None,
         }
+    }
+
+    #[test]
+    fn track_album_map_hydrates_legacy_rows_and_survives_partial_updates() {
+        let path = temp_db_path("track-albums");
+        let store = Store::open(&path).unwrap();
+        // A track saved by an old build has album name only / no album_id column value.
+        let mut legacy = track("v1");
+        legacy.album = Some("Old Album".into());
+        store.set_rating(&legacy, LikeStatus::Like).unwrap();
+        // A later enriched track with only album_id keeps the existing album name.
+        assert!(store
+            .remember_track_album_parts("v1", None, Some("MPREb_NEW"))
+            .is_ok());
+        let loaded = store.liked_tracks(10).unwrap();
+        assert_eq!(loaded[0].album.as_deref(), Some("Old Album"));
+        assert_eq!(loaded[0].album_id.as_deref(), Some("MPREb_NEW"));
+
+        // Track with album but no id gets the id from the map even through old tables.
+        let mut recent = track("v2"); // no album in the `recent` row
+        recent.album = None;
+        store.add_recent(&recent).unwrap();
+        store
+            .remember_track_album_parts("v2", Some("Map Album"), Some("MPREb_MAP"))
+            .unwrap();
+        let recent_loaded = store.recent_tracks(10).unwrap();
+        assert_eq!(recent_loaded[0].album.as_deref(), Some("Map Album"));
+        assert_eq!(recent_loaded[0].album_id.as_deref(), Some("MPREb_MAP"));
+
+        // Empty updates never erase known values.
+        store
+            .remember_track_album_parts("v2", Some("  "), None)
+            .unwrap();
+        let again = store.recent_tracks(10).unwrap();
+        assert_eq!(again[0].album.as_deref(), Some("Map Album"));
+        assert_eq!(again[0].album_id.as_deref(), Some("MPREb_MAP"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_track_json_without_album_id_deserializes() {
+        let old = r#"{"id":"v1","title":"Song","artists":"Artist","album":"Album","duration_secs":200,"thumbnail":null}"#;
+        let track: Track = serde_json::from_str(old).unwrap();
+        assert_eq!(track.album.as_deref(), Some("Album"));
+        assert_eq!(track.album_id, None);
+        let roundtrip = serde_json::to_string(&track).unwrap();
+        let back: Track = serde_json::from_str(&roundtrip).unwrap();
+        assert_eq!(back, track);
     }
 
     #[test]

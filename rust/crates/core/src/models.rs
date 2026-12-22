@@ -6,6 +6,10 @@ pub struct Track {
     pub title: String,
     pub artists: String,
     pub album: Option<String>,
+    /// YouTube Music album browse id (`MPREb_...`). Older persisted tracks/backup JSON
+    /// do not carry this field and deserialize as `None`.
+    #[serde(default)]
+    pub album_id: Option<String>,
     pub duration_secs: Option<u32>,
     pub thumbnail: Option<String>,
 }

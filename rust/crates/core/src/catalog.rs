@@ -993,6 +993,33 @@ impl Catalog {
         Ok(None)
     }
 
+    /// Resolve an album by exact (normalized) title + artist through YouTube Music album
+    /// search. Used to turn legacy album-name-only rows into a navigable `MPREb_...` id.
+    pub async fn find_album(&self, title: &str, artist: &str) -> Result<Option<Card>> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let primary_artist = artist.split(',').next().unwrap_or(artist).trim();
+        let query = format!("{} {}", title, primary_artist);
+        let r = self
+            .rp
+            .query()
+            .music_search_albums(query.trim())
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let cards: Vec<Card> = r.items.items.iter().map(album_card).collect();
+        let needle = normalize_track_match(title, None);
+        let artist_norm = normalize_track_match(primary_artist, None);
+        Ok(cards.into_iter().find(|card| {
+            if normalize_track_match(&card.title, None) != needle {
+                return false;
+            }
+            artist_norm.is_empty()
+                || normalize_track_match(&card.subtitle, None).contains(&artist_norm)
+        }))
+    }
+
     pub async fn suggestions(&self, query: &str) -> Result<SearchSuggestion> {
         let res = self
             .rp
@@ -1729,13 +1756,25 @@ impl Catalog {
         let mut info = song_info::SongInfo::new(video_id);
         let mut errors: Vec<String> = Vec::new();
 
-        let (next_result, ryd_result) = tokio::join!(
+        let (next_result, ytm_album_result, ryd_result) = tokio::join!(
             self.fetch_web_next_song_info(video_id),
+            self.fetch_ytm_track_album(video_id),
             self.fetch_ryd_counts(video_id)
         );
         match next_result {
             Ok(next) => info.merge_missing(next),
             Err(e) => errors.push(format!("next: {e}")),
+        }
+        match ytm_album_result {
+            Ok((album, album_id)) => {
+                if album.is_some() {
+                    info.album = album;
+                }
+                if album_id.is_some() {
+                    info.album_id = album_id;
+                }
+            }
+            Err(e) => errors.push(format!("ytm album: {e}")),
         }
         match ryd_result {
             Ok(Some(counts)) => info.apply_ryd(counts),
@@ -1758,6 +1797,27 @@ impl Catalog {
                     }
                 }
                 Err(e) => errors.push(format!("player: {e}")),
+            }
+        }
+
+        // Music videos / legacy rows have no album on the watch-next byline. Match the
+        // track against YouTube Music's song catalog (same normalized title + artist) to
+        // attach the studio album and its `MPREb_...` id.
+        if info.album.is_none() && info.album_id.is_none() {
+            let title = info.title.clone();
+            let author = info.author.clone();
+            if let (Some(title), Some(author)) = (title, author) {
+                match self.resolve_track_album(&title, &author).await {
+                    Ok((album, album_id)) => {
+                        if album.is_some() {
+                            info.album = album;
+                        }
+                        if album_id.is_some() {
+                            info.album_id = album_id;
+                        }
+                    }
+                    Err(e) => errors.push(format!("album match: {e}")),
+                }
             }
         }
 
@@ -1825,6 +1885,95 @@ impl Catalog {
             return Err(anyhow!("WEB next response contained no song metadata"));
         }
         Ok(parsed)
+    }
+
+    /// Resolve a track's album by matching its title + primary artist against YouTube
+    /// Music song search results (used for music videos whose watch-next byline has no
+    /// album link). Requires normalized exact title and artist match so covers/remixes
+    /// with different titles are not associated with the wrong album.
+    pub async fn resolve_track_album(
+        &self,
+        title: &str,
+        artist: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let artist = artist
+            .split([',', '&'])
+            .next()
+            .unwrap_or(artist)
+            .trim();
+        let target_title = normalize_track_match(title, Some(artist));
+        if target_title.is_empty() {
+            return Ok((None, None));
+        }
+        let search_title = clean_track_title(title, Some(artist));
+        let query = format!("{} {}", search_title.trim(), artist.trim());
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok((None, None));
+        }
+        let res = self
+            .rp
+            .query()
+            .music_search_tracks(query)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let candidates: Vec<TrackAlbumCandidate> = res
+            .items
+            .items
+            .iter()
+            .map(|item| TrackAlbumCandidate {
+                title: item.name.clone(),
+                artists: item
+                    .artists
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                album: item.album.as_ref().map(|a| (a.name.clone(), a.id.clone())),
+            })
+            .collect();
+        Ok(pick_track_album(&target_title, artist, &candidates))
+    }
+
+    /// Read the album name/id of `video_id` from the YouTube Music WEB_REMIX `next`
+    /// watch-next byline. This fills the album for tracks that entered the app from
+    /// video search / radio / old persisted rows where the list parser had no album.
+    async fn fetch_ytm_track_album(&self, video_id: &str) -> Result<(Option<String>, Option<String>)> {
+        let body = song_info::build_ytm_next_body(&self.hl, &self.gl, video_id);
+        let mut req = self
+            .http
+            .post(format!("{}/next?prettyPrint=false", ratings::MUSIC_API_BASE))
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("https://music.youtube.com/watch?v={video_id}"))
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("X-YouTube-Client-Name", ratings::WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", ratings::WEB_REMIX_CLIENT_VERSION)
+            .header("X-Goog-Api-Format-Version", "1")
+            .timeout(Duration::from_secs(15));
+        if let Some(cookie) = self.current_auth_cookie() {
+            req = req.header("Cookie", cookie);
+        }
+        let response = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music next request failed: {e}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("YouTube Music next response read failed: {e}"))?;
+        if !status.is_success() {
+            return Err(anyhow!("YouTube Music next returned HTTP {status}"));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("YouTube Music next response was not JSON: {e}"))?;
+        let (album, album_id) = song_info::parse_ytm_next_album(&value, video_id);
+        if album.is_none() && album_id.is_none() {
+            return Err(anyhow!("no album link for {video_id}"));
+        }
+        Ok((album, album_id))
     }
 
     async fn fetch_ryd_counts(&self, video_id: &str) -> Result<Option<song_info::RydCounts>> {
@@ -2102,6 +2251,7 @@ impl Catalog {
             title,
             artists,
             album: None,
+            album_id: None,
             duration_secs,
             thumbnail: pick_thumbnail(&d.thumbnail),
         })
@@ -2341,7 +2491,19 @@ impl Catalog {
 
     pub async fn album_details(&self, album_id: &str) -> Result<DetailPage> {
         let album = self.rp.query().music_album(album_id).await.map_err(|e| anyhow!("{e}"))?;
-        let tracks: Vec<Track> = album.tracks.iter().map(track_from_item).collect();
+        let mut tracks: Vec<Track> = album.tracks.iter().map(track_from_item).collect();
+        // Old AlbumParser always attaches the album page's own id/name to every track in
+        // the list, even when the row renderer omitted the album column.
+        let album_name = album.name.trim();
+        let album_browse_id = album.id.trim();
+        for track in &mut tracks {
+            if !album_name.is_empty() {
+                track.album = Some(album_name.to_string());
+            }
+            if !album_browse_id.is_empty() {
+                track.album_id = Some(album_browse_id.to_string());
+            }
+        }
         let artists = album_artist_names(&album.artists);
         let mut meta = album_type_label(album.album_type).to_string();
         if let Some(y) = album.year {
@@ -2634,13 +2796,137 @@ fn pick_thumbnail(thumbs: &[Thumbnail]) -> Option<String> {
     thumbs.iter().max_by_key(|t| t.width).map(|t| t.url.clone())
 }
 
+struct TrackAlbumCandidate {
+    title: String,
+    artists: String,
+    album: Option<(String, String)>,
+}
+
+/// Lowercase, strip a leading "<artist> - " credit, drop parenthetical/bracket suffixes
+/// (e.g. "(Official Video)", "(БАР-2, альбом 2026)") and keep alphanumeric words only.
+fn normalize_track_match(raw: &str, strip_artist: Option<&str>) -> String {
+    let stripped = strip_title_artist_prefix(raw, strip_artist);
+    let no_brackets = strip_bracketed_segments(&stripped);
+    let mut out = String::new();
+    for ch in no_brackets.to_lowercase().replace('ё', "е").chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_track_title(raw: &str, strip_artist: Option<&str>) -> String {
+    let stripped = strip_title_artist_prefix(raw.trim(), strip_artist);
+    let no_brackets = strip_bracketed_segments(&stripped);
+    no_brackets
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | '|'))
+        .trim()
+        .to_string()
+}
+
+fn strip_title_artist_prefix(raw: &str, artist: Option<&str>) -> String {
+    let raw = raw.trim();
+    let Some(artist) = artist.map(str::trim).filter(|a| !a.is_empty()) else {
+        return raw.to_string();
+    };
+    let raw_lower = raw.to_lowercase();
+    let artist_lower = artist.to_lowercase();
+    for sep in [" - ", " – ", " — ", ": ", " | "] {
+        let prefix = format!("{artist_lower}{sep}");
+        if raw_lower.starts_with(&prefix) {
+            return raw[prefix.len()..].trim().to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn strip_bracketed_segments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn pick_track_album(
+    target_title: &str,
+    target_artist: &str,
+    candidates: &[TrackAlbumCandidate],
+) -> (Option<String>, Option<String>) {
+    let target_artist_norm = normalize_track_match(target_artist, None);
+    for candidate in candidates {
+        let Some((album_name, album_id)) = &candidate.album else {
+            continue;
+        };
+        let album_name = album_name.trim();
+        if album_name.is_empty() {
+            continue;
+        }
+        let cand_title = normalize_track_match(&candidate.title, Some(target_artist));
+        if cand_title != target_title {
+            continue;
+        }
+        if !target_artist_norm.is_empty() {
+            let cand_artist_norm = normalize_track_match(&candidate.artists, None);
+            let first_candidate_artist = candidate
+                .artists
+                .split(',')
+                .next()
+                .map(|a| normalize_track_match(a, None))
+                .unwrap_or_default();
+            let artist_matches = cand_artist_norm.contains(&target_artist_norm)
+                || target_artist_norm.contains(&cand_artist_norm)
+                || first_candidate_artist == target_artist_norm;
+            if !artist_matches {
+                continue;
+            }
+        }
+        let album_id = album_id.trim();
+        return (
+            Some(album_name.to_string()),
+            if album_id.is_empty() {
+                None
+            } else {
+                Some(album_id.to_string())
+            },
+        );
+    }
+    (None, None)
+}
+
 fn track_from_item(item: &TrackItem) -> Track {
     let artists = item.artists.iter().map(|a| a.name.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+    let album = item
+        .album
+        .as_ref()
+        .map(|a| a.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let album_id = item
+        .album
+        .as_ref()
+        .map(|a| a.id.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Track {
         id: item.id.clone(),
         title: item.name.clone(),
         artists,
-        album: item.album.as_ref().map(|a| a.name.clone()),
+        album,
+        album_id,
         duration_secs: item.duration,
         thumbnail: pick_thumbnail(&item.cover),
     }
@@ -2841,6 +3127,7 @@ mod tests {
             title: "Title".into(),
             artists: "Artist".into(),
             album: None,
+            album_id: None,
             duration_secs: Some(125),
             thumbnail: None,
         };
@@ -2871,6 +3158,64 @@ mod tests {
         assert_eq!(chart_country_for_key("not-a-country", Country::Ru), Country::Ru);
         assert_eq!(normalize_home_limit(0), 5);
         assert_eq!(normalize_home_limit(2), 2);
+    }
+
+    #[test]
+    fn track_album_matching_normalizes_video_titles_and_artists() {
+        assert_eq!(
+            normalize_track_match("Backstreet Boys - I Want It That Way (Official HD Video)", Some("Backstreet Boys")),
+            "i want it that way"
+        );
+        assert_eq!(
+            normalize_track_match("MellSher - Закрываю счет (БАР-2, альбом 2026)", Some("MellSher")),
+            "закрываю счет"
+        );
+        assert_eq!(
+            normalize_track_match("Закрываю счёт", None),
+            "закрываю счет"
+        );
+        assert_eq!(
+            clean_track_title("Noize MC — Выход в город [Official Video]", Some("Noize MC")),
+            "Выход в город"
+        );
+        let candidates = vec![
+            TrackAlbumCandidate {
+                title: "I Want It That Way".into(),
+                artists: "Backstreet Boys".into(),
+                album: Some(("Millennium".into(), "MPREb_8lq7jQrHjAy".into())),
+            },
+            TrackAlbumCandidate {
+                title: "I Want It That Way (Cover)".into(),
+                artists: "Someone Else".into(),
+                album: Some(("Covers".into(), "MPREb_cover".into())),
+            },
+        ];
+        let (album, id) = pick_track_album("i want it that way", "Backstreet Boys", &candidates);
+        assert_eq!(album.as_deref(), Some("Millennium"));
+        assert_eq!(id.as_deref(), Some("MPREb_8lq7jQrHjAy"));
+        // Wrong artist must not pick an unrelated album.
+        let (album, id) = pick_track_album("i want it that way", "Different Artist", &candidates);
+        assert_eq!((album, id), (None, None));
+        // Same title but no album in candidate is skipped.
+        let no_album = vec![TrackAlbumCandidate {
+            title: "I Want It That Way".into(),
+            artists: "Backstreet Boys".into(),
+            album: None,
+        }];
+        assert_eq!(pick_track_album("i want it that way", "Backstreet Boys", &no_album), (None, None));
+        let (album, id) = pick_track_album("закрываю счет", "MellSher", &[TrackAlbumCandidate {
+            title: "Закрываю счёт".into(),
+            artists: "MellSher".into(),
+            album: Some(("БАР-2".into(), "MPREb_4b8gL5m4Ebg".into())),
+        }]);
+        assert_eq!(album.as_deref(), Some("БАР-2"));
+        assert_eq!(id.as_deref(), Some("MPREb_4b8gL5m4Ebg"));
+        assert!(build_ytm_next_body_for_test_is_valid());
+    }
+
+    fn build_ytm_next_body_for_test_is_valid() -> bool {
+        let body = song_info::build_ytm_next_body("ru", "RU", "lYBUbBu4W08");
+        body["videoId"] == "lYBUbBu4W08" && body["context"]["client"]["clientName"] == "WEB_REMIX"
     }
 
     #[test]

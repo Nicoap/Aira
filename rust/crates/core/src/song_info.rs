@@ -28,6 +28,9 @@ pub struct SongInfo {
     pub author: Option<String>,
     pub author_id: Option<String>,
     pub author_thumbnail: Option<String>,
+    /// Album name/id from the YouTube Music watch-next byline (`MPREb_...`).
+    pub album: Option<String>,
+    pub album_id: Option<String>,
     pub description: Option<String>,
     pub upload_date: Option<String>,
     pub subscribers: Option<String>,
@@ -78,6 +81,8 @@ impl SongInfo {
             && self.author.is_none()
             && self.author_id.is_none()
             && self.author_thumbnail.is_none()
+            && self.album.is_none()
+            && self.album_id.is_none()
             && self.description.is_none()
             && self.upload_date.is_none()
             && self.subscribers.is_none()
@@ -102,6 +107,12 @@ impl SongInfo {
         }
         if self.author_thumbnail.is_none() {
             self.author_thumbnail = other.author_thumbnail;
+        }
+        if self.album.is_none() {
+            self.album = other.album;
+        }
+        if self.album_id.is_none() {
+            self.album_id = other.album_id;
         }
         if self.description.is_none() {
             self.description = other.description;
@@ -649,6 +660,138 @@ pub fn parse_player_song_info(root: &Value) -> SongInfo {
     info
 }
 
+/// Request body for the YouTube Music WEB_REMIX `/next` endpoint (used to read the
+/// album link from the current track's watch-next byline).
+pub fn build_ytm_next_body(hl: &str, gl: &str, video_id: &str) -> Value {
+    json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": crate::ratings::WEB_REMIX_CLIENT_VERSION,
+                "hl": hl,
+                "gl": gl,
+            }
+        },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    })
+}
+
+/// Extract `(album name, album id)` for `video_id` from a YouTube Music WEB_REMIX
+/// `/next` response. The current track is the matching `playlistPanelVideoRenderer`
+/// in the queue panel; its `longBylineText.runs` carry an album run whose
+/// `navigationEndpoint.browseEndpoint` points to an `MPREb_...` album page.
+/// Returns `(None, None)` for videos that are not associated with an album.
+pub fn parse_ytm_next_album(root: &Value, video_id: &str) -> (Option<String>, Option<String>) {
+    let video_id = video_id.trim();
+    let Some(contents) = root.pointer(
+        "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents",
+    ).and_then(Value::as_array) else {
+        return (None, None);
+    };
+    for item in contents {
+        let renderer = item
+            .get("playlistPanelVideoRenderer")
+            .or_else(|| {
+                item.pointer(
+                    "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                )
+            })
+            .or_else(|| {
+                item.pointer(
+                    "/playlistPanelVideoWrapperRenderer/counterpart/0/playlistPanelVideoRenderer",
+                )
+            });
+        let Some(renderer) = renderer else { continue };
+        let id = renderer
+            .get("videoId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        // Never borrow an album from a different queue entry (e.g. when YouTube
+        // redirects an unavailable video to a replacement track).
+        if !video_id.is_empty() && id != video_id {
+            continue;
+        }
+        let found = album_from_playlist_panel_renderer(renderer);
+        if found.0.is_some() || found.1.is_some() {
+            return found;
+        }
+    }
+    (None, None)
+}
+
+fn album_from_playlist_panel_renderer(renderer: &Value) -> (Option<String>, Option<String>) {
+    let mut album_name: Option<String> = None;
+    let mut album_id: Option<String> = None;
+    for key in ["longBylineText", "shortBylineText"] {
+        let Some(runs) = renderer
+            .pointer(&format!("/{key}/runs"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for run in runs {
+            let browse_id = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let page_type = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if browse_id.starts_with("MPRE") || page_type == "MUSIC_PAGE_TYPE_ALBUM" {
+                let text = run
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !text.is_empty() {
+                    album_name = non_empty_owned(text);
+                }
+                if !browse_id.is_empty() {
+                    album_id = non_empty_owned(browse_id);
+                }
+                if album_name.is_some() || album_id.is_some() {
+                    return (album_name, album_id);
+                }
+            }
+        }
+    }
+    // Some responses omit the byline album link but keep the "Go to album" menu
+    // entry with the album browse id. Read the id only (the menu label is not
+    // the album name).
+    if let Some(menu_items) = renderer
+        .pointer("/menu/menuRenderer/items")
+        .and_then(Value::as_array)
+    {
+        for item in menu_items {
+            let Some(nav) = item
+                .get("menuNavigationItemRenderer")
+                .and_then(|m| m.get("navigationEndpoint"))
+            else {
+                continue;
+            };
+            let browse_id = nav
+                .pointer("/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let page_type = nav
+                .pointer("/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if browse_id.starts_with("MPRE") || page_type == "MUSIC_PAGE_TYPE_ALBUM" {
+                if !browse_id.is_empty() {
+                    return (album_name, non_empty_owned(browse_id));
+                }
+            }
+        }
+    }
+    (album_name, album_id)
+}
+
 /// Parse Return YouTube Dislike `/Votes` JSON. Missing fields, negative
 /// values and deleted videos produce `None` instead of fake zeroes.
 pub fn parse_ryd_counts(root: &Value) -> RydCounts {
@@ -993,5 +1136,116 @@ mod tests {
             ryd_url("dQw4w9WgXcQ"),
             "https://returnyoutubedislikeapi.com/Votes?videoId=dQw4w9WgXcQ"
         );
+    }
+
+    #[test]
+    fn parses_album_link_from_ytm_watch_next_byline() {
+        // Shape of a live WEB_REMIX `/next` response (trimmed to the queue panel entry).
+        let fixture = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoRenderer": {
+                                                            "videoId": "lYBUbBu4W08",
+                                                            "title": { "runs": [{ "text": "Never Gonna Give You Up" }] },
+                                                            "longBylineText": { "runs": [
+                                                                { "text": "Rick Astley", "navigationEndpoint": { "browseEndpoint": {
+                                                                    "browseId": "UCwZEU0wAwIyZb4x5G_KJp2w",
+                                                                    "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } }
+                                                                } } },
+                                                                { "text": " \u{2022} " },
+                                                                { "text": "Whenever You Need Somebody", "navigationEndpoint": { "browseEndpoint": {
+                                                                    "browseId": "MPREb_dcYZhAh5urI",
+                                                                    "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" } }
+                                                                } } },
+                                                                { "text": " \u{2022} " },
+                                                                { "text": "1987" }
+                                                            ] }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let (album, album_id) = parse_ytm_next_album(&fixture, "lYBUbBu4W08");
+        assert_eq!(album.as_deref(), Some("Whenever You Need Somebody"));
+        assert_eq!(album_id.as_deref(), Some("MPREb_dcYZhAh5urI"));
+        // A different requested video id must not borrow the first entry's album.
+        assert_eq!(parse_ytm_next_album(&fixture, "other"), (None, None));
+    }
+
+    #[test]
+    fn ytm_next_without_album_returns_none() {
+        let fixture = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoRenderer": {
+                                                            "videoId": "4fndeDfaWCg",
+                                                            "longBylineText": { "runs": [
+                                                                { "text": "Backstreet Boys", "navigationEndpoint": { "browseEndpoint": {
+                                                                    "browseId": "UCQsJi7L4_zXzYRN2X0Fw3Zg",
+                                                                    "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } }
+                                                                } } },
+                                                                { "text": " \u{2022} " },
+                                                                { "text": "1,8B views" }
+                                                            ] }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(parse_ytm_next_album(&fixture, "4fndeDfaWCg"), (None, None));
+        assert_eq!(parse_ytm_next_album(&json!({}), "x"), (None, None));
+    }
+
+    #[test]
+    fn song_info_model_merges_album_fields() {
+        let mut info = SongInfo::new("v1");
+        info.merge_missing(SongInfo {
+            album: Some("Album A".into()),
+            album_id: Some("MPREb_A".into()),
+            ..Default::default()
+        });
+        assert_eq!(info.album.as_deref(), Some("Album A"));
+        assert_eq!(info.album_id.as_deref(), Some("MPREb_A"));
+        assert!(!info.is_empty());
+        let mut keep = info.clone();
+        keep.merge_missing(SongInfo {
+            album: Some("Other".into()),
+            ..Default::default()
+        });
+        assert_eq!(keep.album.as_deref(), Some("Album A"));
     }
 }
