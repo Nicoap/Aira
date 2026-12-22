@@ -32,8 +32,8 @@ use aira_core::models::{
     RemoteAction, RemoteCollection, RemoteTargetKind, SearchResults,
 };
 use aira_core::lyrics::{
-    load_cached, parse_for_provider, save_cached, translated_caption_url, LyricsDocument,
-    LyricsProviderId, LyricsService,
+    is_timed_document, load_cached_with_source, parse_for_provider, save_cached_with_source,
+    translated_caption_url, LyricsDocument, LyricsProviderId, LyricsService,
 };
 use aira_core::network;
 use aira_core::ratings::{self, AccountProfileInfo};
@@ -4590,6 +4590,7 @@ enum UiEvent {
     LyricsCache {
         track_id: String,
         provider: LyricsProviderId,
+        source_provider: LyricsProviderId,
         raw: String,
         doc: LyricsDocument,
     },
@@ -7766,7 +7767,7 @@ impl AppState {
     }
 
     fn apply_lyrics_document_internal(doc: &LyricsDocument) -> (bool, Vec<LyricDisplayLine>) {
-        let synced = doc.sync_type != "UNSYNCED" && !doc.lines.is_empty();
+        let synced = is_timed_document(doc);
         if !synced {
             return (false, Vec::new());
         }
@@ -7833,8 +7834,9 @@ impl AppState {
         let (seconds, fraction) = rest.split_once('.')?;
         let minutes: u64 = minutes.parse().ok()?;
         let seconds: u64 = seconds.parse().ok()?;
-        let fraction: u64 = fraction.parse().ok()?;
-        let millis = match fraction.to_string().len() {
+        let fraction_digits: String = fraction.chars().take(3).collect();
+        let fraction: u64 = fraction_digits.parse().ok()?;
+        let millis = match fraction_digits.len() {
             1 => fraction * 100,
             2 => fraction * 10,
             _ => fraction,
@@ -7938,13 +7940,21 @@ impl AppState {
             String::new()
         };
         let bypass_cache = provider == LyricsProviderId::Youtube && !translation_lang.is_empty();
+        let mut cached_plain = false;
         if !bypass_cache {
-            if let Ok(Some(doc)) = load_cached(&self.store, &track.id, provider) {
+            if let Ok(Some((doc, source))) = load_cached_with_source(&self.store, &track.id, provider) {
+                let meta = lyrics_meta(&doc, source.unwrap_or(provider), &self.settings.content.language);
                 ui.set_lyrics_loading(false);
                 ui.set_lyrics_text(document_text(&doc).into());
-                let meta = lyrics_meta(&doc, provider, &self.settings.content.language);
                 self.apply_lyrics_document(ui, &doc, &meta);
-                return;
+                if is_timed_document(&doc) {
+                    return;
+                }
+                // A cached plain-text row may be stale (LRCLIB often has several records for
+                // one song and older builds cached a plain-only upload even when a synced row
+                // exists). Show it immediately as a fallback, but still ask the network for a
+                // synced source and upgrade the cache/UI if one is found.
+                cached_plain = true;
             }
         }
         let catalog = self.catalog.clone();
@@ -7962,12 +7972,19 @@ impl AppState {
             )
             .await;
             match fetched {
-                Ok((doc, raw)) => {
-                    let meta = lyrics_meta(&doc, provider, &lyrics_lang);
+                Ok(fetched) => {
+                    let FetchedLyrics { doc, raw, provider: source_provider } = fetched;
+                    if cached_plain && !is_timed_document(&doc) {
+                        // No synced source anywhere: keep the already-visible cached plain
+                        // lyrics instead of resetting the pane/scroll position.
+                        return;
+                    }
+                    let meta = lyrics_meta(&doc, source_provider, &lyrics_lang);
                     if !bypass_cache {
                         let _ = tx.send(UiEvent::LyricsCache {
                             track_id: track.id.clone(),
                             provider,
+                            source_provider,
                             raw,
                             doc: doc.clone(),
                         });
@@ -7984,6 +8001,9 @@ impl AppState {
                     });
                 }
                 Err(e) => {
+                    if cached_plain {
+                        return;
+                    }
                     let _ = tx.send(UiEvent::Lyrics {
                         seq,
                         result: Err(format!("{e:#}")),
@@ -11331,8 +11351,15 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::LyricsCache { track_id, provider, raw, doc } => {
-                let _ = save_cached(&self.store, &track_id, provider, &raw, &doc);
+            UiEvent::LyricsCache { track_id, provider, source_provider, raw, doc } => {
+                let _ = save_cached_with_source(
+                    &self.store,
+                    &track_id,
+                    provider,
+                    source_provider,
+                    &raw,
+                    &doc,
+                );
                 self.lyrics_cache_bytes = self
                     .store
                     .lyrics_cache_stats()
@@ -14416,13 +14443,20 @@ fn lyrics_meta(doc: &LyricsDocument, provider: LyricsProviderId, locale: &str) -
     format!("{sync} · {prov}")
 }
 
+#[derive(Debug)]
+struct FetchedLyrics {
+    doc: LyricsDocument,
+    raw: String,
+    provider: LyricsProviderId,
+}
+
 async fn fetch_lyrics_document(
     catalog: &Catalog,
     track: &Track,
     preferred: LyricsProviderId,
     subtitle_lang: &str,
     translation_lang: &str,
-) -> anyhow::Result<(LyricsDocument, String)> {
+) -> anyhow::Result<FetchedLyrics> {
     let service = LyricsService::new()?;
     let mut order = vec![preferred];
     for alt in [
@@ -14435,43 +14469,58 @@ async fn fetch_lyrics_document(
         }
     }
     let mut last_err: Option<anyhow::Error> = None;
+    let mut plain_fallback: Option<FetchedLyrics> = None;
     for provider in order {
-        match provider {
-            LyricsProviderId::Youtube => {
-                let attempt = match catalog.caption_url(&track.id, subtitle_lang).await {
-                    Ok(Some(url)) => {
-                        let url = if translation_lang.trim().is_empty() {
-                            url
-                        } else {
-                            translated_caption_url(&url, translation_lang)
-                        };
-                        service.fetch_youtube_captions_from_url(&url).await
+        let attempt: anyhow::Result<Option<(LyricsDocument, String)>> = match provider {
+            LyricsProviderId::Youtube => match catalog.caption_url(&track.id, subtitle_lang).await {
+                Ok(Some(url)) => {
+                    let url = if translation_lang.trim().is_empty() {
+                        url
+                    } else {
+                        translated_caption_url(&url, translation_lang)
+                    };
+                    match service.fetch_youtube_captions_from_url(&url).await {
+                        Ok(doc) if !doc.is_empty() => {
+                            let raw = serde_json::to_string(&doc).unwrap_or_default();
+                            Ok(Some((doc, raw)))
+                        }
+                        Ok(_) => Ok(None),
+                        Err(e) => Err(e),
                     }
-                    Ok(None) => Err(anyhow::anyhow!("YouTube captions are not available")),
-                    Err(e) => Err(e),
-                };
-                match attempt {
-                    Ok(doc) if !doc.is_empty() => {
-                        let raw = serde_json::to_string(&doc).unwrap_or_default();
-                        return Ok((doc, raw));
-                    }
-                    Ok(_) => {}
-                    Err(e) => last_err = Some(e),
                 }
-            }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            },
             _ => match service.fetch_raw(track, provider).await {
                 Ok(Some(raw)) => {
                     let doc = parse_for_provider(&raw, provider);
-                    if !doc.is_empty() {
-                        return Ok((doc, raw));
+                    if doc.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some((doc, raw)))
                     }
                 }
-                Ok(None) => {}
-                Err(e) => last_err = Some(e),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
             },
+        };
+        match attempt {
+            Ok(Some((doc, raw))) => {
+                let fetched = FetchedLyrics { doc, raw, provider };
+                if is_timed_document(&fetched.doc) {
+                    return Ok(fetched);
+                }
+                // A plain-only source is only a fallback: keep trying the remaining
+                // providers so a timed source wins whenever one exists.
+                if plain_fallback.is_none() {
+                    plain_fallback = Some(fetched);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Lyrics not found")))
+    plain_fallback.ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("Lyrics not found")))
 }
 
 fn now_artist_line(track: &Track, locale: &str) -> String {
@@ -15582,6 +15631,29 @@ mod tests {
             (62_345, "two".to_string()),
         ]);
         assert!(AppState::parse_rich_sync_words("no timestamps").is_empty());
+        // Fractional seconds are decimal digits, not an integer: leading zeroes must count.
+        let ms = AppState::parse_rich_sync_words("<00:01.010>ten <00:02.050>fifty <00:03.005>five");
+        assert_eq!(ms, vec![
+            (1_010, "ten".to_string()),
+            (2_050, "fifty".to_string()),
+            (3_005, "five".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn lyrics_meta_reports_synced_rich_and_unsynced_in_both_locales() {
+        let line = aira_core::lyrics::parse_synced_lyrics("[00:01.00]Hello");
+        let rich = aira_core::lyrics::parse_synced_lyrics("[00:01.00]<00:01.00>Hello <00:02.00>world");
+        let plain = aira_core::lyrics::parse_unsynced_lyrics("Hello\nworld");
+        assert_eq!(lyrics_meta(&line, LyricsProviderId::Lrclib, "ru-RU"), "Синхронизировано · LRCLIB");
+        assert_eq!(lyrics_meta(&rich, LyricsProviderId::Lrclib, "ru-RU"), "Подробная синхронизация · LRCLIB");
+        assert_eq!(lyrics_meta(&plain, LyricsProviderId::Lrclib, "ru-RU"), "Без синхронизации · LRCLIB");
+        assert_eq!(lyrics_meta(&line, LyricsProviderId::Lrclib, "en-US"), "Synced · LRCLIB");
+        assert_eq!(lyrics_meta(&rich, LyricsProviderId::Lrclib, "en-US"), "Rich synced · LRCLIB");
+        assert_eq!(lyrics_meta(&plain, LyricsProviderId::Lrclib, "en-US"), "Unsynced · LRCLIB");
+        assert!(is_timed_document(&line));
+        assert!(is_timed_document(&rich));
+        assert!(!is_timed_document(&plain));
     }
 
     #[test]

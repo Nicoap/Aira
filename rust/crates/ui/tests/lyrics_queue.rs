@@ -16,8 +16,8 @@ use aira_ui::{
 };
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{
-    ComponentHandle, Image, LogicalPosition, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer,
-    VecModel,
+    ComponentHandle, Image, LogicalPosition, LogicalSize, Model, ModelRc, Rgba8Pixel,
+    SharedPixelBuffer, VecModel,
 };
 
 static BACKEND: Once = Once::new();
@@ -714,4 +714,80 @@ fn lyrics_and_queue_render_interact_and_drag_reorder_headlessly() {
             "queue content must not bleed into SidePane right padding at y={y}: {p:?}"
         );
     }
+
+    lyrics_status_checks(&ui);
+}
+
+fn lyrics_status_checks(ui: &AppWindow) {
+    ui.set_np_tab("lyrics".into());
+    ui.set_show_fullscreen_lyrics(false);
+    ui.set_now_visible(true);
+    let timed_lines: Vec<LyricLineItem> = (0..6)
+        .map(|i| {
+            plain_line(
+                1_000 + i * 1_500,
+                &format!("Строка синхронного текста номер {}", i + 1),
+            )
+        })
+        .collect();
+    ui.set_lyrics_loading(false);
+    ui.set_lyrics_lines(ModelRc::new(VecModel::from(timed_lines)));
+    ui.set_lyrics_text("".into());
+    ui.set_lyrics_meta("Синхронизировано · LRCLIB".into());
+    ui.set_lyrics_active(1);
+    ui.set_lyrics_time_ms(2_600);
+    advance(ui.window(), 600);
+    dump(ui, "lyrics_status_timed_ru.png");
+
+    assert_eq!(ui.get_lyrics_meta(), "Синхронизировано · LRCLIB");
+    assert_eq!(ui.get_lyrics_active(), 1);
+    assert_eq!(ui.get_lyrics_lines().row_count(), 6);
+    let (w, h, timed_px) = snapshot(ui);
+    let (sx0, sx1, sy0, sy1) = surface_bounds(&timed_px, w, h).expect("SidePane surface");
+    let lyrics_top = sy0 + 64 + 1 + 36;
+    let lyrics_bottom = sy1 + 1;
+    let lyrics_x0 = sx0 + 1;
+    let (timed_bright, timed_dim, _) =
+        region_counts(w, &timed_px, lyrics_x0, sx1, lyrics_top, lyrics_bottom);
+    assert!(
+        timed_bright > 30,
+        "active timed line must be bright white, got {timed_bright}"
+    );
+    assert!(
+        timed_dim > 200,
+        "other timed lines must stay dimmed, got {timed_dim}"
+    );
+
+    // Plain unsynced fallback uses the scrollable text branch with an honest status header.
+    ui.set_lyrics_lines(ModelRc::new(VecModel::from(Vec::<LyricLineItem>::new())));
+    ui.set_lyrics_text(
+        "Первая строка обычного текста\nВторая строка обычного текста\nТретья строка".into(),
+    );
+    ui.set_lyrics_meta("Без синхронизации · LRCLIB".into());
+    ui.set_lyrics_active(-1);
+    ui.set_lyrics_time_ms(0);
+    advance(ui.window(), 400);
+    dump(ui, "lyrics_status_plain_ru.png");
+    assert_eq!(ui.get_lyrics_meta(), "Без синхронизации · LRCLIB");
+    assert_eq!(ui.get_lyrics_lines().row_count(), 0);
+    let (w, _h, plain_px) = snapshot(ui);
+    let (plain_bright, _, _) =
+        region_counts(w, &plain_px, lyrics_x0, sx1, lyrics_top, lyrics_bottom);
+    assert!(
+        plain_bright > 30,
+        "plain lyrics text must render bright, got {plain_bright}"
+    );
+    let diff = region_diff(
+        w,
+        &timed_px,
+        &plain_px,
+        lyrics_x0,
+        sx1,
+        lyrics_top,
+        lyrics_bottom,
+    );
+    assert!(
+        diff > 2_000,
+        "timed list and plain text states must be visually distinct, diff={diff}"
+    );
 }
