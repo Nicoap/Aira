@@ -2,6 +2,7 @@ slint::include_modules!();
 
 pub mod motion;
 pub mod motion_host;
+pub mod visualizer;
 pub mod wave;
 
 /// Scroll offset (positive pixels scrolled down from the top, clamped to the scroll range)
@@ -36,8 +37,12 @@ pub fn queue_drop_slot(from: usize, dy: f32, row_h: f32, len: usize) -> usize {
 /// a 33-point approximation of the 48-point wave spanning `flare + corner` (35 dp) inset on
 /// both sides, tapered to the bottom edge at both ends. While playing the wave scrolls with
 /// `phase` and reaches the Kotlin 4.5 dp amplitude; paused tracks keep a subtle 1.15 dp arc;
-/// with no track the line is flat along the bottom edge. The host feeds this a synthetic
-/// playback-driven phase until real WASAPI/audio levels are wired across the Slint boundary.
+/// with no track the line is flat along the bottom edge.
+///
+/// Legacy synthetic geometry (scrolls with `phase`): kept for the seek-bar regression
+/// fixtures and old tests. The live island now uses
+/// [`visualizer::island_wave_silhouette`] / [`visualizer::island_wave_edge`] driven by real
+/// captured Aira audio (see `visualizer.rs`).
 pub fn island_wave_path(
     width: f32,
     height: f32,

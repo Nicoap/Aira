@@ -6092,6 +6092,9 @@ export component AppWindow inherits Window {
     // Dynamic Island expansion behavior (old Java Preferences islandExpandOnHover), edited in
     // Settings now instead of a pill on the island itself.
     in-out property <bool> island-expand-on-hover: true;
+    // Dynamic Island audio visualizer style ("wave" | "bars" | "pulse" | "off"), persisted in
+    // settings and edited in Settings -> Theme -> Mini player. Reacts to real Aira audio.
+    in-out property <string> island-visualizer-style: "wave";
 
     // ---- Existing host API ----
     in-out property <string> search-text;
@@ -9202,6 +9205,15 @@ export component AppWindow inherits Window {
                                         show-switch: true;
                                         checked <=> root.island-expand-on-hover;
                                         toggled(v) => { root.setting-changed("island-expand-on-hover", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Island visualizer");
+                                        subtitle: root.island-visualizer-style == "bars" ? @tr("Spectrum bars: live EQ hanging from the bottom edge") : (root.island-visualizer-style == "pulse" ? @tr("Pulse halo: rings around the vinyl swell with the beat") : (root.island-visualizer-style == "off" ? @tr("Off: static island edge") : @tr("Wave: bottom edge follows Aira's real audio")));
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "island-visualizer-style"; root.dlg-title = @tr("Island visualizer");
+    root.dlg-message = ""; root.dlg-selected = root.island-visualizer-style; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Wave"), value: "wave" }, { label: @tr("Spectrum bars"), value: "bars" }, { label: @tr("Pulse halo"), value: "pulse" }, { label: @tr("Off"), value: "off" }]; root.dlg-visible = true;
+}
                                     }
                                     SettingRow {
                                         title: @tr("Reset theme");
@@ -12792,6 +12804,9 @@ component VinylDisc inherits Rectangle {
     in property <float> label-scale: 0.46;
     in property <color> accent: Theme.primary;
     in property <color> label-ink: #0B0A10;
+    // Pulse visualizer: real-audio level and bass push the accent halo rings behind the disc.
+    in property <float> pulse: 0.0;
+    in property <float> pulse-bass: 0.0;
 
     width: root.disc-size;
     height: root.disc-size;
@@ -12804,6 +12819,31 @@ component VinylDisc inherits Rectangle {
         interval: 16ms;
         running: root.playing;
         triggered => { root.spin = Math.mod(root.spin + 3.2, 360.0); }
+    }
+
+    // Audio-reactive halo (Pulse style). Hidden in every other style because the host pushes
+    // pulse 0 there; sizes stay inside the island window in both compact and expanded layouts.
+    Rectangle {
+        visible: root.pulse > 0.01 || root.pulse-bass > 0.01;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.disc-size + 6px + 10px * root.pulse-bass;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: 1.5px;
+        border-color: root.accent.with-alpha(0.12 + 0.58 * root.pulse);
+    }
+    Rectangle {
+        visible: root.pulse > 0.01;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.disc-size + 2px + 5px * root.pulse;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.accent.with-alpha(0.04 + 0.12 * root.pulse);
+        border-width: 1px;
+        border-color: root.accent.with-alpha(0.08 + 0.38 * root.pulse);
     }
 
     Rectangle {
@@ -12960,6 +13000,12 @@ export component IslandWindow inherits Window {
     // Open bottom-edge contours stroked with the theme accent over the filled silhouette.
     in property <string> edge-path-compact: "";
     in property <string> edge-path-expanded: "";
+    // Spectrum bars (Bars visualizer) hanging from the bottom edge into the 8 px wave margin.
+    in property <string> bars-path-compact: "";
+    in property <string> bars-path-expanded: "";
+    // Real-audio pulse halo intensity and bass (Pulse visualizer), 0 in every other style.
+    in property <float> pulse-level: 0.0;
+    in property <float> pulse-bass: 0.0;
     // Localized island label (Kotlin island_nothing_playing). Hover/click behavior is configured
     // in app Settings (island-expand-on-hover) and pushed into hover-mode by the host.
     out property <string> empty-label: @tr("Nothing playing");
@@ -13154,6 +13200,27 @@ export component IslandWindow inherits Window {
             opacity: root.expanded-alpha;
         }
 
+        // Spectrum bars (Bars visualizer): accent bars hang from the flat bottom edge into the
+        // 8 px margin, so they never cover the compact title or the expanded controls.
+        Path {
+            visible: root.bars-path-compact != "" && root.morph < 0.999;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 264.0; viewbox-height: 44.0;
+            fit: ImageFit.fill;
+            commands: root.bars-path-compact;
+            fill: root.accent-color;
+            opacity: root.compact-alpha * (root.is-playing ? 0.95 : 0.0);
+        }
+        Path {
+            visible: root.bars-path-expanded != "" && root.morph > 0.001;
+            x: 0; y: 0; width: 100%; height: 100%;
+            viewbox-width: 424.0; viewbox-height: 186.0;
+            fit: ImageFit.fill;
+            commands: root.bars-path-expanded;
+            fill: root.accent-color;
+            opacity: root.expanded-alpha * (root.is-playing ? 0.95 : 0.0);
+        }
+
         // ---- Compact capsule content (fixed 264x36, fades out during the morph) ----
         // Explicit positions (Kotlin Row padding 19/17 + cover 22 + gap 9 + title + gap 9 +
         // vinyl 24) instead of nested stretch layouts, so the title never collapses to 0 width.
@@ -13194,6 +13261,8 @@ export component IslandWindow inherits Window {
                 playing: root.is-playing && root.has-track && !root.loading && root.shown;
                 accent: root.accent-color;
                 label-ink: root.bg-color;
+                pulse: root.pulse-level;
+                pulse-bass: root.pulse-bass;
             }
         }
 
@@ -13236,6 +13305,8 @@ export component IslandWindow inherits Window {
                         playing: root.is-playing && root.has-track && !root.loading && root.shown;
                         accent: root.accent-color;
                         label-ink: root.bg-color;
+                        pulse: root.pulse-level;
+                        pulse-bass: root.pulse-bass;
                     }
                     MarqueeText {
                         x: 76px; y: 11px;

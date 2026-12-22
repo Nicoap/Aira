@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_visualizer;
 mod background;
 mod browser_login;
 mod localization;
@@ -49,10 +50,12 @@ use aira_core::{
     CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
+use aira_ui::visualizer::{
+    self, VisualFrame, VisualizerStyle, SPECTRUM_BANDS, WAVE_POINTS,
+};
 use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
-    island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
-    GenreChip, HomeRowItem, IslandWindow,
+    AccountItem, AppWindow, CardItem, CheckOption, GenreChip, HomeRowItem, IslandWindow,
     LyricLineItem, LyricWordItem, RemixEffectItem, TrayPopupWindow,
 };
 use slint::{
@@ -1017,6 +1020,9 @@ fn main() -> anyhow::Result<()> {
         background_save_at: None,
         island_wave_timer: None,
         island_wave_cache: None,
+        island_visualizer: VisualFrame::default(),
+        island_visualizer_last_tick: None,
+        island_audio_capture: None,
         lyrics_cache_bytes,
         cache_ui_dirty: false,
         recorded_queue_albums: HashSet::new(),
@@ -1164,7 +1170,6 @@ fn main() -> anyhow::Result<()> {
         island_open: false,
         island_expanded: false,
         island_shrink_at: None,
-        island_wave_phase: 0.0,
         pending_update_url: String::new(),
         update_status_key: "update_up_to_date".to_string(),
         update_status_arg: String::new(),
@@ -1338,16 +1343,16 @@ fn main() -> anyhow::Result<()> {
         );
         background_timer.stop();
     }
-    // Fast timer for the Dynamic Island bottom waveform so its synthetic playback phase
-    // advances smoothly (~25 fps, close to Kotlin AudioVisualizer's 28 ms capture loop) while
-    // the rest of the player UI stays on the 100 ms integration tick. Only runs while the
-    // island is open and playing; stopped otherwise.
+    // Fast timer for the Dynamic Island visualizer (~30 fps). Reads the real WASAPI
+    // process-loopback analysis of Aira's own audio, drops/blends envelope values and pushes
+    // geometry props. Only runs while the island is open, playing and the style is reactive;
+    // capture thread and timer are stopped otherwise.
     let island_wave_timer = slint::Timer::default();
     {
         let state_timer = Rc::downgrade(&state);
         island_wave_timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(40),
+            Duration::from_millis(33),
             move || {
                 if let Some(state) = state_timer.upgrade() {
                     state.borrow_mut().tick_island_wave();
@@ -1806,6 +1811,11 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_blur_player_background(settings.appearance.blur_player_background);
     ui.set_blur_fullscreen_lyrics(settings.appearance.blur_fullscreen_lyrics);
     ui.set_island_expand_on_hover(settings.desktop.mini_player.island_expand_on_hover);
+    ui.set_island_visualizer_style(
+        VisualizerStyle::from_code(&settings.desktop.mini_player.island_visualizer_style)
+            .code()
+            .into(),
+    );
     ui.set_discord_enabled(settings.discord.rich_presence_enabled);
     ui.set_discord_button_1_label(settings.discord.button_one_label.clone().into());
     ui.set_discord_button_1_url(settings.discord.button_one_url.clone().into());
@@ -5512,7 +5522,7 @@ struct AppState {
     background_pending_spec: Option<(String, f32, f32)>,
     background_error_reported: Option<String>,
     island_wave_timer: Option<slint::Timer>,
-    island_wave_cache: Option<(u32, bool, bool)>,
+    island_wave_cache: Option<IslandWaveCacheKey>,
     lyrics_cache_bytes: u64,
     cache_ui_dirty: bool,
     recorded_queue_albums: HashSet<String>,
@@ -5672,7 +5682,12 @@ struct AppState {
     island_open: bool,
     island_expanded: bool,
     island_shrink_at: Option<Instant>,
-    island_wave_phase: f32,
+    /// Browser-independent blend of real WASAPI process-loopback analysis frames (attack/release).
+    island_visualizer: VisualFrame,
+    island_visualizer_last_tick: Option<Instant>,
+    /// Aira-only WASAPI process-loopback capture worker; exists only while the island is
+    /// visible, playing and the selected visualizer style is reactive.
+    island_audio_capture: Option<audio_visualizer::AudioCapture>,
     pending_update_url: String,
     update_status_key: String,
     update_status_arg: String,
@@ -5732,6 +5747,42 @@ const ISLAND_EXPANDED_HEIGHT: f32 = 186.0;
 const ISLAND_ANIMATION_MS: u64 = 320;
 const ISLAND_SHRINK_GRACE_MS: u64 = 80;
 const ISLAND_SHRINK_DELAY_MS: u64 = ISLAND_ANIMATION_MS + ISLAND_SHRINK_GRACE_MS;
+
+/// Cache key for the island visualizer path props so repeated `sync_island` calls (100 ms
+/// tick) and idle frames do not recompute/re-tessellate identical geometry. Quantized to raw
+/// f32 bits of the blended frame; `island_visualizer` is pruned to exact zero when idle.
+#[derive(Clone, PartialEq, Eq)]
+struct IslandWaveCacheKey {
+    style: VisualizerStyle,
+    playing: bool,
+    has_track: bool,
+    level_bits: u32,
+    bass_bits: u32,
+    bands_bits: [u32; SPECTRUM_BANDS],
+    wave_bits: [u32; WAVE_POINTS],
+}
+
+impl IslandWaveCacheKey {
+    fn new(style: VisualizerStyle, playing: bool, has_track: bool, frame: &VisualFrame) -> Self {
+        let mut bands_bits = [0u32; SPECTRUM_BANDS];
+        for (dst, v) in bands_bits.iter_mut().zip(frame.bands.iter()) {
+            *dst = v.to_bits();
+        }
+        let mut wave_bits = [0u32; WAVE_POINTS];
+        for (dst, v) in wave_bits.iter_mut().zip(frame.wave.iter()) {
+            *dst = v.to_bits();
+        }
+        Self {
+            style,
+            playing,
+            has_track,
+            level_bits: frame.level.to_bits(),
+            bass_bits: frame.bass.to_bits(),
+            bands_bits,
+            wave_bits,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IslandPlacement {
@@ -6204,66 +6255,84 @@ impl AppState {
         );
     }
 
-    /// Update the compact/expanded bottom-edge waveform polylines from the current phase.
+    /// Selected island visualizer style from persisted settings (unknown -> Wave).
+    fn island_visualizer_style(&self) -> VisualizerStyle {
+        VisualizerStyle::from_code(&self.settings.desktop.mini_player.island_visualizer_style)
+    }
+
+    /// Push the selected visualizer's geometry/levels to the island. Wave: real-audio
+    /// silhouette + accent edge; Bars: flat silhouette + spectrum bars; Pulse: flat silhouette
+    /// + halo levels around the vinyl; Off: static flat edge. All modes go flat/empty when
+    /// paused, silent or without a track.
     fn push_island_wave(&mut self, island: &IslandWindow, playing: bool, has_track: bool) {
-        let wave_key = (self.island_wave_phase.to_bits(), playing, has_track);
-        if self.island_wave_cache == Some(wave_key) {
+        let style = self.island_visualizer_style();
+        let active = if playing {
+            self.island_visualizer
+        } else {
+            VisualFrame::default()
+        };
+        let wave_key = IslandWaveCacheKey::new(style, playing, has_track, &active);
+        if self.island_wave_cache.as_ref() == Some(&wave_key) {
             return;
         }
         self.island_wave_cache = Some(wave_key);
-        island.set_silhouette_path_compact(
-            island_silhouette_path(
-                ISLAND_COMPACT_WIDTH,
-                ISLAND_COMPACT_HEIGHT,
-                self.island_wave_phase,
-                playing,
-                has_track,
-            )
-            .into(),
+        let props = visualizer::island_visual_props(
+            style,
+            (ISLAND_COMPACT_WIDTH, ISLAND_COMPACT_HEIGHT),
+            (ISLAND_EXPANDED_WIDTH, ISLAND_EXPANDED_HEIGHT),
+            &active,
+            playing,
         );
-        island.set_silhouette_path_expanded(
-            island_silhouette_path(
-                ISLAND_EXPANDED_WIDTH,
-                ISLAND_EXPANDED_HEIGHT,
-                self.island_wave_phase,
-                playing,
-                has_track,
-            )
-            .into(),
-        );
-        island.set_edge_path_compact(
-            island_bottom_edge_path(
-                ISLAND_COMPACT_WIDTH,
-                ISLAND_COMPACT_HEIGHT,
-                self.island_wave_phase,
-                playing,
-                has_track,
-            )
-            .into(),
-        );
-        island.set_edge_path_expanded(
-            island_bottom_edge_path(
-                ISLAND_EXPANDED_WIDTH,
-                ISLAND_EXPANDED_HEIGHT,
-                self.island_wave_phase,
-                playing,
-                has_track,
-            )
-            .into(),
-        );
+        island.set_silhouette_path_compact(props.silhouette_compact.into());
+        island.set_silhouette_path_expanded(props.silhouette_expanded.into());
+        island.set_edge_path_compact(props.edge_compact.into());
+        island.set_edge_path_expanded(props.edge_expanded.into());
+        island.set_bars_path_compact(props.bars_compact.into());
+        island.set_bars_path_expanded(props.bars_expanded.into());
+        island.set_pulse_level(props.pulse_level);
+        island.set_pulse_bass(props.pulse_bass);
     }
 
-    /// Advance the synthetic waveform phase while the island is visible and playing.
+    fn ensure_island_capture(&mut self) {
+        if self.island_audio_capture.is_none() {
+            self.island_audio_capture = Some(audio_visualizer::AudioCapture::start());
+        }
+    }
+
+    fn stop_island_capture(&mut self) {
+        // Dropping joins the worker (~25 ms worst case) and zeroes its shared frame.
+        self.island_audio_capture = None;
+        self.island_visualizer = VisualFrame::default();
+        self.island_visualizer_last_tick = None;
+    }
+
+    /// ~30 fps visualizer tick: read the latest real-audio analysis frame, blend attack/release
+    /// (fast rise, smooth drop to idle when capture is unavailable/silent) and update paths.
     fn tick_island_wave(&mut self) {
         let Some(island) = self.island.clone() else {
             return;
         };
         let has_track = self.current_track.is_some();
         let playing = island_playing(self.last_is_playing, has_track);
-        if playing && self.island_open {
-            self.island_wave_phase = (self.island_wave_phase + 0.374).rem_euclid(std::f32::consts::TAU);
-            self.push_island_wave(&island, playing, has_track);
+        let style = self.island_visualizer_style();
+        if !playing || !self.island_open || !style.is_reactive() {
+            return;
         }
+        self.ensure_island_capture();
+        let raw = self
+            .island_audio_capture
+            .as_ref()
+            .map(|capture| capture.latest())
+            .unwrap_or_default();
+        let now = Instant::now();
+        let dt = self
+            .island_visualizer_last_tick
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.033)
+            .clamp(0.0, 0.2);
+        self.island_visualizer_last_tick = Some(now);
+        self.island_visualizer.blend(&raw, dt);
+        self.push_island_wave(&island, true, has_track);
     }
 
     // ---- Material You wave progress bars (all playback seek bars share one clock + ticker) ----
@@ -6581,8 +6650,23 @@ impl AppState {
     }
 
     fn sync_island_wave_timer(&mut self) {
-        let playing = island_playing(self.last_is_playing, self.current_track.is_some());
-        let should_run = self.island_open && playing;
+        let has_track = self.current_track.is_some();
+        let playing = island_playing(self.last_is_playing, has_track);
+        let style = self.island_visualizer_style();
+        // Only run audio capture + the 30 fps timer while the island is visible, playing and
+        // the style actually animates; otherwise join the capture worker and settle to idle.
+        let should_run = self.island_open && playing && style.is_reactive();
+        if should_run {
+            self.ensure_island_capture();
+        } else {
+            let had_capture = self.island_audio_capture.is_some();
+            self.stop_island_capture();
+            if had_capture && self.island_open {
+                if let Some(island) = self.island.clone() {
+                    self.push_island_wave(&island, false, has_track);
+                }
+            }
+        }
         if let Some(timer) = &self.island_wave_timer {
             if should_run {
                 if !timer.running() {
@@ -7424,6 +7508,24 @@ impl AppState {
                 ui.set_island_expand_on_hover(bool_val);
                 if let Some(island) = self.island.clone() {
                     island.set_hover_mode(bool_val);
+                }
+            }
+            "island-visualizer-style" => {
+                let style = VisualizerStyle::from_code(value);
+                self.settings.desktop.mini_player.island_visualizer_style =
+                    style.code().to_string();
+                let _ = self
+                    .store
+                    .set_setting("island_visualizer_style", style.code());
+                ui.set_island_visualizer_style(style.code().into());
+                self.island_wave_cache = None;
+                let has_track = self.current_track.is_some();
+                let playing = island_playing(self.last_is_playing, has_track);
+                self.sync_island_wave_timer();
+                if self.island_open {
+                    if let Some(island) = self.island.clone() {
+                        self.push_island_wave(&island, playing, has_track);
+                    }
                 }
             }
             "stats-range" => {
@@ -16530,6 +16632,38 @@ mod tests {
         assert!(!island_playing(true, false));
         assert!(!island_playing(false, true));
         assert!(!island_playing(false, false));
+    }
+
+    #[test]
+    fn island_visualizer_is_real_audio_and_style_selectable() {
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        let main = include_str!("main.rs");
+        // Persisted style selector in Settings -> Theme -> Mini player.
+        assert!(src.contains("in-out property <string> island-visualizer-style: \"wave\";"));
+        assert!(src.contains("title: @tr(\"Island visualizer\");"));
+        assert!(src.contains("root.dlg-section = \"island-visualizer-style\";"));
+        assert!(src.contains(
+            "root.dlg-options = [{ label: @tr(\"Wave\"), value: \"wave\" }, { label: @tr(\"Spectrum bars\"), value: \"bars\" }, { label: @tr(\"Pulse halo\"), value: \"pulse\" }, { label: @tr(\"Off\"), value: \"off\" }];"
+        ));
+        // Bars overlay and Pulse halo props are rendered by the island window.
+        assert!(src.contains("in property <string> bars-path-compact: \"\";"));
+        assert!(src.contains("in property <string> bars-path-expanded: \"\";"));
+        assert!(src.contains("in property <float> pulse-level: 0.0;"));
+        assert!(src.contains("in property <float> pulse-bass: 0.0;"));
+        assert!(src.contains("commands: root.bars-path-compact;"));
+        assert!(src.contains("commands: root.bars-path-expanded;"));
+        assert!(src.contains("pulse: root.pulse-level;"));
+        assert!(src.contains("pulse-bass: root.pulse-bass;"));
+        // Host wiring: real WASAPI process-loopback capture + style dispatch, no synthetic phase.
+        assert!(main.contains("audio_visualizer::AudioCapture::start()"));
+        assert!(main.contains("visualizer::island_visual_props("));
+        assert!(main.contains("\"island-visualizer-style\" =>"));
+        assert!(main.contains("self.island_visualizer.blend(&raw, dt)"));
+        assert!(main.contains("if self.island_open && playing && style.is_reactive()") || main.contains("let should_run = self.island_open && playing && style.is_reactive();"));
+        let synthetic_phase = format!("island_wave_{}", "phase");
+        assert!(!main.contains(&synthetic_phase), "synthetic island phase must be gone");
+        let legacy_silhouette = format!("island_silhouette_{}", "path(");
+        assert!(!main.contains(&legacy_silhouette), "synthetic silhouette call must be gone");
     }
 
     #[test]

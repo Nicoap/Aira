@@ -1982,3 +1982,28 @@ msgstr "Тише"
 
 msgid "Volume up"
 msgstr "Громче"
+
+# Dynamic Island visualizer styles
+msgid "Island visualizer"
+msgstr "Визуализатор острова"
+
+msgid "Wave"
+msgstr "Волна"
+
+msgid "Spectrum bars"
+msgstr "Спектр (столбики)"
+
+msgid "Pulse halo"
+msgstr "Пульс вокруг винила"
+
+msgid "Wave: bottom edge follows Aira's real audio"
+msgstr "Волна: нижний край повторяет реальный звук Aira"
+
+msgid "Spectrum bars: live EQ hanging from the bottom edge"
+msgstr "Спектр: живые столбики эквалайзера у нижнего края"
+
+msgid "Pulse halo: rings around the vinyl swell with the beat"
+msgstr "Пульс: кольца вокруг винила пульсируют в такт басу"
+
+msgid "Off: static island edge"
+msgstr "Выкл.: статичный край острова"

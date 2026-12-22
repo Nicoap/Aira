@@ -1448,6 +1448,10 @@ pub struct MiniPlayerSettings {
     pub background_color: String,
     /// old `mini_player_accent_color` (default `auto`).
     pub accent_color: String,
+    /// Dynamic Island audio visualizer style: `wave` (default, lower silhouette edge follows
+    /// real Aira audio), `bars` (spectrum bars), `pulse` (accent halo around the vinyl) or
+    /// `off` (static island edge). Unknown values fall back to `wave`.
+    pub island_visualizer_style: String,
 }
 
 impl Default for MiniPlayerSettings {
@@ -1458,6 +1462,7 @@ impl Default for MiniPlayerSettings {
             theme_enabled: false,
             background_color: "auto".to_string(),
             accent_color: "auto".to_string(),
+            island_visualizer_style: "wave".to_string(),
         }
     }
 }
@@ -2131,6 +2136,7 @@ mod tests {
         assert!(!s.desktop.window.maximized);
         assert!(!s.desktop.mini_player.open);
         assert!(s.desktop.mini_player.island_expand_on_hover);
+        assert_eq!(s.desktop.mini_player.island_visualizer_style, "wave");
         assert!(!s.desktop.mini_player.theme_enabled);
         assert_eq!(s.desktop.mini_player.background_color, "auto");
         assert_eq!(s.desktop.mini_player.accent_color, "auto");
@@ -2576,6 +2582,24 @@ mod tests {
     }
 
     #[test]
+    fn island_visualizer_style_defaults_to_wave_and_persists_round_trip() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.desktop.mini_player.island_visualizer_style, "wave");
+        // Older settings JSON without the field keeps the default wave.
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"desktop":{"mini_player":{"island_expand_on_hover":false}}}"#)
+                .expect("legacy settings parse");
+        assert_eq!(legacy.desktop.mini_player.island_visualizer_style, "wave");
+        for style in ["bars", "pulse", "off", "wave"] {
+            let mut s = AppSettings::default();
+            s.desktop.mini_player.island_visualizer_style = style.to_string();
+            let json = serde_json::to_string(&s).expect("serialize");
+            let back: AppSettings = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back.desktop.mini_player.island_visualizer_style, style);
+        }
+    }
+
+    #[test]
     fn partially_invalid_settings_salvage_valid_fields_and_back_up_original() {
         let (store, dir) = temp_store();
         let raw = r##"{
@@ -2602,6 +2626,7 @@ mod tests {
         assert_eq!(saved.account.cookie, "SAPISID=secret");
         assert_eq!(saved.desktop.mini_player.background_color, "#102030");
         assert!(!saved.desktop.mini_player.island_expand_on_hover);
+        assert_eq!(saved.desktop.mini_player.island_visualizer_style, "wave");
         assert_eq!(saved.scrobbling.last_fm.username, "listener");
         assert_eq!(saved.scrobbling.last_fm.session_key, "");
         let status = match &result.status {
