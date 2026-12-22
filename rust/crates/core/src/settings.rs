@@ -48,7 +48,7 @@ pub const EQUALIZER_GAIN_MIN_DB: f32 = -20.0;
 pub const EQUALIZER_GAIN_MAX_DB: f32 = 20.0;
 
 /// Old backend Discord application id (local IPC on desktop; token transport on mobile).
-pub const DISCORD_APPLICATION_ID: &str = "1530792392163328031";
+pub const DISCORD_APPLICATION_ID: &str = "1584959540867239958";
 
 /// SponsorBlock categories understood by the old backend (`SponsorBlockType.toList()` order).
 pub const SPONSORBLOCK_CATEGORIES: [&str; 9] = [

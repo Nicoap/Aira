@@ -24,7 +24,7 @@
 //! ```no_run
 //! use aira_core::discord::{DiscordActivity, DiscordRpc};
 //!
-//! let mut rpc = DiscordRpc::connect("1530792392163328031")?;
+//! let mut rpc = DiscordRpc::connect("1584959540867239958")?;
 //! let activity = DiscordActivity::builder()
 //!     .title("Song title")
 //!     .artists(["Artist One", "Artist Two"])
@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 // ---------------------------------------------------------------------------
 
 /// Discord application id used by Aira's Rich Presence.
-pub const DEFAULT_APPLICATION_ID: &str = "1530792392163328031";
+pub const DEFAULT_APPLICATION_ID: &str = "1584959540867239958";
 
 /// Default small image shown while playing (old Aira default).
 pub const DEFAULT_PLAYING_IMAGE: &str =
@@ -1588,7 +1588,7 @@ mod tests {
 
     #[test]
     fn frame_encode_decode_roundtrip() {
-        let payload = br#"{"v":1,"client_id":"1530792392163328031"}"#[..].to_vec();
+        let payload = br#"{"v":1,"client_id":"1584959540867239958"}"#[..].to_vec();
         let encoded = encode_frame(Opcode::Handshake, &payload).unwrap();
         let decoded = decode_frame(&encoded).unwrap();
         assert_eq!(
@@ -1629,8 +1629,8 @@ mod tests {
 
     #[test]
     fn handshake_payload_shape() {
-        let payload = build_handshake_payload("1530792392163328031");
-        assert_eq!(payload, json!({"v": 1, "client_id": "1530792392163328031"}));
+        let payload = build_handshake_payload("1584959540867239958");
+        assert_eq!(payload, json!({"v": 1, "client_id": "1584959540867239958"}));
     }
 
     #[test]
