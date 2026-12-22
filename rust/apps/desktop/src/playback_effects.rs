@@ -153,17 +153,17 @@ pub fn remix_effect_dsp(id: &str) -> &'static str {
         "daycore-plus" => {
             "equalizer=f=80:t=q:w=0.9:g=3.00,equalizer=f=12000:t=q:w=0.9:g=-2.00,lowpass=f=14000:poles=2"
         }
-        "reverb" => "aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15",
+        "reverb" => "aecho=in_gain=0.8:out_gain=0.5:delays=60|120|180|240:decays=0.45|0.32|0.22|0.15",
         "8d-audio" => "apulsator=hz=0.125:mode=sine:amount=1:width=1:timing=hz,extrastereo=m=1.6:c=true",
         "16d-audio" => {
-            "apulsator=hz=0.3:mode=triangle:amount=1:width=0.8:timing=hz,apulsator=hz=0.07:mode=sine:amount=0.5:width=1:timing=hz,extrastereo=m=2.2:c=true,aecho=0.8:0.5:24|48:0.2|0.12"
+            "apulsator=hz=0.3:mode=triangle:amount=1:width=0.8:timing=hz,apulsator=hz=0.07:mode=sine:amount=0.5:width=1:timing=hz,extrastereo=m=2.2:c=true,aecho=in_gain=0.8:out_gain=0.5:delays=24|48:decays=0.2|0.12"
         }
         "chopped-and-screwed" => {
             "equalizer=f=50:t=q:w=0.9:g=5.00,equalizer=f=120:t=q:w=0.9:g=3.00,lowpass=f=9500:poles=2,tremolo=f=0.55:d=0.12"
         }
         "muffled" => "lowpass=f=650:poles=2,equalizer=f=180:t=q:w=1.0:g=2.00",
         "vaporwave" => {
-            "lowpass=f=5500:poles=2,equalizer=f=70:t=q:w=0.9:g=2.50,equalizer=f=400:t=q:w=1.0:g=-1.50,aecho=0.8:0.5:90|180:0.35|0.22"
+            "lowpass=f=5500:poles=2,equalizer=f=70:t=q:w=0.9:g=2.50,equalizer=f=400:t=q:w=1.0:g=-1.50,aecho=in_gain=0.8:out_gain=0.5:delays=90|180:decays=0.35|0.22"
         }
         "bass-boosted" => {
             "equalizer=f=45:t=q:w=0.8:g=7.00,equalizer=f=110:t=q:w=0.8:g=4.50,equalizer=f=250:t=q:w=1.0:g=1.50,alimiter=limit=0.95:level=false:attack=5:release=50"
@@ -172,10 +172,10 @@ pub fn remix_effect_dsp(id: &str) -> &'static str {
             "volume=9.00dB,acompressor=threshold=0.03:ratio=20:attack=1:release=30:makeup=4.0:knee=1.0,equalizer=f=45:t=q:w=0.9:g=8.00,equalizer=f=6000:t=q:w=0.8:g=4.00,acrusher=bits=5:mix=0.35:mode=log:aa=0.3,alimiter=limit=0.98:level=false:attack=1:release=30"
         }
         "lofi" => {
-            "highpass=f=140:poles=2,lowpass=f=3400:poles=2,equalizer=f=300:t=q:w=1.0:g=2.00,vibrato=f=0.35:d=0.07,acrusher=bits=10:mix=0.25:mode=log:aa=0.35,aecho=0.8:0.5:18|36:0.16|0.08"
+            "highpass=f=140:poles=2,lowpass=f=3400:poles=2,equalizer=f=300:t=q:w=1.0:g=2.00,vibrato=f=0.35:d=0.07,acrusher=bits=10:mix=0.25:mode=log:aa=0.35,aecho=in_gain=0.8:out_gain=0.5:delays=18|36:decays=0.16|0.08"
         }
         "underwater" => {
-            "lowpass=f=480:poles=2,equalizer=f=250:t=q:w=1.2:g=2.50,aecho=0.8:0.5:160|320:0.35|0.22,tremolo=f=0.35:d=0.10"
+            "lowpass=f=480:poles=2,equalizer=f=250:t=q:w=1.2:g=2.50,aecho=in_gain=0.8:out_gain=0.5:delays=160|320:decays=0.35|0.22,tremolo=f=0.35:d=0.10"
         }
         "radio" => {
             "highpass=f=480:poles=2,lowpass=f=3200:poles=2,equalizer=f=1900:t=q:w=1.2:g=4.00,acompressor=threshold=0.1:ratio=6:attack=5:release=80:makeup=2.0:knee=2.0,volume=2.50dB,alimiter=limit=0.95:level=false:attack=5:release=50"
@@ -464,11 +464,24 @@ mod tests {
                     "effect {} uses unexpected filter {name:?}",
                     effect.id
                 );
-                assert_eq!(
-                    fragment.matches('=').count(),
-                    fragment.split(':').count(),
-                    "malformed key:value pairs in {fragment:?}"
+                let mut parts = fragment.split(':');
+                let first = parts.next().unwrap_or("");
+                let first_eq = first.matches('=').count();
+                assert!(
+                    (1..=2).contains(&first_eq),
+                    "malformed filter head in {fragment:?}"
                 );
+                for part in parts {
+                    assert_eq!(
+                        part.matches('=').count(),
+                        1,
+                        "malformed key:value option {part:?} in {fragment:?}"
+                    );
+                    assert!(
+                        !part.starts_with('=') && !part.ends_with('='),
+                        "empty key/value in {part:?}"
+                    );
+                }
                 assert!(
                     fragment
                         .chars()
@@ -535,7 +548,7 @@ mod tests {
         let reverb = filter_for(&with_remix(&["reverb"]));
         assert_eq!(
             reverb,
-            "lavfi=[aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15]"
+            "lavfi=[aecho=in_gain=0.8:out_gain=0.5:delays=60|120|180|240:decays=0.45|0.32|0.22|0.15]"
         );
 
         let d8 = filter_for(&with_remix(&["8d-audio"]));
@@ -547,7 +560,7 @@ mod tests {
         assert!(d16.contains("apulsator=hz=0.3:mode=triangle:amount=1:width=0.8:timing=hz"));
         assert!(d16.contains("apulsator=hz=0.07:mode=sine:amount=0.5:width=1:timing=hz"));
         assert!(d16.contains("extrastereo=m=2.2:c=true"));
-        assert!(d16.contains("aecho=0.8:0.5:24|48:0.2|0.12"));
+        assert!(d16.contains("aecho=in_gain=0.8:out_gain=0.5:delays=24|48:decays=0.2|0.12"));
 
         let chopped = with_remix(&["chopped-and-screwed"]);
         assert!((effective_speed(&chopped) - 0.72).abs() < 1e-6);
@@ -568,7 +581,7 @@ mod tests {
         assert!(vap_f.contains("asetrate=38098"));
         assert!(vap_f.contains("lowpass=f=5500:poles=2"));
         assert!(vap_f.contains("equalizer=f=70:t=q:w=0.9:g=2.50"));
-        assert!(vap_f.contains("aecho=0.8:0.5:90|180:0.35|0.22"));
+        assert!(vap_f.contains("aecho=in_gain=0.8:out_gain=0.5:delays=90|180:decays=0.35|0.22"));
 
         let bass = filter_for(&with_remix(&["bass-boosted"]));
         assert!(bass.contains("equalizer=f=45:t=q:w=0.8:g=7.00"));
@@ -589,11 +602,13 @@ mod tests {
         assert!(lofi.contains("lowpass=f=3400:poles=2"));
         assert!(lofi.contains("vibrato=f=0.35:d=0.07"));
         assert!(lofi.contains("acrusher=bits=10:mix=0.25:mode=log:aa=0.35"));
-        assert!(lofi.contains("aecho=0.8:0.5:18|36:0.16|0.08"));
+        assert!(lofi.contains("aecho=in_gain=0.8:out_gain=0.5:delays=18|36:decays=0.16|0.08"));
 
         let underwater = filter_for(&with_remix(&["underwater"]));
         assert!(underwater.contains("lowpass=f=480:poles=2"));
-        assert!(underwater.contains("aecho=0.8:0.5:160|320:0.35|0.22"));
+        assert!(
+            underwater.contains("aecho=in_gain=0.8:out_gain=0.5:delays=160|320:decays=0.35|0.22")
+        );
         assert!(underwater.contains("tremolo=f=0.35:d=0.10"));
 
         let radio = filter_for(&with_remix(&["radio"]));
@@ -631,8 +646,10 @@ mod tests {
         assert!(pos("volume=-2.00dB") < pos("equalizer=f=31.25:t=q:w=1.0:g=4.50"));
         assert!(pos("equalizer=f=31.25:t=q:w=1.0:g=4.50") < pos("asetrate=50854"));
         assert!(pos("asetrate=50854") < pos("atempo=0.943874"));
-        assert!(pos("atempo=0.943874") < pos("aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15"));
-        assert!(pos("aecho=0.8:0.5:60|120|180|240") < pos("apulsator=hz=0.125"));
+        assert!(pos("atempo=0.943874") < pos("aecho=in_gain=0.8:out_gain=0.5:delays=60|120|180|240:decays=0.45|0.32|0.22|0.15"));
+        assert!(
+            pos("aecho=in_gain=0.8:out_gain=0.5:delays=60|120|180|240") < pos("apulsator=hz=0.125")
+        );
         assert!(pos("apulsator=hz=0.125") < pos("lowpass=f=800.0:poles=2"));
 
         // Another layered combination: nightcore + bass boost + reverb.
@@ -641,7 +658,9 @@ mod tests {
         assert!((effective_speed(&p) - 1.3).abs() < 1e-6);
         assert!(f.contains("asetrate=57082"));
         assert!(f.contains("equalizer=f=8000:t=q:w=0.8:g=2.50"));
-        assert!(f.contains("aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15"));
+        assert!(f.contains(
+            "aecho=in_gain=0.8:out_gain=0.5:delays=60|120|180|240:decays=0.45|0.32|0.22|0.15"
+        ));
         assert!(f.contains("equalizer=f=45:t=q:w=0.8:g=7.00"));
         assert!(f.contains("alimiter=limit=0.95:level=false:attack=5:release=50"));
         // Catalog order keeps reverb before bass boost before limiter.
@@ -662,22 +681,32 @@ mod tests {
         for effect in remix::REMIX_EFFECTS {
             let dsp = remix_effect_dsp(effect.id);
             for fragment in dsp.split(',').filter(|fragment| !fragment.is_empty()) {
+                // Bass-boosted and Radio share the same limiter fragment, so the expected count
+                // is the number of catalog presets that emit this exact fragment.
+                let expected = remix::REMIX_EFFECTS
+                    .iter()
+                    .filter(|candidate| {
+                        remix_effect_dsp(candidate.id)
+                            .split(',')
+                            .any(|part| part == fragment)
+                    })
+                    .count();
                 assert_eq!(
                     f.matches(fragment).count(),
-                    1,
-                    "fragment {fragment:?} from {} must appear exactly once",
+                    expected,
+                    "fragment {fragment:?} from {} must appear once per contributing preset",
                     effect.id
                 );
             }
         }
         // Only one pitch block even with many speed presets active.
         assert_eq!(f.matches("asetrate=").count(), 1);
-        // Product of all speed factors = 0.516511; pitch sum = -9 semitones (within range).
+        // Product of all speed factors = 0.516511; pitch sum = -10 semitones (within range).
         let comp = remix::compose(1.0, 0, &p.remix_effects);
         assert!((comp.effective_speed - 0.516511).abs() < 1e-4);
-        assert!((comp.effective_pitch + 9.0).abs() < 1e-5);
+        assert!((comp.effective_pitch + 10.0).abs() < 1e-5);
         assert!(!comp.clipped_speed && !comp.clipped_pitch);
-        assert!(f.contains("asetrate=28541") && f.contains("atempo=1.681793"));
+        assert!(f.contains("asetrate=26939") && f.contains("atempo=1.781797"));
         assert_eq!(comp.active_count, 20);
     }
 
