@@ -803,6 +803,9 @@ fn main() -> anyhow::Result<()> {
     let shuffle_on = saved_shuffle;
 
     let ui = AppWindow::new()?;
+    // Player-control motion engine (spring solver + single active-only frame clock).
+    let motion_host = aira_ui::motion_host::MotionHost::new();
+    motion_host.attach_app(&ui);
     apply_theme_to_ui(&ui, &settings);
     sync_settings_to_ui(&ui, &settings);
     localization::apply_slint_language(&settings.content.language);
@@ -1156,7 +1159,7 @@ fn main() -> anyhow::Result<()> {
 
     install_models(&ui, &state.borrow());
     install_callbacks(&ui, &state, &event_tx);
-    setup_island(&ui, &state);
+    setup_island(&ui, &state, &motion_host);
     setup_tray_popup(&ui, &state);
     {
         let mut st = state.borrow_mut();
@@ -5669,7 +5672,11 @@ fn reposition_island(island: &IslandWindow, expanded: bool) {
     );
 }
 
-fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+fn setup_island(
+    ui: &AppWindow,
+    state: &Rc<RefCell<AppState>>,
+    motion: &aira_ui::motion_host::MotionHost,
+) {
     let island = match IslandWindow::new() {
         Ok(i) => i,
         Err(e) => {
@@ -5677,6 +5684,7 @@ fn setup_island(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             return;
         }
     };
+    motion.attach_island(&island);
     let hover = state
         .borrow()
         .store

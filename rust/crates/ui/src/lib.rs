@@ -1,5 +1,8 @@
 slint::include_modules!();
 
+pub mod motion;
+pub mod motion_host;
+
 /// Scroll offset (positive pixels scrolled down from the top, clamped to the scroll range)
 /// that vertically centres a lyric line, mirroring Kotlin `LazyListState.animateScrollAndCentralizeItem`.
 /// `line_top` and `line_height` are measured in the scroll content's coordinate space.
