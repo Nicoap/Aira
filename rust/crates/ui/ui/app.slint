@@ -122,6 +122,11 @@ export global Theme {
     // True while a custom photo/GIF background is active behind the UI. Pages use the translucent
     // background variant so the image shows through without hurting text contrast.
     in-out property <bool> bg-active: false;
+    // Empty-cover/track artwork glyph tint. Dark themes keep the subtle watermark;
+    // light themes need a stronger tint so track icons stay visible after a theme switch.
+    out property <color> media-placeholder: Theme.dark
+        ? Theme.primary.with-alpha(0.35)
+        : Theme.primary.with-alpha(0.88);
 }
 
 // ---------------------------------------------------------------------------
@@ -2046,7 +2051,7 @@ component MediaCard inherits Rectangle {
         Icon {
             name: root.item.is-round ? "person" : "note";
             icon-size: root.art-size * 0.26;
-            tint: Theme.primary.with-alpha(0.35);
+            tint: Theme.media-placeholder;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
         }
@@ -2166,7 +2171,7 @@ component TrackRow inherits Rectangle {
             Icon {
                 name: root.item.is-round ? "person" : "note";
                 icon-size: 18px;
-                tint: Theme.primary.with-alpha(0.35);
+                tint: Theme.media-placeholder;
                 x: (parent.width - 18px) / 2;
                 y: (parent.height - 18px) / 2;
             }
@@ -2324,7 +2329,7 @@ component QueueRow inherits Rectangle {
             clip: true;
             background: Theme.surface-variant;
             Icon {
-                name: "note"; icon-size: 18px; tint: Theme.primary.with-alpha(0.35);
+                name: "note"; icon-size: 18px; tint: Theme.media-placeholder;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
             Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
@@ -4596,7 +4601,7 @@ component NowPlayingPanel inherits Rectangle {
                     if !root.video-mode : Icon {
                         name: "note";
                         icon-size: min(parent.width, parent.height) * 0.24;
-                        tint: Theme.primary.with-alpha(0.35);
+                        tint: Theme.media-placeholder;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                     }
@@ -4826,7 +4831,7 @@ component NowPlayingPanel inherits Rectangle {
                         if !root.video-mode : Icon {
                             name: "note";
                             icon-size: min(parent.width, parent.height) * 0.22;
-                            tint: Theme.primary.with-alpha(0.35);
+                            tint: Theme.media-placeholder;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                         }
@@ -5413,7 +5418,7 @@ component MiniPlayerBar inherits Rectangle {
                 clip: true;
                 background: Theme.surface-variant;
                 Icon {
-                    name: "note"; icon-size: 20px; tint: root.accent.with-alpha(0.45);
+                    name: "note"; icon-size: 20px; tint: root.accent.with-alpha(Theme.dark ? 0.45 : 0.85);
                     x: (parent.width - 20px) / 2; y: (parent.height - 20px) / 2;
                 }
                 Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
@@ -5662,7 +5667,7 @@ component StatsFive inherits Rectangle {
                 border-radius: root.round ? self.width / 2 : 8px;
                 clip: true;
                 background: Theme.surface-variant;
-                Icon { name: root.round ? "person" : "note"; icon-size: 28px; tint: Theme.primary.with-alpha(0.4); x: (parent.width - 28px) / 2; y: (parent.height - 28px) / 2; }
+                Icon { name: root.round ? "person" : "note"; icon-size: 28px; tint: Theme.media-placeholder; x: (parent.width - 28px) / 2; y: (parent.height - 28px) / 2; }
                 Image { source: item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
             }
             Text { width: 100%; text: item.title; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; overflow: elide; wrap: no-wrap; }
@@ -8588,7 +8593,7 @@ export component AppWindow inherits Window {
                                         Icon {
                                             name: root.detail-kind == "artist" ? "person" : "note";
                                             icon-size: 72px;
-                                            tint: Theme.primary.with-alpha(0.40);
+                                            tint: Theme.media-placeholder;
                                             x: (parent.width - 72px) / 2;
                                             y: (parent.height - 72px) / 2;
                                         }
@@ -10943,7 +10948,7 @@ fullscreen => { root.enter-fullscreen(); }
                             background: Theme.surface-container-high;
                             Icon {
                                 name: "note"; icon-size: 24px;
-                                tint: Theme.primary.with-alpha(0.4);
+                                tint: Theme.media-placeholder;
                                 x: (parent.width - 24px) / 2;
                                 y: (parent.height - 24px) / 2;
                             }
@@ -11137,7 +11142,7 @@ fullscreen => { root.enter-fullscreen(); }
                             background: Theme.surface-container-high;
                             Icon {
                                 name: "note"; icon-size: 24px;
-                                tint: Theme.primary.with-alpha(0.4);
+                                tint: Theme.media-placeholder;
                                 x: (parent.width - 24px) / 2;
                                 y: (parent.height - 24px) / 2;
                             }
@@ -11663,7 +11668,7 @@ fullscreen => { root.enter-fullscreen(); }
                             Rectangle {
                                 width: 64px; height: 64px; border-radius: 10px; clip: true;
                                 background: Theme.surface-container-high;
-                                Icon { name: "note"; icon-size: 24px; tint: Theme.primary.with-alpha(0.35); x: 20px; y: 20px; }
+                                Icon { name: "note"; icon-size: 24px; tint: Theme.media-placeholder; x: 20px; y: 20px; }
                                 Image { source: root.now-cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                             }
                             VerticalLayout {
@@ -13619,7 +13624,7 @@ export component TrayPopupWindow inherits Window {
                 background: Theme.surface-container-high;
                 Icon {
                     name: "note"; icon-size: 18px;
-                    tint: Theme.primary.with-alpha(0.45);
+                    tint: Theme.media-placeholder;
                     x: (parent.width - 18px) / 2;
                     y: (parent.height - 18px) / 2;
                 }

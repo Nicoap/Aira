@@ -323,6 +323,55 @@ fn should_retry_initial_load_stall(
     !playback_started && load_elapsed > 8.0 && idle && time <= 0.5 && !paused
 }
 
+/// Non-destructive stream resolution / failure tracking for the current playback
+/// attempt. Kept separate from the Slint callbacks so the retry behavior is
+/// deterministic in unit tests:
+/// - a failed resolve leaves the current track and mini-player metadata visible
+///   (callers must not clear `now-track-id`), while `error_key` records the status;
+/// - play/pause while resolving is ignored (no duplicate/orphan resolves);
+/// - the next play/pause after a failure starts a fresh resolve;
+/// - repeated failures stay in the failed state (still visible and retryable).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PlaybackAttemptState {
+    resolving: bool,
+    error_key: Option<String>,
+}
+
+impl PlaybackAttemptState {
+    fn begin_resolve(&mut self) {
+        self.resolving = true;
+        self.error_key = None;
+    }
+
+    fn resolved_playing(&mut self) {
+        self.resolving = false;
+        self.error_key = None;
+    }
+
+    fn failed(&mut self, message_key: &str) {
+        self.resolving = false;
+        self.error_key = Some(message_key.to_string());
+    }
+
+    fn reset(&mut self) {
+        self.resolving = false;
+        self.error_key = None;
+    }
+
+    fn ignores_toggle(&self) -> bool {
+        self.resolving
+    }
+}
+
+/// The bottom MiniPlayerBar visibility predicate mirrors `now-title != "" &&
+/// now-track-id != ""` in app.slint. Keeping the id derived from the current
+/// track on resolution failure is what keeps the bar visible and retryable.
+fn retained_now_track_id(current_track: Option<&Track>) -> String {
+    current_track
+        .map(|track| now_track_id_for(&track.id))
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LyricDisplayLine {
     start_ms: u64,
@@ -1041,6 +1090,7 @@ fn main() -> anyhow::Result<()> {
         queue: saved_queue.as_ref().map(|q| q.queue.clone()).unwrap_or_default(),
         queue_index: saved_queue.as_ref().and_then(|q| q.index),
         play_seq: 0,
+        playback_attempt: PlaybackAttemptState::default(),
         login_seq: 0,
         profile_seq: 0,
         rating_status_seq: 0,
@@ -3067,6 +3117,7 @@ fn install_callbacks(
                     s.current_track = None;
                     s.ended = true;
                     s.last_is_playing = false;
+                    s.playback_attempt.reset();
                     ui.set_now_visible(false);
                     ui.set_is_playing(false);
                     ui.set_now_title(localization::host_text(&s.settings.content.language, "select_a_track").into());
@@ -3809,6 +3860,7 @@ fn install_callbacks(
                         let _ = s.settings.save(&s.store);
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
+                        s.sync_island();
                     }
                 } else {
                     // Old applyCustomTheme: restore last custom palette packed as
@@ -3848,6 +3900,7 @@ fn install_callbacks(
                         let _ = s.settings.save(&s.store);
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
+                        s.sync_island();
                     } else {
                         ui.set_status_text(s.tr("custom_palette_missing").into());
                     }
@@ -3866,6 +3919,7 @@ fn install_callbacks(
                 apply_theme_to_ui(&ui, &s.settings);
                 sync_settings_to_ui(&ui, &s.settings);
                 s.reload_background(&ui);
+                s.sync_island();
             }
         });
     }
@@ -3934,6 +3988,7 @@ fn install_callbacks(
                     let _ = s.settings.save(&s.store);
                     apply_theme_to_ui(&ui, &s.settings);
                     sync_settings_to_ui(&ui, &s.settings);
+                    s.sync_island();
                 } else {
                     ui.set_status_text(s.tr("invalid_color_format").into());
                 }
@@ -4035,6 +4090,7 @@ fn install_callbacks(
                 s.current_time = 0.0;
                 s.duration = 0.0;
                 s.ended = true;
+                s.playback_attempt.reset();
                 ui.set_now_visible(false);
                 ui.set_is_playing(false);
                 ui.set_liked(false);
@@ -5544,6 +5600,8 @@ struct AppState {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     play_seq: u64,
+    /// Stream resolution / failure state for the current `play_seq` attempt.
+    playback_attempt: PlaybackAttemptState,
     login_seq: u64,
     profile_seq: u64,
     rating_status_seq: u64,
@@ -7498,6 +7556,7 @@ impl AppState {
             "mini-theme-enabled" => {
                 self.settings.desktop.mini_player.theme_enabled = bool_val;
                 apply_theme_to_ui(ui, &self.settings);
+                self.sync_island();
             }
             "island-expand-on-hover" => {
                 self.settings.desktop.mini_player.island_expand_on_hover = bool_val;
@@ -10672,6 +10731,9 @@ impl AppState {
 
     /// A failed resolve/load must never leave the previous stream audible under the new track's
     /// UI (round-2 runtime P0-3). Stop and drop the player and reflect the stopped state.
+    ///
+    /// The current track, queue and now-playing metadata stay intact so the bottom mini-player
+    /// bar remains visible with an error status; play/pause retries resolving the same track.
     fn fail_playback(&mut self, ui: &AppWindow, message_key: &str) {
         if let Some(player) = &self.player {
             let _ = player.stop();
@@ -10685,9 +10747,11 @@ impl AppState {
         self.stream_retry_count = 0;
         self.ended = false;
         self.last_is_playing = false;
+        self.playback_attempt.failed(message_key);
         ui.set_is_playing(false);
         ui.set_is_loading(false);
-        ui.set_now_track_id("".into());
+        // Retain the track id/title in the mini-player; only the status reflects the failure.
+        ui.set_now_track_id(retained_now_track_id(self.current_track.as_ref()).into());
         let message = self.tr(message_key);
         ui.set_status_text(message.into());
     }
@@ -11690,6 +11754,11 @@ impl AppState {
                         self.playback_started = false;
                         self.stalled_since = None;
                         self.ended = false;
+                        let had_playback_error = self.playback_attempt.error_key.is_some();
+                        self.playback_attempt.resolved_playing();
+                        if had_playback_error {
+                            ui.set_status_text("".into());
+                        }
                         ui.set_is_playing(true);
                         self.sync_video_surface(ui);
                         self.discord_key.clear();
@@ -12475,6 +12544,11 @@ impl AppState {
             self.player_video_mode = false;
             self.player_video_embedded = false;
         }
+        // A resolve is already in flight for this track: ignore extra play/pause
+        // clicks instead of spawning duplicate resolves/orphan error events.
+        if self.playback_attempt.ignores_toggle() {
+            return;
+        }
         if let Some(track) = self.current_track.clone() {
             let queue = if self.queue.is_empty() { vec![track.clone()] } else { self.queue.clone() };
             let idx = self.queue_index.unwrap_or(0).min(queue.len().saturating_sub(1));
@@ -12852,6 +12926,7 @@ impl AppState {
             self.ended = true;
             self.loaded_at = None;
             self.last_is_playing = false;
+            self.playback_attempt.reset();
             self.fade_stage = playback_effects::FadeStage::None;
             self.fade_in_started = None;
             ui.set_is_playing(false);
@@ -12887,6 +12962,7 @@ impl AppState {
         }
         self.current_track = Some(track.clone());
         self.play_seq += 1;
+        self.playback_attempt.begin_resolve();
         let seq = self.play_seq;
         ui.set_now_title(track.title.clone().into());
         ui.set_now_track_id(now_track_id_for(&track.id).into());
@@ -13845,6 +13921,7 @@ impl AppState {
                 self.loaded_at = None;
                 self.ended = false;
                 self.last_is_playing = false;
+                self.playback_attempt.reset();
                 self.muted = false;
                 self.volume = self.settings.playback.player_volume.clamp(0.0, 1.0);
                 self.audio_quality = self.settings.playback.audio_quality.as_str().to_string();
@@ -13852,6 +13929,7 @@ impl AppState {
                 self.shuffle_on = self.settings.playback.shuffle;
 
                 apply_theme_to_ui(ui, &self.settings);
+                self.sync_island();
                 localization::apply_slint_language(&self.settings.content.language);
                 sync_settings_to_ui(ui, &self.settings);
                 self.reload_background(ui);
@@ -14334,6 +14412,7 @@ impl AppState {
             self.player = None;
             self.player_video_mode = false;
             self.player_video_embedded = false;
+            self.playback_attempt.failed("playback_failed");
             ui.set_is_playing(false);
             ui.set_status_text(self.tr("playback_failed").into());
             return;
@@ -14373,6 +14452,7 @@ impl AppState {
                 self.player = None;
                 self.player_video_mode = false;
                 self.player_video_embedded = false;
+                self.playback_attempt.failed("playback_failed");
                 ui.set_is_playing(false);
                 ui.set_is_loading(false);
                 ui.set_status_text(self.tr("playback_failed").into());
@@ -15347,6 +15427,49 @@ mod tests {
         assert_eq!(ui.like_count, "19,594,515");
         assert_eq!(ui.dislike_count, "524,304");
         assert_eq!(ui.description, "Official video");
+    }
+
+    #[test]
+    fn failed_stream_resolve_retains_current_track_and_mini_player_bar() {
+        let t = track("v1");
+        let title = t.title.clone();
+        let now_id = retained_now_track_id(Some(&t));
+        let mut attempt = PlaybackAttemptState::default();
+
+        attempt.begin_resolve();
+        assert!(attempt.ignores_toggle(), "rapid clicks while resolving must be ignored");
+        attempt.failed("stream_resolve_failed");
+
+        // Failure keeps current metadata: the mini bar guard (title + track id) stays true.
+        assert!(!attempt.ignores_toggle());
+        assert_eq!(attempt.error_key.as_deref(), Some("stream_resolve_failed"));
+        assert_eq!(now_id, now_track_id_for(&t.id));
+        assert!(!now_id.is_empty());
+        assert!(!title.is_empty());
+        let mini_bar_visible = !title.is_empty() && !now_id.is_empty();
+        assert!(mini_bar_visible);
+
+        // Second toggle after the failure starts a fresh resolve (retry) and ignores
+        // duplicate clicks while that resolve is in flight.
+        attempt.begin_resolve();
+        assert_eq!(attempt.error_key, None);
+        assert!(attempt.ignores_toggle());
+        attempt.resolved_playing();
+        assert!(!attempt.ignores_toggle());
+        assert_eq!(attempt.error_key, None);
+
+        // A repeat failure stays in the same visible/retryable state.
+        attempt.begin_resolve();
+        attempt.failed("stream_resolve_failed");
+        assert!(!attempt.ignores_toggle());
+        assert_eq!(attempt.error_key.as_deref(), Some("stream_resolve_failed"));
+        assert!(mini_bar_visible);
+        assert_eq!(retained_now_track_id(Some(&t)), now_id);
+
+        // No current track (stop/close) still yields an empty id.
+        assert!(retained_now_track_id(None).is_empty());
+        attempt.reset();
+        assert_eq!(attempt, PlaybackAttemptState::default());
     }
 
     #[test]

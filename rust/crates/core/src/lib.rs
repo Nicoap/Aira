@@ -8,6 +8,7 @@ pub mod downloads;
 pub mod lyrics;
 pub mod models;
 pub mod network;
+pub mod playlist_web;
 pub mod ratings;
 pub mod scrobble;
 pub mod settings;

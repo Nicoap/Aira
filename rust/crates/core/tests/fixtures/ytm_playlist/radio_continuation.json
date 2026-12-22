@@ -1,0 +1,248 @@
+{
+  "responseContext": {},
+  "continuationContents": {
+    "playlistPanelContinuation": {
+      "contents": [
+        {
+          "playlistPanelVideoRenderer": {
+            "title": {
+              "runs": [
+                {
+                  "text": "Родная сторона"
+                }
+              ]
+            },
+            "longBylineText": {
+              "runs": [
+                {
+                  "text": "Caucasus Soul",
+                  "navigationEndpoint": {
+                    "browseEndpoint": {
+                      "browseId": "UCO5JhQxUib9lDGVI_MDTR4A",
+                      "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                          "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "text": " • "
+                },
+                {
+                  "text": "Родная сторона",
+                  "navigationEndpoint": {
+                    "browseEndpoint": {
+                      "browseId": "MPREb_b0IBaeKOHiY",
+                      "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                          "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "text": " • "
+                },
+                {
+                  "text": "2026"
+                }
+              ]
+            },
+            "thumbnail": {
+              "thumbnails": [
+                {
+                  "url": "https://yt3.googleusercontent.com/V3I3mI7fcIJKiy38kROvgMMJsZUTbQs4kgaweZ5Ju_JHLdxxZRyQ4XXRYW36cm3bjJ38BzhR_Wz435do=w60-h60-l90-rj",
+                  "width": 60,
+                  "height": 60
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/V3I3mI7fcIJKiy38kROvgMMJsZUTbQs4kgaweZ5Ju_JHLdxxZRyQ4XXRYW36cm3bjJ38BzhR_Wz435do=w120-h120-l90-rj",
+                  "width": 120,
+                  "height": 120
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/V3I3mI7fcIJKiy38kROvgMMJsZUTbQs4kgaweZ5Ju_JHLdxxZRyQ4XXRYW36cm3bjJ38BzhR_Wz435do=w180-h180-l90-rj",
+                  "width": 180,
+                  "height": 180
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/V3I3mI7fcIJKiy38kROvgMMJsZUTbQs4kgaweZ5Ju_JHLdxxZRyQ4XXRYW36cm3bjJ38BzhR_Wz435do=w226-h226-l90-rj",
+                  "width": 226,
+                  "height": 226
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/V3I3mI7fcIJKiy38kROvgMMJsZUTbQs4kgaweZ5Ju_JHLdxxZRyQ4XXRYW36cm3bjJ38BzhR_Wz435do=w302-h302-l90-rj",
+                  "width": 302,
+                  "height": 302
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/V3I3mI7fcIJKiy38kROvgMMJsZUTbQs4kgaweZ5Ju_JHLdxxZRyQ4XXRYW36cm3bjJ38BzhR_Wz435do=w544-h544-l90-rj",
+                  "width": 544,
+                  "height": 544
+                }
+              ]
+            },
+            "lengthText": {
+              "runs": [
+                {
+                  "text": "5:11"
+                }
+              ]
+            },
+            "selected": false,
+            "navigationEndpoint": {
+              "watchEndpoint": {
+                "videoId": "GQz_f7K6Dvk"
+              }
+            },
+            "videoId": "GQz_f7K6Dvk",
+            "shortBylineText": {
+              "runs": [
+                {
+                  "text": "Caucasus Soul"
+                }
+              ]
+            },
+            "playlistSetVideoId": "289F4A46DF0A30D2",
+            "canReorder": true,
+            "queueNavigationEndpoint": {
+              "queueAddEndpoint": {
+                "queueTarget": {
+                  "videoId": "GQz_f7K6Dvk"
+                },
+                "queueInsertPosition": "INSERT_AT_END"
+              }
+            }
+          }
+        },
+        {
+          "playlistPanelVideoRenderer": {
+            "title": {
+              "runs": [
+                {
+                  "text": "А я снова напьюсь"
+                }
+              ]
+            },
+            "longBylineText": {
+              "runs": [
+                {
+                  "text": "INGVAR",
+                  "navigationEndpoint": {
+                    "browseEndpoint": {
+                      "browseId": "UCGki0Ig0PKdlNkuyrgWTXgA",
+                      "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                          "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "text": " • "
+                },
+                {
+                  "text": "А я снова напьюсь",
+                  "navigationEndpoint": {
+                    "browseEndpoint": {
+                      "browseId": "MPREb_812Lj4HjqOe",
+                      "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                          "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "text": " • "
+                },
+                {
+                  "text": "2026"
+                }
+              ]
+            },
+            "thumbnail": {
+              "thumbnails": [
+                {
+                  "url": "https://yt3.googleusercontent.com/JYSVAuHWYmD-UCTN-TK039lf-7U7nyBKS7lnfBjKqAjTEfvR29MCnMToz5RCaIKbgwlWOR4PK2Bsasz-=w60-h60-l90-rj",
+                  "width": 60,
+                  "height": 60
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/JYSVAuHWYmD-UCTN-TK039lf-7U7nyBKS7lnfBjKqAjTEfvR29MCnMToz5RCaIKbgwlWOR4PK2Bsasz-=w120-h120-l90-rj",
+                  "width": 120,
+                  "height": 120
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/JYSVAuHWYmD-UCTN-TK039lf-7U7nyBKS7lnfBjKqAjTEfvR29MCnMToz5RCaIKbgwlWOR4PK2Bsasz-=w180-h180-l90-rj",
+                  "width": 180,
+                  "height": 180
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/JYSVAuHWYmD-UCTN-TK039lf-7U7nyBKS7lnfBjKqAjTEfvR29MCnMToz5RCaIKbgwlWOR4PK2Bsasz-=w226-h226-l90-rj",
+                  "width": 226,
+                  "height": 226
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/JYSVAuHWYmD-UCTN-TK039lf-7U7nyBKS7lnfBjKqAjTEfvR29MCnMToz5RCaIKbgwlWOR4PK2Bsasz-=w302-h302-l90-rj",
+                  "width": 302,
+                  "height": 302
+                },
+                {
+                  "url": "https://yt3.googleusercontent.com/JYSVAuHWYmD-UCTN-TK039lf-7U7nyBKS7lnfBjKqAjTEfvR29MCnMToz5RCaIKbgwlWOR4PK2Bsasz-=w544-h544-l90-rj",
+                  "width": 544,
+                  "height": 544
+                }
+              ]
+            },
+            "lengthText": {
+              "runs": [
+                {
+                  "text": "4:08"
+                }
+              ]
+            },
+            "selected": false,
+            "navigationEndpoint": {
+              "watchEndpoint": {
+                "videoId": "gkoN203FxYs"
+              }
+            },
+            "videoId": "gkoN203FxYs",
+            "shortBylineText": {
+              "runs": [
+                {
+                  "text": "INGVAR"
+                }
+              ]
+            },
+            "playlistSetVideoId": "017208FAA85233F9",
+            "canReorder": true,
+            "queueNavigationEndpoint": {
+              "queueAddEndpoint": {
+                "queueTarget": {
+                  "videoId": "gkoN203FxYs"
+                },
+                "queueInsertPosition": "INSERT_AT_END"
+              }
+            }
+          }
+        }
+      ],
+      "playlistId": "RDAMVMafJAuMjp9ZI",
+      "isInfinite": true,
+      "continuations": [
+        {
+          "nextRadioContinuationData": {
+            "continuation": "CDISSBILM2NFczdPTzhKclkiEVJEQU1WTWFmSkF1TWpwOVpJMg53QUVCOGdFQ2VBRSUzRDgx0AEB-gEQRDYyNUFCNDAyOTREMzgxRBgK"
+          }
+        }
+      ]
+    }
+  }
+}

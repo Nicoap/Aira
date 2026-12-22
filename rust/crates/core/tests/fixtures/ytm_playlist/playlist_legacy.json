@@ -1,0 +1,180 @@
+{
+  "responseContext": {},
+  "contents": {
+    "singleColumnBrowseResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "musicShelfRenderer": {
+                      "title": {
+                        "runs": [
+                          {
+                            "text": "Old Mix"
+                          }
+                        ]
+                      },
+                      "contents": [
+                        {
+                          "musicResponsiveListItemRenderer": {
+                            "playlistItemData": {
+                              "videoId": "oldTrack1"
+                            },
+                            "flexColumns": [
+                              {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                  "text": {
+                                    "runs": [
+                                      {
+                                        "text": "Old Song"
+                                      }
+                                    ]
+                                  }
+                                }
+                              },
+                              {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                  "text": {
+                                    "runs": [
+                                      {
+                                        "text": "Old Artist • Old Album"
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            ],
+                            "fixedColumns": [
+                              {
+                                "musicResponsiveListItemFixedColumnRenderer": {
+                                  "text": {
+                                    "runs": [
+                                      {
+                                        "text": "3:21"
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            ],
+                            "thumbnail": {
+                              "musicThumbnailRenderer": {
+                                "thumbnail": {
+                                  "thumbnails": [
+                                    {
+                                      "url": "https://i.ytimg.com/vi/oldTrack1/hqdefault.jpg",
+                                      "width": 400,
+                                      "height": 400
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                              "continuationCommand": {
+                                "token": "LEGACY_NEXT"
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "continuations": [
+                        {
+                          "nextContinuationData": {
+                            "continuation": "LEGACY_SHELF_NEXT"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "header": {
+    "musicDetailHeaderRenderer": {
+      "title": {
+        "runs": [
+          {
+            "text": "Legacy Playlist"
+          }
+        ]
+      },
+      "subtitle": {
+        "runs": [
+          {
+            "text": "Playlist"
+          },
+          {
+            "text": " • "
+          },
+          {
+            "text": "Someone"
+          },
+          {
+            "text": " • "
+          },
+          {
+            "text": "2020"
+          }
+        ]
+      },
+      "secondSubtitle": {
+        "runs": [
+          {
+            "text": "12 tracks"
+          },
+          {
+            "text": " • "
+          },
+          {
+            "text": "40 minutes"
+          }
+        ]
+      },
+      "description": {
+        "runs": [
+          {
+            "text": "Legacy description"
+          }
+        ]
+      },
+      "thumbnail": {
+        "musicThumbnailRenderer": {
+          "thumbnail": {
+            "thumbnails": [
+              {
+                "url": "https://example.com/legacy400.jpg",
+                "width": 400,
+                "height": 400
+              },
+              {
+                "url": "https://example.com/legacy1200.jpg",
+                "width": 1200,
+                "height": 1200
+              }
+            ]
+          }
+        }
+      },
+      "facepile": {
+        "avatarStackViewModel": {
+          "text": {
+            "content": "Someone"
+          }
+        }
+      }
+    }
+  }
+}
