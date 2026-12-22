@@ -4,8 +4,10 @@
 //! Frames are produced by the real PCM analyzer (`AudioAnalyzer`) from synthesized stereo PCM,
 //! then mapped through the same `island_visual_props` dispatch the desktop host uses. Uses
 //! Slint's testing backend with the Skia software rasterizer so snapshots are real RGBA pixels.
-//! Every style must deform only the lower silhouette edge in both compact (264x44) and expanded
-//! (424x186) islands, stay flat when paused/silent, and different styles must differ visibly.
+//! Every style must deform only the lower silhouette edge in both compact (264x60 = 36 px
+//! content + 24 px wave margin) and expanded (424x202 = 178 px content + 24 px margin) islands,
+//! bend clearly downward (up to 20 px) with real analyzed PCM, stay flat when paused/silent,
+//! and different styles must differ visibly.
 
 use std::f32::consts::PI;
 use std::sync::Once;
@@ -14,7 +16,7 @@ use std::time::Duration;
 use aira_ui::visualizer::{
     island_visual_props, AudioAnalyzer, IslandVisualProps, VisualFrame, VisualizerStyle,
 };
-use aira_ui::IslandWindow;
+use aira_ui::{AppWindow, IslandWindow};
 use slint::ComponentHandle;
 
 static BACKEND: Once = Once::new();
@@ -52,7 +54,7 @@ fn apply_props(island: &IslandWindow, props: IslandVisualProps) {
 
 fn apply(island: &IslandWindow, style: VisualizerStyle, frame: &VisualFrame, playing: bool) {
     island.set_is_playing(playing);
-    let props = island_visual_props(style, (264.0, 44.0), (424.0, 186.0), frame, playing);
+    let props = island_visual_props(style, (264.0, 60.0), (424.0, 202.0), frame, playing);
     apply_props(island, props);
 }
 
@@ -139,7 +141,7 @@ fn setup_island() -> IslandWindow {
     let island = IslandWindow::new().expect("create IslandWindow");
     island
         .window()
-        .set_size(slint::LogicalSize::new(264.0, 44.0));
+        .set_size(slint::LogicalSize::new(264.0, 60.0));
     island.set_shown(true);
     island.set_has_track(true);
     island.set_track_title("A".into());
@@ -160,7 +162,7 @@ fn expand(island: &IslandWindow) {
     island.set_window_expanded(true);
     island
         .window()
-        .set_size(slint::LogicalSize::new(424.0, 186.0));
+        .set_size(slint::LogicalSize::new(424.0, 202.0));
     settle(500);
 }
 
@@ -169,7 +171,7 @@ fn collapse(island: &IslandWindow) {
     island.set_window_expanded(false);
     island
         .window()
-        .set_size(slint::LogicalSize::new(264.0, 44.0));
+        .set_size(slint::LogicalSize::new(264.0, 60.0));
     settle(500);
 }
 
@@ -192,9 +194,9 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
     );
     settle(300);
     let (w, h, compact_flat) = snapshot(&island);
-    assert_eq!((w, h), (264, 44));
+    assert_eq!((w, h), (264, 60));
     assert_eq!(
-        opaque_count(w, &compact_flat, 30, 38, 234, 44),
+        opaque_count(w, &compact_flat, 30, 38, 234, 60),
         0,
         "silent/real-zero frame must keep the compact edge flat"
     );
@@ -203,20 +205,20 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         apply(&island, style, &frame, true);
         settle(300);
         let (w, h, shot) = snapshot(&island);
-        assert_eq!((w, h), (264, 44));
-        let bulge = opaque_count(w, &shot, 30, 38, 234, 44);
-        let any = opaque_count(w, &shot, 30, 36, 234, 44);
+        assert_eq!((w, h), (264, 60));
+        let bulge = opaque_count(w, &shot, 30, 38, 234, 60);
+        let any = opaque_count(w, &shot, 30, 36, 234, 60);
         assert!(
             bulge > 20 && any > bulge + 20,
             "{style:?}: real audio should bend the compact lower edge down (below 38: {bulge}, below 36: {any})"
         );
-        // Deformation never leaves the reserved 8 px band (max y < 42 = 36 + 6, pixel rows 0..42).
+        // Deformation never clips: baseline 36 + max bend 20 + glow half-stroke < window 60.
         assert_eq!(
-            opaque_count(w, &shot, 0, 43, 264, 44),
+            opaque_count(w, &shot, 0, 59, 264, 60),
             0,
-            "{style:?}: silhouette must stay inside the 44 px window (8 px margin)"
+            "{style:?}: silhouette must stay inside the 60 px window (24 px margin)"
         );
-        let diff = region_diff(w, &compact_flat, &shot, 30, 36, 234, 44);
+        let diff = region_diff(w, &compact_flat, &shot, 30, 36, 234, 60);
         assert!(
             diff > 150,
             "{style:?}: compact bottom contour must visibly change from idle (diff={diff})"
@@ -227,7 +229,7 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         settle(300);
         let (_, _, paused) = snapshot(&island);
         assert_eq!(
-            opaque_count(w, &paused, 30, 38, 234, 44),
+            opaque_count(w, &paused, 30, 38, 234, 60),
             0,
             "{style:?}: paused island must be flat"
         );
@@ -239,7 +241,7 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         for j in (i + 1)..compact_active.len() {
             let (sa, a) = &compact_active[i];
             let (sb, b) = &compact_active[j];
-            let diff = region_diff(w, a, b, 30, 36, 234, 44);
+            let diff = region_diff(w, a, b, 30, 36, 234, 60);
             assert!(
                 diff > 40,
                 "{sa:?} vs {sb:?} must differ on the compact bottom edge (diff={diff})"
@@ -257,10 +259,10 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
     );
     settle(300);
     let (ew, eh, expanded_idle) = snapshot(&island);
-    assert_eq!((ew, eh), (424, 186));
-    // Baseline is height - 8 = 178; flat margin rows 179..186 stay transparent.
+    assert_eq!((ew, eh), (424, 202));
+    // Baseline is content height 178; flat margin rows 179..202 stay transparent.
     assert_eq!(
-        opaque_count(ew, &expanded_idle, 30, 179, 394, 186),
+        opaque_count(ew, &expanded_idle, 30, 179, 394, 202),
         0,
         "silent expanded island must stay flat"
     );
@@ -269,30 +271,30 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         apply(&island, style, &frame, true);
         settle(300);
         let (w, h, shot) = snapshot(&island);
-        assert_eq!((w, h), (424, 186));
-        let base_bulge = opaque_count(ew, &shot, 30, 180, 394, 186);
-        let any = opaque_count(ew, &shot, 30, 178, 394, 186);
+        assert_eq!((w, h), (424, 202));
+        let base_bulge = opaque_count(ew, &shot, 30, 180, 394, 202);
+        let any = opaque_count(ew, &shot, 30, 178, 394, 202);
         assert!(
             base_bulge > 40 && any > base_bulge + 40,
             "{style:?}: real audio should bend the expanded lower edge down (below 180: {base_bulge}, below 178: {any})"
         );
-        let diff = region_diff(ew, &expanded_idle, &shot, 30, 178, 394, 186);
+        let diff = region_diff(ew, &expanded_idle, &shot, 30, 178, 394, 202);
         assert!(
             diff > 300,
             "{style:?}: expanded bottom contour must visibly change from idle (diff={diff})"
         );
-        // Deformation stays within the 8 px band: baseline 178 + WAVE_BEND_MAX 6 = 184.
+        // Deformation never clips: baseline 178 + max bend 20 + glow < window 202.
         assert_eq!(
-            opaque_count(ew, &shot, 0, 185, 424, 186),
+            opaque_count(ew, &shot, 0, 201, 424, 202),
             0,
-            "{style:?}: expanded silhouette must stay inside the 8 px wave band"
+            "{style:?}: expanded silhouette must stay inside the 202 px window"
         );
         // Paused expanded: flat.
         apply(&island, style, &frame, false);
         settle(300);
         let (_, _, paused) = snapshot(&island);
         assert_eq!(
-            opaque_count(ew, &paused, 30, 179, 394, 186),
+            opaque_count(ew, &paused, 30, 179, 394, 202),
             0,
             "{style:?}: paused expanded island must be flat"
         );
@@ -302,7 +304,7 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         for j in (i + 1)..expanded_active.len() {
             let (sa, a) = &expanded_active[i];
             let (sb, b) = &expanded_active[j];
-            let diff = region_diff(ew, a, b, 30, 178, 394, 186);
+            let diff = region_diff(ew, a, b, 30, 178, 394, 202);
             assert!(
                 diff > 40,
                 "{sa:?} vs {sb:?} must differ on the expanded bottom edge (diff={diff})"
@@ -326,10 +328,10 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
     apply(&island, VisualizerStyle::Stereo, &right_only, true);
     settle(300);
     let (_, _, right_shot) = snapshot(&island);
-    let left_pan_left_half = opaque_count(w, &left_shot, 30, 37, 132, 44);
-    let left_pan_right_half = opaque_count(w, &left_shot, 132, 37, 234, 44);
-    let right_pan_left_half = opaque_count(w, &right_shot, 30, 37, 132, 44);
-    let right_pan_right_half = opaque_count(w, &right_shot, 132, 37, 234, 44);
+    let left_pan_left_half = opaque_count(w, &left_shot, 30, 37, 132, 60);
+    let left_pan_right_half = opaque_count(w, &left_shot, 132, 37, 234, 60);
+    let right_pan_left_half = opaque_count(w, &right_shot, 30, 37, 132, 60);
+    let right_pan_right_half = opaque_count(w, &right_shot, 132, 37, 234, 60);
     assert!(
         left_pan_left_half > left_pan_right_half * 2,
         "left-channel-only signal should bulge more on the left half: left={left_pan_left_half} right={left_pan_right_half}"
@@ -339,7 +341,7 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         "right-channel-only signal should bulge more on the right half: left={right_pan_left_half} right={right_pan_right_half}"
     );
     assert!(
-        region_diff(w, &left_shot, &right_shot, 30, 36, 234, 44) > 60,
+        region_diff(w, &left_shot, &right_shot, 30, 36, 234, 60) > 60,
         "left and right channel content must render different Stereo contours"
     );
 
@@ -353,9 +355,62 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
         let (_, _, migrated) = snapshot(&island);
         // Compare the bottom-edge band (the spinning vinyl area above it is time-dependent).
         assert_eq!(
-            region_diff(w, &wave_shot, &migrated, 30, 36, 234, 44),
+            region_diff(w, &wave_shot, &migrated, 30, 36, 234, 60),
             0,
             "legacy style {legacy} must render identically to Wave"
         );
     }
+
+    // ---- Settings UI state: master + five independent band controls and dropdown selection ----
+    let app = AppWindow::new().expect("create AppWindow");
+    assert_eq!(app.get_island_visualizer_sensitivity(), 1.0);
+    assert_eq!(app.get_island_sensitivity_band().as_str(), "bass");
+    for prop in [
+        app.get_island_sensitivity_bass(),
+        app.get_island_sensitivity_low_mid(),
+        app.get_island_sensitivity_mid(),
+        app.get_island_sensitivity_high_mid(),
+        app.get_island_sensitivity_treble(),
+    ] {
+        assert_eq!(prop, 1.0);
+    }
+    // Selecting a frequency band switches the per-band slider binding without touching master
+    // or the other four bands.
+    app.set_island_visualizer_sensitivity(1.5);
+    app.set_island_sensitivity_treble(2.25);
+    app.set_island_sensitivity_band("treble".into());
+    assert!((app.get_island_sensitivity_selected() - 2.25).abs() < 1e-5);
+    assert_eq!(app.get_island_sensitivity_bass(), 1.0);
+    app.set_island_sensitivity_band("bass".into());
+    assert!((app.get_island_sensitivity_selected() - 1.0).abs() < 1e-5);
+    // Selecting each band shows that band's stored value (independent multipliers).
+    for (code, value) in [
+        ("low_mid", 0.5),
+        ("mid", 1.25),
+        ("high_mid", 2.75),
+        ("treble", 2.25),
+    ] {
+        app.set_island_sensitivity_band(code.into());
+        let expected = match code {
+            "low_mid" => {
+                app.set_island_sensitivity_low_mid(value);
+                value
+            }
+            "mid" => {
+                app.set_island_sensitivity_mid(value);
+                value
+            }
+            "high_mid" => {
+                app.set_island_sensitivity_high_mid(value);
+                value
+            }
+            _ => value,
+        };
+        assert!(
+            (app.get_island_sensitivity_selected() - expected).abs() < 1e-5,
+            "band {code} should bind its own value"
+        );
+    }
+    // The strings backing the dropdown subtitle/readout resolve for the selected frequency.
+    assert_eq!(app.get_island_visualizer_sensitivity(), 1.5);
 }

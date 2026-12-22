@@ -1874,6 +1874,24 @@ impl Default for WindowStateSettings {
     }
 }
 
+/// Dynamic Island visualizer sensitivity bounds and per-frequency band codes
+/// (master multiplier and independent band multipliers are multiplicative, 0.2x..3.0x).
+pub const ISLAND_SENSITIVITY_MIN: f32 = 0.2;
+pub const ISLAND_SENSITIVITY_MAX: f32 = 3.0;
+pub const ISLAND_SENSITIVITY_DEFAULT: f32 = 1.0;
+pub const ISLAND_SENSITIVITY_BAND_COUNT: usize = 5;
+pub const ISLAND_SENSITIVITY_BAND_CODES: [&str; ISLAND_SENSITIVITY_BAND_COUNT] =
+    ["bass", "low_mid", "mid", "high_mid", "treble"];
+
+/// Heal non-finite values and clamp a visualizer sensitivity multiplier to 0.2..=3.0.
+pub fn clamp_island_sensitivity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(ISLAND_SENSITIVITY_MIN, ISLAND_SENSITIVITY_MAX)
+    } else {
+        ISLAND_SENSITIVITY_DEFAULT
+    }
+}
+
 /// Mini-player / dynamic-island state. Old backend kept `isOpen` in memory only; geometry/theme
 /// keys were in `Aira/MiniPlayer` prefs and DataStore.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1895,6 +1913,16 @@ pub struct MiniPlayerSettings {
     /// Aira audio. Legacy `bars` / `pulse` / `off` values migrate to `wave`; unknown values
     /// fall back to `stereo` (see `aira_ui::visualizer::VisualizerStyle::from_code`).
     pub island_visualizer_style: String,
+    /// Global Dynamic Island visualizer sensitivity multiplier (`0.2..=3.0`, default `1.0`).
+    /// Scales overall real-audio response independently of the per-frequency band multipliers.
+    pub island_visualizer_sensitivity: f32,
+    /// Independent per-frequency sensitivity multipliers in band order
+    /// `bass` (20-120 Hz), `low_mid` (120-400 Hz), `mid` (400-1.2 kHz),
+    /// `high_mid` (1.2-4 kHz), `treble` (4-16 kHz), each `0.2..=3.0`, default `1.0`.
+    /// Effective spectrum gain for a band = `master * band_multiplier`.
+    pub island_visualizer_band_sensitivity: [f32; ISLAND_SENSITIVITY_BAND_COUNT],
+    /// Frequency band currently selected in the Settings frequency dropdown (`bass` default).
+    pub island_visualizer_sensitivity_band: String,
 }
 
 impl Default for MiniPlayerSettings {
@@ -1906,7 +1934,54 @@ impl Default for MiniPlayerSettings {
             background_color: "auto".to_string(),
             accent_color: "auto".to_string(),
             island_visualizer_style: "stereo".to_string(),
+            island_visualizer_sensitivity: ISLAND_SENSITIVITY_DEFAULT,
+            island_visualizer_band_sensitivity: [ISLAND_SENSITIVITY_DEFAULT;
+                ISLAND_SENSITIVITY_BAND_COUNT],
+            island_visualizer_sensitivity_band: "bass".to_string(),
         }
+    }
+}
+
+impl MiniPlayerSettings {
+    /// Heal/clamp the master and five band sensitivity values and validate the selected band
+    /// code. Returns true when anything changed.
+    pub fn clamp_island_visualizer_sensitivity_in_place(&mut self) -> bool {
+        let before = (
+            self.island_visualizer_sensitivity,
+            self.island_visualizer_band_sensitivity,
+            self.island_visualizer_sensitivity_band.clone(),
+        );
+        self.island_visualizer_sensitivity =
+            clamp_island_sensitivity(self.island_visualizer_sensitivity);
+        self.island_visualizer_band_sensitivity = self
+            .island_visualizer_band_sensitivity
+            .map(clamp_island_sensitivity);
+        if !ISLAND_SENSITIVITY_BAND_CODES
+            .contains(&self.island_visualizer_sensitivity_band.as_str())
+        {
+            self.island_visualizer_sensitivity_band = "bass".to_string();
+        }
+        before
+            != (
+                self.island_visualizer_sensitivity,
+                self.island_visualizer_band_sensitivity,
+                self.island_visualizer_sensitivity_band.clone(),
+            )
+    }
+
+    /// Reset the master and all five frequency-band multipliers to 1.0 (band selection kept).
+    pub fn reset_island_visualizer_sensitivity(&mut self) {
+        self.island_visualizer_sensitivity = ISLAND_SENSITIVITY_DEFAULT;
+        self.island_visualizer_band_sensitivity =
+            [ISLAND_SENSITIVITY_DEFAULT; ISLAND_SENSITIVITY_BAND_COUNT];
+    }
+
+    /// Selected frequency band index (unknown codes fall back to 0 = bass).
+    pub fn island_sensitivity_band_index(&self) -> usize {
+        ISLAND_SENSITIVITY_BAND_CODES
+            .iter()
+            .position(|code| *code == self.island_visualizer_sensitivity_band.as_str())
+            .unwrap_or(0)
     }
 }
 
@@ -2265,6 +2340,9 @@ impl AppSettings {
         self.equalizer.clamp_in_place();
         self.appearance.clamp_background_in_place();
         self.appearance.sanitize_theme_studio_in_place();
+        self.desktop
+            .mini_player
+            .clamp_island_visualizer_sensitivity_in_place();
 
         if !self.desktop.window.width.is_finite() || self.desktop.window.width <= 0.0 {
             self.desktop.window.width = WindowStateSettings::default().width;
@@ -2369,6 +2447,10 @@ impl AppSettings {
         self.desktop.mini_player.theme_enabled = false;
         self.desktop.mini_player.background_color = "auto".to_string();
         self.desktop.mini_player.accent_color = "auto".to_string();
+        self.desktop
+            .mini_player
+            .reset_island_visualizer_sensitivity();
+        self.desktop.mini_player.island_visualizer_sensitivity_band = "bass".to_string();
     }
 
     /// Old `clearRemovedFeaturePreferences()`: resets removed Spotify/AI/translation/contributor
@@ -3057,6 +3139,159 @@ mod tests {
             let back: AppSettings = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(back.desktop.mini_player.island_visualizer_style, style);
         }
+    }
+
+    #[test]
+    fn island_visualizer_sensitivity_defaults_persists_clamps_and_resets() {
+        let defaults = AppSettings::default();
+        assert_eq!(
+            defaults.desktop.mini_player.island_visualizer_sensitivity,
+            1.0
+        );
+        assert_eq!(
+            defaults
+                .desktop
+                .mini_player
+                .island_visualizer_band_sensitivity,
+            [1.0; ISLAND_SENSITIVITY_BAND_COUNT]
+        );
+        assert_eq!(
+            defaults
+                .desktop
+                .mini_player
+                .island_visualizer_sensitivity_band,
+            "bass"
+        );
+        // Older settings JSON without any sensitivity keys keeps defaults for all fields.
+        let legacy = AppSettings::from_json(
+            r#"{"desktop":{"mini_player":{"island_visualizer_style":"mountain"}}}"#,
+        )
+        .expect("legacy settings parse");
+        assert_eq!(
+            legacy.desktop.mini_player.island_visualizer_style,
+            "mountain"
+        );
+        assert_eq!(
+            legacy.desktop.mini_player.island_visualizer_sensitivity,
+            1.0
+        );
+        assert_eq!(
+            legacy
+                .desktop
+                .mini_player
+                .island_visualizer_band_sensitivity,
+            [1.0; 5]
+        );
+
+        // Independent master + per-band values survive JSON and store round-trips.
+        let mut tuned = AppSettings::default();
+        tuned.desktop.mini_player.island_visualizer_sensitivity = 1.75;
+        tuned.desktop.mini_player.island_visualizer_band_sensitivity = [2.5, 0.4, 1.2, 0.8, 3.0];
+        tuned.desktop.mini_player.island_visualizer_sensitivity_band = "treble".into();
+        let json = tuned.to_json().expect("serialize");
+        // JSON backups carry the master, five band multipliers and selected band code.
+        let value: serde_json::Value = serde_json::from_str(&json).expect("settings JSON");
+        assert_eq!(
+            value["desktop"]["mini_player"]["island_visualizer_sensitivity"],
+            1.75
+        );
+        assert_eq!(
+            value["desktop"]["mini_player"]["island_visualizer_band_sensitivity"]
+                .as_array()
+                .expect("band array")
+                .len(),
+            5
+        );
+        assert_eq!(
+            value["desktop"]["mini_player"]["island_visualizer_sensitivity_band"],
+            "treble"
+        );
+        let back = AppSettings::from_json(&json).expect("deserialize");
+        assert_eq!(back.desktop.mini_player.island_visualizer_sensitivity, 1.75);
+        assert_eq!(
+            back.desktop.mini_player.island_visualizer_band_sensitivity,
+            [2.5, 0.4, 1.2, 0.8, 3.0]
+        );
+        assert_eq!(
+            back.desktop.mini_player.island_visualizer_sensitivity_band,
+            "treble"
+        );
+        assert_eq!(back.desktop.mini_player.island_sensitivity_band_index(), 4);
+        let (store, dir) = temp_store();
+        tuned.save(&store).expect("save");
+        let loaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .desktop
+                .mini_player
+                .island_visualizer_band_sensitivity,
+            [2.5, 0.4, 1.2, 0.8, 3.0]
+        );
+        assert_eq!(
+            loaded
+                .desktop
+                .mini_player
+                .island_visualizer_sensitivity_band,
+            "treble"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Hand-edited out-of-range/non-finite values are healed to 0.2..=3.0 / defaults.
+        let mut wild = AppSettings::default();
+        wild.desktop.mini_player.island_visualizer_sensitivity = 99.0;
+        wild.desktop.mini_player.island_visualizer_band_sensitivity =
+            [-2.0, 0.01, f32::NAN, 1.5, f32::INFINITY];
+        wild.desktop.mini_player.island_visualizer_sensitivity_band = "nope".into();
+        let healed = AppSettings::from_json(&wild.to_json().unwrap()).unwrap();
+        assert_eq!(
+            healed.desktop.mini_player.island_visualizer_sensitivity,
+            3.0
+        );
+        assert_eq!(
+            healed
+                .desktop
+                .mini_player
+                .island_visualizer_band_sensitivity,
+            [0.2, 0.2, 1.0, 1.5, 1.0]
+        );
+        assert_eq!(
+            healed
+                .desktop
+                .mini_player
+                .island_visualizer_sensitivity_band,
+            "bass"
+        );
+
+        // Reset theme restores master + band multipliers and selected band to defaults.
+        let mut reset = tuned.clone();
+        reset.reset_theme_to_defaults();
+        assert_eq!(reset.desktop.mini_player.island_visualizer_sensitivity, 1.0);
+        assert_eq!(
+            reset.desktop.mini_player.island_visualizer_band_sensitivity,
+            [1.0; 5]
+        );
+        assert_eq!(
+            reset.desktop.mini_player.island_visualizer_sensitivity_band,
+            "bass"
+        );
+        // Reset sensitivity helper keeps the selected band code.
+        let mut partial = tuned.clone();
+        partial
+            .desktop
+            .mini_player
+            .reset_island_visualizer_sensitivity();
+        assert_eq!(
+            partial.desktop.mini_player.island_visualizer_sensitivity,
+            1.0
+        );
+        assert_eq!(
+            partial
+                .desktop
+                .mini_player
+                .island_visualizer_band_sensitivity,
+            [1.0; 5]
+        );
     }
 
     #[test]

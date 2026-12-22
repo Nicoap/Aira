@@ -89,8 +89,9 @@ pub fn island_wave_path(
 /// Closed Dynamic Island silhouette whose bottom edge itself is the audio waveform.
 /// The shape is filled directly (no separate stroked stripe): the lower contour bends
 /// downward from the rounded bottom corners while playing and eases back to a straight
-/// edge when idle. `height` includes an 8 px transparent margin below the content so the
-/// downward bulge never clips; compact 44 = 36 content + 8, expanded 186 = 178 + 8.
+/// edge when idle. `height` includes a 24 px transparent margin below the content so the
+/// downward bulge (up to 20 px) never clips; compact 60 = 36 content + 24, expanded 202 =
+/// 178 content + 24. Legacy synthetic geometry kept for old fixtures/tests.
 pub fn island_silhouette_path(
     width: f32,
     height: f32,
@@ -100,14 +101,14 @@ pub fn island_silhouette_path(
 ) -> String {
     use std::fmt::Write as _;
     const CORNER: f32 = 24.0;
-    const MARGIN: f32 = 8.0;
+    const MARGIN: f32 = 24.0;
     const STEPS: usize = 40;
     let width = width.max(CORNER * 2.0 + 1.0);
     let base = (height - MARGIN).max(CORNER + 1.0);
     let radius = CORNER.min(base - 1.0).min(width / 2.0);
     let k = 0.552_284_8;
     let amp = if playing {
-        6.0
+        20.0
     } else if active {
         1.2
     } else {
@@ -164,14 +165,14 @@ pub fn island_bottom_edge_path(
 ) -> String {
     use std::fmt::Write as _;
     const CORNER: f32 = 24.0;
-    const MARGIN: f32 = 8.0;
+    const MARGIN: f32 = 24.0;
     const STEPS: usize = 40;
     let width = width.max(CORNER * 2.0 + 1.0);
     let base = (height - MARGIN).max(CORNER + 1.0);
     let radius = CORNER.min(base - 1.0).min(width / 2.0);
     let k = 0.552_284_8;
     let amp = if playing {
-        6.0
+        20.0
     } else if active {
         1.2
     } else {

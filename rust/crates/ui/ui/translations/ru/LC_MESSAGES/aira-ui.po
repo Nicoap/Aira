@@ -2023,6 +2023,36 @@ msgstr "Волна: нижний край плавно течёт по гром�
 msgid "Breathe: the bottom edge swells and relaxes with bass and energy"
 msgstr "Дыхание: нижний край плавно вздувается и расслабляется по басу и энергии"
 
+msgid "Island visualizer sensitivity"
+msgstr "Чувствительность визуализатора"
+
+msgid "Overall sensitivity"
+msgstr "Общая чувствительность"
+
+msgid "Frequency band"
+msgstr "Диапазон частот"
+
+msgid "Bass 20-120 Hz"
+msgstr "Низкие 20–120 Гц"
+
+msgid "Low-mid 120-400 Hz"
+msgstr "Низкие средние 120–400 Гц"
+
+msgid "Mid 400 Hz-1.2 kHz"
+msgstr "Средние 400 Гц–1,2 кГц"
+
+msgid "High-mid 1.2-4 kHz"
+msgstr "Высокие средние 1,2–4 кГц"
+
+msgid "Treble 4-16 kHz"
+msgstr "Высокие 4–16 кГц"
+
+msgid "sensitivity"
+msgstr "чувствительность"
+
+msgid "Reset sensitivity"
+msgstr "Сбросить чувствительность"
+
 msgid "Hue"
 msgstr "Оттенок"
 

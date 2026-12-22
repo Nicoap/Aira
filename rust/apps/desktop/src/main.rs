@@ -58,7 +58,7 @@ use aira_core::{
     CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
-use aira_ui::visualizer::{self, VisualFrame, VisualizerStyle};
+use aira_ui::visualizer::{self, VisualFrame, VisualizerSensitivity, VisualizerStyle};
 use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
     AccountItem, AppWindow, CardItem, CheckOption, GenreChip, HomeRowItem, IslandWindow,
@@ -1134,10 +1134,12 @@ fn main() -> anyhow::Result<()> {
         live_audio_timer: None,
         eq_save_at: None,
         panel_opacity_save_at: None,
+        island_sensitivity_save_at: None,
         island_wave_timer: None,
         island_wave_cache: None,
         island_visualizer: VisualFrame::default(),
         island_visualizer_last_tick: None,
+        island_visualizer_debug_at: None,
         island_audio_capture: None,
         island_morph_until: None,
         video_timer: None,
@@ -1651,6 +1653,8 @@ fn main() -> anyhow::Result<()> {
         st.persist_queue_state();
         st.save_window_state_now(&ui);
         st.flush_background_save();
+        st.flush_panel_opacity_save();
+        st.flush_island_sensitivity_save();
         st.flush_live_eq_apply();
     }
     drop(timer);
@@ -2320,6 +2324,23 @@ fn start_studio_picker(ui: &AppWindow, state: &Rc<RefCell<AppState>>, target: St
         let lang = state.borrow().settings.content.language.clone();
         ui.set_studio_status(localization::host_text(&lang, "studio_dropper_busy").into());
     }
+/// Push the persisted Dynamic Island visualizer master + five frequency-band sensitivity
+/// multipliers and selected frequency band into the Settings controls.
+fn sync_island_sensitivity_to_ui(
+    ui: &AppWindow,
+    mini: &aira_core::settings::MiniPlayerSettings,
+) {
+    ui.set_island_visualizer_sensitivity(mini.island_visualizer_sensitivity);
+    let bands = mini.island_visualizer_band_sensitivity;
+    ui.set_island_sensitivity_bass(bands[0]);
+    ui.set_island_sensitivity_low_mid(bands[1]);
+    ui.set_island_sensitivity_mid(bands[2]);
+    ui.set_island_sensitivity_high_mid(bands[3]);
+    ui.set_island_sensitivity_treble(bands[4]);
+    let selected = aira_ui::visualizer::VisualizerSensitivity::band_code(
+        mini.island_sensitivity_band_index(),
+    );
+    ui.set_island_sensitivity_band(selected.into());
 }
 
 /// Initial draft for the color picker dialog: returns the field text plus whether it is the
@@ -2564,6 +2585,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
             .code()
             .into(),
     );
+    sync_island_sensitivity_to_ui(ui, &settings.desktop.mini_player);
     ui.set_discord_enabled(settings.discord.rich_presence_enabled);
     ui.set_discord_button_1_label(settings.discord.button_one_label.clone().into());
     ui.set_discord_button_1_url(settings.discord.button_one_url.clone().into());
@@ -4688,6 +4710,27 @@ fn install_callbacks(
         // Color dialog Done / token edits: core tokens update the four key colours, advanced
         // tokens go to the override map. Studio edits are a draft (live preview only); the
         // runtime theme applies on Tune Theme / Save Override / Save as Preset.
+        // Live island visualizer sensitivity sliders (master + selected frequency band).
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_island_sensitivity_changed(move |band, value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let value = aira_core::settings::clamp_island_sensitivity(value);
+            let band = band.as_str();
+            if band == "master" {
+                s.settings.desktop.mini_player.island_visualizer_sensitivity = value;
+            } else if let Some(idx) = VisualizerSensitivity::band_index(band) {
+                s.settings.desktop.mini_player.island_visualizer_band_sensitivity[idx] = value;
+            } else {
+                return;
+            }
+            sync_island_sensitivity_to_ui(&ui, &s.settings.desktop.mini_player);
+            s.apply_island_sensitivity();
+            s.island_sensitivity_save_at = Some(Instant::now() + Duration::from_millis(180));
+        });
+    }
+    {
         let w = weak.clone();
         let st = state.clone();
         ui.on_theme_color_set(move |field, value| {
@@ -7032,6 +7075,8 @@ struct AppState {
     eq_save_at: Option<Instant>,
     /// Debounced persistence for the Settings panel-opacity slider drags.
     panel_opacity_save_at: Option<Instant>,
+    /// Debounced persistence for the Settings island visualizer sensitivity sliders.
+    island_sensitivity_save_at: Option<Instant>,
     fade_stage: playback_effects::FadeStage,
     fade_in_started: Option<Instant>,
     last_filter_signature: String,
@@ -7190,6 +7235,8 @@ struct AppState {
     /// Browser-independent blend of real WASAPI process-loopback analysis frames (attack/release).
     island_visualizer: VisualFrame,
     island_visualizer_last_tick: Option<Instant>,
+    /// Throttles opt-in `AIRA_ISLAND_DEBUG` host diagnostics to one line per second.
+    island_visualizer_debug_at: Option<Instant>,
     /// Aira-only WASAPI process-loopback capture worker; exists only while the island is
     /// visible, playing and the selected visualizer style is reactive.
     island_audio_capture: Option<audio_visualizer::AudioCapture>,
@@ -7290,11 +7337,14 @@ fn wave_surfaces_for(
 }
 
 
-/// Dynamic Island rest and expanded logical sizes (Kotlin IslandCompactSize / IslandExpandedSize).
+/// Dynamic Island rest and expanded logical window sizes. Widths and top-aligned content
+/// (264x36 compact / 424x178 expanded) match Kotlin IslandCompactSize / IslandExpandedSize;
+/// heights add the reserved 24 px downward-wave margin (max 20 px bend + accent glow):
+/// compact 36 + 24 = 60, expanded 178 + 24 = 202. The window stays flush with the top edge.
 const ISLAND_COMPACT_WIDTH: f32 = 264.0;
-const ISLAND_COMPACT_HEIGHT: f32 = 44.0;
+const ISLAND_COMPACT_HEIGHT: f32 = 60.0;
 const ISLAND_EXPANDED_WIDTH: f32 = 424.0;
-const ISLAND_EXPANDED_HEIGHT: f32 = 186.0;
+const ISLAND_EXPANDED_HEIGHT: f32 = 202.0;
 /// Kotlin IslandAnimationMs = 320; MiniPlayerWindow shrinks the OS window after animation + 80 ms.
 const ISLAND_ANIMATION_MS: u64 = 320;
 const ISLAND_SHRINK_GRACE_MS: u64 = 80;
@@ -7341,6 +7391,21 @@ fn island_logical_size(expanded: bool) -> (f32, f32) {
 /// Kotlin `playing = controller.isPlaying && hasTrack`: the vinyl only spins for a real track.
 fn island_playing(is_playing: bool, has_track: bool) -> bool {
     is_playing && has_track
+}
+
+/// Single gate for the 30 fps island visualizer timer + Aira process-loopback capture.
+/// Runs whenever either the host open flag or the island window's own `shown` property says
+/// the island is visible (self-healing if one side lags), a real track is playing and the
+/// selected style is reactive (all five styles are). Compact and expanded/pinned layouts both
+/// animate; hidden islands, paused playback, no track and reactive=false stop capture+timer.
+fn island_wave_should_run(
+    island_open: bool,
+    island_shown: bool,
+    is_playing: bool,
+    has_track: bool,
+    style: VisualizerStyle,
+) -> bool {
+    (island_open || island_shown) && island_playing(is_playing, has_track) && style.is_reactive()
 }
 
 /// Top-center placement for the island window, flush with the top screen edge (y = 0).
@@ -7831,6 +7896,15 @@ impl AppState {
         VisualizerStyle::from_code(&self.settings.desktop.mini_player.island_visualizer_style)
     }
 
+    /// Persisted master + per-frequency sensitivity for the real-audio analyzer.
+    fn island_visualizer_sensitivity(&self) -> VisualizerSensitivity {
+        let mini = &self.settings.desktop.mini_player;
+        VisualizerSensitivity::new(
+            mini.island_visualizer_sensitivity,
+            mini.island_visualizer_band_sensitivity,
+        )
+    }
+
     /// Push the selected visualizer's geometry to the island: every style (Stereo, Mountain,
     /// Mirror, Wave, Breathe) deforms only the lower silhouette edge (with the accent contour
     /// following the same points). Paused, silent or trackless frames go exact flat.
@@ -7860,9 +7934,31 @@ impl AppState {
     }
 
     fn ensure_island_capture(&mut self) {
-        if self.island_audio_capture.is_none() {
-            self.island_audio_capture = Some(audio_visualizer::AudioCapture::start());
+        // The worker retries activation failures internally while it is alive; replace a
+        // handle whose worker died (panic/spawn failure) so capture self-heals under the host.
+        if self
+            .island_audio_capture
+            .as_ref()
+            .is_some_and(|capture| capture.is_alive())
+        {
+            return;
         }
+        if self.island_audio_capture.is_some() {
+            self.island_audio_capture = None;
+        }
+        self.island_audio_capture = Some(audio_visualizer::AudioCapture::start_with_sensitivity(
+            self.island_visualizer_sensitivity(),
+        ));
+    }
+
+    /// Apply current persisted sensitivity to a live capture worker and invalidate the path
+    /// cache so the next tick renders with the new response.
+    fn apply_island_sensitivity(&mut self) {
+        let sensitivity = self.island_visualizer_sensitivity();
+        if let Some(capture) = &self.island_audio_capture {
+            capture.set_sensitivity(sensitivity);
+        }
+        self.island_wave_cache = None;
     }
 
     fn stop_island_capture(&mut self) {
@@ -7879,12 +7975,21 @@ impl AppState {
             return;
         };
         let has_track = self.current_track.is_some();
-        let playing = island_playing(self.last_is_playing, has_track);
         let style = self.island_visualizer_style();
-        if !playing || !self.island_open || !style.is_reactive() {
+        if !island_wave_should_run(
+            self.island_open,
+            island.get_shown(),
+            self.last_is_playing,
+            has_track,
+            style,
+        ) {
             return;
         }
         self.ensure_island_capture();
+        let sensitivity = self.island_visualizer_sensitivity();
+        if let Some(capture) = &self.island_audio_capture {
+            capture.set_sensitivity(sensitivity);
+        }
         let raw = self
             .island_audio_capture
             .as_ref()
@@ -7898,6 +8003,44 @@ impl AppState {
             .clamp(0.0, 0.2);
         self.island_visualizer_last_tick = Some(now);
         self.island_visualizer.blend(&raw, dt);
+        if std::env::var_os("AIRA_ISLAND_DEBUG").is_some() {
+            let due = self
+                .island_visualizer_debug_at
+                .map_or(true, |at| now.duration_since(at) >= Duration::from_secs(1));
+            if due {
+                self.island_visualizer_debug_at = Some(now);
+                let (status, published, last_error) = match &self.island_audio_capture {
+                    Some(capture) => (
+                        capture.status(),
+                        capture.published_frames(),
+                        capture.last_error(),
+                    ),
+                    None => (audio_visualizer::CaptureStatus::Unavailable, 0, None),
+                };
+                let wave_peak = self
+                    .island_visualizer
+                    .wave
+                    .iter()
+                    .chain(self.island_visualizer.wave_left.iter())
+                    .chain(self.island_visualizer.wave_right.iter())
+                    .fold(0.0f32, |m, v| m.max(v.abs()));
+                eprintln!(
+                    "[island-visualizer] host style={} open={} shown={} playing={} capture={:?} frames={} err={:?} raw_level={:.3} level={:.3} bass={:.3} breath={:.3} wave_peak={:.3}",
+                    style.code(),
+                    self.island_open,
+                    island.get_shown(),
+                    island_playing(self.last_is_playing, has_track),
+                    status,
+                    published,
+                    last_error,
+                    raw.level,
+                    self.island_visualizer.level,
+                    self.island_visualizer.bass,
+                    self.island_visualizer.breath,
+                    wave_peak
+                );
+            }
+        }
         self.push_island_wave(&island, true, has_track);
     }
 
@@ -8252,17 +8395,27 @@ impl AppState {
 
     fn sync_island_wave_timer(&mut self) {
         let has_track = self.current_track.is_some();
-        let playing = island_playing(self.last_is_playing, has_track);
         let style = self.island_visualizer_style();
+        let island_shown = self
+            .island
+            .as_ref()
+            .map(|island| island.get_shown())
+            .unwrap_or(false);
         // Only run audio capture + the 30 fps timer while the island is visible, playing and
         // the style actually animates; otherwise join the capture worker and settle to idle.
-        let should_run = self.island_open && playing && style.is_reactive();
+        let should_run = island_wave_should_run(
+            self.island_open,
+            island_shown,
+            self.last_is_playing,
+            has_track,
+            style,
+        );
         if should_run {
             self.ensure_island_capture();
         } else {
             let had_capture = self.island_audio_capture.is_some();
             self.stop_island_capture();
-            if had_capture && self.island_open {
+            if had_capture && (self.island_open || island_shown) {
                 if let Some(island) = self.island.clone() {
                     self.push_island_wave(&island, false, has_track);
                 }
@@ -8287,6 +8440,12 @@ impl AppState {
 
     fn flush_panel_opacity_save(&mut self) {
         if self.panel_opacity_save_at.take().is_some() {
+            let _ = self.settings.save(&self.store);
+        }
+    }
+
+    fn flush_island_sensitivity_save(&mut self) {
+        if self.island_sensitivity_save_at.take().is_some() {
             let _ = self.settings.save(&self.store);
         }
     }
@@ -8509,6 +8668,7 @@ impl AppState {
         self.save_window_state_now(ui);
         self.flush_background_save();
         self.flush_panel_opacity_save();
+        self.flush_island_sensitivity_save();
         if self.tray.is_none() {
             let _ = slint::quit_event_loop();
         }
@@ -8520,6 +8680,7 @@ impl AppState {
         self.save_window_state_now(ui);
         self.flush_background_save();
         self.flush_panel_opacity_save();
+        self.flush_island_sensitivity_save();
         self.last_tray_hide = Some(Instant::now());
         set_main_window_native_visible(ui, false);
         let _ = ui.hide();
@@ -9160,6 +9321,26 @@ impl AppState {
                         self.push_island_wave(&island, playing, has_track);
                     }
                 }
+            }
+            "island-sensitivity-band" => {
+                let code = VisualizerSensitivity::band_index(value)
+                    .map(VisualizerSensitivity::band_code)
+                    .unwrap_or("bass");
+                self.settings
+                    .desktop
+                    .mini_player
+                    .island_visualizer_sensitivity_band = code.to_string();
+                ui.set_island_sensitivity_band(code.into());
+                let _ = self.settings.save(&self.store);
+            }
+            "island-visualizer-sensitivity-reset" => {
+                self.settings
+                    .desktop
+                    .mini_player
+                    .reset_island_visualizer_sensitivity();
+                sync_island_sensitivity_to_ui(ui, &self.settings.desktop.mini_player);
+                self.apply_island_sensitivity();
+                let _ = self.settings.save(&self.store);
             }
             "stats-range" => {
                 if let Ok(days) = value.parse::<u32>() {
@@ -13843,10 +14024,16 @@ impl AppState {
             self.last_ui_now_visible = now_visible;
             self.sync_active_page_covers();
         }
-        // Debounced persistence for Settings panel-opacity slider drags.
+        // Debounced persistence for Settings panel-opacity + island sensitivity slider drags.
         if let Some(at) = self.panel_opacity_save_at {
             if Instant::now() >= at {
                 self.panel_opacity_save_at = None;
+                let _ = self.settings.save(&self.store);
+            }
+        }
+        if let Some(at) = self.island_sensitivity_save_at {
+            if Instant::now() >= at {
+                self.island_sensitivity_save_at = None;
                 let _ = self.settings.save(&self.store);
             }
         }
@@ -18923,27 +19110,37 @@ mod tests {
 
     #[test]
     fn island_window_geometry_matches_kotlin_sizes_top_center_and_shrink_delay() {
-        assert_eq!(island_logical_size(false), (264.0, 44.0));
-        assert_eq!(island_logical_size(true), (424.0, 186.0));
+        assert_eq!(island_logical_size(false), (264.0, 60.0));
+        assert_eq!(island_logical_size(true), (424.0, 202.0));
         // Kotlin MiniPlayerWindow: IslandAnimationMs (320) + 80 ms grace before shrinking.
         assert_eq!(ISLAND_SHRINK_DELAY_MS, 400);
 
         let p = island_placement(false, 1.0, 1920);
-        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 44));
+        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 60));
         let p = island_placement(true, 1.0, 1920);
-        assert_eq!((p.x, p.y, p.width, p.height), (748, 0, 424, 186));
+        assert_eq!((p.x, p.y, p.width, p.height), (748, 0, 424, 202));
 
         let p = island_placement(false, 1.5, 2560);
-        assert_eq!((p.x, p.y, p.width, p.height), (1082, 0, 396, 66));
+        assert_eq!((p.x, p.y, p.width, p.height), (1082, 0, 396, 90));
         let p = island_placement(true, 2.0, 1280);
-        assert_eq!((p.x, p.y, p.width, p.height), (216, 0, 848, 372));
+        assert_eq!((p.x, p.y, p.width, p.height), (216, 0, 848, 404));
 
         // Narrow monitor: keep the window intact and pin it at the left edge.
         let p = island_placement(true, 1.0, 300);
-        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 424, 186));
+        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 424, 202));
         // Invalid scale factors fall back to 1.0 instead of collapsing the window.
         let p = island_placement(false, 0.0, 1920);
-        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 44));
+        assert_eq!((p.x, p.y, p.width, p.height), (828, 0, 264, 60));
+        // Pinned flush with the top screen edge (y == 0) at every scale.
+        for expanded in [false, true] {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let p = island_placement(expanded, scale, 3840);
+                assert_eq!(p.y, 0);
+                let (lw, lh) = island_logical_size(expanded);
+                assert_eq!(p.width, (lw * scale).round() as i32);
+                assert_eq!(p.height, (lh * scale).round() as i32);
+            }
+        }
     }
 
     #[test]
@@ -18952,6 +19149,106 @@ mod tests {
         assert!(!island_playing(true, false));
         assert!(!island_playing(false, true));
         assert!(!island_playing(false, false));
+    }
+
+    #[test]
+    fn island_wave_timer_and_capture_gate_follows_visible_playing_reactive_state() {
+        for style in VisualizerStyle::ALL {
+            // Visible (host open flag and/or the island window's own shown property), real
+            // track playing -> capture + 30 fps timer run. Compact and expanded/pinned layouts
+            // share this gate, so both animate.
+            assert!(island_wave_should_run(true, true, true, true, style));
+            assert!(
+                island_wave_should_run(true, false, true, true, style),
+                "open host flag alone keeps the visualizer alive"
+            );
+            assert!(
+                island_wave_should_run(false, true, true, true, style),
+                "shown window property alone keeps the visualizer alive"
+            );
+            // Hidden island: no capture/timer.
+            assert!(!island_wave_should_run(false, false, true, true, style));
+            // Paused/stopped, no track, or not actually playing: stop.
+            assert!(!island_wave_should_run(true, true, false, true, style));
+            assert!(!island_wave_should_run(true, true, true, false, style));
+            assert!(!island_wave_should_run(true, true, false, false, style));
+        }
+        // The host starts capture with the persisted sensitivity and refreshes a dead worker.
+        let main = include_str!("main.rs");
+        assert!(main.contains("capture.is_alive()"));
+        assert!(main.contains("capture.set_sensitivity(sensitivity)"));
+        assert!(main.contains("start_with_sensitivity("));
+        assert!(main.contains("island.get_shown()"));
+        // Slint keeps both compact + expanded viewboxes updating from the same props with no
+        // extra visibility gate on expanded/pinned island state.
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        assert_eq!(
+            src.matches("commands: root.silhouette-path-compact;").count(),
+            1
+        );
+        assert_eq!(
+            src.matches("commands: root.silhouette-path-expanded;").count(),
+            1
+        );
+        assert_eq!(src.matches("commands: root.edge-path-compact;").count(), 2);
+        assert_eq!(src.matches("commands: root.edge-path-expanded;").count(), 2);
+    }
+
+    #[test]
+    fn island_visualizer_sensitivity_controls_are_wired() {
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        let main = include_str!("main.rs");
+        // Master + five independent band handlers + selected band dropdown live in Settings
+        // near Island visualizer (Theme -> Mini player), default 1.0x range 0.2x..3.0x.
+        assert!(src.contains("in-out property <float> island-visualizer-sensitivity: 1.0;"));
+        assert!(src.contains("in-out property <string> island-sensitivity-band: \"bass\";"));
+        for prop in [
+            "in-out property <float> island-sensitivity-bass: 1.0;",
+            "in-out property <float> island-sensitivity-low-mid: 1.0;",
+            "in-out property <float> island-sensitivity-mid: 1.0;",
+            "in-out property <float> island-sensitivity-high-mid: 1.0;",
+            "in-out property <float> island-sensitivity-treble: 1.0;",
+        ] {
+            assert!(src.contains(prop), "missing sensitivity property: {prop}");
+        }
+        assert!(src.contains("callback island-sensitivity-changed(string, float);"));
+        assert!(src.contains("text: @tr(\"Island visualizer sensitivity\");"));
+        assert!(src.contains("text: @tr(\"Overall sensitivity\");"));
+        assert!(src.contains("title: @tr(\"Frequency band\");"));
+        assert!(src.contains("root.dlg-section = \"island-sensitivity-band\";"));
+        assert!(src.contains(
+            "root.dlg-options = [{ label: @tr(\"Bass 20-120 Hz\"), value: \"bass\" }, { label: @tr(\"Low-mid 120-400 Hz\"), value: \"low_mid\" }, { label: @tr(\"Mid 400 Hz-1.2 kHz\"), value: \"mid\" }, { label: @tr(\"High-mid 1.2-4 kHz\"), value: \"high_mid\" }, { label: @tr(\"Treble 4-16 kHz\"), value: \"treble\" }];"
+        ));
+        assert!(src.contains("root.island-sensitivity-changed(\"master\", s);"));
+        assert!(src.contains("root.island-sensitivity-changed(root.island-sensitivity-band, s);"));
+        assert!(src.contains("root.setting-changed(\"island-visualizer-sensitivity-reset\", \"yes\");"));
+        // Values map 0.2x..3.0x on the normalized SeekBar.
+        assert!(src.contains("(root.island-visualizer-sensitivity - 0.2) / 2.8"));
+        assert!(src.contains("(root.island-sensitivity-selected - 0.2) / 2.8"));
+        // Host callback persists to settings and live-updates capture/geometry.
+        assert!(main.contains("ui.on_island_sensitivity_changed(move |band, value| {"));
+        assert!(main.contains("\"island-sensitivity-band\" =>"));
+        assert!(main.contains("\"island-visualizer-sensitivity-reset\" =>"));
+        assert!(main.contains("sync_island_sensitivity_to_ui(ui, &settings.desktop.mini_player);"));
+        assert!(main.contains("start_with_sensitivity("));
+        let viz = include_str!("../../../crates/ui/src/visualizer.rs");
+        assert!(viz.contains("pub fn set_sensitivity(&mut self, sensitivity: VisualizerSensitivity)"));
+        assert!(main.contains("flush_island_sensitivity_save"));
+        // RU catalog carries translations for every new control label.
+        let po = include_str!("../../../crates/ui/ui/translations/ru/LC_MESSAGES/aira-ui.po");
+        for key in [
+            "Island visualizer sensitivity",
+            "Overall sensitivity",
+            "Frequency band",
+            "Bass 20-120 Hz",
+            "Low-mid 120-400 Hz",
+            "Mid 400 Hz-1.2 kHz",
+            "High-mid 1.2-4 kHz",
+            "Treble 4-16 kHz",
+            "Reset sensitivity",
+        ] {
+            assert!(po.contains(&format!("msgid \"{key}\"")), "missing RU msgid {key}");
+        }
     }
 
     #[test]
@@ -18988,11 +19285,11 @@ mod tests {
         assert!(src.contains("commands: root.edge-path-compact;"));
         assert!(src.contains("commands: root.edge-path-expanded;"));
         // Host wiring: real WASAPI process-loopback capture + style dispatch, no synthetic phase.
-        assert!(main.contains("audio_visualizer::AudioCapture::start()"));
+        assert!(main.contains("audio_visualizer::AudioCapture::start_with_sensitivity("));
         assert!(main.contains("visualizer::island_visual_props("));
         assert!(main.contains("\"island-visualizer-style\" =>"));
         assert!(main.contains("self.island_visualizer.blend(&raw, dt)"));
-        assert!(main.contains("if self.island_open && playing && style.is_reactive()") || main.contains("let should_run = self.island_open && playing && style.is_reactive();"));
+        assert!(main.contains("let should_run = island_wave_should_run("));
         let legacy_bars_setter = format!("set_{}_path", "bars");
         let legacy_pulse_setter = format!("set_{}_", "pulse");
         assert!(!main.contains(&legacy_bars_setter));
@@ -19116,8 +19413,8 @@ mod tests {
         assert!(island.contains("commands: root.silhouette-path-compact;"));
         assert!(island.contains("commands: root.silhouette-path-expanded;"));
         assert!(island.contains("fill: root.bg-color;"));
-        assert!(island.contains("viewbox-width: 264.0; viewbox-height: 44.0;"));
-        assert!(island.contains("viewbox-width: 424.0; viewbox-height: 186.0;"));
+        assert!(island.contains("viewbox-width: 264.0; viewbox-height: 60.0;"));
+        assert!(island.contains("viewbox-width: 424.0; viewbox-height: 202.0;"));
         assert!(!island.contains("IslandWave {"));
         // Explicit metadata/header layout: title and artist use the full width next to the
         // 64 px vinyl (the old header action column was moved to the transport row).
@@ -19164,7 +19461,8 @@ mod tests {
         // 320 ms FastOutSlowIn morph, flush top edge, 24 dp bottom corners, fades.
         assert!(island.contains("duration: 320ms;"));
         assert!(island.contains("easing: cubic-bezier(0.4, 0.0, 0.2, 1.0);"));
-        assert!(island.contains("height: root.window-expanded ? 186px : 44px;"));
+        assert!(island.contains("height: root.window-expanded ? 202px : 60px;"));
+        assert!(island.contains("property <length> island-height: 60px + 142px * root.morph;"));
         assert!(island.contains("clip: true;"));
         assert!(island.contains("opacity: root.compact-alpha;"));
         assert!(island.contains("property <bool> window-expanded: false;"));

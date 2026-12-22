@@ -1604,12 +1604,12 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     island.set_cover(solid_image(64, 64, 40, 150, 170));
     let phase = 0.8_f32;
     island
-        .set_silhouette_path_compact(island_silhouette_path(264.0, 44.0, phase, true, true).into());
+        .set_silhouette_path_compact(island_silhouette_path(264.0, 60.0, phase, true, true).into());
     island.set_silhouette_path_expanded(
-        island_silhouette_path(424.0, 186.0, phase, true, true).into(),
+        island_silhouette_path(424.0, 202.0, phase, true, true).into(),
     );
-    island.set_edge_path_compact(island_bottom_edge_path(264.0, 44.0, phase, true, true).into());
-    island.set_edge_path_expanded(island_bottom_edge_path(424.0, 186.0, phase, true, true).into());
+    island.set_edge_path_compact(island_bottom_edge_path(264.0, 60.0, phase, true, true).into());
+    island.set_edge_path_expanded(island_bottom_edge_path(424.0, 202.0, phase, true, true).into());
     island.set_window_expanded(true);
     island.set_expanded(true);
     island.show().expect("show island");
@@ -1630,7 +1630,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     let isl_geom = BarGeom::new(isl_metrics, 57.0);
     let isl_region = (50u32, 82u32, 410u32, 108u32);
     let (iw, ih, _) = snapshot_island(&island);
-    assert_eq!((iw, ih), (424, 186));
+    assert_eq!((iw, ih), (424, 202));
 
     island.set_wave_path(flat.render_path(isl_metrics, t_flat).into());
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
@@ -1649,7 +1649,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         &isl_flat_px,
         w,
         h,
-        (0, 0, 424, 186),
+        (0, 0, 424, 202),
     );
     let (isl_center, isl_flat_dev, isl_flat_count) =
         flat_measure(&isl_flat_px, w, h, isl_region, &isl_geom, 0.42);
@@ -1681,7 +1681,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         &isl_play_px,
         w,
         h,
-        (0, 0, 424, 186),
+        (0, 0, 424, 202),
     );
     let isl_wave = wave_band(&isl_play_px, w, h, isl_region, &isl_geom, 0.42);
     let isl_play_dev = max_dev(&isl_wave, isl_center);

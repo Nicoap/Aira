@@ -14,7 +14,7 @@
 //! stopped) the status turns `Unavailable`, frames decay to silence and the island simply
 //! stays flat — nothing is faked.
 
-use aira_ui::visualizer::{AudioAnalyzer, VisualFrame, CAPTURE_SAMPLE_RATE};
+use aira_ui::visualizer::{AudioAnalyzer, VisualFrame, VisualizerSensitivity, CAPTURE_SAMPLE_RATE};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +50,10 @@ struct Shared {
     status: AtomicU8,
     error: Mutex<Option<String>>,
     published: AtomicU64,
+    /// True while the capture worker thread is alive (including its own retry loop).
+    alive: AtomicBool,
+    /// Live master + per-frequency sensitivity read by the worker before each analysis.
+    sensitivity: Mutex<VisualizerSensitivity>,
 }
 
 impl Shared {
@@ -59,7 +63,17 @@ impl Shared {
             status: AtomicU8::new(CaptureStatus::Starting as u8),
             error: Mutex::new(None),
             published: AtomicU64::new(0),
+            alive: AtomicBool::new(true),
+            sensitivity: Mutex::new(VisualizerSensitivity::default()),
         }
+    }
+
+    fn sensitivity(&self) -> VisualizerSensitivity {
+        self.sensitivity
+            .lock()
+            .map(|s| *s)
+            .unwrap_or_default()
+            .clamped()
     }
 
     fn publish(&self, frame: VisualFrame) {
@@ -109,8 +123,18 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
+    /// Start with default (1.0x master, 1.0x each frequency range) sensitivity.
+    #[allow(dead_code)]
     pub fn start() -> Self {
+        Self::start_with_sensitivity(VisualizerSensitivity::default())
+    }
+
+    /// Start the capture worker with live master + per-frequency band sensitivity.
+    pub fn start_with_sensitivity(sensitivity: VisualizerSensitivity) -> Self {
         let shared = Arc::new(Shared::new());
+        if let Ok(mut slot) = shared.sensitivity.lock() {
+            *slot = sensitivity.clamped();
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let shared_thread = Arc::clone(&shared);
         let stop_thread = Arc::clone(&stop);
@@ -120,6 +144,7 @@ impl AudioCapture {
         let join = match join {
             Ok(j) => Some(j),
             Err(e) => {
+                shared.alive.store(false, Ordering::Relaxed);
                 shared.set_status(
                     CaptureStatus::Unavailable,
                     Some(format!("failed to spawn capture thread: {e}")),
@@ -133,6 +158,13 @@ impl AudioCapture {
     /// Latest analyzed frame published by the capture worker (zeroes while silent).
     pub fn latest(&self) -> VisualFrame {
         self.shared.latest()
+    }
+
+    /// Update master + per-frequency sensitivity live; applied on the next analysis frame.
+    pub fn set_sensitivity(&self, sensitivity: VisualizerSensitivity) {
+        if let Ok(mut slot) = self.shared.sensitivity.lock() {
+            *slot = sensitivity.clamped();
+        }
     }
 
     #[allow(dead_code)]
@@ -151,6 +183,12 @@ impl AudioCapture {
     pub fn published_frames(&self) -> u64 {
         self.shared.published.load(Ordering::Relaxed)
     }
+
+    /// True while the capture worker thread (or its internal retry loop) is still alive.
+    /// The host replaces a handle whose worker died so the visualizer self-heals.
+    pub fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for AudioCapture {
@@ -164,6 +202,13 @@ impl Drop for AudioCapture {
 }
 
 fn capture_thread_main(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    struct AliveGuard(Arc<Shared>);
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.alive.store(false, Ordering::Relaxed);
+        }
+    }
+    let _alive = AliveGuard(Arc::clone(&shared));
     let mut last_logged_error: Option<String> = None;
     while !stop.load(Ordering::Relaxed) {
         let result = run_capture_session(&shared, &stop);
@@ -180,8 +225,11 @@ fn capture_thread_main(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             eprintln!("[island-visualizer] Aira process loopback unavailable: {message}");
             last_logged_error = Some(message);
         }
-        // Interruptible retry backoff so a transient device change recovers on the next play.
-        for _ in 0..15 {
+        // Short interruptible retry backoff: if playback/stream activation races the first
+        // capture attempt (or a device change recreates the stream) recover within ~0.4 s
+        // instead of leaving the island silent for 1.5 s. Repeated failures keep retrying
+        // while the worker is alive.
+        for _ in 0..4 {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -206,6 +254,8 @@ fn run_capture_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String>
         );
     }
 
+    let debug = std::env::var_os("AIRA_ISLAND_DEBUG").is_some();
+    let mut last_debug = Instant::now();
     let mut last_publish = Instant::now();
     let mut got_audio = false;
     while !stop.load(Ordering::Relaxed) {
@@ -221,7 +271,28 @@ fn run_capture_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String>
                     .clamp(1, 4096);
                 session.analyzer.push_silence(frames);
             }
+            session.analyzer.set_sensitivity(shared.sensitivity());
             let frame = session.analyzer.analyze();
+            if debug && now.duration_since(last_debug) >= Duration::from_millis(1000) {
+                last_debug = now;
+                let bands_max = frame.bands.iter().copied().fold(0.0f32, f32::max);
+                let wave_peak = frame
+                    .wave
+                    .iter()
+                    .chain(frame.wave_left.iter())
+                    .chain(frame.wave_right.iter())
+                    .fold(0.0f32, |m, v| m.max(v.abs()));
+                eprintln!(
+                    "[island-visualizer] capture tick={} level={:.3} bass={:.3} breath={:.3} bands_max={:.3} wave_peak={:.3} got_audio={}",
+                    shared.published.load(Ordering::Relaxed),
+                    frame.level,
+                    frame.bass,
+                    frame.breath,
+                    bands_max,
+                    wave_peak,
+                    got_audio
+                );
+            }
             shared.publish(frame);
             got_audio = false;
             last_publish = now;
@@ -869,6 +940,19 @@ mod tests {
         shared.set_status(CaptureStatus::Unavailable, Some("no device".into()));
         assert_eq!(shared.status(), CaptureStatus::Unavailable);
         assert_eq!(shared.last_error().as_deref(), Some("no device"));
+    }
+
+    #[test]
+    fn shared_sensitivity_clamps_and_updates_live() {
+        let shared = Shared::new();
+        assert_eq!(shared.sensitivity(), VisualizerSensitivity::default());
+        shared.sensitivity.lock().unwrap().master = 9.0;
+        shared.sensitivity.lock().unwrap().bands = [-1.0, 0.5, 1.5, 2.0, 3.5];
+        let live = shared.sensitivity();
+        assert_eq!(live.master, 3.0);
+        assert_eq!(live.bands, [0.2, 0.5, 1.5, 2.0, 3.0]);
+        assert_eq!(live.group_gain(0), 3.0 * 0.2);
+        assert_eq!(live.group_gain(4), 3.0 * 3.0);
     }
 
     #[test]

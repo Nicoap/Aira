@@ -7459,6 +7459,17 @@ export component AppWindow inherits Window {
     // "breathe"), persisted in settings and edited in Settings -> Theme -> Mini player. All
     // five deform only the island's lower silhouette edge using real Aira audio.
     in-out property <string> island-visualizer-style: "stereo";
+    // Real-audio visualizer sensitivity: global master multiplier (0.2x..3.0x) plus five
+    // independent per-frequency-range multipliers selected by the Frequency band dropdown.
+    in-out property <float> island-visualizer-sensitivity: 1.0;
+    in-out property <string> island-sensitivity-band: "bass";
+    in-out property <float> island-sensitivity-bass: 1.0;
+    in-out property <float> island-sensitivity-low-mid: 1.0;
+    in-out property <float> island-sensitivity-mid: 1.0;
+    in-out property <float> island-sensitivity-high-mid: 1.0;
+    in-out property <float> island-sensitivity-treble: 1.0;
+    out property <float> island-sensitivity-selected: root.island-sensitivity-band == "low_mid" ? root.island-sensitivity-low-mid : (root.island-sensitivity-band == "mid" ? root.island-sensitivity-mid : (root.island-sensitivity-band == "high_mid" ? root.island-sensitivity-high-mid : (root.island-sensitivity-band == "treble" ? root.island-sensitivity-treble : root.island-sensitivity-bass)));
+    property <string> island-sensitivity-selected-label: root.island-sensitivity-band == "low_mid" ? @tr("Low-mid 120-400 Hz") : (root.island-sensitivity-band == "mid" ? @tr("Mid 400 Hz-1.2 kHz") : (root.island-sensitivity-band == "high_mid" ? @tr("High-mid 1.2-4 kHz") : (root.island-sensitivity-band == "treble" ? @tr("Treble 4-16 kHz") : @tr("Bass 20-120 Hz"))));
 
     // ---- Existing host API ----
     in-out property <string> search-text;
@@ -7995,6 +8006,8 @@ export component AppWindow inherits Window {
     callback studio-group-changed(string);
     callback studio-dropper-toolbar();
     callback studio-recent-clicked(string);
+    // Live island visualizer sensitivity: ("master" | "bass" | "low_mid" | "mid" | "high_mid" | "treble", 0.2..3.0).
+    callback island-sensitivity-changed(string, float);
     callback speed-step(float);
     callback pitch-step(int);
     callback reset-speed-pitch();
@@ -11252,6 +11265,83 @@ export component AppWindow inherits Window {
     root.dlg-message = ""; root.dlg-selected = root.island-visualizer-style; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
     root.dlg-options = [{ label: @tr("Stereo"), value: "stereo" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
 }
+                                    }
+                                    VerticalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        padding-top: 6px;
+                                        padding-bottom: 4px;
+                                        Text {
+                                            width: 100%;
+                                            text: @tr("Island visualizer sensitivity");
+                                            color: Theme.on-surface;
+                                            font-family: "Poppins";
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            horizontal-alignment: left;
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 260px; text: @tr("Overall sensitivity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                label: @tr("Overall sensitivity");
+                                                value: (root.island-visualizer-sensitivity - 0.2) / 2.8;
+                                                changed(v) => {
+                                                    let s = 0.2 + max(0.0, min(1.0, v)) * 2.8;
+                                                    root.island-visualizer-sensitivity = s;
+                                                    root.island-sensitivity-changed("master", s);
+                                                }
+                                            }
+                                            Text { width: 52px; text: "" + Math.round(root.island-visualizer-sensitivity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Frequency band");
+                                        subtitle: root.island-sensitivity-selected-label;
+                                        small-subtitle: true;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "island-sensitivity-band"; root.dlg-title = @tr("Frequency band");
+    root.dlg-message = ""; root.dlg-selected = root.island-sensitivity-band; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Bass 20-120 Hz"), value: "bass" }, { label: @tr("Low-mid 120-400 Hz"), value: "low_mid" }, { label: @tr("Mid 400 Hz-1.2 kHz"), value: "mid" }, { label: @tr("High-mid 1.2-4 kHz"), value: "high_mid" }, { label: @tr("Treble 4-16 kHz"), value: "treble" }]; root.dlg-visible = true;
+}
+                                    }
+                                    VerticalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        padding-top: 2px;
+                                        padding-bottom: 6px;
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 260px; text: root.island-sensitivity-selected-label + " " + @tr("sensitivity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                label: root.island-sensitivity-selected-label + " " + @tr("sensitivity");
+                                                value: (root.island-sensitivity-selected - 0.2) / 2.8;
+                                                changed(v) => {
+                                                    let s = 0.2 + max(0.0, min(1.0, v)) * 2.8;
+                                                    if (root.island-sensitivity-band == "low_mid") { root.island-sensitivity-low-mid = s; }
+                                                    else if (root.island-sensitivity-band == "mid") { root.island-sensitivity-mid = s; }
+                                                    else if (root.island-sensitivity-band == "high_mid") { root.island-sensitivity-high-mid = s; }
+                                                    else if (root.island-sensitivity-band == "treble") { root.island-sensitivity-treble = s; }
+                                                    else { root.island-sensitivity-bass = s; }
+                                                    root.island-sensitivity-changed(root.island-sensitivity-band, s);
+                                                }
+                                            }
+                                            Text { width: 52px; text: "" + Math.round(root.island-sensitivity-selected * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; alignment: end;
+                                            TextButton {
+                                                label: @tr("Reset sensitivity");
+                                                small: true;
+                                                clicked => { root.setting-changed("island-visualizer-sensitivity-reset", "yes"); }
+                                            }
+                                        }
                                     }
                                     // --- Content ---
                                     SectionHeader { label: @tr("Content"); }
@@ -15079,8 +15169,9 @@ component VinylDisc inherits Rectangle {
 
 // ---------------------------------------------------------------------------
 // Dynamic Island (old MiniPlayerWindow): separate floating always-on-top window.
-// Flush with the top screen edge (user-approved) at rest 264x36, expanded
-// 424x178. Hover expands after 90 ms / collapses after 380 ms; click mode
+// Flush with the top screen edge (user-approved): content 264x36 compact / 424x178
+// expanded, window footprints 264x60 / 424x202 including the 24 px downward-wave
+// margin (max 20 px bend + accent glow). Hover expands after 90 ms / collapses after 380 ms; click mode
 // collapses 1600 ms after the pointer leaves. The 320 ms FastOutSlowIn morph
 // matches Kotlin's IslandAnimationMs and the window stays expanded until
 // IslandAnimationMs + 80 ms after closing. The compact visualizer is a vinyl
@@ -15091,7 +15182,7 @@ export component IslandWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     width: root.window-expanded ? 424px : 264px;
-    height: root.window-expanded ? 186px : 44px;
+    height: root.window-expanded ? 202px : 60px;
     background: transparent;
 
     in-out property <bool> expanded: false;
@@ -15120,8 +15211,8 @@ export component IslandWindow inherits Window {
     // Host-generated played-wave path for the expanded seek row (logical px).
     in property <string> wave-path: "";
     in property <image> cover;
-    // Closed silhouette paths whose bottom edge is the live waveform (compact 264x44,
-    // expanded 424x186 including the 8 px downward-wave margin).
+    // Closed silhouette paths whose bottom edge is the live waveform (compact 264x60,
+    // expanded 424x202 including the 24 px downward-wave margin, baseline at content height).
     in property <string> silhouette-path-compact: "";
     in property <string> silhouette-path-expanded: "";
     // Open bottom-edge contours stroked with the theme accent over the filled silhouette.
@@ -15154,7 +15245,7 @@ export component IslandWindow inherits Window {
     property <float> compact-alpha: max(0.0, min(1.0, 1.0 - root.morph * 2.2));
     property <float> expanded-alpha: max(0.0, min(1.0, (root.morph - 0.45) / 0.55));
     property <length> island-width: 264px + 160px * root.morph;
-    property <length> island-height: 44px + 142px * root.morph;
+    property <length> island-height: 60px + 142px * root.morph;
 
     property <float> last-vol: 0.5;
     property <bool> pointer-inside: hover-ta.has-hover;
@@ -15251,7 +15342,7 @@ export component IslandWindow inherits Window {
         Path {
             visible: root.silhouette-path-compact != "" && root.morph < 0.999;
             x: 0; y: 0; width: 100%; height: 100%;
-            viewbox-width: 264.0; viewbox-height: 44.0;
+            viewbox-width: 264.0; viewbox-height: 60.0;
             fit: ImageFit.fill;
             commands: root.silhouette-path-compact;
             fill: root.bg-color;
@@ -15260,7 +15351,7 @@ export component IslandWindow inherits Window {
         Path {
             visible: root.silhouette-path-expanded != "" && root.morph > 0.001;
             x: 0; y: 0; width: 100%; height: 100%;
-            viewbox-width: 424.0; viewbox-height: 186.0;
+            viewbox-width: 424.0; viewbox-height: 202.0;
             fit: ImageFit.fill;
             commands: root.silhouette-path-expanded;
             fill: root.bg-color;
@@ -15271,7 +15362,7 @@ export component IslandWindow inherits Window {
         Path {
             visible: root.edge-path-compact != "" && root.morph < 0.999;
             x: 0; y: 0; width: 100%; height: 100%;
-            viewbox-width: 264.0; viewbox-height: 44.0;
+            viewbox-width: 264.0; viewbox-height: 60.0;
             fit: ImageFit.fill;
             commands: root.edge-path-compact;
             fill: transparent;
@@ -15284,7 +15375,7 @@ export component IslandWindow inherits Window {
         Path {
             visible: root.edge-path-compact != "" && root.morph < 0.999;
             x: 0; y: 0; width: 100%; height: 100%;
-            viewbox-width: 264.0; viewbox-height: 44.0;
+            viewbox-width: 264.0; viewbox-height: 60.0;
             fit: ImageFit.fill;
             commands: root.edge-path-compact;
             fill: transparent;
@@ -15297,7 +15388,7 @@ export component IslandWindow inherits Window {
         Path {
             visible: root.edge-path-expanded != "" && root.morph > 0.001;
             x: 0; y: 0; width: 100%; height: 100%;
-            viewbox-width: 424.0; viewbox-height: 186.0;
+            viewbox-width: 424.0; viewbox-height: 202.0;
             fit: ImageFit.fill;
             commands: root.edge-path-expanded;
             fill: transparent;
@@ -15310,7 +15401,7 @@ export component IslandWindow inherits Window {
         Path {
             visible: root.edge-path-expanded != "" && root.morph > 0.001;
             x: 0; y: 0; width: 100%; height: 100%;
-            viewbox-width: 424.0; viewbox-height: 186.0;
+            viewbox-width: 424.0; viewbox-height: 202.0;
             fit: ImageFit.fill;
             commands: root.edge-path-expanded;
             fill: transparent;

@@ -12,7 +12,8 @@
 //! The visualizer is always the island's own lower silhouette edge (the filled capsule edge
 //! with the accent contour on top of it). There are no separate bars, halos or "off" modes and
 //! no synthetic fallback animation: every style deforms that bottom edge downward inside the
-//! reserved 8 px wave margin, in both compact (264x44) and expanded (424x186) layouts.
+//! reserved 24 px wave margin (up to 20 px bend), in both compact (264x60 = 36 px content +
+//! margin) and expanded (424x202 = 178 px content + margin) layouts.
 //!
 //! Visualizer methods offered to the user (`VisualizerStyle`):
 //! * `stereo`   – the left half follows Aira's left channel, the right half its right channel;
@@ -35,6 +36,124 @@ pub const SPECTRUM_BANDS: usize = 24;
 pub const WAVE_POINTS: usize = 32;
 /// Sample rate requested from the WASAPI process-loopback client (matches the Windows sample).
 pub const CAPTURE_SAMPLE_RATE: u32 = 44_100;
+
+/// Number of independent frequency sensitivity ranges (Bass, Low-mid, Mid, High-mid, Treble).
+pub const SENSITIVITY_BANDS: usize = 5;
+pub const SENSITIVITY_MIN: f32 = 0.2;
+pub const SENSITIVITY_MAX: f32 = 3.0;
+pub const SENSITIVITY_DEFAULT: f32 = 1.0;
+/// Persisted/settings codes for the five frequency ranges in menu order.
+pub const SENSITIVITY_BAND_CODES: [&str; SENSITIVITY_BANDS] =
+    ["bass", "low_mid", "mid", "high_mid", "treble"];
+/// Inclusive frequency ranges (Hz) covered by each sensitivity band.
+pub const SENSITIVITY_BAND_RANGES_HZ: [(u16, u16); SENSITIVITY_BANDS] = [
+    (20, 120),
+    (120, 400),
+    (400, 1_200),
+    (1_200, 4_000),
+    (4_000, 16_000),
+];
+
+fn clamp_sensitivity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(SENSITIVITY_MIN, SENSITIVITY_MAX)
+    } else {
+        SENSITIVITY_DEFAULT
+    }
+}
+
+/// Frequency-range selector for the five independent sensitivity multipliers.
+/// The master multiplier scales the overall response; each band multiplier scales only the
+/// spectrum/bass energy in its frequency range. Effective spectrum gain is
+/// `master * bands[group]`, so the per-band controls work independently of the master slider.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualizerSensitivity {
+    /// Global multiplier `0.2..=3.0` (default `1.0`).
+    pub master: f32,
+    /// Independent multipliers for Bass / Low-mid / Mid / High-mid / Treble (`0.2..=3.0`).
+    pub bands: [f32; SENSITIVITY_BANDS],
+}
+
+impl Default for VisualizerSensitivity {
+    fn default() -> Self {
+        Self {
+            master: SENSITIVITY_DEFAULT,
+            bands: [SENSITIVITY_DEFAULT; SENSITIVITY_BANDS],
+        }
+    }
+}
+
+impl VisualizerSensitivity {
+    pub fn new(master: f32, bands: [f32; SENSITIVITY_BANDS]) -> Self {
+        Self { master, bands }.clamped()
+    }
+
+    /// Heal non-finite values and clamp master + all five bands to `0.2..=3.0`.
+    pub fn clamped(mut self) -> Self {
+        self.master = clamp_sensitivity(self.master);
+        self.bands = self.bands.map(clamp_sensitivity);
+        self
+    }
+
+    pub fn band_code(group: usize) -> &'static str {
+        SENSITIVITY_BAND_CODES
+            .get(group)
+            .copied()
+            .unwrap_or(SENSITIVITY_BAND_CODES[0])
+    }
+
+    pub fn band_index(code: &str) -> Option<usize> {
+        SENSITIVITY_BAND_CODES
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(code.trim()))
+    }
+
+    /// Map a frequency in Hz to one of the five sensitivity ranges.
+    pub fn band_index_for_hz(hz: f32) -> usize {
+        if !hz.is_finite() || hz < 120.0 {
+            0
+        } else if hz < 400.0 {
+            1
+        } else if hz < 1_200.0 {
+            2
+        } else if hz < 4_000.0 {
+            3
+        } else {
+            4
+        }
+    }
+
+    /// Center frequency (Hz) of log spectrum band `band` (40 Hz..16 kHz, 24 bands).
+    pub fn spectrum_band_center_hz(band: usize) -> f32 {
+        let ratio = BAND_MAX_HZ / BAND_MIN_HZ;
+        BAND_MIN_HZ * ratio.powf((band as f32 + 0.5) / SPECTRUM_BANDS as f32)
+    }
+
+    /// Sensitivity range group (0..5) containing log spectrum band `band`.
+    pub fn spectrum_band_group(band: usize) -> usize {
+        Self::band_index_for_hz(Self::spectrum_band_center_hz(band))
+    }
+
+    /// Effective gain for member `group` (master * that band's multiplier).
+    pub fn group_gain(&self, group: usize) -> f32 {
+        let master = clamp_sensitivity(self.master);
+        let band = self
+            .bands
+            .get(group)
+            .copied()
+            .map(clamp_sensitivity)
+            .unwrap_or(SENSITIVITY_DEFAULT);
+        (master * band).clamp(
+            SENSITIVITY_MIN * SENSITIVITY_MIN,
+            SENSITIVITY_MAX * SENSITIVITY_MAX,
+        )
+    }
+
+    /// Effective gain for one of the 24 log spectrum bands (master * range multiplier).
+    pub fn spectrum_gain(&self, band: usize) -> f32 {
+        self.group_gain(Self::spectrum_band_group(band))
+    }
+}
 
 /// All visualizer methods in menu order (Stereo, Mountain, Mirror, Wave, Breathe).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -393,6 +512,8 @@ pub struct AudioAnalyzer {
     wave_env: f32,
     wave_env_left: f32,
     wave_env_right: f32,
+    sensitivity: VisualizerSensitivity,
+    band_group: [u8; SPECTRUM_BANDS],
 }
 
 impl AudioAnalyzer {
@@ -425,6 +546,7 @@ impl AudioAnalyzer {
         }
         let mut band_lo = [0u16; SPECTRUM_BANDS];
         let mut band_hi = [0u16; SPECTRUM_BANDS];
+        let mut band_group = [0u8; SPECTRUM_BANDS];
         let nyquist = sample_rate as f32 * 0.5;
         let max_hz = BAND_MAX_HZ.min(nyquist * 0.94);
         let ratio = max_hz / BAND_MIN_HZ;
@@ -437,6 +559,12 @@ impl AudioAnalyzer {
                 .min(FFT_SIZE / 2);
             band_lo[b] = lo as u16;
             band_hi[b] = hi as u16;
+            let center_hz = if sample_rate == CAPTURE_SAMPLE_RATE {
+                VisualizerSensitivity::spectrum_band_center_hz(b)
+            } else {
+                (f_lo * f_hi).sqrt()
+            };
+            band_group[b] = VisualizerSensitivity::band_index_for_hz(center_hz) as u8;
         }
         Self {
             sample_rate,
@@ -468,6 +596,8 @@ impl AudioAnalyzer {
             wave_env: 0.0,
             wave_env_left: 0.0,
             wave_env_right: 0.0,
+            sensitivity: VisualizerSensitivity::default(),
+            band_group,
         }
     }
 
@@ -478,6 +608,16 @@ impl AudioAnalyzer {
     /// Current track-adaptive gain (`> 1` lifts quiet tracks, `< 1` gently tames loud ones).
     pub fn adaptive_gain(&self) -> f32 {
         self.gain
+    }
+
+    /// Update the live master + per-frequency visualizer sensitivity (takes effect on the
+    /// next `analyze()` call; adaptive track normalization itself stays unchanged).
+    pub fn set_sensitivity(&mut self, sensitivity: VisualizerSensitivity) {
+        self.sensitivity = sensitivity.clamped();
+    }
+
+    pub fn sensitivity(&self) -> VisualizerSensitivity {
+        self.sensitivity
     }
 
     /// Clear audio history and smoothed values (e.g. when capture restarts).
@@ -649,8 +789,12 @@ impl AudioAnalyzer {
         };
         self.gain += (target_gain - self.gain) * 0.06;
         let gain = self.gain.clamp(0.5, ADAPTIVE_GAIN_MAX);
+        let sensitivity = self.sensitivity.clamped();
+        let master = sensitivity.master;
 
-        let level_raw = (raw_level * gain).clamp(0.0, 1.0);
+        // Sensitivity is applied after track-adaptive normalization so the master slider
+        // scales the final response instead of being cancelled by the adaptive gain.
+        let level_raw = ((raw_level * gain).clamp(0.0, 1.0) * master).clamp(0.0, 1.0);
         if level_raw > self.level {
             self.level = self.level * 0.35 + level_raw * 0.65;
         } else {
@@ -663,7 +807,7 @@ impl AudioAnalyzer {
         // ---- Transient envelope: positive loudness jumps only, quick decay ----
         let onset = (raw_level - self.prev_raw_level).max(0.0);
         self.prev_raw_level = raw_level;
-        let tr_target = (onset * 2.4).clamp(0.0, 1.0);
+        let tr_target = (onset * 2.4 * master).clamp(0.0, 1.0);
         if tr_target > self.transient {
             self.transient = self.transient * 0.25 + tr_target * 0.75;
         } else {
@@ -713,8 +857,13 @@ impl AudioAnalyzer {
                 // Gentle high-frequency tilt compensates for musical spectra falling off with
                 // frequency so cymbals and hi-hats still move the right-hand bars.
                 let tilt_db = 11.0 * (b as f32 / (SPECTRUM_BANDS - 1) as f32);
-                // Track-adaptive gain lifts quiet tracks' bands, clamped to 0..1.
-                let raw = (((db + 58.0 + tilt_db) / 52.0) * gain).clamp(0.0, 1.0);
+                // Track-adaptive gain lifts quiet tracks' bands, clamped to 0..1, then the
+                // master and that frequency range's independent sensitivity scale the band.
+                // Wider dB span (56 dB floor / 64 dB range) leaves headroom for sensitivity
+                // boosts on normal music instead of pinning bass/treble at 1.0.
+                let group = self.band_group[b] as usize;
+                let band_gain = sensitivity.group_gain(group);
+                let raw = (((db + 56.0 + tilt_db) / 64.0) * gain * band_gain).clamp(0.0, 1.0);
                 if raw > self.bands[b] {
                     self.bands[b] = self.bands[b] * 0.38 + raw * 0.62;
                 } else {
@@ -732,8 +881,15 @@ impl AudioAnalyzer {
                 }
             }
         }
-        // A pure sub-bass tone lights one band; bass follows the strongest low band.
-        let bass_raw = self.bands[..5].iter().copied().fold(0.0f32, f32::max);
+        // Bass follows the strongest log band whose center is below 120 Hz (the Bass
+        // sensitivity range), so the independent Bass slider always scales `bass` fully while
+        // the 123 Hz band on the 120 Hz boundary belongs to Low-mid.
+        let bass_raw = self.bands[..5]
+            .iter()
+            .zip(self.band_group[..5].iter())
+            .filter(|(_, group)| **group == 0)
+            .map(|(value, _)| *value)
+            .fold(0.0f32, f32::max);
         if bass_raw > self.bass {
             self.bass = self.bass * 0.35 + bass_raw * 0.65;
         } else {
@@ -815,11 +971,15 @@ impl AudioAnalyzer {
 // ---------------------------------------------------------------------------
 
 const CORNER: f32 = 24.0;
-const MARGIN: f32 = 8.0;
+/// Transparent space below the content baseline reserved for the downward waveform + accent
+/// glow stroke. The island window heights include this margin (compact content 36 + 24 = 60,
+/// expanded content 178 + 24 = 202); content itself stays top-aligned and unchanged.
+pub const WAVE_MARGIN: f32 = 24.0;
 const STEPS: usize = 48;
 const KAPPA: f32 = 0.552_284_8;
-/// Maximum downward bend of the silhouette waveform at full level (fits the 8 px margin).
-pub const WAVE_BEND_MAX: f32 = 6.0;
+/// Maximum downward bend of the silhouette waveform at full drive (fits the 24 px margin
+/// together with the 5.5 px accent glow stroke). Normal music uses most of this 20 px range.
+pub const WAVE_BEND_MAX: f32 = 20.0;
 
 fn clean01(v: f32) -> f32 {
     if v.is_finite() {
@@ -899,6 +1059,20 @@ fn mountain_height(frame: &VisualFrame, s: f32) -> f32 {
     (h * boost).clamp(0.0, 1.0)
 }
 
+/// Perceptual drive for loudness envelopes: lifts the normal-music 0.35..0.75 range toward
+/// most of the 20 px bend range so real tracks are clearly visible even at moderate volume.
+fn drive_level(level: f32) -> f32 {
+    (clean01(level) * 1.20).min(1.0).powf(0.78)
+}
+
+/// Map a bipolar oscilloscope sample (-1..=1) to downward-only bend factor (0.08..=1.0).
+/// The power curve widens the visible peaks while keeping a small positive floor so the edge
+/// always bows downward instead of ever rising above the flat capsule baseline.
+fn shape_curve(raw: f32) -> f32 {
+    let shape = 0.5 + 0.5 * clean_bipolar(raw); // 0..1
+    (0.08 + 0.92 * shape.powf(0.80)).clamp(0.0, 1.0)
+}
+
 /// Downward bend (logical px, 0..=[`WAVE_BEND_MAX`]) at horizontal fraction `s` (0 = left,
 /// 1 = right) across the straight span between the bottom corners. Tapered to zero at both
 /// corners so the contour always joins the rounded corners exactly; zero when paused or silent.
@@ -912,6 +1086,7 @@ fn style_bend(style: VisualizerStyle, frame: &VisualFrame, s: f32, playing: bool
         return 0.0;
     }
     let level = clean01(frame.level);
+    let drive = drive_level(level);
     let bass = clean01(frame.bass);
     let bend = match style {
         VisualizerStyle::Stereo => {
@@ -922,23 +1097,27 @@ fn style_bend(style: VisualizerStyle, frame: &VisualFrame, s: f32, playing: bool
             let (raw, channel) = if s < 0.5 {
                 (
                     wave_linear(&frame.wave_left, s * 2.0),
-                    (1.0 - 0.80 * balance.max(0.0)).clamp(0.15, 1.0),
+                    (1.0 - 0.95 * balance.max(0.0)).clamp(0.05, 1.0),
                 )
             } else {
                 (
                     wave_linear(&frame.wave_right, (s - 0.5) * 2.0),
-                    (1.0 + 0.80 * balance.min(0.0)).clamp(0.15, 1.0),
+                    (1.0 + 0.95 * balance.min(0.0)).clamp(0.05, 1.0),
                 )
             };
-            let shape = 0.5 + 0.5 * raw; // 0..1
-            WAVE_BEND_MAX * taper * level * channel * (0.20 + 0.80 * shape)
+            WAVE_BEND_MAX
+                * taper.powf(0.92)
+                * drive
+                * (0.70 + 0.30 * bass)
+                * channel
+                * shape_curve(raw)
         }
         VisualizerStyle::Mountain => {
             if level < 0.004 {
                 return 0.0;
             }
             let h = mountain_height(frame, s);
-            WAVE_BEND_MAX * taper.powf(0.72) * level * (0.04 + 0.96 * h)
+            WAVE_BEND_MAX * taper.powf(0.65) * drive * (0.03 + 0.97 * h.powf(0.86))
         }
         VisualizerStyle::Mirror => {
             if level < 0.004 {
@@ -946,8 +1125,7 @@ fn style_bend(style: VisualizerStyle, frame: &VisualFrame, s: f32, playing: bool
             }
             let u = (2.0 * s - 1.0).abs();
             let raw = wave_linear(&frame.wave, u);
-            let shape = 0.5 + 0.5 * raw;
-            WAVE_BEND_MAX * taper * level * (0.72 + 0.28 * bass) * (0.22 + 0.78 * shape)
+            WAVE_BEND_MAX * taper.powf(0.92) * drive * (0.68 + 0.32 * bass) * shape_curve(raw)
         }
         VisualizerStyle::Wave => {
             if level < 0.004 {
@@ -955,28 +1133,22 @@ fn style_bend(style: VisualizerStyle, frame: &VisualFrame, s: f32, playing: bool
             }
             // Bass shifts the waveform horizontally (flowing shape); low/high spectral balance
             // tilts the amplitude between the left and right halves; loudness and bass set gain.
-            let warp = (s + 0.07 * bass * (2.0 * s - 1.0)).clamp(0.0, 1.0);
+            let warp = (s + 0.11 * bass * (2.0 * s - 1.0)).clamp(0.0, 1.0);
             let raw = wave_smooth(&frame.wave, warp);
-            let shape = 0.5 + 0.5 * raw;
             let low = band_avg(&frame.bands, 0..8);
             let high = band_avg(&frame.bands, 16..SPECTRUM_BANDS);
             let tilt = (0.5 + 0.5 * (low - high)).clamp(0.0, 1.0);
-            let env = 0.82 + 0.18 * (tilt * (1.0 - s) + (1.0 - tilt) * s);
-            WAVE_BEND_MAX
-                * taper.powf(1.10)
-                * level
-                * (0.68 + 0.32 * bass)
-                * env
-                * (0.24 + 0.76 * shape)
+            let env = 0.78 + 0.22 * (tilt * (1.0 - s) + (1.0 - tilt) * s);
+            WAVE_BEND_MAX * taper.powf(0.95) * drive * (0.68 + 0.32 * bass) * env * shape_curve(raw)
         }
         VisualizerStyle::Breathe => {
             let breath = clean01(frame.breath);
             if breath < 0.004 && level < 0.004 && bass < 0.004 {
                 return 0.0;
             }
-            let body = (0.70 * breath + 0.30 * bass).clamp(0.0, 1.0);
-            let e = body * (0.70 + 0.30 * level);
-            WAVE_BEND_MAX * taper.powf(1.55) * e
+            let body = (0.72 * breath + 0.28 * bass).clamp(0.0, 1.0);
+            let e = body.powf(0.82) * (0.78 + 0.22 * drive);
+            WAVE_BEND_MAX * taper.powf(1.42) * e
         }
     };
     if bend.is_finite() {
@@ -997,7 +1169,7 @@ fn contour_geometry(width: f32, height: f32) -> (f32, f32, f32, f32) {
     } else {
         1.0
     };
-    let base = (height - MARGIN).max(CORNER + 1.0);
+    let base = (height - WAVE_MARGIN).max(CORNER + 1.0);
     let radius = CORNER.min(base - 1.0).min(width / 2.0);
     (width, base, radius, width - radius * 2.0)
 }
@@ -1206,6 +1378,60 @@ mod tests {
         state
     }
 
+    /// Run PCM through the analyzer with explicit live sensitivity (same 30 fps publish cadence
+    /// as the capture worker) and blend for `ticks` 30 fps UI ticks.
+    fn blended_frame_with_sensitivity(
+        sample_rate: u32,
+        pcm: &[i16],
+        sensitivity: VisualizerSensitivity,
+        ticks: usize,
+    ) -> VisualFrame {
+        let mut a = AudioAnalyzer::new(sample_rate);
+        a.set_sensitivity(sensitivity);
+        let chunk = (sample_rate / 100) as usize * 2;
+        let mut since = 0usize;
+        for part in pcm.chunks(chunk.max(2)) {
+            a.push_interleaved_i16(part, 2);
+            since += part.len() / 2;
+            if since >= (sample_rate / 30) as usize {
+                let _ = a.analyze();
+                since = 0;
+            }
+        }
+        let raw = a.analyze();
+        let mut state = VisualFrame::default();
+        for _ in 0..ticks {
+            state.blend(&raw, 0.033);
+        }
+        state
+    }
+
+    /// Music-like stereo PCM: bass + mids + highs, slightly different per channel.
+    fn music_pcm(amplitude: f32, seconds: f32, sample_rate: u32) -> Vec<i16> {
+        let frames = (seconds * sample_rate as f32) as usize;
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            let l = 0.42 * (2.0 * PI * 90.0 * t).sin()
+                + 0.30 * (2.0 * PI * 360.0 * t + 0.4).sin()
+                + 0.20 * (2.0 * PI * 1_500.0 * t).sin()
+                + 0.12 * (2.0 * PI * 6_500.0 * t + 0.9).sin();
+            let r = 0.36 * (2.0 * PI * 90.0 * t + 0.2).sin()
+                + 0.32 * (2.0 * PI * 440.0 * t).sin()
+                + 0.22 * (2.0 * PI * 2_200.0 * t + 0.7).sin()
+                + 0.14 * (2.0 * PI * 8_000.0 * t).sin();
+            out.push((l.clamp(-1.0, 1.0) * amplitude * 32767.0).round() as i16);
+            out.push((r.clamp(-1.0, 1.0) * amplitude * 32767.0).round() as i16);
+        }
+        out
+    }
+
+    fn max_bend_of(style: VisualizerStyle, frame: &VisualFrame) -> f32 {
+        bend_of(style, frame, 264.0, 60.0)
+            .into_iter()
+            .fold(0.0f32, f32::max)
+    }
+
     fn dominant_band(frame: &VisualFrame) -> usize {
         let mut best = 0;
         for b in 1..SPECTRUM_BANDS {
@@ -1336,20 +1562,20 @@ mod tests {
         assert!(state.is_silent());
         for style in VisualizerStyle::ALL {
             assert_eq!(
-                island_silhouette(style, 264.0, 44.0, &state, true),
-                island_flat_silhouette(264.0, 44.0),
+                island_silhouette(style, 264.0, 60.0, &state, true),
+                island_flat_silhouette(264.0, 60.0),
                 "silent {style:?} compact must equal the flat idle capsule"
             );
             assert_eq!(
-                island_silhouette(style, 424.0, 186.0, &state, true),
-                island_flat_silhouette(424.0, 186.0),
+                island_silhouette(style, 424.0, 202.0, &state, true),
+                island_flat_silhouette(424.0, 202.0),
                 "silent {style:?} expanded must equal the flat idle capsule"
             );
             assert_eq!(
-                island_edge(style, 264.0, 44.0, &state, true),
-                island_flat_edge(264.0, 44.0)
+                island_edge(style, 264.0, 60.0, &state, true),
+                island_flat_edge(264.0, 60.0)
             );
-            assert!(island_silhouette(style, 264.0, 44.0, &state, true).ends_with("Z"));
+            assert!(island_silhouette(style, 264.0, 60.0, &state, true).ends_with("Z"));
         }
     }
 
@@ -1715,7 +1941,7 @@ mod tests {
     #[test]
     fn all_styles_bend_downward_clamped_and_flat_when_idle() {
         let frame = rich_frame();
-        for (w, h) in [(264.0f32, 44.0f32), (424.0, 186.0)] {
+        for (w, h) in [(264.0f32, 60.0f32), (424.0, 202.0)] {
             let (_, base, _, _) = contour_geometry(w, h);
             let flat = island_flat_silhouette(w, h);
             let flat_edge = island_flat_edge(w, h);
@@ -1729,7 +1955,7 @@ mod tests {
                 assert_eq!(island_silhouette(style, w, h, &frame, false), flat);
                 let sil = island_silhouette(style, w, h, &frame, true);
                 assert_ne!(sil, flat, "{style:?} {w}x{h} must bend the bottom edge");
-                // Every bottom point bends downward only, within the 8 px margin (max 6 px).
+                // Every bottom point bends downward only, within the 24 px margin (max 20 px).
                 let pts = bottom_points(&sil, w, h);
                 // The last emitted point sits exactly on the left corner arc (x == radius)
                 // and is filtered out by the straight-span helper.
@@ -1742,14 +1968,14 @@ mod tests {
                         "{style:?} bend {bend} outside 0..={WAVE_BEND_MAX} at {w}x{h}"
                     );
                     assert!(
-                        *y <= h - MARGIN + WAVE_BEND_MAX + 0.01 && *y < h - 1.0,
+                        *y <= h - WAVE_MARGIN + WAVE_BEND_MAX + 0.01 && *y < h - 1.0,
                         "{style:?} y {y} leaves the wave band in height {h}"
                     );
                     max_bend = max_bend.max(bend);
                 }
                 assert!(
-                    max_bend > 1.0,
-                    "{style:?} {w}x{h} should visibly bend, max={max_bend}"
+                    max_bend > 8.0,
+                    "{style:?} {w}x{h} should visibly bend (20 px range), max={max_bend}"
                 );
                 // The accent contour shares the exact same bottom points as the silhouette.
                 let edge = island_edge(style, w, h, &frame, true);
@@ -1763,7 +1989,7 @@ mod tests {
     #[test]
     fn stereo_style_uses_left_right_channels_and_pan() {
         let w = 264.0f32;
-        let h = 44.0f32;
+        let h = 60.0f32;
         let mut base = VisualFrame::default();
         base.level = 1.0;
         // Left channel positive half, right channel negative half -> left half bulges more.
@@ -1830,7 +2056,7 @@ mod tests {
     #[test]
     fn mountain_style_builds_jagged_spectral_peaks() {
         let w = 264.0f32;
-        let h = 44.0f32;
+        let h = 60.0f32;
         // Rich broadband frame: many bands lit -> many peaks with valleys between them.
         let frame = rich_frame();
         let bend = bend_of(VisualizerStyle::Mountain, &frame, w, h);
@@ -1924,7 +2150,7 @@ mod tests {
     #[test]
     fn mirror_style_is_symmetric_about_the_bottom_centre() {
         let w = 264.0f32;
-        let h = 44.0f32;
+        let h = 60.0f32;
         let mut frame = VisualFrame::default();
         frame.level = 0.9;
         frame.bass = 0.4;
@@ -1959,7 +2185,7 @@ mod tests {
     #[test]
     fn wave_style_flows_with_bass_loudness_and_spectrum() {
         let w = 264.0f32;
-        let h = 44.0f32;
+        let h = 60.0f32;
         let mut frame = rich_frame();
         frame.wave_left = [0.0; WAVE_POINTS];
         frame.wave_right = [0.0; WAVE_POINTS];
@@ -2020,7 +2246,7 @@ mod tests {
     #[test]
     fn breathe_style_is_a_single_slow_bulge() {
         let w = 264.0f32;
-        let h = 44.0f32;
+        let h = 60.0f32;
         let mut frame = VisualFrame::default();
         frame.level = 0.9;
         frame.bass = 0.85;
@@ -2080,8 +2306,8 @@ mod tests {
     #[test]
     fn five_styles_render_distinct_contours_for_the_same_frame() {
         let frame = rich_frame();
-        let c = (264.0f32, 44.0f32);
-        let e = (424.0f32, 186.0f32);
+        let c = (264.0f32, 60.0f32);
+        let e = (424.0f32, 202.0f32);
         for (w, h) in [c, e] {
             let mut paths = Vec::new();
             for style in VisualizerStyle::ALL {
@@ -2107,8 +2333,8 @@ mod tests {
     #[test]
     fn island_visual_props_dispatch_each_style() {
         let frame = rich_frame();
-        let c = (264.0f32, 44.0f32);
-        let e = (424.0f32, 186.0f32);
+        let c = (264.0f32, 60.0f32);
+        let e = (424.0f32, 202.0f32);
         let flat_c = island_flat_silhouette(c.0, c.1);
         let flat_e = island_flat_silhouette(e.0, e.1);
         let flat_ec = island_flat_edge(c.0, c.1);
@@ -2164,6 +2390,258 @@ mod tests {
                     VisualizerStyle::ALL[j]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sensitivity_ranges_map_and_clamp_independently() {
+        assert_eq!(
+            SENSITIVITY_BAND_CODES,
+            ["bass", "low_mid", "mid", "high_mid", "treble"]
+        );
+        assert_eq!(SENSITIVITY_BAND_RANGES_HZ[0], (20, 120));
+        assert_eq!(SENSITIVITY_BAND_RANGES_HZ[4], (4_000, 16_000));
+        for (hz, expected) in [
+            (40.0, 0),
+            (119.0, 0),
+            (120.0, 1),
+            (399.0, 1),
+            (400.0, 2),
+            (1_199.0, 2),
+            (1_200.0, 3),
+            (3_999.0, 3),
+            (4_000.0, 4),
+            (12_000.0, 4),
+        ] {
+            assert_eq!(
+                VisualizerSensitivity::band_index_for_hz(hz),
+                expected,
+                "hz={hz}"
+            );
+        }
+        for b in 0..SPECTRUM_BANDS {
+            let group = VisualizerSensitivity::spectrum_band_group(b);
+            assert!(group < SENSITIVITY_BANDS);
+        }
+        assert_eq!(VisualizerSensitivity::spectrum_band_group(0), 0);
+        assert_eq!(VisualizerSensitivity::spectrum_band_group(23), 4);
+        for (idx, code) in SENSITIVITY_BAND_CODES.iter().enumerate() {
+            assert_eq!(VisualizerSensitivity::band_index(code), Some(idx));
+            assert_eq!(VisualizerSensitivity::band_code(idx), *code);
+        }
+        assert_eq!(VisualizerSensitivity::band_index("unknown"), None);
+
+        let default = VisualizerSensitivity::default();
+        assert_eq!(default.master, 1.0);
+        assert_eq!(default.bands, [1.0; 5]);
+        assert_eq!(default.group_gain(0), 1.0);
+        assert_eq!(default.spectrum_gain(10), 1.0);
+
+        // Master and a band multiply independently; one band leaves the others at master.
+        let bias = VisualizerSensitivity::new(1.5, [2.0, 0.5, 1.0, 0.75, 3.0]);
+        assert!((bias.group_gain(0) - 3.0).abs() < 1e-6);
+        assert!((bias.group_gain(1) - 0.75).abs() < 1e-6);
+        assert!((bias.group_gain(4) - 4.5).abs() < 1e-6);
+        // Out-of-range and non-finite inputs are healed to 0.2..=3.0 / default.
+        let wild = VisualizerSensitivity::new(f32::NAN, [-5.0, 0.01, 99.0, 1.5, f32::INFINITY]);
+        assert_eq!(wild.master, SENSITIVITY_DEFAULT);
+        assert_eq!(wild.bands, [0.2, 0.2, 3.0, 1.5, 1.0]);
+    }
+
+    #[test]
+    fn sensitivity_controls_change_real_pcm_frames_and_geometry_per_mode() {
+        let sr = CAPTURE_SAMPLE_RATE;
+        let default = VisualizerSensitivity::default();
+        let bass_boost = VisualizerSensitivity::new(1.0, [2.6, 1.0, 1.0, 1.0, 1.0]);
+        let treble_boost = VisualizerSensitivity::new(1.0, [1.0, 1.0, 1.0, 1.0, 2.8]);
+        let master_low = VisualizerSensitivity::new(0.35, [1.0; 5]);
+        let master_high = VisualizerSensitivity::new(1.8, [1.0; 5]);
+
+        let bass_pcm = music_pcm(0.25, 1.0, sr);
+        let bass_default = blended_frame_with_sensitivity(sr, &bass_pcm, default, 12);
+        let bass_boosted = blended_frame_with_sensitivity(sr, &bass_pcm, bass_boost, 12);
+        let bass_treble = blended_frame_with_sensitivity(sr, &bass_pcm, treble_boost, 12);
+        let band_max = |frame: &VisualFrame, group: usize| {
+            (0..SPECTRUM_BANDS)
+                .filter(|&b| VisualizerSensitivity::spectrum_band_group(b) == group)
+                .map(|b| frame.bands[b])
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            bass_boosted.bass > bass_default.bass + 0.06,
+            "bass slider must lift real bass: default={} boosted={}",
+            bass_default.bass,
+            bass_boosted.bass
+        );
+        assert!(
+            (bass_treble.bass - bass_default.bass).abs() < 0.02,
+            "treble slider must not alter bass response: {} vs {}",
+            bass_treble.bass,
+            bass_default.bass
+        );
+        // Breathe follows Bass independently of the master slider (cut vs boosted spans clearly).
+        let bass_cut = VisualizerSensitivity::new(1.0, [0.3, 1.0, 1.0, 1.0, 1.0]);
+        let bass_cut_frame = blended_frame_with_sensitivity(sr, &bass_pcm, bass_cut, 12);
+        let breathe_default = bend_at_center(VisualizerStyle::Breathe, &bass_default, 264.0);
+        let breathe_cut = bend_at_center(VisualizerStyle::Breathe, &bass_cut_frame, 264.0);
+        let breathe_boosted = bend_at_center(VisualizerStyle::Breathe, &bass_boosted, 264.0);
+        assert!(
+            breathe_boosted > breathe_cut + 2.0 && breathe_default > breathe_cut,
+            "Bass sensitivity must modulate Breathe: cut={breathe_cut} default={breathe_default} boosted={breathe_boosted}"
+        );
+        // Treble sensitivity lifts only the upper frequency range and Mountain/Wave spectral
+        // response, leaving Bass-range bands untouched.
+        assert!(
+            band_max(&bass_boosted, 4) <= band_max(&bass_default, 4) + 0.02,
+            "bass slider must leave treble bands unchanged"
+        );
+        assert!(
+            band_max(&bass_treble, 4) > band_max(&bass_default, 4) + 0.05,
+            "treble slider must lift real treble bands: default={} boosted={}",
+            band_max(&bass_default, 4),
+            band_max(&bass_treble, 4)
+        );
+        assert!(
+            (band_max(&bass_treble, 0) - band_max(&bass_default, 0)).abs() < 0.03,
+            "treble slider must not lift bass-range bands"
+        );
+        // Compare the right-hand (treble) quarter of the Mountain ridge: the global maximum
+        // is normally the bass peak, while Treble raises only its own frequency-range peaks.
+        let mountain_high = |frame: &VisualFrame| {
+            let bend = bend_of(VisualizerStyle::Mountain, frame, 264.0, 60.0);
+            let start = bend.len() * 3 / 4;
+            bend[start..].iter().sum::<f32>()
+        };
+        let mountain_default = mountain_high(&bass_default);
+        let mountain_treble = mountain_high(&bass_treble);
+        assert!(
+            mountain_treble > mountain_default + 1.0,
+            "Treble sensitivity must raise high-side Mountain peaks: default={mountain_default} boosted={mountain_treble}"
+        );
+        let stereo_default = max_bend_of(VisualizerStyle::Stereo, &bass_default);
+        let stereo_boosted = max_bend_of(VisualizerStyle::Stereo, &bass_boosted);
+        assert!(
+            stereo_boosted > stereo_default + 0.5,
+            "Bass sensitivity must modulate Stereo: default={stereo_default} boosted={stereo_boosted}"
+        );
+
+        // Master slider scales the overall real-audio response for every mode.
+        let music = music_pcm(0.30, 1.2, sr);
+        let low = blended_frame_with_sensitivity(sr, &music, master_low, 12);
+        let normal = blended_frame_with_sensitivity(sr, &music, default, 12);
+        let high = blended_frame_with_sensitivity(sr, &music, master_high, 12);
+        assert!(
+            low.level < normal.level - 0.15,
+            "low={} normal={}",
+            low.level,
+            normal.level
+        );
+        // Normal music can already have loudness level near 1.0; the boost side must still
+        // raise real spectral/bass response (headroom in the 24 log bands).
+        assert!(
+            high.bass > normal.bass + 0.03,
+            "boost master should raise normal-music bass: high={} normal={}",
+            high.bass,
+            normal.bass
+        );
+        for style in VisualizerStyle::ALL {
+            let low_bend = max_bend_of(style, &low);
+            let normal_bend = max_bend_of(style, &normal);
+            let high_bend = max_bend_of(style, &high);
+            assert!(
+                high_bend > low_bend + 1.5,
+                "{style:?}: master sensitivity must scale bend: low={low_bend} normal={normal_bend} high={high_bend}"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_music_pcm_bends_visibly_and_changes_every_frame_then_fades_flat() {
+        let sr = CAPTURE_SAMPLE_RATE;
+        let normal = VisualizerSensitivity::default();
+        // Moderate-volume real-style mix: every style must use a clearly visible part of the
+        // 20 px range (not sub-pixel/tiny 0.5 px ripples).
+        let moderate_pcm = music_pcm(0.28, 1.2, sr);
+        let moderate = blended_frame_with_sensitivity(sr, &moderate_pcm, normal, 10);
+        assert!(moderate.level > 0.5, "moderate level={}", moderate.level);
+        let mut peaks = Vec::new();
+        for style in VisualizerStyle::ALL {
+            let peak = max_bend_of(style, &moderate);
+            peaks.push(peak);
+            assert!(
+                peak > 7.0,
+                "{style:?}: moderate music peak bend {peak} should be clearly visible (>7 px)"
+            );
+            assert!(peak <= WAVE_BEND_MAX + 0.01);
+        }
+        eprintln!("visible_peak_bends_px={peaks:?}");
+
+        // Quiet track: adaptive gain + perceptual drive still moves the edge noticeably.
+        let quiet_pcm = music_pcm(0.07, 2.0, sr);
+        let quiet = blended_frame_with_sensitivity(sr, &quiet_pcm, normal, 12);
+        let quiet_peak = max_bend_of(VisualizerStyle::Wave, &quiet);
+        assert!(
+            quiet_peak > 3.0,
+            "quiet track should still be visible (>3 px), got {quiet_peak}"
+        );
+        eprintln!("quiet_wave_peak_bend_px={quiet_peak:.2}");
+
+        // Consecutive 33 ms analysis snapshots of a real modulated waveform produce different
+        // paths with multi-pixel changes (the edge actually animates with audio, live).
+        let mut analyzer = AudioAnalyzer::new(sr);
+        let mut frames = Vec::new();
+        let chunk = (sr / 30) as usize * 2;
+        let pcm = music_pcm(0.28, 1.2, sr);
+        for part in pcm.chunks(chunk) {
+            analyzer.push_interleaved_i16(part, 2);
+            frames.push(analyzer.analyze());
+        }
+        let mut blended = VisualFrame::default();
+        let mut paths = Vec::new();
+        let mut bends = Vec::new();
+        for raw in &frames {
+            blended.blend(raw, 0.033);
+            let path = island_silhouette(VisualizerStyle::Stereo, 264.0, 60.0, &blended, true);
+            bends.push(bend_of(VisualizerStyle::Stereo, &blended, 264.0, 60.0));
+            paths.push(path);
+        }
+        let unique_paths = paths.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(
+            unique_paths > frames.len() / 2,
+            "live frames should update paths: unique={unique_paths} total={}",
+            frames.len()
+        );
+        let mut max_frame_delta = 0.0f32;
+        for pair in bends.windows(2) {
+            for (a, b) in pair[0].iter().zip(pair[1].iter()) {
+                max_frame_delta = max_frame_delta.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_frame_delta > 1.5,
+            "consecutive frames should visibly move the edge, max_delta={max_frame_delta} px"
+        );
+        eprintln!("live_frame_max_delta_px={max_frame_delta:.2} unique_paths={unique_paths}");
+
+        // Pause/silence: smooth release first, then exact flat capsule for all styles.
+        let active = moderate;
+        let mut releasing = active;
+        releasing.blend(&VisualFrame::default(), 0.033);
+        let after_one = max_bend_of(VisualizerStyle::Wave, &releasing);
+        let before = max_bend_of(VisualizerStyle::Wave, &active);
+        assert!(
+            after_one < before && after_one > 0.0,
+            "first release frame should ease down smoothly: before={before} after={after_one}"
+        );
+        for _ in 0..220 {
+            releasing.blend(&VisualFrame::default(), 0.033);
+        }
+        for style in VisualizerStyle::ALL {
+            assert_eq!(
+                island_silhouette(style, 264.0, 60.0, &releasing, true),
+                island_flat_silhouette(264.0, 60.0),
+                "{style:?} must return to exact flat after silence"
+            );
         }
     }
 }
