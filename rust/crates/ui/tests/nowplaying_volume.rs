@@ -322,10 +322,25 @@ fn check_maximized_layout_and_popover_design() {
         );
 
         // No horizontal volume slider remains: before opening, the vertical popover is absent.
-        let closed_white = color_bounds(&px, sw, sh, (255, 255, 255), 0, 160, 100, sh - 32);
+        // The popover fill/thumb now uses Theme.primary (Graphite #FDC5E2) instead of hardcoded
+        // white, so count primary pixels strictly inside the 44x164 pill track box (other primary
+        // controls elsewhere in the player must not mask a closed popover).
+        let pill_top = (h - 282.0) as u32;
+        let mut closed_pill_px = 0u32;
+        for y in pill_top..pill_top + 164 {
+            for x in 36u32..82 {
+                let p = at(&px, sw, x, y);
+                if (p.r as i32 - 0xFD).abs() <= 6
+                    && (p.g as i32 - 0xC5).abs() <= 6
+                    && (p.b as i32 - 0xE2).abs() <= 6
+                {
+                    closed_pill_px += 1;
+                }
+            }
+        }
         assert!(
-            closed_white.is_none(),
-            "closed volume popover must not paint its white pill at {tag}: {closed_white:?}"
+            closed_pill_px < 500,
+            "closed volume popover must not paint its accent pill at {tag}: {closed_pill_px} primary px inside pill box"
         );
 
         // Compact volume button opens the anchored vertical popover.
@@ -342,61 +357,66 @@ fn check_maximized_layout_and_popover_design() {
 
         // Popover geometry: x=9, y=H-282, 100x204. Track x=37..81, y=H-282..H-118.
         let pop_y = (h - 282.0) as u32;
-        let white = color_bounds(
+        let fill = color_bounds(
             &opx,
             ow,
             oh,
-            (255, 255, 255),
+            (0xFD, 0xC5, 0xE2),
             (9 - 8).max(0) as u32,
             120,
             pop_y - 8,
             oh - 60,
         )
-        .expect("white pill fill + thumb must be visible in the open popover");
-        let fill_h = (white.3 - white.2 + 1) as f32;
-        println!("[{tag}] volume pill white bounds (x0,x1,y0,y1)={white:?} h={fill_h}");
+        .expect("accent (Theme.primary) pill fill + thumb must be visible in the open popover");
+        let fill_h = (fill.3 - fill.2 + 1) as f32;
+        println!("[{tag}] volume pill accent bounds (x0,x1,y0,y1)={fill:?} h={fill_h}");
         // 48% of 164 px track = ~78.7 px fill, plus half thumb overhang (~5 px) at the top.
         let expected_fill = 164.0 * 0.48;
         assert!(
             (fill_h - (expected_fill + 5.0)).abs() <= 8.0,
-            "white fill height must track 48% volume at {tag}: got {fill_h}, expected ~{expected_fill}",
+            "accent fill height must track 48% volume at {tag}: got {fill_h}, expected ~{expected_fill}",
         );
         assert!(
-            white.1 - white.0 + 1 >= 44,
+            fill.1 - fill.0 + 1 >= 44,
             "pill fill/thumb must span the 44 px track (or its 52 px thumb) at {tag}: {:?}",
-            white
+            fill
         );
         assert!(
-            (white.3 as f32 - (h - 118.0)).abs() <= 3.0,
+            (fill.3 as f32 - (h - 118.0)).abs() <= 3.0,
             "pill bottom must stay anchored 118 px above the window bottom at {tag}: {:?}",
-            white
+            fill
         );
 
-        // Round dark buttons beneath the pill: 28 px circles at y=H-105..H-77, x=13..41 / 45..73 / 77..105.
+        // Round theme-surface buttons beneath the pill: 28 px circles at y=H-105..H-77,
+        // x=13..41 / 45..73 / 77..105 (background Theme.surface #06050F, not hardcoded dark grey).
         let btn_y = (h - 282.0 + 176.0 + 14.0) as u32;
         let btn_left = at(&opx, ow, 18, btn_y);
         let bg_left = at(&opx, ow, 4, btn_y);
         println!("[{tag}] round button pixel={btn_left:?} background={bg_left:?}");
         assert!(
-            btn_left.a == 255 && btn_left.r > bg_left.r + 4 && btn_left.r >= 20 && btn_left.r <= 70,
-            "dark round button must be visibly distinct from panel background at {tag}: {btn_left:?} vs {bg_left:?}"
+            btn_left.a == 255
+                && (btn_left.r != bg_left.r || btn_left.b != bg_left.b)
+                && (btn_left.r as i32 - 0x06).abs() <= 3
+                && (btn_left.g as i32 - 0x05).abs() <= 3
+                && (btn_left.b as i32 - 0x0F).abs() <= 3,
+            "round button must use Theme.surface and be distinct from panel background at {tag}: {btn_left:?} vs {bg_left:?}"
         );
 
-        // Highest volume grows the white fill upward.
+        // Highest volume grows the accent fill upward.
         ui.set_volume(0.90);
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
         let (_, _, hpx) = snapshot(&ui);
-        let high = color_bounds(&hpx, ow, oh, (255, 255, 255), 0, 120, pop_y - 8, oh - 60)
-            .expect("white pill at 90% volume");
-        println!("[{tag}] 90% pill top={} vs 48% top={}", high.2, white.2);
+        let high = color_bounds(&hpx, ow, oh, (0xFD, 0xC5, 0xE2), 0, 120, pop_y - 8, oh - 60)
+            .expect("accent pill at 90% volume");
+        println!("[{tag}] 90% pill top={} vs 48% top={}", high.2, fill.2);
         assert!(
-            high.2 + 35 < white.2,
-            "raising volume from 48% to 90% must move the white fill top up substantially at {tag}: {} -> {}",
-            white.2,
+            high.2 + 35 < fill.2,
+            "raising volume from 48% to 90% must move the accent fill top up substantially at {tag}: {} -> {}",
+            fill.2,
             high.2
         );
         assert!(
-            high.3 <= white.3 + 2,
+            high.3 <= fill.3 + 2,
             "bottom of fill stays anchored at bottom at {tag}"
         );
     }
@@ -645,15 +665,15 @@ fn mini_player_bar_reuses_vertical_volume_popover() {
         &px,
         sw,
         sh,
-        (255, 255, 255),
+        (0xFD, 0xC5, 0xE2),
         (w - 110.0) as u32,
         w as u32 - 30,
         pop_y - 8,
         h as u32 - 90,
     )
-    .expect("vertical pill white fill must be visible above the MiniPlayerBar");
+    .expect("vertical pill accent fill (Theme.primary) must be visible above the MiniPlayerBar");
     let expected_top = pop_y as f32 + 164.0 * (1.0 - 0.48);
-    println!("mini bar popover pill white bounds={white:?}, expected fill top={expected_top:.1}");
+    println!("mini bar popover pill accent bounds={white:?}, expected fill top={expected_top:.1}");
     assert!(
         (white.2 as f32 - expected_top).abs() <= 12.0,
         "MiniPlayerBar popover pill must reflect 48% volume near y={expected_top:.1}, got {:?}",

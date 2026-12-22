@@ -36,6 +36,64 @@ impl Rgba {
         }
         0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b)
     }
+
+    /// Converts to HSV with the same convention as the old Kotlin `Color.toHsv()`:
+    /// hue in degrees `0..360`, saturation `0..1`, value `0..1`.
+    pub fn to_hsv(self) -> (f32, f32, f32) {
+        let r = self.r as f32 / 255.0;
+        let g = self.g as f32 / 255.0;
+        let b = self.b as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let h = if delta <= f32::EPSILON {
+            0.0
+        } else if (max - r).abs() <= f32::EPSILON {
+            ((((g - b) / delta) % 6.0) + 6.0) % 6.0 * 60.0
+        } else if (max - g).abs() <= f32::EPSILON {
+            ((b - r) / delta + 2.0) * 60.0
+        } else {
+            ((r - g) / delta + 4.0) * 60.0
+        };
+        let s = if max <= f32::EPSILON {
+            0.0
+        } else {
+            delta / max
+        };
+        (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+    }
+}
+
+/// Converts HSV (`h` degrees `0..360`, `s`/`v` `0..1`) to RGB, matching the Kotlin
+/// `ColorPickerDialog.hsvToColor` maths.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Rgba {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let channel = |value: f32| ((value + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Rgba::new(channel(r1), channel(g1), channel(b1))
+}
+
+/// Normalizes user-entered `#RRGGBB` / `RRGGBB` text (trimmed, case-insensitive) into the
+/// canonical `#RRGGBB` string persisted by the theme dialog. Returns `None` for "auto"/garbage.
+pub fn normalize_hex(raw: &str) -> Option<String> {
+    parse_hex(raw).map(Rgba::hex)
 }
 
 pub fn parse_hex(raw: &str) -> Option<Rgba> {
@@ -523,5 +581,43 @@ mod tests {
         let bg = Rgba::new(0x0F, 0x0E, 0x27);
         let accent = readable_accent(Rgba::new(0x10, 0x10, 0x10), bg);
         assert!(contrast_ratio(accent, bg) >= 3.0);
+    }
+
+    #[test]
+    fn hsv_roundtrip_matches_kotlin_colour_picker_maths() {
+        for hex in [
+            "#FDC5E2", "#0F0E27", "#2D6A4F", "#4C8DFF", "#FFFFFF", "#000000", "#808080", "#FF0000",
+            "#00FF00", "#0000FF",
+        ] {
+            let rgb = parse_hex(hex).unwrap();
+            let (h, s, v) = rgb.to_hsv();
+            let back = hsv_to_rgb(h, s, v);
+            assert!(
+                (back.r as i32 - rgb.r as i32).abs() <= 1
+                    && (back.g as i32 - rgb.g as i32).abs() <= 1
+                    && (back.b as i32 - rgb.b as i32).abs() <= 1,
+                "{hex} -> hsv({h}, {s}, {v}) -> {}",
+                back.hex()
+            );
+        }
+        // Pure hues and primaries on the Kotlin reference values.
+        let (h, s, v) = Rgba::new(253, 197, 226).to_hsv();
+        assert!((h - 328.92857).abs() < 0.05, "hue was {h}");
+        assert!((s - 0.22134387).abs() < 0.002, "sat was {s}");
+        assert!((v - 0.99215686).abs() < 0.002, "val was {v}");
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0).hex(), "#FF0000");
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0).hex(), "#00FF00");
+        assert_eq!(hsv_to_rgb(240.0, 1.0, 1.0).hex(), "#0000FF");
+        assert_eq!(hsv_to_rgb(330.0, 0.0, 0.5).hex(), "#808080");
+    }
+
+    #[test]
+    fn normalize_hex_accepts_typed_variants_and_rejects_auto() {
+        assert_eq!(normalize_hex(" #fdc5e2 ").as_deref(), Some("#FDC5E2"));
+        assert_eq!(normalize_hex("0f0e27").as_deref(), Some("#0F0E27"));
+        assert_eq!(normalize_hex("auto"), None);
+        assert_eq!(normalize_hex("#12345"), None);
+        assert_eq!(normalize_hex("#GGGGGG"), None);
+        assert_eq!(normalize_hex(""), None);
     }
 }

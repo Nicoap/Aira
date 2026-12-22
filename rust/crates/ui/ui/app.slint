@@ -602,16 +602,33 @@ component Icon inherits Rectangle {
         stroke: root.tint;
         stroke-width: 2px;
     }
+    // Material "sort" (three descending lines) for the local-playlist order control.
+    if root.name == "sort" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 18 L 9 18 L 9 16 L 3 16 Z M 3 6 L 3 8 L 21 8 L 21 6 Z M 3 13 L 15 13 L 15 11 L 3 11 Z";
+        fill: root.tint;
+    }
+    // Material "colorize" eyedropper for the theme colour picker.
+    if root.name == "eyedropper" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 20.71 5.63 L 18.37 3.29 C 17.98 2.9 17.35 2.9 16.96 3.29 L 13.84 6.41 L 11.93 4.5 L 10.52 5.91 L 11.94 7.33 L 3 16.25 L 3 21 L 7.75 21 L 16.67 12.08 L 18.09 13.5 L 19.5 12.09 L 17.59 10.18 L 20.71 7.06 C 21.11 6.66 21.11 6.03 20.71 5.63 Z M 6.92 19 L 5 17.08 L 13.06 9.02 L 14.98 10.94 L 6.92 19 Z";
+        fill: root.tint;
+    }
 }
 
-// Real Aira app mark (old circle_app_icon.png asset).
+// Themed Aira app mark (old Kotlin themedWavoraLogoPainter): `aira_logo_mask.png` is derived
+// from the original theme_logo_mask.png using the same alpha rule as its ColorMatrix
+// (alpha = clamp(R + A - 1)): white star opaque, black face/outline cut out to transparent,
+// anti-aliased edges kept soft. Slint's Image.colorize paints the mask in the live accent
+// colour, so the mark follows the theme (and custom accent) on every runtime switch, and the
+// surface behind it shows through the cut-out face exactly like the original.
 component AppLogo inherits Rectangle {
     in property <color> tint: Theme.primary;
-    in property <color> bg: Theme.surface;
     background: transparent;
     Image {
         width: 100%; height: 100%;
-        source: @image-url("../assets/aira_logo.png");
+        source: @image-url("../assets/aira_logo_mask.png");
+        colorize: root.tint;
         image-fit: ImageFit.contain;
     }
 }
@@ -1257,6 +1274,7 @@ component TextButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> primary: false;
     in property <bool> small: false;
+    in property <bool> enabled: true;
     in property <length> base-width: 100px;
     callback clicked();
     property <length> press-grow: (ta.pressed && Motion.enabled) ? 5px : 0px;
@@ -1273,6 +1291,7 @@ component TextButton inherits Rectangle {
         : (ta.pressed ? Theme.on-surface.with-alpha(0.12) : (ta.has-hover ? Theme.on-surface.with-alpha(0.08) : Theme.surface-container-high));
     border-width: root.primary ? 0px : 1px;
     border-color: Theme.outline-variant;
+    opacity: root.enabled ? 1.0 : 0.4;
     animate background { duration: 140ms; easing: ease-out; }
 
     Text {
@@ -1287,7 +1306,7 @@ component TextButton inherits Rectangle {
         wrap: no-wrap;
     }
     ta := TouchArea {
-        clicked => { root.clicked(); }
+        clicked => { if (root.enabled) { root.clicked(); } }
     }
 }
 
@@ -1643,11 +1662,15 @@ component FilterChip inherits Rectangle {
     in property <bool> loading: false;
     callback clicked();
 
+    // Old Chip = Material3 ElevatedFilterChip (ChipGroup.kt): 32 dp circle, container
+    // colorScheme.surface (NOT surfaceContainerHigh, which read as a grey off-theme pill in
+    // light/custom themes), onSurfaceVariant label at labelLarge 14 sp, outlineVariant border
+    // and a soft elevation shadow. Selected uses primary/onPrimary with an 18 dp check.
     property <length> press-grow: (ta.pressed && Motion.enabled) ? 4px : 0px;
     property <float> press-shape: ta.pressed ? 1.0 : 0.0;
-    width: tl.preferred-width + ((root.selected && root.show-check) ? 44px : 28px) + root.press-grow;
-    height: 34px + root.press-grow * 0.75;
-    border-radius: (self.height / 2) - (self.height / 2 - 11px) * root.press-shape;
+    width: tl.preferred-width + ((root.selected && root.show-check) ? 50px : 32px) + root.press-grow;
+    height: 32px + root.press-grow * 0.75;
+    border-radius: (self.height / 2) - (self.height / 2 - 10px) * root.press-shape;
     background: transparent;
     animate width { duration: 280ms; easing: spring(0.5); }
     animate height { duration: 280ms; easing: spring(0.5); }
@@ -1656,7 +1679,7 @@ component FilterChip inherits Rectangle {
     // Old Chip(isAnimated = loading && isSelected): rotating sweep-gradient border.
     if root.loading : Rectangle {
         x: 0; y: 0; width: 100%; height: 100%;
-        border-radius: (root.height / 2) - (root.height / 2 - 11px) * root.press-shape;
+        border-radius: (root.height / 2) - (root.height / 2 - 10px) * root.press-shape;
         property <float> ring-turn: mod(animation-tick(), 2500ms) / 2500ms * 360.0;
         background: @conic-gradient(from 90deg + self.ring-turn * 1deg, Theme.primary 0deg, Theme.accent-gradient-end 180deg, Theme.primary 360deg);
     }
@@ -1665,10 +1688,16 @@ component FilterChip inherits Rectangle {
         y: root.loading ? 1px : 0px;
         width: parent.width - (root.loading ? 2px : 0px);
         height: parent.height - (root.loading ? 2px : 0px);
-        border-radius: (root.height / 2) - (root.height / 2 - 11px) * root.press-shape;
-        background: root.selected ? Theme.primary : (ta.pressed ? Theme.on-surface.with-alpha(0.12) : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high));
+        border-radius: (root.height / 2) - (root.height / 2 - 10px) * root.press-shape;
+        background: root.selected
+            ? Theme.primary
+            : (ta.pressed ? Theme.surface.mix(Theme.on-surface, 0.12)
+                : (ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface));
         border-width: root.selected || root.loading ? 0px : 1px;
         border-color: Theme.outline-variant;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #00000059;
         animate background { duration: 160ms; easing: ease-out; }
         animate border-color { duration: 160ms; easing: ease-out; }
     }
@@ -1676,18 +1705,18 @@ component FilterChip inherits Rectangle {
     HorizontalLayout {
         x: 0; y: 0; width: 100%; height: 100%;
         alignment: center; cross-axis-alignment: center;
-        spacing: 5px;
+        spacing: 6px;
         if root.selected && root.show-check : Icon {
             name: "check";
-            icon-size: 15px;
+            icon-size: 18px;
             tint: Theme.on-primary;
         }
         tl := Text {
             text: root.label;
             color: root.selected ? Theme.on-primary : Theme.on-surface-variant;
             font-family: "Poppins";
-            font-size: 12px;
-            font-weight: root.selected ? 600 : 500;
+            font-size: 14px;
+            font-weight: 500;
             vertical-alignment: center;
             overflow: elide;
             wrap: no-wrap;
@@ -1846,7 +1875,7 @@ component FxSlider inherits Rectangle {
     Rectangle {
         x: root.inset; y: (parent.height - 6px) / 2;
         width: root.usable; height: 6px; border-radius: 3px;
-        background: Theme.surface-container-highest;
+        background: Theme.on-surface.with-alpha(0.14);
         border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.45);
     }
     Rectangle {
@@ -1865,7 +1894,7 @@ component FxSlider inherits Rectangle {
         x: root.inset + root.usable * root.v - 9px;
         y: (parent.height - 18px) / 2;
         width: 18px; height: 18px; border-radius: 9px;
-        background: Theme.surface-bright;
+        background: Theme.surface;
         border-width: 2px; border-color: Theme.primary;
         Rectangle {
             x: 5px; y: 5px; width: 4px; height: 4px; border-radius: 2px;
@@ -1913,7 +1942,7 @@ component EqFader inherits Rectangle {
         x: (parent.width - 14px) / 2; y: root.track-top;
         width: 14px; height: root.track-h;
         border-radius: 7px;
-        background: root.enabled ? Theme.surface-container-highest : Theme.surface-container;
+        background: root.enabled ? Theme.on-surface.with-alpha(0.14) : Theme.on-surface.with-alpha(0.06);
         border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.55);
     }
     for i in 5 : Rectangle {
@@ -1934,7 +1963,7 @@ component EqFader inherits Rectangle {
         x: (parent.width - 30px) / 2;
         y: root.thumb-y - 7px;
         width: 30px; height: 14px; border-radius: 6px;
-        background: root.enabled ? Theme.surface-bright : Theme.surface-variant;
+        background: root.enabled ? Theme.surface : Theme.surface-container;
         border-width: 2px; border-color: root.enabled ? Theme.primary : Theme.on-surface-variant.with-alpha(0.6);
         Rectangle {
             x: 13px; y: 3px; width: 4px; height: 4px; border-radius: 2px;
@@ -1969,14 +1998,20 @@ component RemixChip inherits Rectangle {
     callback clicked();
 
     property <length> press-grow: ta.pressed ? 4px : 0px;
-    width: rl.preferred-width + (root.selected ? 50px : 28px) + root.press-grow;
+    width: rl.preferred-width + (root.selected ? 48px : 28px) + root.press-grow;
     height: 32px + root.press-grow * 0.6;
     border-radius: self.height / 2;
+    // Same Material3 FilterChip palette as the app chips: surface + outlineVariant when
+    // inactive, primary + onPrimary when active (old EqualizerScreen FilterChip parity).
     background: root.selected
-        ? Theme.primary.with-alpha(0.18)
-        : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high);
-    border-width: 1px;
-    border-color: root.selected ? Theme.primary : Theme.outline-variant.with-alpha(0.7);
+        ? Theme.primary
+        : (ta.pressed ? Theme.surface.mix(Theme.on-surface, 0.12)
+            : (ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface));
+    border-width: root.selected ? 0px : 1px;
+    border-color: Theme.outline-variant;
+    drop-shadow-blur: 6px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: #00000059;
     animate background { duration: 140ms; easing: ease-out; }
     animate border-color { duration: 140ms; easing: ease-out; }
 
@@ -1985,14 +2020,14 @@ component RemixChip inherits Rectangle {
         alignment: center; cross-axis-alignment: center;
         spacing: 5px;
         if root.selected : Icon {
-            name: "check"; icon-size: 13px; tint: Theme.primary;
+            name: "check"; icon-size: 14px; tint: Theme.on-primary;
         }
         rl := Text {
             text: root.label;
-            color: root.selected ? Theme.primary : Theme.on-surface;
+            color: root.selected ? Theme.on-primary : Theme.on-surface-variant;
             font-family: "Poppins";
-            font-size: 12px;
-            font-weight: root.selected ? 600 : 500;
+            font-size: 13px;
+            font-weight: 500;
             vertical-alignment: center;
             overflow: elide;
             wrap: no-wrap;
@@ -2048,12 +2083,11 @@ component MediaCard inherits Rectangle {
         clip: true;
         background: Theme.surface-container-high;
         animate y { duration: 180ms; easing: ease-out; }
-        Icon {
-            name: root.item.is-round ? "person" : "note";
-            icon-size: root.art-size * 0.26;
-            tint: Theme.media-placeholder;
+        AppLogo {
+            width: root.art-size * 0.68; height: root.art-size * 0.68;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
+            tint: Theme.primary;
         }
         Image {
             source: root.item.cover;
@@ -2168,12 +2202,11 @@ component TrackRow inherits Rectangle {
             border-radius: root.item.is-round ? 21px : 4px;
             clip: true;
             background: Theme.surface-container-high;
-            Icon {
-                name: root.item.is-round ? "person" : "note";
-                icon-size: 18px;
-                tint: Theme.media-placeholder;
-                x: (parent.width - 18px) / 2;
-                y: (parent.height - 18px) / 2;
+            AppLogo {
+                x: (parent.width - 30px) / 2;
+                y: (parent.height - 30px) / 2;
+                width: 30px; height: 30px;
+                tint: Theme.primary;
             }
             Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
         }
@@ -2328,9 +2361,10 @@ component QueueRow inherits Rectangle {
             border-radius: 4px;
             clip: true;
             background: Theme.surface-variant;
-            Icon {
-                name: "note"; icon-size: 18px; tint: Theme.media-placeholder;
-                x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
+            AppLogo {
+                x: (parent.width - 30px) / 2; y: (parent.height - 30px) / 2;
+                width: 30px; height: 30px;
+                tint: Theme.primary;
             }
             Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
             if root.current : Rectangle {
@@ -2441,6 +2475,7 @@ component QueueDragGhost inherits Rectangle {
             border-radius: 4px;
             clip: true;
             background: Theme.surface-variant;
+            AppLogo { x: 7px; y: 7px; width: 30px; height: 30px; tint: Theme.primary; }
             Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
         }
         VerticalLayout {
@@ -3953,9 +3988,12 @@ component SidePane inherits Rectangle {
             x: parent.width - 260px; y: 56px;
             width: 244px; height: 236px;
             border-radius: 12px;
-            background: Theme.surface-container-high;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.outline-variant;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #99000000;
             VerticalLayout {
                 x: 0; y: 0; width: 100%; height: 100%;
                 padding: 8px;
@@ -4148,15 +4186,15 @@ component VolumeRoundButton inherits Rectangle {
     callback clicked();
     width: 28px; height: 28px;
     border-radius: 14px;
-    background: ta.pressed ? #383744 : (ta.has-hover ? #2E2D3A : #1F1E29F2);
+    background: ta.pressed ? Theme.primary-container : (ta.has-hover ? Theme.surface-container-high : Theme.surface);
     border-width: 1px;
-    border-color: #FFFFFF26;
+    border-color: Theme.outline-variant;
     accessible-role: button;
     accessible-label: root.label;
     Icon {
         name: root.glyph;
         icon-size: 16px;
-        tint: root.active ? Theme.primary : #F2F2F2;
+        tint: root.active ? Theme.primary : Theme.on-surface;
         x: (parent.width - 16px) / 2;
         y: (parent.height - 16px) / 2;
     }
@@ -4168,8 +4206,10 @@ component VolumeRoundButton inherits Rectangle {
 
 component VolumePopover inherits Rectangle {
     in property <float> volume: 0.5;
-    in property <color> track-color: #FFFFFF26;
-    in property <color> fill-color: #FFFFFF;
+    // Theme-driven volume popover: neutral translucent track, accent fill/thumb (was a fixed
+    // dark-glass palette with hardcoded white that clashed with light/custom themes).
+    in property <color> track-color: Theme.on-surface-variant.with-alpha(0.24);
+    in property <color> fill-color: Theme.primary;
     in property <string> volume-label: @tr("Volume");
     in property <string> mute-label: @tr("Mute");
     in property <string> unmute-label: @tr("Unmute");
@@ -4202,7 +4242,7 @@ component VolumePopover inherits Rectangle {
             border-radius: 22px;
             background: root.track-color;
             border-width: 1px;
-            border-color: #FFFFFF24;
+            border-color: Theme.outline-variant;
             clip: true;
             Rectangle {
                 visible: root.level > 0.001;
@@ -4565,7 +4605,7 @@ component NowPlayingPanel inherits Rectangle {
                 alignment: center; cross-axis-alignment: center;
                 padding-left: 8px;
                 padding-right: 8px;
-                AppLogo { width: 22px; height: 22px; tint: Theme.primary; bg: #000000; }
+                AppLogo { width: 22px; height: 22px; tint: Theme.primary; }
                 Text {
                     text: @tr("Aira");
                     color: Theme.on-surface;
@@ -4598,12 +4638,12 @@ component NowPlayingPanel inherits Rectangle {
                     border-radius: 8px;
                     clip: true;
                     background: root.video-mode ? #000000 : Theme.surface;
-                    if !root.video-mode : Icon {
-                        name: "note";
-                        icon-size: min(parent.width, parent.height) * 0.24;
-                        tint: Theme.media-placeholder;
+                    if !root.video-mode : AppLogo {
+                        width: min(parent.width, parent.height) * 0.62;
+                        height: self.width;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
+                        tint: Theme.primary;
                     }
                     if !root.video-mode : Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                     if root.video-mode : Image {
@@ -4828,12 +4868,12 @@ component NowPlayingPanel inherits Rectangle {
                         border-radius: 8px;
                         clip: true;
                         background: root.video-mode ? #000000 : Theme.surface;
-                        if !root.video-mode : Icon {
-                            name: "note";
-                            icon-size: min(parent.width, parent.height) * 0.22;
-                            tint: Theme.media-placeholder;
+                        if !root.video-mode : AppLogo {
+                            width: min(parent.width, parent.height) * 0.60;
+                            height: self.width;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
+                            tint: Theme.primary;
                         }
                         if !root.video-mode : Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                         if root.video-mode : Image {
@@ -5417,9 +5457,10 @@ component MiniPlayerBar inherits Rectangle {
                 border-radius: 6px;
                 clip: true;
                 background: Theme.surface-variant;
-                Icon {
-                    name: "note"; icon-size: 20px; tint: root.accent.with-alpha(Theme.dark ? 0.45 : 0.85);
-                    x: (parent.width - 20px) / 2; y: (parent.height - 20px) / 2;
+                AppLogo {
+                    x: (parent.width - 38px) / 2; y: (parent.height - 38px) / 2;
+                    width: 38px; height: 38px;
+                    tint: root.accent;
                 }
                 Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                 ta := TouchArea { clicked => { root.open-now-playing(); } }
@@ -5667,7 +5708,7 @@ component StatsFive inherits Rectangle {
                 border-radius: root.round ? self.width / 2 : 8px;
                 clip: true;
                 background: Theme.surface-variant;
-                Icon { name: root.round ? "person" : "note"; icon-size: 28px; tint: Theme.media-placeholder; x: (parent.width - 28px) / 2; y: (parent.height - 28px) / 2; }
+                AppLogo { width: 64px; height: 64px; x: 12px; y: 12px; tint: Theme.primary; }
                 Image { source: item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
             }
             Text { width: 100%; text: item.title; color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; overflow: elide; wrap: no-wrap; }
@@ -5996,6 +6037,69 @@ component EditTextInput inherits TextInput {
 component SearchInput inherits EditTextInput {
     in property <int> focus-tick: 0;
     changed focus-tick => { self.focus(); }
+}
+
+// Gradient-track slider from the old ColorPickerDialog (`GradientSlider`): label + readout,
+// 10 px rounded gradient track, draggable themed thumb. Value is normalized 0..1.
+component ColorGradientSlider inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <brush> track: transparent;
+    in property <string> label: "";
+    in property <string> readout: "";
+    callback changed(float);
+
+    height: 46px;
+    background: transparent;
+    property <float> v: max(0.0, min(1.0, root.value));
+
+    Text {
+        x: 0; y: 0; width: 100%; height: 18px;
+        text: root.label;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins"; font-size: 12px; font-weight: 600;
+        horizontal-alignment: left; vertical-alignment: center;
+    }
+    Text {
+        x: 0; y: 0; width: 100%; height: 18px;
+        text: root.readout;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins"; font-size: 11px; font-weight: 500;
+        horizontal-alignment: right; vertical-alignment: center;
+    }
+    Rectangle {
+        x: 0; y: 24px; width: 100%; height: 10px;
+        border-radius: 5px;
+        background: root.track;
+        border-width: 1px;
+        border-color: Theme.outline-variant;
+    }
+    Rectangle {
+        x: max(0px, min(parent.width - 20px, parent.width * root.v - 10px));
+        y: 19px;
+        width: 20px; height: 20px;
+        border-radius: 10px;
+        background: Theme.primary;
+        border-width: 2px;
+        border-color: Theme.on-primary.with-alpha(0.55);
+        drop-shadow-blur: 4px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000066;
+    }
+    ta := TouchArea {
+        x: 0; y: 14px; width: 100%; height: 30px;
+        mouse-cursor: pointer;
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-value: root.readout;
+        moved => {
+            if (ta.pressed) {
+                root.changed(max(0.0, min(1.0, ta.mouse-x / max(1px, ta.width))));
+            }
+        }
+        clicked => {
+            root.changed(max(0.0, min(1.0, ta.mouse-x / max(1px, ta.width))));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6421,6 +6525,14 @@ export component AppWindow inherits Window {
     in-out property <string> dlg-selected: "";
     in-out property <string> dlg-confirm-label: "OK";
     in-out property <string> dlg-dismiss-label: "Cancel";
+    // Color-picker dialog state (host-authoritative: init/hsv/hex-edited/eyedropper callbacks
+    // push back normalized values so the sliders, HEX field, live swatch and active theme agree).
+    in-out property <float> dlg-color-h: 0.0; // hue 0..360
+    in-out property <float> dlg-color-s: 0.0; // saturation 0..1
+    in-out property <float> dlg-color-v: 0.0; // brightness 0..1
+    in-out property <color> dlg-color-preview: #FDC5E2;
+    in-out property <bool> dlg-color-valid: true;
+    in-out property <bool> dlg-color-eyedropper-busy: false;
     in-out property <[DialogOption]> dlg-options: [];
     in-out property <string> proxy-username-value: "";
     in-out property <string> discord-button-1-label: @tr("Listen on Aira");
@@ -6576,6 +6688,12 @@ export component AppWindow inherits Window {
     callback refresh-library();
     callback eq-value-changed(string, float);
     callback theme-color-set(string, string);
+    // HSV/HEX color picker (old ColorPickerDialog): host resolves initial draft from settings,
+    // live-updates preview/HEX/HSV and launches the native screen eyedropper.
+    callback color-dialog-init(string);
+    callback color-dialog-hsv(float, float, float);
+    callback color-dialog-hex-edited(string);
+    callback color-dialog-eyedropper();
     // Live background slider preview: ("brightness" | "blur" | "opacity" | "scale" | "offset-x" | "offset-y", normalized 0..1).
     callback background-setting-changed(string, float);
     callback speed-step(float);
@@ -6641,10 +6759,59 @@ export component AppWindow inherits Window {
     changed theme-accent-gradient-start => { Theme.accent-gradient-start = root.theme-accent-gradient-start; }
     changed theme-accent-gradient-end => { Theme.accent-gradient-end = root.theme-accent-gradient-end; }
 
+    // Opens the HSV/HEX colour picker for a theme section. The host resolves the initial draft
+    // (stored colour or the resolved "auto" secondary text) through color-dialog-init.
+    public function open-color-dialog(section: string, title: string) {
+        root.dlg-kind = "color";
+        root.dlg-section = section;
+        root.dlg-title = title;
+        root.dlg-message = "";
+        root.dlg-input = "";
+        root.dlg-confirm-label = @tr("Done");
+        root.dlg-dismiss-label = @tr("Cancel");
+        root.dlg-color-valid = true;
+        root.dlg-color-eyedropper-busy = false;
+        root.dlg-visible = true;
+        root.color-dialog-init(section);
+    }
+
+    // Localized current "Local playlist order" value for the Library > Local playlists header
+    // control (host still persists the canonical English setting value).
+    function local-playlist-order-label(value: string) -> string {
+        if (value == "Newer first") { return @tr("Newer first"); }
+        if (value == "Title") { return @tr("Title"); }
+        if (value == "Custom order") { return @tr("Custom order"); }
+        return @tr("Older first");
+    }
+
+    // Old LocalPlaylistScreen "Sort by: <state>" control, hosted on the local playlists page
+    // instead of Settings; reuses the shared select dialog + setting-changed persistence.
+    public function open-local-playlist-order-dialog() {
+        root.dlg-kind = "select";
+        root.dlg-section = "local-playlist-filter";
+        root.dlg-title = @tr("Local playlist order");
+        root.dlg-message = "";
+        root.dlg-selected = root.local-playlist-filter-label;
+        root.dlg-confirm-label = @tr("OK");
+        root.dlg-dismiss-label = @tr("Cancel");
+        root.dlg-options = [
+            { label: @tr("Older first"), value: "Older first" },
+            { label: @tr("Newer first"), value: "Newer first" },
+            { label: @tr("Title"), value: "Title" },
+            { label: @tr("Custom order"), value: "Custom order" }
+        ];
+        root.dlg-visible = true;
+    }
+
     // Derived UI state.
     property <string> theme-label: root.theme-preset == "midnight" ? @tr("Midnight") : root.theme-preset == "nord" ? @tr("Nord") : root.theme-preset == "sepia" ? @tr("Sepia") : root.theme-preset == "paper" ? @tr("Paper") : root.theme-preset == "custom" ? @tr("Custom") : @tr("Graphite");
-    property <length> dlg-height: root.dlg-kind == "select" ? min(root.height - 100px, 132px + min(root.dlg-options.length, 7) * 48px + 64px) : root.dlg-kind == "multi" ? min(root.height - 100px, 600px) : root.dlg-kind == "chips" ? min(root.height - 100px, 560px) : root.dlg-kind == "color" ? 236px : (root.dlg-kind == "text" ? 232px : 224px);
-    property <color> dlg-color-preview: root.dlg-section == "primary" ? Theme.primary : root.dlg-section == "background" ? Theme.background : root.dlg-section == "surface" ? Theme.surface : root.dlg-section == "text" ? Theme.on-surface : root.dlg-section == "secondary-text" ? Theme.on-surface-variant : root.dlg-section == "mini-background" ? root.mini-player-background : root.mini-player-accent;
+    property <length> dlg-width: root.dlg-kind == "color" ? min(root.width - 32px, 480px) : min(root.width - 32px, 480px);
+    // Live HSV gradient endpoints for the color picker sliders (Slint gradients take colour
+    // values, so resolve @hsv in derived properties first).
+    property <color> dlg-sat-from: Colors.hsv(root.dlg-color-h, 0.0, root.dlg-color-v, 1.0);
+    property <color> dlg-sat-to: Colors.hsv(root.dlg-color-h, 1.0, root.dlg-color-v, 1.0);
+    property <color> dlg-val-to: Colors.hsv(root.dlg-color-h, root.dlg-color-s, 1.0, 1.0);
+    property <length> dlg-height: root.dlg-kind == "select" ? min(root.height - 100px, 132px + min(root.dlg-options.length, 7) * 48px + 64px) : root.dlg-kind == "multi" ? min(root.height - 100px, 600px) : root.dlg-kind == "chips" ? min(root.height - 100px, 560px) : root.dlg-kind == "color" ? min(root.height - 32px, 420px) : (root.dlg-kind == "text" ? 232px : 224px);
     property <bool> compact-panel: root.now-visible && !root.now-maximized;
     property <length> compact-art-size: max(120px, min((root.height - 84px - 64px - 32px) * 0.4, (root.width - 80px) * 0.345 - 32px));
     property <float> grid-cols-f: max(2, Math.floor((page-host.width - 32px) / 184px));
@@ -6938,7 +7105,6 @@ export component AppWindow inherits Window {
                                 x: 8px; y: 8px;
                                 width: 32px; height: 32px;
                                 tint: Theme.primary;
-                                bg: Theme.surface-variant;
                             }
                         }
                     }
@@ -7816,7 +7982,7 @@ export component AppWindow inherits Window {
                                         border-radius: 15px;
                                         background: Theme.surface-variant;
                                         clip: true;
-                                        AppLogo { x: 5px; y: 5px; width: 20px; height: 20px; tint: Theme.primary; bg: Theme.surface-variant; }
+                                        AppLogo { x: 5px; y: 5px; width: 20px; height: 20px; tint: Theme.primary; }
                                     }
                                     Text {
                                         horizontal-stretch: 1;
@@ -8202,6 +8368,47 @@ export component AppWindow inherits Window {
                                                 font-size: 20px;
                                                 font-weight: 700;
                                                 horizontal-alignment: left;
+                                            }
+                                            // Local playlist order control (moved out of Settings; old
+                                            // LocalPlaylistScreen sort pill): shows the active order and
+                                            // opens the shared select dialog wired to local-playlist-filter.
+                                            Rectangle {
+                                                height: 32px;
+                                                width: order-label.preferred-width + 62px;
+                                                border-radius: 16px;
+                                                background: order-ta.pressed ? Theme.primary-container
+                                                    : (order-ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface);
+                                                border-width: 1px;
+                                                border-color: order-ta.has-hover ? Theme.outline : Theme.outline-variant;
+                                                drop-shadow-blur: 5px;
+                                                drop-shadow-offset-y: 1px;
+                                                drop-shadow-color: #00000040;
+                                                HorizontalLayout {
+                                                    x: 10px; y: 0;
+                                                    width: parent.width - 20px;
+                                                    height: 100%;
+                                                    spacing: 6px;
+                                                    alignment: start;
+                                                    cross-axis-alignment: center;
+                                                    Icon { name: "sort"; icon-size: 16px; tint: Theme.on-surface-variant; }
+                                                    order-label := Text {
+                                                        text: @tr("Order: {}", root.local-playlist-order-label(root.local-playlist-filter-label));
+                                                        color: Theme.on-surface-variant;
+                                                        font-family: "Poppins";
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                        wrap: no-wrap;
+                                                    }
+                                                    Icon { name: "chevron-down"; icon-size: 14px; tint: Theme.on-surface-variant; }
+                                                }
+                                                order-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    accessible-role: button;
+                                                    accessible-label: @tr("Local playlist order");
+                                                    clicked => { root.open-local-playlist-order-dialog(); }
+                                                }
                                             }
                                         }
                                         local-grid := Rectangle {
@@ -8590,12 +8797,11 @@ export component AppWindow inherits Window {
                                         border-radius: root.detail-kind == "artist" ? 120px : 8px;
                                         clip: true;
                                         background: Theme.surface;
-                                        Icon {
-                                            name: root.detail-kind == "artist" ? "person" : "note";
-                                            icon-size: 72px;
-                                            tint: Theme.media-placeholder;
-                                            x: (parent.width - 72px) / 2;
-                                            y: (parent.height - 72px) / 2;
+                                        AppLogo {
+                                            x: (parent.width - 136px) / 2;
+                                            y: (parent.height - 136px) / 2;
+                                            width: 136px; height: 136px;
+                                            tint: Theme.primary;
                                         }
                                         Image { source: root.detail-cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                                     }
@@ -8940,55 +9146,35 @@ export component AppWindow inherits Window {
                                         show-swatch: true;
                                         swatch: Theme.primary;
                                         swatch-text: root.theme-primary-hex;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "primary"; root.dlg-title = @tr("Accent color");
-    root.dlg-message = ""; root.dlg-input = root.theme-primary-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("primary", @tr("Accent color")); }
                                     }
                                     SettingRow {
                                         title: @tr("Background color (HEX)");
                                         show-swatch: true;
                                         swatch: Theme.background;
                                         swatch-text: root.theme-background-hex;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "background"; root.dlg-title = @tr("Background color");
-    root.dlg-message = ""; root.dlg-input = root.theme-background-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("background", @tr("Background color")); }
                                     }
                                     SettingRow {
                                         title: @tr("Surface color (HEX)");
                                         show-swatch: true;
                                         swatch: Theme.surface;
                                         swatch-text: root.theme-surface-hex;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "surface"; root.dlg-title = @tr("Surface color");
-    root.dlg-message = ""; root.dlg-input = root.theme-surface-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("surface", @tr("Surface color")); }
                                     }
                                     SettingRow {
                                         title: @tr("Primary text color (HEX)");
                                         show-swatch: true;
                                         swatch: Theme.on-surface;
                                         swatch-text: root.theme-text-hex;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "text"; root.dlg-title = @tr("Primary text color");
-    root.dlg-message = ""; root.dlg-input = root.theme-text-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("text", @tr("Primary text color")); }
                                     }
                                     SettingRow {
                                         title: @tr("Secondary text color (HEX)");
                                         show-swatch: true;
                                         swatch: Theme.on-surface-variant;
                                         swatch-text: root.theme-secondary-raw;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "secondary-text"; root.dlg-title = @tr("Secondary text color");
-    root.dlg-message = ""; root.dlg-input = root.theme-secondary-raw; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("secondary-text", @tr("Secondary text color")); }
                                     }
                                     SettingRow {
                                         title: @tr("Background image or animated GIF");
@@ -9187,22 +9373,14 @@ export component AppWindow inherits Window {
                                         show-swatch: true;
                                         swatch: root.mini-player-background;
                                         swatch-text: root.mini-player-background-hex;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "mini-background"; root.dlg-title = @tr("Mini player background color");
-    root.dlg-message = ""; root.dlg-input = root.mini-player-background-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("mini-background", @tr("Mini player background color")); }
                                     }
                                     if root.mini-theme-enabled : SettingRow {
                                         title: @tr("Mini player accent color (HEX)");
                                         show-swatch: true;
                                         swatch: root.mini-player-accent;
                                         swatch-text: root.mini-player-accent-hex;
-                                        clicked => {
-    root.dlg-kind = "color"; root.dlg-section = "mini-accent"; root.dlg-title = @tr("Mini player accent color");
-    root.dlg-message = ""; root.dlg-input = root.mini-player-accent-hex; root.dlg-confirm-label = @tr("Done"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
+                                        clicked => { root.open-color-dialog("mini-accent", @tr("Mini player accent color")); }
                                     }
                                     SettingRow {
                                         title: @tr("Expand Dynamic Island on hover");
@@ -9375,15 +9553,6 @@ export component AppWindow inherits Window {
                                         show-switch: true;
                                         checked <=> root.local-tracking;
                                         toggled(v) => { root.setting-changed("local-tracking", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Local playlist order");
-                                        subtitle: root.local-playlist-filter-label;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "local-playlist-filter"; root.dlg-title = @tr("Local playlist order");
-    root.dlg-message = ""; root.dlg-selected = root.local-playlist-filter-label; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Older first"), value: "Older first" }, { label: @tr("Newer first"), value: "Newer first" }, { label: @tr("Title"), value: "Title" }, { label: @tr("Custom order"), value: "Custom order" }]; root.dlg-visible = true;
-}
                                     }
                                     SettingRow {
                                         title: @tr("Proxy");
@@ -9900,7 +10069,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         width: 128px; height: 128px; border-radius: 64px;
                                         background: Theme.primary-container;
-                                        AppLogo { x: 24px; y: 24px; width: 80px; height: 80px; tint: Theme.primary; bg: Theme.primary-container; }
+                                        AppLogo { x: 24px; y: 24px; width: 80px; height: 80px; tint: Theme.primary; }
                                     }
                                     Text { text: @tr("Aira"); color: Theme.on-background; font-family: "Poppins"; font-size: 25px; font-weight: 700; }
                                     Text { text: @tr("Version 1.0.5"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
@@ -10946,11 +11115,9 @@ fullscreen => { root.enter-fullscreen(); }
                             border-radius: 10px;
                             clip: true;
                             background: Theme.surface-container-high;
-                            Icon {
-                                name: "note"; icon-size: 24px;
-                                tint: Theme.media-placeholder;
-                                x: (parent.width - 24px) / 2;
-                                y: (parent.height - 24px) / 2;
+                            AppLogo {
+                                x: 9px; y: 9px; width: 42px; height: 42px;
+                                tint: Theme.primary;
                             }
                             Image {
                                 source: root.track-menu-cover;
@@ -11140,11 +11307,9 @@ fullscreen => { root.enter-fullscreen(); }
                             border-radius: 10px;
                             clip: true;
                             background: Theme.surface-container-high;
-                            Icon {
-                                name: "note"; icon-size: 24px;
-                                tint: Theme.media-placeholder;
-                                x: (parent.width - 24px) / 2;
-                                y: (parent.height - 24px) / 2;
+                            AppLogo {
+                                x: 9px; y: 9px; width: 42px; height: 42px;
+                                tint: Theme.primary;
                             }
                             Image {
                                 source: root.detail-cover;
@@ -11366,7 +11531,11 @@ fullscreen => { root.enter-fullscreen(); }
             y: parent.height - 84px - 10px - 680px + (root.show-speed-sheet ? 0px : 24px);
             width: 620px; height: 680px;
             border-radius: 20px;
-            background: Theme.surface-container-high;
+            // Theme-coherent sheet: panel uses the app surface token (like the track/now-playing
+            // sheets) and section cards use the page background token, so the Sound & remix /
+            // equalizer popover follows light, dark and custom themes instead of reading as a
+            // neutral grey box.
+            background: Theme.surface;
             border-width: 1px; border-color: Theme.outline-variant;
             drop-shadow-blur: 28px;
             drop-shadow-offset-y: 10px;
@@ -11409,7 +11578,7 @@ fullscreen => { root.enter-fullscreen(); }
                     Rectangle {
                         height: 28px; border-radius: 14px;
                         width: active-count-text.preferred-width + 22px;
-                        background: root.remix-active-count > 0 ? Theme.primary.with-alpha(0.16) : Theme.surface-container;
+                        background: root.remix-active-count > 0 ? Theme.primary.with-alpha(0.16) : Theme.background;
                         border-width: 1px;
                         border-color: root.remix-active-count > 0 ? Theme.primary.with-alpha(0.55) : Theme.outline-variant;
                         active-count-text := Text {
@@ -11435,7 +11604,7 @@ fullscreen => { root.enter-fullscreen(); }
                     width: 100%; height: 90px; spacing: 10px; alignment: stretch;
                     Rectangle {
                         horizontal-stretch: 1; border-radius: 14px;
-                        background: Theme.surface-container;
+                        background: Theme.background;
                         border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
                         VerticalLayout {
                             x: 12px; y: 8px; width: parent.width - 24px; height: parent.height - 16px;
@@ -11461,7 +11630,7 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                     Rectangle {
                         horizontal-stretch: 1; border-radius: 14px;
-                        background: Theme.surface-container;
+                        background: Theme.background;
                         border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
                         VerticalLayout {
                             x: 12px; y: 8px; width: parent.width - 24px; height: parent.height - 16px;
@@ -11490,7 +11659,7 @@ fullscreen => { root.enter-fullscreen(); }
                 // Combinable remix presets grouped in two horizontally scrollable chip rows.
                 Rectangle {
                     width: 100%; height: 154px; border-radius: 14px;
-                    background: Theme.surface-container;
+                    background: Theme.background;
                     border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
                     VerticalLayout {
                         x: 12px; y: 10px; width: parent.width - 24px; height: parent.height - 20px;
@@ -11545,7 +11714,7 @@ fullscreen => { root.enter-fullscreen(); }
                 // Equalizer: presets, preamp and a classic 10-band vertical graphic EQ.
                 Rectangle {
                     width: 100%; vertical-stretch: 1; border-radius: 14px;
-                    background: Theme.surface-container;
+                    background: Theme.background;
                     border-width: 1px; border-color: Theme.outline-variant.with-alpha(0.6);
                     VerticalLayout {
                         x: 14px; y: 10px; width: parent.width - 28px; height: parent.height - 20px;
@@ -11668,7 +11837,7 @@ fullscreen => { root.enter-fullscreen(); }
                             Rectangle {
                                 width: 64px; height: 64px; border-radius: 10px; clip: true;
                                 background: Theme.surface-container-high;
-                                Icon { name: "note"; icon-size: 24px; tint: Theme.media-placeholder; x: 20px; y: 20px; }
+                                AppLogo { x: 13px; y: 13px; width: 38px; height: 38px; tint: Theme.primary; }
                                 Image { source: root.now-cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                             }
                             VerticalLayout {
@@ -11783,9 +11952,12 @@ fullscreen => { root.enter-fullscreen(); }
             width: 420px;
             height: 500px;
             border-radius: 24px;
-            background: Theme.surface-container-high;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.outline-variant;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #99000000;
 
             TouchArea {
                 x: 0; y: 0; width: 100%; height: 100%;
@@ -11909,7 +12081,7 @@ fullscreen => { root.enter-fullscreen(); }
             height: 440px;
             border-radius: 16px;
             animate y { duration: 240ms; easing: ease-out; }
-            background: Theme.surface-container-high;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.outline-variant;
 
@@ -12099,7 +12271,7 @@ fullscreen => { root.enter-fullscreen(); }
                     Rectangle {
                         width: 40px; height: 40px; border-radius: 20px;
                         background: Theme.primary-container;
-                        AppLogo { x: 6px; y: 6px; width: 28px; height: 28px; tint: Theme.primary; bg: Theme.primary-container; }
+                        AppLogo { x: 6px; y: 6px; width: 28px; height: 28px; tint: Theme.primary; }
                     }
                     Text {
                         horizontal-stretch: 1;
@@ -12263,7 +12435,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Rectangle {
                     width: 40px; height: 40px; border-radius: 20px;
                     background: Theme.primary-container;
-                    AppLogo { x: 7px; y: 7px; width: 26px; height: 26px; tint: Theme.primary; bg: Theme.primary-container; }
+                    AppLogo { x: 7px; y: 7px; width: 26px; height: 26px; tint: Theme.primary; }
                 }
             }
             Rectangle { height: 22px; }
@@ -12343,7 +12515,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Rectangle {
                     width: 40px; height: 40px; border-radius: 20px;
                     background: Theme.primary-container;
-                    AppLogo { x: 7px; y: 7px; width: 26px; height: 26px; tint: Theme.primary; bg: Theme.primary-container; }
+                    AppLogo { x: 7px; y: 7px; width: 26px; height: 26px; tint: Theme.primary; }
                 }
             }
             Rectangle { height: 12px; }
@@ -12462,7 +12634,7 @@ fullscreen => { root.enter-fullscreen(); }
             width: 440px;
             height: min(parent.height - 48px, 460px);
             border-radius: 16px;
-            background: Theme.surface-container-high;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.outline-variant;
             TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
@@ -12569,15 +12741,18 @@ fullscreen => { root.enter-fullscreen(); }
         }
 
         Rectangle {
-            x: (parent.width - 480px) / 2;
+            x: (parent.width - self.width) / 2;
             y: max(24px, (parent.height - root.dlg-height) / 2) + (root.dlg-visible ? 0px : 18px);
-            width: 480px;
+            width: root.dlg-width;
             height: root.dlg-height;
             border-radius: 16px;
             animate y { duration: 190ms; easing: ease-out; }
-            background: Theme.surface-container-high;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.outline-variant;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #99000000;
 
             TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
 
@@ -12668,24 +12843,16 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                 }
 
-                if root.dlg-kind == "text" || root.dlg-kind == "color" : Rectangle {
+                if root.dlg-kind == "text" : Rectangle {
                     width: 100%; height: 48px;
                     border-radius: 8px;
                     background: Theme.surface-container;
                     border-width: 1px;
                     border-color: Theme.outline-variant;
-                    if root.dlg-kind == "color" : Rectangle {
-                        x: 12px; y: 12px;
-                        width: 24px; height: 24px;
-                        border-radius: 12px;
-                        background: root.dlg-color-preview;
-                        border-width: 1px;
-                        border-color: Theme.outline;
-                    }
                     EditTextInput {
-                        x: root.dlg-kind == "color" ? 48px : 14px;
+                        x: 14px;
                         y: 6px;
-                        width: parent.width - (root.dlg-kind == "color" ? 62px : 28px);
+                        width: parent.width - 28px;
                         height: 34px;
                         text <=> root.dlg-input;
                         color: Theme.on-surface;
@@ -12695,14 +12862,13 @@ fullscreen => { root.enter-fullscreen(); }
                         vertical-alignment: center;
                         accepted => {
                             root.dlg-visible = false;
-                            if (root.dlg-kind == "color") { root.theme-color-set(root.dlg-section, root.dlg-input); }
-                            else { root.setting-changed(root.dlg-section, root.dlg-input); }
+                            root.setting-changed(root.dlg-section, root.dlg-input);
                         }
                     }
                     if root.dlg-input == "" : Text {
-                        x: root.dlg-kind == "color" ? 48px : 14px;
+                        x: 14px;
                         y: 0; height: 100%;
-                        text: root.dlg-kind == "color" ? "#RRGGBB" : @tr("Enter value");
+                        text: @tr("Enter value");
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 14px;
@@ -12711,11 +12877,141 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                 }
 
+                // Old ColorPickerDialog: HSV sliders with gradient tracks, live swatch + HEX
+                // field (kept editable), validation line and the desktop screen eyedropper.
+                if root.dlg-kind == "color" : VerticalLayout {
+                    width: 100%;
+                    spacing: 6px;
+                    Rectangle {
+                        width: 100%; height: 52px;
+                        border-radius: 10px;
+                        background: Theme.surface-container;
+                        border-width: 1px;
+                        border-color: root.dlg-color-valid ? Theme.outline-variant : Theme.error;
+                        Rectangle {
+                            x: 10px; y: 8px;
+                            width: 36px; height: 36px;
+                            border-radius: 18px;
+                            background: root.dlg-color-preview;
+                            border-width: 1px;
+                            border-color: Theme.outline;
+                        }
+                        EditTextInput {
+                            x: 58px; y: 8px;
+                            width: parent.width - 72px;
+                            height: 36px;
+                            text <=> root.dlg-input;
+                            color: Theme.on-surface;
+                            font-family: "Poppins";
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            edited => { root.color-dialog-hex-edited(root.dlg-input); }
+                            accepted => {
+                                if (root.dlg-color-valid) {
+                                    root.dlg-visible = false;
+                                    root.theme-color-set(root.dlg-section, root.dlg-input);
+                                }
+                            }
+                        }
+                        if root.dlg-input == "" : Text {
+                            x: 58px; y: 0; height: 100%;
+                            width: parent.width - 72px;
+                            text: "#RRGGBB";
+                            color: Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 14px; font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                    // Fixed-height validation line so the dialog does not jump while typing.
+                    Rectangle {
+                        width: 100%; height: 16px;
+                        background: transparent;
+                        if !root.dlg-color-valid : Text {
+                            x: 2px; y: 0; height: 100%;
+                            text: @tr("Invalid color. Use #RRGGBB.");
+                            color: Theme.error;
+                            font-family: "Poppins"; font-size: 11px; font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ColorGradientSlider {
+                        width: 100%;
+                        label: @tr("Hue");
+                        readout: "" + Math.round(root.dlg-color-h) + "°";
+                        value: root.dlg-color-h / 360.0;
+                        track: @linear-gradient(90deg, #FF0000 0%, #FFFF00 16.667%, #00FF00 33.333%, #00FFFF 50%, #0000FF 66.667%, #FF00FF 83.333%, #FF0000 100%);
+                        changed(v) => {
+                            root.dlg-color-h = v * 360.0;
+                            root.color-dialog-hsv(root.dlg-color-h, root.dlg-color-s, root.dlg-color-v);
+                        }
+                    }
+                    ColorGradientSlider {
+                        width: 100%;
+                        label: @tr("Saturation");
+                        readout: "" + Math.round(root.dlg-color-s * 100.0) + "%";
+                        value: root.dlg-color-s;
+                        track: @linear-gradient(90deg, root.dlg-sat-from 0%, root.dlg-sat-to 100%);
+                        changed(v) => {
+                            root.dlg-color-s = v;
+                            root.color-dialog-hsv(root.dlg-color-h, root.dlg-color-s, root.dlg-color-v);
+                        }
+                    }
+                    ColorGradientSlider {
+                        width: 100%;
+                        label: @tr("Brightness");
+                        readout: "" + Math.round(root.dlg-color-v * 100.0) + "%";
+                        value: root.dlg-color-v;
+                        track: @linear-gradient(90deg, #000000 0%, root.dlg-val-to 100%);
+                        changed(v) => {
+                            root.dlg-color-v = v;
+                            root.color-dialog-hsv(root.dlg-color-h, root.dlg-color-s, root.dlg-color-v);
+                        }
+                    }
+                    Rectangle {
+                        width: 100%; height: 40px;
+                        border-radius: 10px;
+                        background: eye-ta.has-hover ? Theme.primary.with-alpha(0.10) : transparent;
+                        border-width: 1px;
+                        border-color: root.dlg-color-eyedropper-busy ? Theme.primary : Theme.outline;
+                        opacity: root.dlg-color-eyedropper-busy ? 0.7 : 1.0;
+                        HorizontalLayout {
+                            x: 0; y: 0; width: 100%; height: 100%;
+                            alignment: center; cross-axis-alignment: center;
+                            spacing: 8px;
+                            Icon { name: "eyedropper"; icon-size: 18px; tint: Theme.primary; }
+                            Text {
+                                text: root.dlg-color-eyedropper-busy ? @tr("Pick a color on the screen...") : @tr("Eyedropper");
+                                color: Theme.on-surface;
+                                font-family: "Poppins"; font-size: 13px; font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        eye-ta := TouchArea {
+                            enabled: !root.dlg-color-eyedropper-busy;
+                            mouse-cursor: pointer;
+                            clicked => { root.color-dialog-eyedropper(); }
+                        }
+                    }
+                }
+
                 Rectangle { width: 100%; height: 4px; background: transparent; }
                 HorizontalLayout {
                     width: 100%; height: 44px;
                     alignment: end;
                     spacing: 8px;
+                    if root.dlg-kind == "color" && root.dlg-section == "secondary-text" : TextButton {
+                        label: @tr("Auto");
+                        small: true;
+                        primary: root.dlg-input == "auto";
+                        base-width: 84px;
+                        clicked => {
+                            root.dlg-input = "auto";
+                            root.color-dialog-hex-edited("auto");
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                     if root.dlg-dismiss-label != "" : TextButton {
                         label: root.dlg-dismiss-label;
                         base-width: 104px;
@@ -12725,48 +13021,54 @@ fullscreen => { root.enter-fullscreen(); }
                         label: root.dlg-confirm-label;
                         primary: true;
                         base-width: 112px;
+                        enabled: root.dlg-kind != "color" || root.dlg-color-valid;
                         clicked => {
-                            root.dlg-visible = false;
                             if (root.dlg-kind == "color") {
-                                root.theme-color-set(root.dlg-section, root.dlg-input);
-                            } else if (root.dlg-section == "reset-theme") {
-                                root.reset-theme();
-                            } else if (root.dlg-section == "account-logout-confirm") {
-                                root.setting-changed("youtube-logout", "yes");
-                            } else if (root.dlg-section == "youtube-login") {
-                                if (root.account-logged-in) {
-                                    root.setting-changed("youtube-logout", "yes");
-                                } else {
-                                    root.login-manual = false;
-                                    root.login-oauth-code = "";
-                                    root.login-status = "";
-                                    root.show-login = true;
-                                    root.login-browser();
+                                if (root.dlg-color-valid) {
+                                    root.dlg-visible = false;
+                                    root.theme-color-set(root.dlg-section, root.dlg-input);
                                 }
-                            } else if (root.dlg-section == "home-chips") {
-                                root.home-chips-save();
-                            } else if (root.dlg-section == "update-download") {
-                                root.setting-changed("update-download", "open");
-                            } else if (root.dlg-section == "libraries") {
-                            } else if (root.dlg-section == "sponsorblock-categories") {
-                                root.setting-changed("sponsorblock-categories",
-                                    (root.cat-sponsor ? "sponsor," : "") +
-                                    (root.cat-selfpromo ? "selfpromo," : "") +
-                                    (root.cat-interaction ? "interaction," : "") +
-                                    (root.cat-intro ? "intro," : "") +
-                                    (root.cat-outro ? "outro," : "") +
-                                    (root.cat-preview ? "preview," : "") +
-                                    (root.cat-music-offtopic ? "music_offtopic," : "") +
-                                    (root.cat-poi-highlight ? "poi_highlight," : "") +
-                                    (root.cat-filler ? "filler," : ""));
-                            } else if (root.dlg-section == "restore-confirm") {
-                                root.setting-changed("restore-confirm", "yes");
-                            } else if (root.dlg-section == "local-delete-confirm") {
-                                root.setting-changed("local-delete-confirm", "yes");
-                            } else if (root.dlg-kind == "select") {
-                                root.setting-changed(root.dlg-section, root.dlg-selected);
-                            } else if (root.dlg-kind == "text") {
-                                root.setting-changed(root.dlg-section, root.dlg-input);
+                            } else {
+                                root.dlg-visible = false;
+                                if (root.dlg-section == "reset-theme") {
+                                    root.reset-theme();
+                                } else if (root.dlg-section == "account-logout-confirm") {
+                                    root.setting-changed("youtube-logout", "yes");
+                                } else if (root.dlg-section == "youtube-login") {
+                                    if (root.account-logged-in) {
+                                        root.setting-changed("youtube-logout", "yes");
+                                    } else {
+                                        root.login-manual = false;
+                                        root.login-oauth-code = "";
+                                        root.login-status = "";
+                                        root.show-login = true;
+                                        root.login-browser();
+                                    }
+                                } else if (root.dlg-section == "home-chips") {
+                                    root.home-chips-save();
+                                } else if (root.dlg-section == "update-download") {
+                                    root.setting-changed("update-download", "open");
+                                } else if (root.dlg-section == "libraries") {
+                                } else if (root.dlg-section == "sponsorblock-categories") {
+                                    root.setting-changed("sponsorblock-categories",
+                                        (root.cat-sponsor ? "sponsor," : "") +
+                                        (root.cat-selfpromo ? "selfpromo," : "") +
+                                        (root.cat-interaction ? "interaction," : "") +
+                                        (root.cat-intro ? "intro," : "") +
+                                        (root.cat-outro ? "outro," : "") +
+                                        (root.cat-preview ? "preview," : "") +
+                                        (root.cat-music-offtopic ? "music_offtopic," : "") +
+                                        (root.cat-poi-highlight ? "poi_highlight," : "") +
+                                        (root.cat-filler ? "filler," : ""));
+                                } else if (root.dlg-section == "restore-confirm") {
+                                    root.setting-changed("restore-confirm", "yes");
+                                } else if (root.dlg-section == "local-delete-confirm") {
+                                    root.setting-changed("local-delete-confirm", "yes");
+                                } else if (root.dlg-kind == "select") {
+                                    root.setting-changed(root.dlg-section, root.dlg-selected);
+                                } else if (root.dlg-kind == "text") {
+                                    root.setting-changed(root.dlg-section, root.dlg-input);
+                                }
                             }
                         }
                     }
@@ -13243,7 +13545,7 @@ export component IslandWindow inherits Window {
                 border-radius: 6px;
                 clip: true;
                 background: root.accent-color.with-alpha(0.22);
-                Icon { name: "note"; icon-size: 12px; tint: root.accent-color; x: 5px; y: 5px; }
+                AppLogo { x: 3px; y: 3px; width: 16px; height: 16px; tint: root.accent-color; }
                 Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
             }
             Text {
@@ -13622,11 +13924,9 @@ export component TrayPopupWindow inherits Window {
                 border-radius: 8px;
                 clip: true;
                 background: Theme.surface-container-high;
-                Icon {
-                    name: "note"; icon-size: 18px;
-                    tint: Theme.media-placeholder;
-                    x: (parent.width - 18px) / 2;
-                    y: (parent.height - 18px) / 2;
+                AppLogo {
+                    x: 7px; y: 7px; width: 30px; height: 30px;
+                    tint: Theme.primary;
                 }
                 Image {
                     source: root.now-cover;

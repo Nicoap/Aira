@@ -3,6 +3,7 @@
 mod audio_visualizer;
 mod background;
 mod browser_login;
+mod eyedropper;
 mod localization;
 mod playback_effects;
 mod platform_win;
@@ -1685,6 +1686,66 @@ fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_mini_player_background_hex(mini_bg.hex().into());
     ui.set_mini_player_accent_hex(mini_accent.hex().into());
     apply_dark_titlebar(ui, settings);
+}
+
+/// Initial draft for the color picker dialog: returns the field text plus whether it is the
+/// special "auto" secondary-text value. Mirrors the inputs the old HEX-only dialog was opened
+/// with (resolved theme colours for primary/text/secondary, stored values for the other rows).
+fn color_dialog_initial_state(settings: &AppSettings, section: &str) -> (String, bool) {
+    let theme = theme_from_settings(settings);
+    let c = &theme.colors;
+    let mini = &settings.desktop.mini_player;
+    match section {
+        "primary" => (c.primary.hex(), false),
+        "background" => (c.background.hex(), false),
+        "surface" => (c.surface.hex(), false),
+        "text" => (c.on_surface.hex(), false),
+        "secondary-text" => {
+            let raw = settings.appearance.secondary_text_color.trim();
+            if raw.eq_ignore_ascii_case("auto") || raw.is_empty() {
+                ("auto".to_string(), true)
+            } else {
+                match aira_core::theme::parse_hex(raw) {
+                    Some(parsed) => (parsed.hex(), false),
+                    None => ("auto".to_string(), true),
+                }
+            }
+        }
+        "mini-background" => {
+            let bg = if mini.theme_enabled {
+                aira_core::theme::parse_hex(&mini.background_color).unwrap_or(c.surface)
+            } else {
+                c.surface
+            };
+            (bg.hex(), false)
+        }
+        "mini-accent" => {
+            let accent = if mini.theme_enabled {
+                aira_core::theme::parse_hex(&mini.accent_color).unwrap_or(c.primary)
+            } else {
+                c.primary
+            };
+            (accent.hex(), false)
+        }
+        _ => ("#FDC5E2".to_string(), false),
+    }
+}
+
+/// Resolved RGB used by the picker preview for the "auto" secondary text colour.
+fn color_dialog_auto_rgb(settings: &AppSettings) -> Rgba {
+    let secondary = theme_from_settings(settings).colors.on_surface_variant;
+    Rgba::new(secondary.r, secondary.g, secondary.b)
+}
+
+/// Pushes a parsed colour into the Slint dialog state: HSV sliders, live swatch, HEX field.
+fn set_color_dialog_draft(ui: &AppWindow, rgb: Rgba, input: &str) {
+    let (h, s, v) = rgb.to_hsv();
+    ui.set_dlg_color_h(h);
+    ui.set_dlg_color_s(s);
+    ui.set_dlg_color_v(v);
+    ui.set_dlg_color_preview(slint_color(rgb));
+    ui.set_dlg_input(input.into());
+    ui.set_dlg_color_valid(true);
 }
 
 fn language_code_from_label(label: &str) -> String {
@@ -3992,6 +4053,92 @@ fn install_callbacks(
                 } else {
                     ui.set_status_text(s.tr("invalid_color_format").into());
                 }
+            }
+        });
+    }
+    // ---- HSV/HEX color picker dialog (old ColorPickerDialog + native screen eyedropper) ----
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_color_dialog_init(move |section| {
+            if let Some(ui) = w.upgrade() {
+                let s = st.borrow();
+                let (text, is_auto) = color_dialog_initial_state(&s.settings, section.as_str());
+                let rgb = if is_auto {
+                    color_dialog_auto_rgb(&s.settings)
+                } else {
+                    aira_core::theme::parse_hex(&text).unwrap_or(Rgba::new(0xFD, 0xC5, 0xE2))
+                };
+                ui.set_dlg_color_eyedropper_busy(false);
+                set_color_dialog_draft(&ui, rgb, &text);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_color_dialog_hex_edited(move |text| {
+            if let Some(ui) = w.upgrade() {
+                let raw = text.as_str();
+                let s = st.borrow();
+                if ui.get_dlg_section() == "secondary-text" && raw.trim().eq_ignore_ascii_case("auto") {
+                    let rgb = color_dialog_auto_rgb(&s.settings);
+                    let (h, sat, v) = rgb.to_hsv();
+                    ui.set_dlg_color_h(h);
+                    ui.set_dlg_color_s(sat);
+                    ui.set_dlg_color_v(v);
+                    ui.set_dlg_color_preview(slint_color(rgb));
+                    ui.set_dlg_color_valid(true);
+                } else if let Some(rgb) = aira_core::theme::parse_hex(raw) {
+                    let (h, sat, v) = rgb.to_hsv();
+                    ui.set_dlg_color_h(h);
+                    ui.set_dlg_color_s(sat);
+                    ui.set_dlg_color_v(v);
+                    ui.set_dlg_color_preview(slint_color(rgb));
+                    ui.set_dlg_color_valid(true);
+                } else {
+                    ui.set_dlg_color_valid(false);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_color_dialog_hsv(move |h, s, v| {
+            if let Some(ui) = w.upgrade() {
+                let rgb = aira_core::theme::hsv_to_rgb(h, s, v);
+                ui.set_dlg_color_preview(slint_color(rgb));
+                ui.set_dlg_input(rgb.hex().into());
+                ui.set_dlg_color_valid(true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_color_dialog_eyedropper(move || {
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_dlg_color_eyedropper_busy() {
+                return;
+            }
+            ui.set_dlg_color_eyedropper_busy(true);
+            let weak_ui = ui.as_weak();
+            let started = eyedropper::start_picker(move |picked| {
+                let weak_ui = weak_ui.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_ui.upgrade() {
+                        ui.set_dlg_color_eyedropper_busy(false);
+                        let Some(hex) = picked else { return };
+                        if !ui.get_dlg_visible() || ui.get_dlg_kind() != "color" {
+                            return;
+                        }
+                        if let Some(rgb) = aira_core::theme::parse_hex(&hex) {
+                            set_color_dialog_draft(&ui, rgb, &rgb.hex());
+                        }
+                    }
+                });
+            });
+            if !started {
+                ui.set_dlg_color_eyedropper_busy(false);
             }
         });
     }
@@ -15776,6 +15923,80 @@ mod tests {
         assert_eq!(local_playlist_filter_from_label("Title"), LocalPlaylistFilter::Title);
         assert_eq!(local_playlist_filter_from_label("Newer first"), LocalPlaylistFilter::NewerFirst);
         assert_eq!(local_playlist_filter_label(LocalPlaylistFilter::CustomOrder), "Custom order");
+    }
+
+    #[test]
+    fn color_dialog_initial_draft_resolves_theme_auto_and_mini_sections() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            color_dialog_initial_state(&settings, "primary"),
+            ("#FDC5E2".to_string(), false)
+        );
+        assert_eq!(
+            color_dialog_initial_state(&settings, "background"),
+            ("#0F0E27".to_string(), false)
+        );
+        assert_eq!(
+            color_dialog_initial_state(&settings, "surface"),
+            ("#06050F".to_string(), false)
+        );
+        assert_eq!(
+            color_dialog_initial_state(&settings, "text"),
+            ("#F2F2F2".to_string(), false)
+        );
+        // Auto secondary text opens as the special "auto" draft; the preview uses the derived
+        // onSurfaceVariant colour with its alpha removed.
+        assert_eq!(
+            color_dialog_initial_state(&settings, "secondary-text"),
+            ("auto".to_string(), true)
+        );
+        let auto = color_dialog_auto_rgb(&settings);
+        let derived = theme_from_settings(&settings).colors.on_surface_variant;
+        assert_eq!((auto.r, auto.g, auto.b), (derived.r, derived.g, derived.b));
+
+        settings.appearance.secondary_text_color = "#123456".into();
+        assert_eq!(
+            color_dialog_initial_state(&settings, "secondary-text"),
+            ("#123456".to_string(), false)
+        );
+        settings.appearance.secondary_text_color = "auto".into();
+
+        // Custom colours round-trip through the picker draft.
+        settings.appearance.background_color = "#101112".into();
+        settings.appearance.surface_color = "#202122".into();
+        settings.appearance.text_color = "#F0F0F0".into();
+        assert_eq!(
+            color_dialog_initial_state(&settings, "background"),
+            ("#101112".to_string(), false)
+        );
+        assert_eq!(
+            color_dialog_initial_state(&settings, "surface"),
+            ("#202122".to_string(), false)
+        );
+
+        // Mini-player rows edit the effective displayed colour: custom while the mini theme is
+        // enabled, otherwise the main theme surface/accent.
+        settings.desktop.mini_player.theme_enabled = true;
+        settings.desktop.mini_player.background_color = "#112233".into();
+        settings.desktop.mini_player.accent_color = "#445566".into();
+        assert_eq!(
+            color_dialog_initial_state(&settings, "mini-background"),
+            ("#112233".to_string(), false)
+        );
+        assert_eq!(
+            color_dialog_initial_state(&settings, "mini-accent"),
+            ("#445566".to_string(), false)
+        );
+        settings.desktop.mini_player.theme_enabled = false;
+        let theme = theme_from_settings(&settings);
+        assert_eq!(
+            color_dialog_initial_state(&settings, "mini-background"),
+            (theme.colors.surface.hex(), false)
+        );
+        assert_eq!(
+            color_dialog_initial_state(&settings, "mini-accent"),
+            (theme.colors.primary.hex(), false)
+        );
     }
 
     #[test]

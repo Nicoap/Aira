@@ -2007,3 +2007,24 @@ msgstr "Пульс: кольца вокруг винила пульсируют 
 
 msgid "Off: static island edge"
 msgstr "Выкл.: статичный край острова"
+
+msgid "Hue"
+msgstr "Оттенок"
+
+msgid "Saturation"
+msgstr "Насыщенность"
+
+msgid "Brightness"
+msgstr "Яркость"
+
+msgid "Eyedropper"
+msgstr "Пипетка"
+
+msgid "Pick a color on the screen..."
+msgstr "Выберите цвет на экране..."
+
+msgid "Invalid color. Use #RRGGBB."
+msgstr "Неверный цвет. Используйте #RRGGBB."
+
+msgid "Order: {}"
+msgstr "Порядок: {}"
