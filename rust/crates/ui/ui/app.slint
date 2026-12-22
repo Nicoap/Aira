@@ -6013,36 +6013,6 @@ export component AppWindow inherits Window {
                                             padding-top: 4px;
                                             padding-bottom: 32px;
                                             spacing: 0px;
-                                            for term in root.search-suggestion-terms : Rectangle {
-                                                height: 44px;
-                                                background: term-ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
-                                                HorizontalLayout {
-                                                    x: 0; y: 0; width: 100%; height: 100%;
-                                                    padding-left: 16px; padding-right: 16px;
-                                                    spacing: 12px;
-                                                    cross-axis-alignment: center;
-                                                    Icon { name: "search"; icon-size: 18px; tint: Theme.on-surface-variant; }
-                                                    Text {
-                                                        horizontal-stretch: 1;
-                                                        text: term;
-                                                        color: Theme.on-surface;
-                                                        font-family: "Poppins";
-                                                        font-size: 14px;
-                                                        font-weight: 500;
-                                                        horizontal-alignment: left;
-                                                        overflow: elide;
-                                                        wrap: no-wrap;
-                                                    }
-                                                    Icon { name: "arrow-outward"; icon-size: 18px; tint: Theme.on-surface-variant; }
-                                                }
-                                                term-ta := TouchArea {
-                                                    clicked => {
-                                                        root.search-text = term;
-                                                        root.search-field-active = false;
-                                                        root.search(term);
-                                                    }
-                                                }
-                                            }
                                             for item[idx] in root.search-suggestion-cards : Rectangle {
                                                 height: 56px;
                                                 background: card-ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
@@ -6093,6 +6063,36 @@ export component AppWindow inherits Window {
                                                         root.search-text = item.title;
                                                         root.search-field-active = false;
                                                         root.search(item.title);
+                                                    }
+                                                }
+                                            }
+                                            for term in root.search-suggestion-terms : Rectangle {
+                                                height: 44px;
+                                                background: term-ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
+                                                HorizontalLayout {
+                                                    x: 0; y: 0; width: 100%; height: 100%;
+                                                    padding-left: 16px; padding-right: 16px;
+                                                    spacing: 12px;
+                                                    cross-axis-alignment: center;
+                                                    Icon { name: "search"; icon-size: 18px; tint: Theme.on-surface-variant; }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: term;
+                                                        color: Theme.on-surface;
+                                                        font-family: "Poppins";
+                                                        font-size: 14px;
+                                                        font-weight: 500;
+                                                        horizontal-alignment: left;
+                                                        overflow: elide;
+                                                        wrap: no-wrap;
+                                                    }
+                                                    Icon { name: "arrow-outward"; icon-size: 18px; tint: Theme.on-surface-variant; }
+                                                }
+                                                term-ta := TouchArea {
+                                                    clicked => {
+                                                        root.search-text = term;
+                                                        root.search-field-active = false;
+                                                        root.search(term);
                                                     }
                                                 }
                                             }
@@ -6240,7 +6240,7 @@ export component AppWindow inherits Window {
                                             padding-left: 16px;
                                             padding-right: 16px;
                                             padding-top: 8px;
-                                            padding-bottom: 150px;
+                                            padding-bottom: 32px;
                                             spacing: 18px;
 
                                             if (root.search-tab == "tracks" || root.search-tab == "songs" || root.search-tab == "all") && root.search-items.length > 0 : VerticalLayout {
@@ -6845,8 +6845,8 @@ export component AppWindow inherits Window {
                                         text: @tr("Local mix");
                                         color: Theme.on-background;
                                         font-family: "Poppins";
-                                        font-size: 20px;
-                                        font-weight: 700;
+                                        font-size: 18px;
+                                        font-weight: 600;
                                         horizontal-alignment: left;
                                         overflow: elide;
                                         wrap: no-wrap;
@@ -6939,8 +6939,8 @@ export component AppWindow inherits Window {
                                         text: @tr("Recently added");
                                         color: Theme.on-background;
                                         font-family: "Poppins";
-                                        font-size: 20px;
-                                        font-weight: 700;
+                                        font-size: 18px;
+                                        font-weight: 600;
                                         horizontal-alignment: left;
                                         overflow: elide;
                                         wrap: no-wrap;
@@ -7038,8 +7038,8 @@ export component AppWindow inherits Window {
                                         text: root.more-albums-title == "" ? @tr("More albums") : root.more-albums-title;
                                         color: Theme.on-background;
                                         font-family: "Poppins";
-                                        font-size: 20px;
-                                        font-weight: 700;
+                                        font-size: 18px;
+                                        font-weight: 600;
                                         horizontal-alignment: left;
                                         overflow: elide;
                                         wrap: no-wrap;
