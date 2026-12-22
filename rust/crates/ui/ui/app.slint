@@ -1700,16 +1700,20 @@ component FilterChip inherits Rectangle {
 
     // Old Chip = Material3 ElevatedFilterChip (ChipGroup.kt): 32 dp circle, container
     // colorScheme.surface (NOT surfaceContainerHigh, which read as a grey off-theme pill in
-    // light/custom themes), onSurfaceVariant label at labelLarge 14 sp, outlineVariant border
-    // and a soft elevation shadow. Selected uses primary/onPrimary with an 18 dp check.
+    // light/custom themes), onSurfaceVariant label at labelLarge 14 sp, outlineVariant border.
+    // Selected uses primary/onPrimary with an 18 dp check. No drop shadow: the horizontal strip is
+    // a clipped ScrollView whose row height is tight around the chip, so an outer shadow was cut
+    // off along the bottom edge and read as a clipped pill.
+    // Press feedback grows only the width (2 px per side): keeping the 32 dp height fixed keeps
+    // the pill centred in the clipped strip row at every frame, with 2-3 px clearance to the
+    // ScrollView clip above/below.
     property <length> press-grow: (ta.pressed && Motion.enabled) ? 4px : 0px;
     property <float> press-shape: ta.pressed ? 1.0 : 0.0;
     width: tl.preferred-width + ((root.selected && root.show-check) ? 50px : 32px) + root.press-grow;
-    height: 32px + root.press-grow * 0.75;
+    height: 32px;
     border-radius: (self.height / 2) - (self.height / 2 - 10px) * root.press-shape;
     background: transparent;
     animate width { duration: 280ms; easing: spring(0.5); }
-    animate height { duration: 280ms; easing: spring(0.5); }
     animate press-shape { duration: 280ms; easing: spring(0.5); }
 
     // Old Chip(isAnimated = loading && isSelected): rotating sweep-gradient border.
@@ -1731,9 +1735,6 @@ component FilterChip inherits Rectangle {
                 : (ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface));
         border-width: root.selected || root.loading ? 0px : 1px;
         border-color: Theme.outline-variant;
-        drop-shadow-blur: 6px;
-        drop-shadow-offset-y: 2px;
-        drop-shadow-color: #00000059;
         animate background { duration: 160ms; easing: ease-out; }
         animate border-color { duration: 160ms; easing: ease-out; }
     }
@@ -2035,8 +2036,10 @@ component RemixChip inherits Rectangle {
 
     property <length> press-grow: ta.pressed ? 4px : 0px;
     width: rl.preferred-width + (root.selected ? 48px : 28px) + root.press-grow;
-    height: 32px + root.press-grow * 0.6;
-    border-radius: self.height / 2;
+    // Horizontal-only press grow keeps the 32 dp pill vertically stable inside the clipped
+    // strip row so its rounded border is never cut at the bottom edge.
+    height: 32px;
+    border-radius: 16px;
     // Same Material3 FilterChip palette as the app chips: surface + outlineVariant when
     // inactive, primary + onPrimary when active (old EqualizerScreen FilterChip parity).
     background: root.selected
@@ -2045,9 +2048,8 @@ component RemixChip inherits Rectangle {
             : (ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface));
     border-width: root.selected ? 0px : 1px;
     border-color: Theme.outline-variant;
-    drop-shadow-blur: 6px;
-    drop-shadow-offset-y: 2px;
-    drop-shadow-color: #00000059;
+    // No drop shadow: the remix strip clips to its row height so an outer shadow was cut off
+    // along the pill's bottom edge.
     animate background { duration: 140ms; easing: ease-out; }
     animate border-color { duration: 140ms; easing: ease-out; }
 
@@ -12206,8 +12208,10 @@ fullscreen => { root.enter-fullscreen(); }
                             GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
                         }
                         ChipStrip {
-                            width: 100%; height: 34px;
-                            row-height: 34px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
+                            width: 100%; height: 36px;
+                            // Row is 4px taller than the fixed 32px pill so the border/ring keeps
+                            // clear of the ScrollView clip on every side (2px top/bottom).
+                            row-height: 36px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
                             arrow-size: 20px; arrow-inset: 2px;
                             show-check: false;
                             chips: [
