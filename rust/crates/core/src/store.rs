@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -236,6 +236,72 @@ impl Store {
             params![video_id, album, album_id, now()],
         )?;
         Ok(())
+    }
+
+    /// Persist the album names/ids for a whole queue in one transaction.
+    /// Calling `remember_track_album` per row from the UI tick issued hundreds of
+    /// individual autocommit writes every queue autosave; one prepared batch keeps
+    /// the UI thread responsive while preserving the same upsert semantics.
+    pub fn remember_track_albums(&self, tracks: &[Track]) -> Result<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO track_albums (video_id, album, album_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                    album = COALESCE(NULLIF(TRIM(excluded.album), ''), track_albums.album),
+                    album_id = COALESCE(NULLIF(TRIM(excluded.album_id), ''), track_albums.album_id),
+                    updated_at = excluded.updated_at",
+            )?;
+            let now = now();
+            for track in tracks {
+                let video_id = track.id.trim();
+                if video_id.is_empty() {
+                    continue;
+                }
+                let album = track
+                    .album
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let album_id = track
+                    .album_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if album.is_none() && album_id.is_none() {
+                    continue;
+                }
+                stmt.execute(params![video_id, album, album_id, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Snapshot every stored rating keyed by video id. List/shelf rebuilds use this
+    /// instead of issuing two SQLite point queries per row on the UI thread.
+    pub fn all_ratings(&self) -> Result<HashMap<String, LikeStatus>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT video_id, rating FROM liked WHERE rating != 'NONE'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                LikeStatus::from_storage_str(&row.get::<_, String>(1)?),
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, rating) = row?;
+            if rating != LikeStatus::None {
+                out.insert(id, rating);
+            }
+        }
+        Ok(out)
     }
 
     /// Fill missing `album` / `album_id` fields of a track from the local album map.
@@ -2346,6 +2412,48 @@ mod tests {
         assert!(bytes >= 22);
         store.clear_lyrics_cache().unwrap();
         assert_eq!(store.lyrics_cache_stats().unwrap(), (0, 0));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn all_ratings_snapshot_and_batch_album_remembering() {
+        let path = temp_db_path("batch-ratings-albums");
+        let store = Store::open(&path).unwrap();
+        let mut like = track("like-1");
+        like.album = Some("Album One".into());
+        like.album_id = Some("MPREb_ONE".into());
+        let mut dislike = track("dislike-1");
+        dislike.album_id = Some("MPREb_TWO".into());
+        let plain = track("plain-1");
+        store.set_rating(&like, LikeStatus::Like).unwrap();
+        store.set_rating(&dislike, LikeStatus::Dislike).unwrap();
+
+        let ratings = store.all_ratings().unwrap();
+        assert_eq!(ratings.len(), 2);
+        assert_eq!(ratings.get("like-1"), Some(&LikeStatus::Like));
+        assert_eq!(ratings.get("dislike-1"), Some(&LikeStatus::Dislike));
+        assert_eq!(ratings.get("plain-1"), None);
+
+        store
+            .remember_track_albums(&[like.clone(), dislike.clone(), plain])
+            .unwrap();
+        let mut hydrated = track("like-1");
+        hydrated.album = None;
+        hydrated.album_id = None;
+        assert!(store.hydrate_track_album(&mut hydrated));
+        assert_eq!(hydrated.album.as_deref(), Some("Album One"));
+        assert_eq!(hydrated.album_id.as_deref(), Some("MPREb_ONE"));
+        let mut hydrated2 = track("dislike-1");
+        hydrated2.album = None;
+        hydrated2.album_id = None;
+        assert!(store.hydrate_track_album(&mut hydrated2));
+        assert_eq!(hydrated2.album_id.as_deref(), Some("MPREb_TWO"));
+
+        store.set_rating(&like, LikeStatus::None).unwrap();
+        let ratings = store.all_ratings().unwrap();
+        assert!(!ratings.contains_key("like-1"));
+        assert_eq!(ratings.get("dislike-1"), Some(&LikeStatus::Dislike));
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
