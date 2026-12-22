@@ -3797,7 +3797,9 @@ fn install_callbacks(
                 return;
             }
             s.volume = v;
-            s.saved_volume = v;
+            if v > 0.001 {
+                s.saved_volume = v;
+            }
             if s.muted {
                 s.muted = false;
             }
@@ -6179,7 +6181,9 @@ fn setup_island(
                 return;
             }
             s.volume = v;
-            s.saved_volume = v;
+            if v > 0.001 {
+                s.saved_volume = v;
+            }
             if s.muted {
                 s.muted = false;
             }
@@ -8336,6 +8340,14 @@ impl AppState {
         match list {
             "search" => Some(&mut self.search),
             "search-videos" => Some(&mut self.search_videos),
+            "search-albums" => Some(&mut self.search_albums),
+            "search-artists" => Some(&mut self.search_artists),
+            "search-playlists" => Some(&mut self.search_playlists),
+            "followed-artists" => Some(&mut self.followed_artists),
+            "saved-albums" => Some(&mut self.saved_albums),
+            "saved-playlists" => Some(&mut self.saved_playlists),
+            "local-playlists" => Some(&mut self.local_playlists),
+            "account-mixes" => Some(&mut self.account_mixes),
             "detail" => Some(&mut self.detail_tracks),
             "recent" => Some(&mut self.recent),
             "liked" => Some(&mut self.liked),
@@ -8362,6 +8374,14 @@ impl AppState {
             match list {
             "search" => &self.search,
             "search-videos" => &self.search_videos,
+            "search-albums" => &self.search_albums,
+            "search-artists" => &self.search_artists,
+            "search-playlists" => &self.search_playlists,
+            "followed-artists" => &self.followed_artists,
+            "saved-albums" => &self.saved_albums,
+            "saved-playlists" => &self.saved_playlists,
+            "local-playlists" => &self.local_playlists,
+            "account-mixes" => &self.account_mixes,
             "detail" => &self.detail_tracks,
             "recent" => &self.recent,
             "liked" => &self.liked,
@@ -12736,7 +12756,10 @@ impl AppState {
     fn set_volume_level(&mut self, ui: &AppWindow, v: f32) {
         let v = v.clamp(0.0, 1.0);
         self.volume = v;
-        self.saved_volume = v;
+        // Keep the last audible level across mute (0.0) so M / right-click can restore it.
+        if v > 0.001 {
+            self.saved_volume = v;
+        }
         if self.muted && v > 0.0 {
             self.muted = false;
         }

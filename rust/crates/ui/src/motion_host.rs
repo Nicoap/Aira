@@ -104,6 +104,7 @@ fn apply_to_global(
     global.set_dislike_slash(frame.dislike_slash);
     global.set_dislike_jiggle(frame.dislike_jiggle);
     global.set_dislike_color(frame.dislike_color);
+    global.set_dislike_hide(frame.dislike_hide);
     global.set_repeat_accent(frame.repeat_accent);
     global.set_repeat_scale(frame.repeat_scale);
     global.set_repeat_badge(frame.repeat_badge);

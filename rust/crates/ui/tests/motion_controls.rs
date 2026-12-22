@@ -647,10 +647,17 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
     let mut burst_progress = 0.0_f32;
     let mut burst_shot = None;
     let mut pop_peak = scale_peak_window;
+    let mut max_hide = 0.0_f32;
+    let mut tucked_shot = None;
     for _ in 0..30 {
         advance(16);
         let m = ui.global::<Motion>();
         pop_peak = pop_peak.max(m.get_like_scale());
+        let hide = m.get_dislike_hide();
+        max_hide = max_hide.max(hide);
+        if tucked_shot.is_none() && hide >= 0.97 {
+            tucked_shot = Some(shot(ui));
+        }
         let b = m.get_like_burst();
         if b >= 0.0 {
             burst_seen = true;
@@ -660,6 +667,22 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
             }
         }
     }
+    assert!(
+        max_hide >= 0.99,
+        "liking a track tucks the dislike button fully away, peak {max_hide}"
+    );
+    let tucked_frame = tucked_shot.expect("tucked dislike frame captured");
+    assert!(
+        diff_pixels(
+            &rest,
+            &tucked_frame,
+            dislike_x - 17,
+            like_y - 19,
+            dislike_x + 18,
+            like_y + 19
+        ) > 25,
+        "tucked-away dislike button must visibly disappear during the like feedback"
+    );
     assert!(burst_seen, "particles emit at the pop peak");
     assert!(
         burst_progress > 0.1,
@@ -689,6 +712,22 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
     );
     assert_eq!(m.get_like_burst(), -1.0, "particles finished");
     assert!((m.get_like_color() - 1.0).abs() < 1e-4);
+    assert_eq!(
+        m.get_dislike_hide(),
+        0.0,
+        "dislike button returned after the beat"
+    );
+    assert!(
+        diff_pixels(
+            &settled,
+            &rest,
+            dislike_x - 17,
+            like_y - 19,
+            dislike_x + 18,
+            like_y + 19
+        ) <= 8,
+        "dislike button must return to its original resting look after the like animation"
+    );
     assert!(!h.host.is_animating());
     save_evidence("08-like-settled", &settled, 0, 696, 1280, 84);
 

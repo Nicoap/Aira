@@ -2028,3 +2028,20 @@ msgstr "Неверный цвет. Используйте #RRGGBB."
 
 msgid "Order: {}"
 msgstr "Порядок: {}"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Exit fullscreen"
+msgstr "Выйти из полноэкранного режима"
+
+msgid "Collapse side panel"
+msgstr "Свернуть боковую панель"
+
+msgid "Expand side panel"
+msgstr "Развернуть боковую панель"
+msgid "Track details"
+msgstr "Сведения о треке"
+
+msgid "Unknown artist"
+msgstr "Неизвестный исполнитель"

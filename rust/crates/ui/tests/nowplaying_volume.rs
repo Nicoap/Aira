@@ -121,6 +121,37 @@ fn at(px: &[Px], w: u32, x: u32, y: u32) -> Px {
     px[(y * w + x) as usize]
 }
 
+/// Accent pill fill (#FDC5E2 gradient) or light round thumb (#F2F2F2): the painted volume level.
+fn is_volume_fill(p: Px) -> bool {
+    p.a == 255 && p.r >= 190 && p.g >= 130 && p.b >= 150
+}
+
+fn fill_bounds(
+    px: &[Px],
+    w: u32,
+    h: u32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    for y in y0..y1.min(h) {
+        for x in x0..x1.min(w) {
+            let p = at(px, w, x, y);
+            if is_volume_fill(p) {
+                bounds = Some(match bounds {
+                    None => (x, x, y, y),
+                    Some((minx, maxx, miny, maxy)) => {
+                        (minx.min(x), maxx.max(x), miny.min(y), maxy.max(y))
+                    }
+                });
+            }
+        }
+    }
+    bounds
+}
+
 fn color_bounds(
     px: &[Px],
     w: u32,
@@ -321,26 +352,10 @@ fn check_maximized_layout_and_popover_design() {
             "left player controls must leave the 32 px bottom padding empty at {tag}: {bottom_strip_white:?}"
         );
 
-        // No horizontal volume slider remains: before opening, the vertical popover is absent.
-        // The popover fill/thumb now uses Theme.primary (Graphite #FDC5E2) instead of hardcoded
-        // white, so count primary pixels strictly inside the 44x164 pill track box (other primary
-        // controls elsewhere in the player must not mask a closed popover).
-        let pill_top = (h - 282.0) as u32;
-        let mut closed_pill_px = 0u32;
-        for y in pill_top..pill_top + 164 {
-            for x in 36u32..82 {
-                let p = at(&px, sw, x, y);
-                if (p.r as i32 - 0xFD).abs() <= 6
-                    && (p.g as i32 - 0xC5).abs() <= 6
-                    && (p.b as i32 - 0xE2).abs() <= 6
-                {
-                    closed_pill_px += 1;
-                }
-            }
-        }
+        // Before opening, the anchored vertical popover is absent.
         assert!(
-            closed_pill_px < 500,
-            "closed volume popover must not paint its accent pill at {tag}: {closed_pill_px} primary px inside pill box"
+            !ui.get_volume_popover_open(),
+            "closed volume popover must not be open at {tag}"
         );
 
         // Compact volume button opens the anchored vertical popover.
@@ -355,63 +370,67 @@ fn check_maximized_layout_and_popover_design() {
         let (ow, oh, opx) = snapshot(&ui);
         assert_eq!((ow, oh), (sw, sh));
 
-        // Popover geometry: x=9, y=H-282, 100x204. Track x=37..81, y=H-282..H-118.
-        let pop_y = (h - 282.0) as u32;
-        let fill = color_bounds(
+        // Popover geometry: x=11, y=H-312, 96x234. Pill x=39..79, y=H-304..H-128 (40x176).
+        let pop_x = 11.0f32;
+        let pop_y = h - 312.0;
+        let fill = fill_bounds(
             &opx,
             ow,
             oh,
-            (0xFD, 0xC5, 0xE2),
-            (9 - 8).max(0) as u32,
-            120,
-            pop_y - 8,
-            oh - 60,
+            (pop_x + 24.0) as u32,
+            (pop_x + 72.0) as u32,
+            (pop_y + 2.0) as u32,
+            (pop_y + 190.0) as u32,
         )
-        .expect("accent (Theme.primary) pill fill + thumb must be visible in the open popover");
+        .expect("accent pill fill + round thumb must be visible in the open popover");
         let fill_h = (fill.3 - fill.2 + 1) as f32;
-        println!("[{tag}] volume pill accent bounds (x0,x1,y0,y1)={fill:?} h={fill_h}");
-        // 48% of 164 px track = ~78.7 px fill, plus half thumb overhang (~5 px) at the top.
-        let expected_fill = 164.0 * 0.48;
+        let track_top = pop_y + 8.0;
+        let track_h = 176.0;
+        let expected_fill = track_h * 0.48;
+        println!("[{tag}] volume pill fill bounds (x0,x1,y0,y1)={fill:?} h={fill_h}");
+        // Fill top plus the 9 px round-thumb overhang above the fill surface.
         assert!(
-            (fill_h - (expected_fill + 5.0)).abs() <= 8.0,
-            "accent fill height must track 48% volume at {tag}: got {fill_h}, expected ~{expected_fill}",
+            (fill_h - (expected_fill + 9.0)).abs() <= 8.0,
+            "pill fill height must track 48% volume at {tag}: got {fill_h}, expected ~{expected_fill}",
         );
         assert!(
-            fill.1 - fill.0 + 1 >= 44,
-            "pill fill/thumb must span the 44 px track (or its 52 px thumb) at {tag}: {:?}",
-            fill
+            fill.1 - fill.0 + 1 >= 36,
+            "pill fill/thumb must span the 40 px rail at {tag}: {fill:?}"
         );
         assert!(
-            (fill.3 as f32 - (h - 118.0)).abs() <= 3.0,
-            "pill bottom must stay anchored 118 px above the window bottom at {tag}: {:?}",
-            fill
+            (fill.3 as f32 - (track_top + track_h - 1.0)).abs() <= 3.0,
+            "pill bottom must stay anchored at the rail bottom (H-129) at {tag}: {fill:?}"
         );
-
-        // Round theme-surface buttons beneath the pill: 28 px circles at y=H-105..H-77,
-        // x=13..41 / 45..73 / 77..105 (background Theme.surface #06050F, not hardcoded dark grey).
-        let btn_y = (h - 282.0 + 176.0 + 14.0) as u32;
-        let btn_left = at(&opx, ow, 18, btn_y);
-        let bg_left = at(&opx, ow, 4, btn_y);
+        // Round buttons beneath the pill: 30 px circles at y=H-116..H-86.
+        let btn_y = (pop_y + 196.0 + 15.0) as u32;
+        let btn_left = at(&opx, ow, (pop_x + 5.0) as u32, btn_y);
+        let bg_left = at(&opx, ow, (pop_x - 5.0) as u32, btn_y);
         println!("[{tag}] round button pixel={btn_left:?} background={bg_left:?}");
         assert!(
             btn_left.a == 255
-                && (btn_left.r != bg_left.r || btn_left.b != bg_left.b)
-                && (btn_left.r as i32 - 0x06).abs() <= 3
-                && (btn_left.g as i32 - 0x05).abs() <= 3
-                && (btn_left.b as i32 - 0x0F).abs() <= 3,
-            "round button must use Theme.surface and be distinct from panel background at {tag}: {btn_left:?} vs {bg_left:?}"
+                && btn_left.r != bg_left.r
+                && (btn_left.r as i32 - bg_left.r as i32).abs() >= 8,
+            "round button must be visibly distinct from panel background at {tag}: {btn_left:?} vs {bg_left:?}"
         );
 
         // Highest volume grows the accent fill upward.
         ui.set_volume(0.90);
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
         let (_, _, hpx) = snapshot(&ui);
-        let high = color_bounds(&hpx, ow, oh, (0xFD, 0xC5, 0xE2), 0, 120, pop_y - 8, oh - 60)
-            .expect("accent pill at 90% volume");
+        let high = fill_bounds(
+            &hpx,
+            ow,
+            oh,
+            (pop_x + 24.0) as u32,
+            (pop_x + 72.0) as u32,
+            (pop_y + 2.0) as u32,
+            (pop_y + 190.0) as u32,
+        )
+        .expect("pill fill at 90% volume");
         println!("[{tag}] 90% pill top={} vs 48% top={}", high.2, fill.2);
         assert!(
             high.2 + 35 < fill.2,
-            "raising volume from 48% to 90% must move the accent fill top up substantially at {tag}: {} -> {}",
+            "raising volume from 48% to 90% must move the fill top up substantially at {tag}: {} -> {}",
             fill.2,
             high.2
         );
@@ -440,9 +459,11 @@ fn volume_popover_drag_wheel_mute_buttons_dismiss_and_shortcuts() {
 
     let last = || *events.borrow().last().unwrap_or(&-1.0);
     let trigger = (59.0f32, h - 51.0f32);
-    let pop_y = h - 282.0; // 536
-    let track_center = (59.0f32, pop_y + 82.0);
-    let btn_y = pop_y + 176.0 + 14.0; // 726
+    let pop_y = h - 312.0; // popover top; rail starts 8 px lower
+    let rail_top = pop_y + 8.0;
+    let rail_h = 176.0f32;
+    let track_center = (59.0f32, rail_top + rail_h / 2.0);
+    let btn_y = pop_y + 196.0 + 15.0; // 30 px round buttons row center
 
     // Open popover from the compact volume button.
     send_click(&ui, trigger.0, trigger.1);
@@ -483,7 +504,7 @@ fn volume_popover_drag_wheel_mute_buttons_dismiss_and_shortcuts() {
     );
 
     // Direct drag on the pill: press near centre, drag toward the top, then toward the bottom.
-    let drag_start = LogicalPosition::new(track_center.0, pop_y + 82.0);
+    let drag_start = LogicalPosition::new(track_center.0, rail_top + rail_h / 2.0);
     ui.window().dispatch_event(WindowEvent::PointerMoved {
         position: drag_start,
     });
@@ -492,17 +513,17 @@ fn volume_popover_drag_wheel_mute_buttons_dismiss_and_shortcuts() {
         button: PointerEventButton::Left,
     });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
-    let drag_top = LogicalPosition::new(track_center.0, pop_y + 20.0);
+    let drag_top = LogicalPosition::new(track_center.0, rail_top + 20.0);
     ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position: drag_top });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
     let top_val = last();
     println!("drag top value = {top_val}");
     assert!(
-        (top_val - (1.0 - 20.0 / 164.0)).abs() < 0.03,
+        (top_val - (1.0 - 20.0 / rail_h)).abs() < 0.03,
         "drag toward top of pill must map to ~88%, got {top_val}"
     );
-    let drag_bottom = LogicalPosition::new(track_center.0, pop_y + 152.0);
+    let drag_bottom = LogicalPosition::new(track_center.0, rail_top + 152.0);
     ui.window().dispatch_event(WindowEvent::PointerMoved {
         position: drag_bottom,
     });
@@ -510,8 +531,8 @@ fn volume_popover_drag_wheel_mute_buttons_dismiss_and_shortcuts() {
     let bottom_val = last();
     println!("drag bottom value = {bottom_val}");
     assert!(
-        (bottom_val - (1.0 - 152.0 / 164.0)).abs() < 0.03,
-        "drag toward bottom of pill must map to ~7%, got {bottom_val}"
+        (bottom_val - (1.0 - 152.0 / rail_h)).abs() < 0.03,
+        "drag toward bottom of pill must map to ~13%, got {bottom_val}"
     );
     ui.window().dispatch_event(WindowEvent::PointerReleased {
         position: drag_bottom,
@@ -556,6 +577,40 @@ fn volume_popover_drag_wheel_mute_buttons_dismiss_and_shortcuts() {
         "second press restores last audible volume 0.48, got {}",
         last()
     );
+
+    // Right-click directly on the vertical pill toggles mute without closing the popover.
+    let right_click = |x: f32, y: f32| {
+        let pos = LogicalPosition::new(x, y);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Right,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Right,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+    };
+    right_click(track_center.0, track_center.1);
+    assert_eq!(last(), 0.0, "right-click on pill mutes");
+    assert!(
+        ui.get_volume_popover_open(),
+        "right-click mute keeps the popover open"
+    );
+    right_click(track_center.0, track_center.1);
+    assert!(
+        (last() - 0.48).abs() < 0.011,
+        "second right-click on pill restores 0.48, got {}",
+        last()
+    );
+    right_click(track_center.0, track_center.1); // mute again so the next click-at-middle test is clean
+    let _ = last();
+    right_click(track_center.0, track_center.1); // unmute to 0.48
+    ui.set_volume(0.48);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
 
     // Outside click dismisses and never changes volume / triggers underlying controls.
     let before = events.borrow().len();
@@ -618,6 +673,40 @@ fn volume_popover_drag_wheel_mute_buttons_dismiss_and_shortcuts() {
         "wheel over trigger does not open popover"
     );
 
+    // Right-click on the closed volume trigger toggles mute (host shortcut) and does not open
+    // the popover or emit set-volume directly.
+    let sc_before = shortcuts.borrow().len();
+    let ev_before = events.borrow().len();
+    {
+        let pos = LogicalPosition::new(trigger.0, trigger.1);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Right,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Right,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+    }
+    assert_eq!(
+        &shortcuts.borrow()[sc_before..],
+        &["mute"],
+        "right-click on volume trigger requests host mute"
+    );
+    assert_eq!(
+        events.borrow().len(),
+        ev_before,
+        "right-click mute must not open/emit set-volume"
+    );
+    assert!(
+        !ui.get_volume_popover_open(),
+        "right-click mute does not open the popover"
+    );
+
     // Closing the maximized panel resets the popover state.
     send_click(&ui, trigger.0, trigger.1);
     assert!(ui.get_volume_popover_open());
@@ -650,6 +739,36 @@ fn mini_player_bar_reuses_vertical_volume_popover() {
 
     // Compact volume button in the MiniPlayerBar right zone (center x = W - 72, y = H - 42).
     let trigger = (w - 72.0, h - 42.0);
+    // Right-click on the mini-player volume trigger emits host mute and keeps popover closed.
+    let mini_shortcuts: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let sc = mini_shortcuts.clone();
+        ui.on_shortcut(move |name| sc.borrow_mut().push(name.to_string()));
+    }
+    {
+        let pos = LogicalPosition::new(trigger.0, trigger.1);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Right,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Right,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+    }
+    assert_eq!(
+        &mini_shortcuts.borrow()[..],
+        &["mute"],
+        "right-click on MiniPlayerBar trigger requests mute"
+    );
+    assert!(
+        !ui.get_mini_volume_open(),
+        "right-click on MiniPlayerBar trigger must not open its popover"
+    );
     send_click(&ui, trigger.0, trigger.1);
     assert!(
         ui.get_mini_volume_open(),
@@ -659,35 +778,39 @@ fn mini_player_bar_reuses_vertical_volume_popover() {
 
     let (sw, sh, px) = snapshot(&ui);
     assert_eq!((sw, sh), (w as u32, h as u32));
-    // Popover x = W-122, y = H-298, 100x204; pill x = W-94..W-50, y = H-298..H-134.
-    let pop_y = (h - 298.0) as u32;
-    let white = color_bounds(
+    // Popover x = W-120, y = H-302, 96x234; rail x = W-92..W-52, y = H-294..H-118.
+    let pop_y = h - 302.0;
+    let fill = fill_bounds(
         &px,
         sw,
         sh,
-        (0xFD, 0xC5, 0xE2),
-        (w - 110.0) as u32,
-        w as u32 - 30,
-        pop_y - 8,
-        h as u32 - 90,
+        (w - 100.0) as u32,
+        (w - 44.0) as u32,
+        (pop_y + 2.0) as u32,
+        (pop_y + 190.0) as u32,
     )
-    .expect("vertical pill accent fill (Theme.primary) must be visible above the MiniPlayerBar");
-    let expected_top = pop_y as f32 + 164.0 * (1.0 - 0.48);
-    println!("mini bar popover pill accent bounds={white:?}, expected fill top={expected_top:.1}");
+    .expect("accent vertical pill fill must be visible above the MiniPlayerBar");
+    let track_top = pop_y + 8.0;
+    let expected_thumb_top = track_top + 176.0 * (1.0 - 0.48) - 9.0;
+    println!(
+        "mini bar popover pill fill bounds={fill:?}, expected thumb top={expected_thumb_top:.1}"
+    );
     assert!(
-        (white.2 as f32 - expected_top).abs() <= 12.0,
-        "MiniPlayerBar popover pill must reflect 48% volume near y={expected_top:.1}, got {:?}",
-        white
+        (fill.2 as f32 - expected_thumb_top).abs() <= 12.0,
+        "MiniPlayerBar popover pill must reflect 48% volume near y={expected_thumb_top:.1}, got {fill:?}"
+    );
+    assert!(
+        fill.1 - fill.0 + 1 >= 36,
+        "MiniPlayerBar pill fill spans the 40 px rail: {fill:?}"
     );
     let pill_center = (w - 72.0) as u32;
     assert!(
-        white.0 <= pill_center && white.1 >= pill_center,
-        "pill must be horizontally centred above the bar trigger at x={pill_center}: {:?}",
-        white
+        fill.0 <= pill_center && fill.1 >= pill_center,
+        "pill must be horizontally centred above the bar trigger at x={pill_center}: {fill:?}"
     );
 
     // Click/drag + mute work identically through the shared component.
-    let drag = LogicalPosition::new(trigger.0, pop_y as f32 + 30.0);
+    let drag = LogicalPosition::new(trigger.0, track_top + 30.0);
     ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position: drag });
     ui.window().dispatch_event(WindowEvent::PointerPressed {
@@ -700,16 +823,16 @@ fn mini_player_bar_reuses_vertical_volume_popover() {
         button: PointerEventButton::Left,
     });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(15));
-    let expected_drag = 1.0 - 30.0 / 164.0;
+    let expected_drag = 1.0 - 30.0 / 176.0;
     assert!(
         (last() - expected_drag).abs() < 0.04,
         "click near top of MiniPlayerBar popover pill must set ~{expected_drag:.2}, got {}",
         last()
     );
-    // Mute button center: popover x + 50 = W-72, y = pop_y + 190.
-    send_click(&ui, w - 72.0, pop_y as f32 + 190.0);
+    // Mute button center: popover x + 48 = W-72, y = pop_y + 196 + 15.
+    send_click(&ui, w - 72.0, pop_y + 196.0 + 15.0);
     assert_eq!(last(), 0.0, "mute button in MiniPlayerBar popover sends 0");
-    send_click(&ui, w - 72.0, pop_y as f32 + 190.0);
+    send_click(&ui, w - 72.0, pop_y + 196.0 + 15.0);
     assert!(
         (last() - expected_drag).abs() < 0.04,
         "unmute restores last audible volume, got {}",

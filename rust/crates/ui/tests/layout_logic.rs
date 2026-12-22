@@ -200,9 +200,10 @@ fn layout_logic_regressions() {
         .expect("snapshot detail options");
     dump_ppm(&shot, "local-playlist-options.ppm");
 
-    // Sheet is bottom-anchored: y = 780 - 234 + 12 = 558; padding-top 8;
-    // handle 16, header 65, divider 13 -> Rename row 660..708, Delete row 708..756.
-    click(&ui, 640.0, 684.0);
+    // Sheets float above the 84 px MiniPlayerBar at the bottom: overlay height 780-84=696.
+    // Detail sheet: 234 px tall -> y = 696 - 234 = 462; padding-top 8; handle 16, header 65,
+    // divider 13 -> Rename row 564..612 (center 588), Delete row 612..660 (center 636).
+    click(&ui, 640.0, 588.0);
     assert_eq!(
         changed.borrow().last(),
         Some(&("local".to_string(), "rename".to_string())),
@@ -216,7 +217,7 @@ fn layout_logic_regressions() {
 
     ui.set_show_detail_menu(true);
     settle(&ui, 20);
-    click(&ui, 640.0, 732.0);
+    click(&ui, 640.0, 636.0);
     assert_eq!(
         changed.borrow().last(),
         Some(&("local".to_string(), "delete".to_string())),
@@ -246,11 +247,11 @@ fn layout_logic_regressions() {
     let px = shot.as_slice();
     let at = |x: usize, y: usize| px[y * w + x];
 
-    // Sheet x = 380..900? (centered 520 wide: 380..900); row starts at y 414, h 58.
-    // Cover thumbnail (x 400..457) must be the tinted cover colour.
+    // Sheet x = 380..900 (centered 520 wide), y = 696 - 440 = 256; row starts at y 330, h 58.
+    // Cover thumbnail (x 415..457) must be the tinted cover colour.
     let mut cover_px = 0;
-    for y in 418..468 {
-        for x in 404..452 {
+    for y in 334..382 {
+        for x in 416..456 {
             let p = at(x, y);
             if p.r > 180 && p.g < 90 && p.b > 60 && p.b < 150 {
                 cover_px += 1;
@@ -265,7 +266,7 @@ fn layout_logic_regressions() {
     // bright icon pixels; without them only the flat sheet surface remains.
     let sheet_x = (1280 - 520) / 2;
     let mut bright_right = 0;
-    for y in 416..470 {
+    for y in 332..384 {
         for x in (sheet_x + 520 - 110)..(sheet_x + 520 - 14) {
             let p = at(x, y);
             if p.r > 95 || p.g > 95 || p.b > 95 {

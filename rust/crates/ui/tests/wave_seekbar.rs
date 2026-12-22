@@ -867,8 +867,9 @@ fn build_app(metrics: &std::rc::Rc<std::cell::RefCell<HashMap<String, BarMetrics
     let ui = AppWindow::new().expect("create AppWindow");
     let sink = metrics.clone();
     ui.on_wave_metrics(move |id, width, height| {
-        sink.borrow_mut()
-            .insert(id.as_str().to_string(), BarMetrics::new(width, height));
+        if let Ok(mut m) = sink.try_borrow_mut() {
+            m.insert(id.as_str().to_string(), BarMetrics::new(width, height));
+        }
     });
     ui.set_now_visible(true);
     ui.set_now_track_id("track-wave".into());
@@ -1141,6 +1142,54 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         "no trough below center"
     );
     check_thumb(&play_px, w, h, mini_region, &mini_geom, 0.42, mini_center);
+
+    // Regression: the flat unplayed track must never paint behind the played wave. Render a
+    // 0%-progress reference frame (track spans the whole bar) and compare each played column
+    // where the wave is away from the center line: the center pixel must show the bar
+    // background, not the grey track color.
+    ui.set_position(0.0);
+    ui.set_wave_path_mini("".into());
+    let (_, _, ref_px) = snapshot(&ui);
+    let cyi = mini_center.round() as i32;
+    let x_play_start = (mini_x0 + mini_geom.pad + 8.0).ceil() as u32;
+    let x_play_end = (mini_geom.wave_end(0.42) - 4.0).floor() as u32;
+    let mut inspected = 0u32;
+    let mut dirty = 0u32;
+    for x in x_play_start..=x_play_end {
+        let stroke_at_center = ((cyi - 1)..=(cyi + 1)).any(|y| {
+            let p = play_px[(y as u32 * w + x) as usize];
+            is_accent(p)
+        });
+        if stroke_at_center {
+            continue;
+        }
+        let center_px = play_px[(cyi as u32 * w + x) as usize];
+        let track_px = ref_px[(cyi as u32 * w + x) as usize];
+        let bg_px = ref_px[((cyi - 8) as u32 * w + x) as usize];
+        let dist = |a: Px, b: Px| {
+            (a.r as i32 - b.r as i32).abs()
+                + (a.g as i32 - b.g as i32).abs()
+                + (a.b as i32 - b.b as i32).abs()
+        };
+        inspected += 1;
+        let looks_like_track =
+            dist(track_px, bg_px) >= 12 && dist(center_px, track_px) < dist(center_px, bg_px);
+        if looks_like_track || dist(center_px, bg_px) > 10 {
+            dirty += 1;
+        }
+    }
+    assert!(
+        inspected >= 12,
+        "expected at least 12 wave-separated played columns, inspected {inspected}"
+    );
+    assert_eq!(
+        dirty, 0,
+        "flat track shows through the played wave region in {dirty}/{inspected} columns"
+    );
+    push_main(&ui, &metrics.borrow(), &playing, t_play);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+
+    // Left edge: first sample anchored on the baseline, no clipped half-amplitude start.
     let play_all = accent_points(&play_px, w, h, mini_region);
     let (_, play_max_x) = x_extent(&play_all);
     let exp_thumb_right = mini_geom.thumb_cx(0.42) + mini_geom.thumb_r;
