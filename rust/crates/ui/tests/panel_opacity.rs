@@ -283,8 +283,9 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         "@tr(\"Left panel opacity\")",
         "@tr(\"Bottom player bar opacity\")",
         "@tr(\"Right panel opacity (full player)\")",
-        "@tr(\"Hide panel\")",
-        "@tr(\"Show panel\")",
+        "component PaneCollapsePill inherits Rectangle",
+        "glyph: root.side-collapsed ? \"chevron-left\" : \"chevron-right\";",
+        "accessible-name: root.side-collapsed ? @tr(\"Expand side panel\") : @tr(\"Collapse side panel\");",
     ] {
         assert!(src.contains(needle), "app.slint missing {needle:?}");
     }

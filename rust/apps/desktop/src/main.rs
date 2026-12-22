@@ -18053,12 +18053,10 @@ mod tests {
         assert!(src.contains("text: @tr(\"Bottom player bar opacity\");"));
         assert!(src.contains("label: @tr(\"Right panel opacity (full player)\");"));
         assert!(src.contains("text: @tr(\"Right panel opacity (full player)\");"));
-        // Clear discoverable collapse/expand pill on the pane itself with localized labels.
+        // Persistent arrow-only collapse/expand control at the right edge with accessible names.
         assert!(src.contains("component PaneCollapsePill inherits Rectangle"));
-        assert!(src.contains("text-label: @tr(\"Hide panel\");"));
-        assert!(src.contains("accessible-name: @tr(\"Collapse side panel\");"));
-        assert!(src.contains("text-label: @tr(\"Show panel\");"));
-        assert!(src.contains("accessible-name: @tr(\"Expand side panel\");"));
+        assert!(src.contains("glyph: root.side-collapsed ? \"chevron-left\" : \"chevron-right\";"));
+        assert!(src.contains("accessible-name: root.side-collapsed ? @tr(\"Expand side panel\") : @tr(\"Collapse side panel\");"));
         assert!(src.contains("show-collapse-control: root.panel-active && !root.pane-collapsed;"));
         let main = include_str!("main.rs");
         assert!(main.contains("ui.on_panel_opacity_changed(move |panel, value| {"));
