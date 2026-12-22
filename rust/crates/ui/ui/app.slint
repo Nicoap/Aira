@@ -2711,6 +2711,15 @@ component NowPlayingPanel inherits Rectangle {
     in-out property <bool> endless-queue: false;
     in property <length> compact-art-size: 240px;
     in property <color> glow-color: Theme.primary;
+    // Inline video mode (old MediaPlayerViewWithSubtitle): the artwork slot switches to a 16:9
+    // black frame and reports its absolute window rectangle so the host can place the embedded
+    // mpv child window exactly over it.
+    in property <bool> video-mode: false;
+    out property <bool> video-surface-valid: false;
+    out property <length> video-surface-x: 0px;
+    out property <length> video-surface-y: 0px;
+    out property <length> video-surface-w: 0px;
+    out property <length> video-surface-h: 0px;
 
     callback queue-like(int);
     callback queue-remove(int);
@@ -2892,22 +2901,41 @@ component NowPlayingPanel inherits Rectangle {
                 height: root.compact-art-size;
                 clip: true;
                 background: transparent;
-                Rectangle {
-                    width: min(parent.width, parent.height);
-                    height: self.width;
+                np-compact-art := Rectangle {
+                    width: root.video-mode ? min(parent.width, parent.height * (16.0 / 9.0)) : min(parent.width, parent.height);
+                    height: root.video-mode ? self.width * (9.0 / 16.0) : self.width;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     border-radius: 8px;
                     clip: true;
-                    background: Theme.surface;
-                    Icon {
+                    background: root.video-mode ? #000000 : Theme.surface;
+                    if !root.video-mode : Icon {
                         name: "note";
                         icon-size: min(parent.width, parent.height) * 0.24;
                         tint: Theme.primary.with-alpha(0.35);
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                     }
-                    Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                    if !root.video-mode : Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                    init => {
+                        root.video-surface-valid = true;
+                        root.video-surface-x = self.absolute-position.x;
+                        root.video-surface-y = self.absolute-position.y;
+                        root.video-surface-w = self.width;
+                        root.video-surface-h = self.height;
+                    }
+                    changed absolute-position => {
+                        root.video-surface-x = self.absolute-position.x;
+                        root.video-surface-y = self.absolute-position.y;
+                    }
+                    changed width => {
+                        root.video-surface-w = self.width;
+                        root.video-surface-h = self.height;
+                    }
+                    changed height => {
+                        root.video-surface-w = self.width;
+                        root.video-surface-h = self.height;
+                    }
                 }
             }
 
@@ -3053,22 +3081,41 @@ component NowPlayingPanel inherits Rectangle {
                     vertical-stretch: 1;
                     clip: true;
                     background: transparent;
-                    Rectangle {
-                        width: min(parent.width, parent.height);
-                        height: self.width;
+                    np-max-art := Rectangle {
+                        width: root.video-mode ? min(parent.width, parent.height * (16.0 / 9.0)) : min(parent.width, parent.height);
+                        height: root.video-mode ? self.width * (9.0 / 16.0) : self.width;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         border-radius: 8px;
                         clip: true;
-                        background: Theme.surface;
-                        Icon {
+                        background: root.video-mode ? #000000 : Theme.surface;
+                        if !root.video-mode : Icon {
                             name: "note";
                             icon-size: min(parent.width, parent.height) * 0.22;
                             tint: Theme.primary.with-alpha(0.35);
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                         }
-                        Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                        if !root.video-mode : Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                        init => {
+                            root.video-surface-valid = true;
+                            root.video-surface-x = self.absolute-position.x;
+                            root.video-surface-y = self.absolute-position.y;
+                            root.video-surface-w = self.width;
+                            root.video-surface-h = self.height;
+                        }
+                        changed absolute-position => {
+                            root.video-surface-x = self.absolute-position.x;
+                            root.video-surface-y = self.absolute-position.y;
+                        }
+                        changed width => {
+                            root.video-surface-w = self.width;
+                            root.video-surface-h = self.height;
+                        }
+                        changed height => {
+                            root.video-surface-w = self.width;
+                            root.video-surface-h = self.height;
+                        }
                     }
                 }
 
@@ -4232,6 +4279,9 @@ export component AppWindow inherits Window {
     in-out property <float> eq-band9: 0.5;
     in-out property <float> eq-band10: 0.5;
     in-out property <bool> app-fullscreen: false;
+    // Host-driven inline video flag: true only while an embedded video surface is active.
+    in-out property <bool> video-mode: false;
+    property <bool> video-active: root.video-mode && root.now-title != "" && root.now-track-id != "";
     in-out property <bool> listenbrainz-enabled: false;
     in-out property <bool> lastfm-enabled: false;
     in-out property <bool> lastfm-connected: false;
@@ -7992,9 +8042,10 @@ export component AppWindow inherits Window {
                     opacity: root.compact-panel ? 1.0 : 0.0;
                     animate x { duration: 220ms; easing: ease-out; }
                     animate opacity { duration: 200ms; easing: ease-out; }
-                    NowPlayingPanel {
+                    np-compact := NowPlayingPanel {
                         x: 0; y: 0; width: 100%; height: 100%;
                             compact: true;
+                            video-mode: root.video-active;
                             compact-art-size: root.compact-art-size;
                             glow-color: root.now-glow-color;
                             is-playing: root.is-playing;
@@ -8233,9 +8284,10 @@ fullscreen => { root.enter-fullscreen(); }
         opacity: root.now-visible && root.now-maximized ? 1.0 : 0.0;
         animate opacity { duration: 190ms; easing: ease-out; }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
-        NowPlayingPanel {
+        np-max := NowPlayingPanel {
             x: 0; y: 0; width: 100%; height: 100%;
             compact: false;
+            video-mode: root.video-active;
             glow-color: root.now-glow-color;
             is-playing: root.is-playing;
             liked: root.liked;
@@ -10304,6 +10356,34 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
     }
+    // ---- Inline video surface geometry (Kotlin MediaPlayerViewWithSubtitle placement) ----
+    // The host places a native mpv child HWND over these logical client coordinates. Compact and
+    // maximized panels report their artwork frame; Zen fits 16:9 inside the area left free by the
+    // header/controls (native child windows always draw above Slint content).
+    property <length> zen-video-top: root.zen-controls-visible ? 68px : 0px;
+    property <length> zen-video-bottom: root.zen-controls-visible ? 118px : 0px;
+    property <length> zen-video-avail-h: max(0px, root.height - root.zen-video-top - root.zen-video-bottom);
+    property <length> zen-video-w: min(root.width, root.zen-video-avail-h * (16.0 / 9.0));
+    property <length> zen-video-h: root.zen-video-w * (9.0 / 16.0);
+    property <length> zen-video-x: (root.width - root.zen-video-w) / 2;
+    property <length> zen-video-y: root.zen-video-top + (root.zen-video-avail-h - root.zen-video-h) / 2;
+    out property <bool> video-surface-visible: root.video-active && (root.app-fullscreen
+        ? (!root.show-fullscreen-lyrics && root.zen-video-w >= 160px)
+        : ((root.now-visible && root.now-maximized)
+            ? np-max.video-surface-valid
+            : (root.compact-panel ? np-compact.video-surface-valid : false)));
+    out property <length> video-surface-x: root.app-fullscreen
+        ? root.zen-video-x
+        : ((root.now-visible && root.now-maximized) ? np-max.video-surface-x : np-compact.video-surface-x);
+    out property <length> video-surface-y: root.app-fullscreen
+        ? root.zen-video-y
+        : ((root.now-visible && root.now-maximized) ? np-max.video-surface-y : np-compact.video-surface-y);
+    out property <length> video-surface-w: root.app-fullscreen
+        ? root.zen-video-w
+        : ((root.now-visible && root.now-maximized) ? np-max.video-surface-w : np-compact.video-surface-w);
+    out property <length> video-surface-h: root.app-fullscreen
+        ? root.zen-video-h
+        : ((root.now-visible && root.now-maximized) ? np-max.video-surface-h : np-compact.video-surface-h);
 }
 
 

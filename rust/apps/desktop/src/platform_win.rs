@@ -2841,6 +2841,48 @@ pub fn current_module_handle() -> Result<Hinstance, PlatformError> {
     }
 }
 
+/// Main Aira window must behave like an ordinary top-level window: never linger above other
+/// applications. Slint/Windows or a helper step could leave `WS_EX_TOPMOST` set, so clear it and
+/// re-insert the window below topmost windows. The Dynamic Island and tray popup keep their own
+/// always-on-top styling via `configure_island_window` / `configure_tray_popup_window`.
+#[cfg(windows)]
+pub fn ensure_window_not_topmost(hwnd: Hwnd) {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+    const HWND_NOTOPMOST: WinHwnd = (-2isize) as WinHwnd;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = hwnd as WinHwnd;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_TOPMOST != 0 {
+            // Re-insert below topmost windows without activating or moving the main window.
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            // Some shells can leave the extended style bit behind; clear it explicitly.
+            let ex_after = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ex_after & WS_EX_TOPMOST != 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_after & !WS_EX_TOPMOST);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ensure_window_not_topmost(_hwnd: Hwnd) {}
+
 /// Restore a main window from minimized/hidden state and bring it to the foreground, matching
 /// old DesktopApp's restoreWindow + focus effect (`deiconify`, `toFront`, `requestFocus`).
 #[cfg(windows)]
@@ -2849,6 +2891,7 @@ pub fn restore_and_focus_window(hwnd: Hwnd) {
         return;
     }
     let hwnd = hwnd as WinHwnd;
+    ensure_window_not_topmost(hwnd as Hwnd);
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, 9); // SW_RESTORE
@@ -5423,6 +5466,70 @@ mod tests {
 
         let default = restore_window_state_on_display(&WindowState::default());
         assert_eq!(default, WindowState::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_window_not_topmost_clears_topmost_style() {
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_TOPMOST: isize = 0x0000_0008;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        let class = wide("STATIC");
+        let title = wide("AiraTopmostTest");
+        // Create it visible but far offscreen so the shell applies WS_EX_TOPMOST for real; the
+        // window never appears on a monitor.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | 0x1000_0000, // WS_VISIBLE
+                -32000,
+                -32000,
+                120,
+                80,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null(), "create offscreen test window");
+        unsafe {
+            let topmost = (-1isize) as WinHwnd;
+            SetWindowPos(
+                hwnd,
+                topmost,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            );
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ex & WS_EX_TOPMOST == 0 {
+                // Offscreen windows may defer the topmost flag on some shells; force the style
+                // bit so the normalization helper is always exercised against a topmost window.
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
+            }
+            assert_ne!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST,
+                0,
+                "window should be topmost before the fix"
+            );
+        }
+        super::ensure_window_not_topmost(hwnd as Hwnd);
+        unsafe {
+            assert_eq!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST,
+                0,
+                "main-window normalization must clear WS_EX_TOPMOST"
+            );
+            DestroyWindow(hwnd);
+        }
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]

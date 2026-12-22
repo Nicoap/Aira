@@ -44,15 +44,23 @@ pub struct MpvPlayer {
 impl MpvPlayer {
     /// Creates an audio-only player (`vo=null`, video track disabled).
     pub fn new() -> Result<Self> {
-        Self::new_with_video(false)
+        Self::new_with_video(false, None)
     }
 
-    /// Creates a player that renders video in its own mpv window.
+    /// Creates a player that renders video in its own mpv window (fallback only; on Windows
+    /// Aira embeds the video in the main window via [`MpvPlayer::new_video_embedded`]).
     pub fn new_video() -> Result<Self> {
-        Self::new_with_video(true)
+        Self::new_with_video(true, None)
     }
 
-    fn new_with_video(video: bool) -> Result<Self> {
+    /// Creates a video player whose output is attached to `window_id` (on Windows an HWND).
+    /// libmpv creates its video child window inside that window, scaled with black bars to
+    /// preserve the video aspect ratio, matching Kotlin's inline `MediaPlayerView`.
+    pub fn new_video_embedded(window_id: isize) -> Result<Self> {
+        Self::new_with_video(true, Some(window_id))
+    }
+
+    fn new_with_video(video: bool, wid: Option<isize>) -> Result<Self> {
         let path = find_libmpv().context(
             "libmpv-2.dll не найден. Запустите rust/scripts/fetch-mpv.ps1 или задайте AIRA_MPV_DLL",
         )?;
@@ -85,50 +93,10 @@ impl MpvPlayer {
                 _not_send_sync: std::marker::PhantomData,
             };
 
-            let mut opts: Vec<(String, String)> = [
-                ("config", "no"),
-                ("terminal", "no"),
-                ("input-default-bindings", "no"),
-                ("input-vo-keyboard", "no"),
-                ("osc", "no"),
-                ("load-scripts", "no"),
-                ("ytdl", "no"),
-                ("osd-level", "0"),
-                ("audio-display", "no"),
-                ("idle", "yes"),
-                ("keep-open", "no"),
-                ("cache", "yes"),
-                ("demuxer-max-bytes", "16MiB"),
-                ("demuxer-max-back-bytes", "8MiB"),
-                ("audio-client-name", "Aira"),
-                ("hwdec", "no"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-            if video {
-                opts.push(("vo".into(), "gpu".into()));
-                opts.push(("vid".into(), "auto".into()));
-                opts.push(("force-window".into(), "yes".into()));
-                opts.push(("title".into(), "Aira Video".into()));
-                opts.push(("geometry".into(), "960x540".into()));
-                opts.push(("keepaspect".into(), "yes".into()));
-            } else {
-                opts.push(("vo".into(), "null".into()));
-                opts.push(("vid".into(), "no".into()));
-                opts.push(("force-window".into(), "no".into()));
-                // Older googlevideo responses reject missing/open-ended Range with HTTP 403.
-                // Format-local URLs are fetched through mpv's own seekable curl stream; the
-                // resolver appends `range=0-<clen>` where the API format exposes a length.
-            }
-
-            // Opt-in diagnostic logging: AIRA_MPV_LOG=<path> makes libmpv write its log there.
-            if let Ok(path) = std::env::var("AIRA_MPV_LOG") {
-                if !path.trim().is_empty() {
-                    opts.push(("log-file".into(), path));
-                    opts.push(("msg-level".into(), "all=v".into()));
-                }
-            }
+            let log_path = std::env::var("AIRA_MPV_LOG")
+                .ok()
+                .filter(|path| !path.trim().is_empty());
+            let opts = player_options(video, wid, log_path);
 
             for (k, v) in &opts {
                 let ck = CString::new(k.as_str()).unwrap();
@@ -304,6 +272,20 @@ impl MpvPlayer {
         self.set_property("speed", &format!("{r:.3}"))
     }
 
+    /// Show a one-line subtitle/caption over embedded video via mpv's OSD layer. An empty
+    /// string clears it. Used for synced lyrics on video tracks, mirroring Kotlin's
+    /// `MediaPlayerViewWithSubtitle`.
+    pub fn show_subtitle(&self, text: &str) -> Result<()> {
+        let cleaned = text.replace(['\r', '\n'], " ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            let _ = self.command(&["show-text", "", "1"]);
+            Ok(())
+        } else {
+            self.command(&["show-text", trimmed, "600000"])
+        }
+    }
+
     pub fn set_audio_filter(&self, filter: &str) -> Result<()> {
         self.set_property("af", filter)
     }
@@ -359,6 +341,79 @@ impl Drop for MpvPlayer {
     }
 }
 
+/// libmpv options for one player instance. Split out so option wiring (wid/audio-only/video
+/// OSD) can be unit-tested without loading the DLL.
+fn player_options(
+    video: bool,
+    wid: Option<isize>,
+    log_path: Option<String>,
+) -> Vec<(String, String)> {
+    let mut opts: Vec<(String, String)> = [
+        ("config", "no"),
+        ("terminal", "no"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("osc", "no"),
+        ("load-scripts", "no"),
+        ("ytdl", "no"),
+        ("osd-level", "0"),
+        ("audio-display", "no"),
+        ("idle", "yes"),
+        ("keep-open", "no"),
+        ("cache", "yes"),
+        ("demuxer-max-bytes", "16MiB"),
+        ("demuxer-max-back-bytes", "8MiB"),
+        ("audio-client-name", "Aira"),
+        ("hwdec", "no"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    if video {
+        opts.push(("vo".into(), "gpu".into()));
+        opts.push(("vid".into(), "auto".into()));
+        opts.push(("force-window".into(), "yes".into()));
+        opts.push(("keepaspect".into(), "yes".into()));
+        // `osd-level=1` lets explicit `show-text` captions render; the base option above is 0
+        // for audio-only players (no OSD at all).
+        opts.push(("osd-level".into(), "1".into()));
+        // Subtitles over video: synced lyrics are pushed with `show-text`, rendered by the
+        // embedded video window itself (same idea as Kotlin's MediaPlayerViewWithSubtitle).
+        opts.push(("osd-align-x".into(), "center".into()));
+        opts.push(("osd-align-y".into(), "bottom".into()));
+        opts.push(("osd-margin-y".into(), "36".into()));
+        opts.push(("osd-font-size".into(), "34".into()));
+        opts.push(("osd-color".into(), "#FFFFFF".into()));
+        opts.push(("osd-border-color".into(), "#000000".into()));
+        opts.push(("osd-border-size".into(), "2.5".into()));
+        opts.push(("osd-shadow-color".into(), "#000000".into()));
+        opts.push(("osd-shadow-offset".into(), "1.5".into()));
+        if let Some(hwnd) = wid {
+            // On win32 mpv interprets wid as the HWND cast to uint32_t and creates its own
+            // child window with that parent, covering it completely (black bars keep aspect).
+            // No separate top-level window is created in this mode.
+            opts.push(("wid".into(), ((hwnd as usize) as u32).to_string()));
+        } else {
+            // Fallback detached window (non-Windows or missing main-window handle).
+            opts.push(("title".into(), "Aira Video".into()));
+            opts.push(("geometry".into(), "960x540".into()));
+        }
+    } else {
+        opts.push(("vo".into(), "null".into()));
+        opts.push(("vid".into(), "no".into()));
+        opts.push(("force-window".into(), "no".into()));
+        // Older googlevideo responses reject missing/open-ended Range with HTTP 403.
+        // Format-local URLs are fetched through mpv's own seekable curl stream; the
+        // resolver appends `range=0-<clen>` where the API format exposes a length.
+    }
+    // Opt-in diagnostic logging: AIRA_MPV_LOG=<path> makes libmpv write its log there.
+    if let Some(path) = log_path {
+        opts.push(("log-file".into(), path));
+        opts.push(("msg-level".into(), "all=v".into()));
+    }
+    opts
+}
+
 fn find_libmpv() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AIRA_MPV_DLL") {
         let path = PathBuf::from(p);
@@ -382,4 +437,59 @@ fn find_libmpv() -> Option<PathBuf> {
         candidates.push(cwd.join("rust/vendor/mpv/windows-x64/libmpv-2.dll"));
     }
     candidates.into_iter().find(|p| Path::new(p).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn option<'a>(opts: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        opts.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn audio_player_disables_video_and_windows() {
+        let opts = player_options(false, None, None);
+        assert_eq!(option(&opts, "vo"), Some("null"));
+        assert_eq!(option(&opts, "vid"), Some("no"));
+        assert_eq!(option(&opts, "force-window"), Some("no"));
+        assert_eq!(option(&opts, "wid"), None);
+    }
+
+    #[test]
+    fn embedded_video_passes_wid_as_u32_and_has_no_detached_title() {
+        let opts = player_options(true, Some(0x1234_5678), None);
+        assert_eq!(option(&opts, "vo"), Some("gpu"));
+        assert_eq!(option(&opts, "vid"), Some("auto"));
+        assert_eq!(
+            option(&opts, "wid"),
+            Some("305419896"),
+            "win32 wid is the HWND cast to uint32_t"
+        );
+        assert_eq!(
+            option(&opts, "title"),
+            None,
+            "embedded mode must not configure a separate top-level mpv window"
+        );
+        assert_eq!(option(&opts, "geometry"), None);
+        assert_eq!(option(&opts, "osd-align-x"), Some("center"));
+        assert_eq!(option(&opts, "osd-align-y"), Some("bottom"));
+    }
+
+    #[test]
+    fn detached_video_keeps_window_fallback_options() {
+        let opts = player_options(true, None, None);
+        assert_eq!(option(&opts, "wid"), None);
+        assert_eq!(option(&opts, "title"), Some("Aira Video"));
+        assert_eq!(option(&opts, "geometry"), Some("960x540"));
+    }
+
+    #[test]
+    fn log_path_is_opt_in() {
+        let opts = player_options(false, None, Some("C:/tmp/mpv.log".into()));
+        assert_eq!(option(&opts, "log-file"), Some("C:/tmp/mpv.log"));
+        assert_eq!(option(&opts, "msg-level"), Some("all=v"));
+        let opts = player_options(false, None, None);
+        assert_eq!(option(&opts, "log-file"), None);
+    }
 }

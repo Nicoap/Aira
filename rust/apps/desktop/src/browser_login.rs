@@ -102,12 +102,281 @@ pub fn set_login_attempt_epoch(seq: u64) {
     cancel_browser_login();
 }
 
+/// Chromium-based executables supported for embedded sign-in (CDP + `--app` + `--user-data-dir`).
+const SUPPORTED_CHROMIUM_EXES: &[&str] = &[
+    "msedge.exe",
+    "chrome.exe",
+    "chromium.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "browser.exe", // Yandex Browser
+];
+
+fn is_supported_chromium_exe(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            SUPPORTED_CHROMIUM_EXES
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or(false)
+}
+
+/// Read the `ProgId` value stored under Windows `UrlAssociations\<scheme>\UserChoice`.
+fn prog_id_from_user_choice(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('/') {
+        return None;
+    }
+    trimmed.split_whitespace().next()
+}
+
+fn expand_env_vars_with<F: Fn(&str) -> Option<String>>(input: &str, lookup: F) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = input[i + 1..].find('%') {
+                let end = i + 1 + rel_end;
+                let name = &input[i + 1..end];
+                if !name.is_empty() {
+                    if let Some(value) = lookup(name) {
+                        out.push_str(&value);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn expand_env_vars(input: &str) -> String {
+    expand_env_vars_with(input, |name| std::env::var(name).ok())
+}
+
+/// Extract the executable path from a shell `open\command` string such as
+/// `"C:\Program Files\...\msedge.exe" --single-argument %1` (quoted or unquoted).
+fn exe_from_shell_command(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.find(".exe") {
+            Some(idx) => {
+                let end = idx + 4;
+                let boundary_ok = trimmed[end..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_whitespace() || c == ',' || c == '"')
+                    .unwrap_or(true);
+                if boundary_ok {
+                    &trimmed[..end]
+                } else {
+                    trimmed.split_whitespace().next()?
+                }
+            }
+            None => trimmed.split_whitespace().next()?,
+        }
+    };
+    let expanded = expand_env_vars(raw.trim());
+    if expanded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(expanded))
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod browser_registry {
+    use std::ffi::c_void;
+    type Hkey = *mut c_void;
+
+    const HKEY_CLASSES_ROOT: isize = 0x8000_0000u32 as i32 as isize;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            cb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_string(root: Hkey, subkey: &str, value_name: &str) -> Option<String> {
+        let sub = wide(subkey);
+        let mut key: Hkey = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+            return None;
+        }
+        let name = wide(value_name);
+        let name_ptr = if value_name.is_empty() {
+            std::ptr::null()
+        } else {
+            name.as_ptr()
+        };
+        let mut ty: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                name_ptr,
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc != 0 || size == 0 || size > 64 * 1024 {
+            unsafe {
+                RegCloseKey(key);
+            }
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 2];
+        let mut cb = buf.len() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                name_ptr,
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut cb,
+            )
+        };
+        unsafe {
+            RegCloseKey(key);
+        }
+        if rc != 0 {
+            return None;
+        }
+        let units: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        String::from_utf16(&units).ok()
+    }
+
+    pub fn read_hkcu(subkey: &str, value_name: &str) -> Option<String> {
+        read_string(HKEY_CURRENT_USER as Hkey, subkey, value_name)
+    }
+
+    pub fn read_hkcr(subkey: &str, value_name: &str) -> Option<String> {
+        read_string(HKEY_CLASSES_ROOT as Hkey, subkey, value_name)
+    }
+}
+
+/// Executable of the user's default HTTP/HTTPS browser, when it is a Chromium browser that
+/// supports CDP and our isolated `--user-data-dir` sign-in. Non-Chromium defaults (Firefox etc.)
+/// return None so callers fall back to Edge/Chrome. Only the executable path is used; the
+/// default browser's real profile is never read or modified.
+#[cfg(target_os = "windows")]
+fn default_chromium_browser_exe() -> Option<PathBuf> {
+    let prog_id = browser_registry::read_hkcu(
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        "ProgId",
+    )
+    .or_else(|| {
+        browser_registry::read_hkcu(
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+            "ProgId",
+        )
+    })?;
+    let prog_id = prog_id_from_user_choice(&prog_id)?;
+    let command = browser_registry::read_hkcr(&format!(r"{prog_id}\shell\open\command"), "")?;
+    let exe = exe_from_shell_command(&command)?;
+    (is_supported_chromium_exe(&exe) && exe.is_file()).then_some(exe)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn default_chromium_browser_exe() -> Option<PathBuf> {
+    None
+}
+
+/// Minimal profile preferences written into each attempt's private profile before Chromium
+/// starts. Disables password saving/autofill/notifications/translate at the profile level in
+/// addition to command-line flags, while keeping cookies/JavaScript for Google sign-in intact.
+fn minimal_profile_preferences() -> serde_json::Value {
+    serde_json::json!({
+        "credentials_enable_service": false,
+        "credentials_enable_autosignin": false,
+        "autofill": {
+            "enabled": false,
+            "profile_enabled": false,
+            "credit_card_enabled": false
+        },
+        "profile": {
+            "password_manager_enabled": false,
+            "password_manager_leak_detection": false,
+            "default_content_setting_values": {
+                "notifications": 2
+            },
+            "exit_type": "Normal",
+            "exited_cleanly": true
+        },
+        "translate": {
+            "enabled": false
+        },
+        "browser": {
+            "has_seen_welcome_page": true,
+            "check_default_browser": false
+        }
+    })
+}
+
+fn seed_minimal_profile_prefs(profile_dir: &Path) -> std::io::Result<()> {
+    let default_dir = profile_dir.join("Default");
+    std::fs::create_dir_all(&default_dir)?;
+    let prefs_path = default_dir.join("Preferences");
+    if prefs_path.exists() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&minimal_profile_preferences())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::write(prefs_path, bytes)
+}
+
 pub fn find_browser() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AIRA_BROWSER") {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Some(path);
         }
+    }
+    // Prefer the user's default Chromium browser when it supports our embedded sign-in.
+    if let Some(default_exe) = default_chromium_browser_exe() {
+        return Some(default_exe);
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "windows") {
@@ -268,6 +537,7 @@ pub fn run_browser_login(
     let browser = find_browser().ok_or_else(|| {
         "Microsoft Edge or Google Chrome was not found. Install one of them or set AIRA_BROWSER.".to_string()
     })?;
+    eprintln!("[login] embedded browser: {}", browser.display());
 
     let attempt_id = cancel.id;
     let profile_dir = create_attempt_profile(profile_base, attempt_id)?;
@@ -296,6 +566,102 @@ pub fn run_browser_login(
     result
 }
 
+/// Feature list disabled in the embedded sign-in browser: translations, Edge sidebar/Copilot/
+/// shopping/collections/import/sync promos, media router, password manager onboarding, autofill
+/// server traffic and feed suggestions. `CalculateNativeWinOcclusion` stays disabled because
+/// the window is reparented from an offscreen position and would otherwise defer rendering.
+const DISABLED_BROWSER_FEATURES: &[&str] = &[
+    "CalculateNativeWinOcclusion",
+    "Translate",
+    "TranslateUI",
+    "msEdgeTranslate",
+    "msEdgeTranslateEnabled",
+    "msEdgeSidebar",
+    "msEdgeSidebarV2",
+    "EdgeSidebar",
+    "msEdgeCopilot",
+    "msEdgeDiscover",
+    "msEdgeDiscoverHub",
+    "msEdgeShopping",
+    "msEdgeShoppingAssistant",
+    "msEdgeShoppingAssist",
+    "msEdgeCollections",
+    "msEdgeOnRampXL",
+    "msEdgeWebView2Promotions",
+    "msEdgeImportPromo",
+    "msEdgeSyncPromo",
+    "msEdgeDefaultBrowserPrompt",
+    "msImplicitSignin",
+    "msEdgeIdentityFRE",
+    "MediaRouter",
+    "msEdgeMediaRouter",
+    "GlobalMediaControls",
+    "msEdgeImmersiveReader",
+    "msEdgeReadAloud",
+    "ExploreSites",
+    "InterestFeedContentSuggestions",
+    "WebFeed",
+    "PasswordManagerOnboarding",
+    "PasswordManagerRedesign",
+    "PasswordGeneration",
+    "AutofillServerCommunication",
+    "AutofillEnableAccountWalletStorage",
+    "AutofillEnablePayments",
+    "OfferNotifications",
+];
+
+/// Command-line switches for the minimal embedded sign-in browser. Keeps `--app`, isolated
+/// profile, loopback CDP port and offscreen/reparent priming intact; only strips unrelated
+/// browser features (passwords, autofill, translate, sync, extensions, promotions, sidebars).
+fn browser_args(port: u16, profile_dir: &Path, embed_host: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if embed_host {
+        // Keep the app window far offscreen and hidden from the taskbar until
+        // it has been reparented into Aira; no separate-window open animation
+        // or flicker is ever shown on a monitor.
+        args.push("--window-position=-32000,-32000".to_string());
+        args.push("--disable-gpu".to_string());
+        args.push("--disable-direct-composition".to_string());
+    }
+    // Hidden/offscreen Chromium windows are otherwise treated as occluded and
+    // may defer rendering/navigation by many seconds.
+    args.push(format!(
+        "--disable-features={}",
+        DISABLED_BROWSER_FEATURES.join(",")
+    ));
+    args.push("--disable-backgrounding-occluded-windows".to_string());
+    args.push("--disable-renderer-backgrounding".to_string());
+    args.push("--disable-background-timer-throttling".to_string());
+    args.push("--disable-translate".to_string());
+    args.push(format!("--app={START_URL}"));
+    args.push(format!("--user-data-dir={}", profile_dir.display()));
+    args.push(format!("--remote-debugging-port={port}"));
+    // Strip unrelated browser services; cookies/JS stay on for Google sign-in.
+    args.push("--no-first-run".to_string());
+    args.push("--no-default-browser-check".to_string());
+    args.push("--disable-sync".to_string());
+    args.push("--disable-background-mode".to_string());
+    args.push("--disable-extensions".to_string());
+    args.push("--disable-component-update".to_string());
+    args.push("--disable-default-apps".to_string());
+    args.push("--disable-background-networking".to_string());
+    args.push("--disable-client-side-phishing-detection".to_string());
+    args.push("--disable-suggestions-service".to_string());
+    args.push("--disable-search-engine-choice-screen".to_string());
+    args.push("--disable-save-password-bubble".to_string());
+    args.push("--disable-notifications".to_string());
+    args.push("--disable-session-crashed-bubble".to_string());
+    args.push("--hide-crash-restore-bubble".to_string());
+    args.push("--no-service-autorun".to_string());
+    args.push("--no-pings".to_string());
+    args.push("--metrics-recording-only".to_string());
+    args.push("--disable-domain-reliability".to_string());
+    args.push("--noerrdialogs".to_string());
+    args.push("--window-size=1040,780".to_string());
+    args.push("--lang=en".to_string());
+    args
+}
+
 fn run_browser_login_attempt(
     browser: &Path,
     profile_dir: &Path,
@@ -315,34 +681,10 @@ fn run_browser_login_attempt(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let mut args: Vec<String> = Vec::new();
-    if embed_host.is_some() {
-        // Keep the app window far offscreen and hidden from the taskbar until
-        // it has been reparented into Aira; no separate-window open animation
-        // or flicker is ever shown on a monitor.
-        args.push("--window-position=-32000,-32000".to_string());
+    if let Err(e) = seed_minimal_profile_prefs(profile_dir) {
+        eprintln!("[login] could not seed minimal browser profile prefs: {e}");
     }
-    if embed_host.is_some() {
-        args.push("--disable-gpu".to_string());
-        args.push("--disable-direct-composition".to_string());
-    }
-    // Hidden/offscreen Chromium windows are otherwise treated as occluded and
-    // may defer rendering/navigation by many seconds.
-    args.push("--disable-features=CalculateNativeWinOcclusion,Translate".to_string());
-    args.push("--disable-backgrounding-occluded-windows".to_string());
-    args.push("--disable-renderer-backgrounding".to_string());
-    args.push("--disable-background-timer-throttling".to_string());
-    args.push("--disable-translate".to_string());
-    args.push(format!("--app={START_URL}"));
-    args.push(format!("--user-data-dir={}", profile_dir.display()));
-    args.push(format!("--remote-debugging-port={port}"));
-    args.push("--no-first-run".to_string());
-    args.push("--no-default-browser-check".to_string());
-    args.push("--disable-sync".to_string());
-    args.push("--disable-background-mode".to_string());
-    args.push("--disable-extensions".to_string());
-    args.push("--window-size=1040,780".to_string());
-    args.push("--lang=en".to_string());
+    let args = browser_args(port, profile_dir, embed_host.is_some());
 
     let mut process = BrowserProcess::launch(browser, &args, embed_host.is_some())?;
 
@@ -1999,6 +2341,7 @@ mod embed {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn cookie_header_keeps_only_youtube_cookies() {
@@ -2027,6 +2370,225 @@ mod tests {
     #[test]
     fn find_installed_browser() {
         assert!(find_browser().is_some(), "Edge/Chrome should be installed");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn default_browser_is_preferred_when_it_is_a_supported_chromium() {
+        if let Some(default_exe) = default_chromium_browser_exe() {
+            assert!(default_exe.is_file(), "detected default browser must exist");
+            assert!(
+                is_supported_chromium_exe(&default_exe),
+                "only Chromium browsers with CDP support are selected"
+            );
+            if std::env::var_os("AIRA_BROWSER").is_none() {
+                assert_eq!(find_browser().as_deref(), Some(default_exe.as_path()));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_args_keep_embedded_signin_but_disable_extra_browser_features() {
+        let args = browser_args(9222, Path::new("C:/tmp/aira-profile"), true);
+        let has = |needle: &str| args.iter().any(|a| a == needle);
+        let has_prefix = |prefix: &str| args.iter().any(|a| a.starts_with(prefix));
+        // Must stay intact for embedded Google sign-in + cookie capture.
+        assert!(has_prefix(&format!("--app={START_URL}")));
+        assert!(has("--user-data-dir=C:/tmp/aira-profile"));
+        assert!(has("--remote-debugging-port=9222"));
+        assert!(has("--window-position=-32000,-32000"));
+        assert!(has("--disable-gpu"));
+        assert!(has("--disable-direct-composition"));
+        assert!(has("--disable-backgrounding-occluded-windows"));
+        // Minimized browser surface.
+        for flag in [
+            "--disable-translate",
+            "--disable-sync",
+            "--disable-background-mode",
+            "--disable-extensions",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-background-networking",
+            "--disable-save-password-bubble",
+            "--disable-notifications",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-search-engine-choice-screen",
+            "--disable-session-crashed-bubble",
+        ] {
+            assert!(has(flag), "missing minimizer flag {flag}");
+        }
+        let features = args
+            .iter()
+            .find(|a| a.starts_with("--disable-features="))
+            .expect("--disable-features present");
+        for feature in [
+            "CalculateNativeWinOcclusion",
+            "Translate",
+            "msEdgeSidebar",
+            "msEdgeShopping",
+            "msEdgeCollections",
+            "msEdgeTranslate",
+            "msEdgeImportPromo",
+            "msEdgeSyncPromo",
+            "MediaRouter",
+            "GlobalMediaControls",
+            "PasswordManagerOnboarding",
+            "AutofillServerCommunication",
+        ] {
+            assert!(
+                features
+                    .split(',')
+                    .any(|f| f == feature || f.contains(feature)),
+                "missing disabled feature {feature}: {features}"
+            );
+        }
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("--disable-features="))
+                .count(),
+            1,
+            "Chromium only honors the last --disable-features switch"
+        );
+        assert!(!args
+            .iter()
+            .any(|a| a == "--disable-cookies" || a == "--disable-javascript"));
+    }
+
+    #[test]
+    fn shell_command_progid_and_exe_parsing() {
+        assert_eq!(
+            exe_from_shell_command(
+                r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1"#
+            ),
+            Some(PathBuf::from(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+            ))
+        );
+        assert_eq!(
+            exe_from_shell_command(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe --single-argument %1"
+            ),
+            Some(PathBuf::from(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            ))
+        );
+        // Env expansion is exercised through the closure-based helper so the test never mutates
+        // process environment variables.
+        let parsed = exe_from_shell_command(
+            r#""%AIRA_TEST_LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe" %1"#,
+        )
+        .expect("parse env-var command");
+        assert_eq!(
+            parsed,
+            PathBuf::from(
+                r"%AIRA_TEST_LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"
+            )
+        );
+        assert_eq!(
+            expand_env_vars_with(
+                r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe",
+                |name| {
+                    (name == "LOCALAPPDATA").then(|| r"C:\Users\test\AppData\Local".to_string())
+                },
+            ),
+            r"C:\Users\test\AppData\Local\BraveSoftware\Brave-Browser\Application\brave.exe"
+        );
+        assert_eq!(
+            expand_env_vars_with("pre-%A%-post-%B%%C%", |name| match name {
+                "A" => Some("1".into()),
+                "B" => Some("2".into()),
+                _ => None,
+            }),
+            "pre-1-post-2%C%"
+        );
+        assert_eq!(prog_id_from_user_choice("ChromeHTML"), Some("ChromeHTML"));
+        assert_eq!(
+            prog_id_from_user_choice("  MSEdgeHTM \r\n"),
+            Some("MSEdgeHTM")
+        );
+        assert_eq!(prog_id_from_user_choice(""), None);
+        assert_eq!(prog_id_from_user_choice("bad\\path"), None);
+        assert!(is_supported_chromium_exe(Path::new(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        )));
+        assert!(is_supported_chromium_exe(Path::new(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        )));
+        assert!(!is_supported_chromium_exe(Path::new(
+            r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        )));
+        assert!(!is_supported_chromium_exe(Path::new(
+            r"C:\Windows\System32\iexplore.exe"
+        )));
+    }
+
+    #[test]
+    fn minimal_profile_prefs_disable_passwords_autofill_translate_and_notifications() {
+        let prefs = minimal_profile_preferences();
+        assert_eq!(
+            prefs["credentials_enable_service"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            prefs["credentials_enable_autosignin"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            prefs["autofill"]["profile_enabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            prefs["autofill"]["credit_card_enabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            prefs["profile"]["password_manager_enabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            prefs["profile"]["password_manager_leak_detection"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            prefs["profile"]["default_content_setting_values"]["notifications"],
+            serde_json::json!(2)
+        );
+        assert_eq!(prefs["translate"]["enabled"], serde_json::json!(false));
+        assert_eq!(
+            prefs["browser"]["check_default_browser"],
+            serde_json::json!(false)
+        );
+        // No setting may disable cookies or JavaScript needed by Google sign-in.
+        let text = prefs.to_string();
+        assert!(!text.contains("cookies") && !text.contains("javascript"));
+    }
+
+    #[test]
+    fn seed_profile_prefs_creates_once_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-login-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        seed_minimal_profile_prefs(&dir).expect("seed prefs");
+        let prefs_path = dir.join("Default").join("Preferences");
+        let first = std::fs::read_to_string(&prefs_path).expect("prefs written");
+        let parsed: serde_json::Value = serde_json::from_str(&first).expect("valid json");
+        assert_eq!(
+            parsed["credentials_enable_service"],
+            serde_json::json!(false)
+        );
+        std::fs::write(&prefs_path, b"{\"kept\":true}").unwrap();
+        seed_minimal_profile_prefs(&dir).expect("second seed is a no-op");
+        assert_eq!(
+            std::fs::read_to_string(&prefs_path).unwrap(),
+            "{\"kept\":true}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

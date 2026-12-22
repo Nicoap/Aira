@@ -5,6 +5,7 @@ mod browser_login;
 mod localization;
 mod playback_effects;
 mod platform_win;
+mod video_surface;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -47,6 +48,7 @@ use aira_core::{
     CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
+use video_surface::VideoRect;
 use aira_ui::{
     island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
     GenreChip, HomeRowItem, IslandWindow,
@@ -1018,6 +1020,10 @@ fn main() -> anyhow::Result<()> {
         downloading: HashSet::new(),
         download_cancels: HashMap::new(),
         player_video_mode: false,
+        player_video_embedded: false,
+        video_surface: None,
+        video_surface_parent: 0,
+        video_subtitle_line: String::new(),
         stalled_since: None,
         sleep_deadline: None,
         sleep_end_of_track: false,
@@ -1189,6 +1195,14 @@ fn main() -> anyhow::Result<()> {
 
     if !startup_silent {
         ui.show()?;
+    }
+    {
+        let mut st = state.borrow_mut();
+        // Main window must behave like a normal window; never inherit topmost styling.
+        st.ensure_main_window_normal(&ui);
+        if !startup_silent {
+            let _ = st.ensure_video_host(&ui);
+        }
     }
     {
         let scale = ui.window().scale_factor().max(1.0);
@@ -4803,6 +4817,14 @@ struct AppState {
     downloading: HashSet<String>,
     download_cancels: HashMap<String, Arc<AtomicBool>>,
     player_video_mode: bool,
+    /// True when the current video player renders into Aira's embedded child surface (not a
+    /// separate mpv window).
+    player_video_embedded: bool,
+    /// Native child window hosting libmpv's embedded video output.
+    video_surface: Option<video_surface::VideoSurface>,
+    video_surface_parent: isize,
+    /// Last synced lyric line pushed to mpv's subtitle OSD over embedded video.
+    video_subtitle_line: String,
     stalled_since: Option<Instant>,
     sleep_deadline: Option<Instant>,
     sleep_end_of_track: bool,
@@ -5117,13 +5139,25 @@ fn current_window_state(ui: &AppWindow) -> platform_win::WindowState {
     }
 }
 
+/// Raw Win32 HWND of Aira's main Slint window (None on non-Windows or before `show()`).
+fn main_window_hwnd(ui: &AppWindow) -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = ui.window().window_handle().window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                return Some(win32.hwnd.get() as isize);
+            }
+        }
+    }
+    let _ = ui;
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn focus_main_window(ui: &AppWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = ui.window().window_handle().window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            platform_win::restore_and_focus_window(win32.hwnd.get());
-        }
+    if let Some(hwnd) = main_window_hwnd(ui) {
+        platform_win::restore_and_focus_window(hwnd);
     }
 }
 
@@ -5132,11 +5166,8 @@ fn focus_main_window(_ui: &AppWindow) {}
 
 #[cfg(target_os = "windows")]
 fn set_main_window_native_visible(ui: &AppWindow, visible: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = ui.window().window_handle().window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            platform_win::set_native_window_visible(win32.hwnd.get(), visible);
-        }
+    if let Some(hwnd) = main_window_hwnd(ui) {
+        platform_win::set_native_window_visible(hwnd, visible);
     }
 }
 
@@ -5145,11 +5176,8 @@ fn set_main_window_native_visible(_ui: &AppWindow, _visible: bool) {}
 
 #[cfg(target_os = "windows")]
 fn main_window_native_visible(ui: &AppWindow) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = ui.window().window_handle().window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            return platform_win::is_native_window_visible(win32.hwnd.get());
-        }
+    if let Some(hwnd) = main_window_hwnd(ui) {
+        return platform_win::is_native_window_visible(hwnd);
     }
     ui.window().is_visible()
 }
@@ -5160,6 +5188,112 @@ fn main_window_native_visible(ui: &AppWindow) -> bool {
 }
 
 impl AppState {
+    /// Create (lazily, once the main native window exists) the child HWND that hosts libmpv's
+    /// embedded video output. Returns its handle for `MpvPlayer::new_video_embedded`.
+    fn ensure_video_host(&mut self, ui: &AppWindow) -> Option<isize> {
+        let parent = main_window_hwnd(ui)?;
+        if self.video_surface.is_none() || self.video_surface_parent != parent {
+            match video_surface::VideoSurface::create(parent) {
+                Ok(surface) => {
+                    eprintln!(
+                        "[video] embedded surface ready host=0x{:x} parent=0x{:x}",
+                        surface.hwnd(),
+                        parent
+                    );
+                    self.video_surface = Some(surface);
+                    self.video_surface_parent = parent;
+                }
+                Err(e) => {
+                    eprintln!("[video] embedded surface unavailable: {e}");
+                    return None;
+                }
+            }
+        }
+        self.video_surface.as_ref().map(|s| s.hwnd())
+    }
+
+    /// Main window is a normal top-level window, never topmost (Island/tray popup are separate).
+    fn ensure_main_window_normal(&self, ui: &AppWindow) {
+        if let Some(hwnd) = main_window_hwnd(ui) {
+            platform_win::ensure_window_not_topmost(hwnd);
+        }
+    }
+
+    /// Keep the embedded mpv child window aligned with the active Now Playing/Zen video slot and
+    /// push the current synced lyric line as a subtitle over the video. Called every UI tick.
+    fn sync_video_surface(&mut self, ui: &AppWindow) {
+        let active = self.player_video_mode
+            && self.player_video_embedded
+            && self.player.is_some()
+            && self.current_track.is_some();
+        let state_ok = if active {
+            self.player
+                .as_ref()
+                .map(|player| {
+                    let ps = player.state();
+                    let freshly_loading = self
+                        .loaded_at
+                        .map(|at| at.elapsed() < Duration::from_millis(2500))
+                        .unwrap_or(false);
+                    !ps.eof && (!ps.idle || ps.paused || freshly_loading)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        // Only report video mode while a video stream is actually loaded/playing/paused, so a
+        // stopped/ended track returns to the artwork view immediately.
+        let mode = active && state_ok;
+        if ui.get_video_mode() != mode {
+            ui.set_video_mode(mode);
+        }
+        if !active {
+            if let Some(surface) = self.video_surface.as_mut() {
+                surface.apply(false, None);
+            }
+            self.video_subtitle_line.clear();
+            return;
+        }
+        let visible = state_ok && ui.get_video_surface_visible();
+        if visible && self.video_surface.is_none() {
+            let _ = self.ensure_video_host(ui);
+        }
+        let rect = if visible {
+            let scale = ui.window().scale_factor().max(1.0);
+            VideoRect::from_logical(
+                ui.get_video_surface_x(),
+                ui.get_video_surface_y(),
+                ui.get_video_surface_w(),
+                ui.get_video_surface_h(),
+                scale,
+            )
+        } else {
+            None
+        };
+        if let Some(surface) = self.video_surface.as_mut() {
+            surface.apply(visible && rect.is_some(), rect);
+        }
+        if !visible {
+            self.video_subtitle_line.clear();
+            return;
+        }
+        // Synced lyrics double as video subtitles, like Kotlin's MediaPlayerViewWithSubtitle.
+        let line = if self.lyrics_synced && self.lyrics_active >= 0 {
+            self.lyrics_lines
+                .get(self.lyrics_active as usize)
+                .map(|l| l.text.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if line != self.video_subtitle_line {
+            self.video_subtitle_line = line.clone();
+            if let Some(player) = &self.player {
+                let _ = player.show_subtitle(&line);
+            }
+        }
+    }
+
     fn tr(&self, key: &str) -> String {
         localization::host_text(&self.settings.content.language, key)
     }
@@ -5476,6 +5610,8 @@ impl AppState {
         let _ = ui.show();
         set_main_window_native_visible(ui, true);
         ui.window().set_minimized(false);
+        self.ensure_main_window_normal(ui);
+        let _ = self.ensure_video_host(ui);
         focus_main_window(ui);
         // Some Windows shells deactivate the foreground lock right after a tray click; retry on
         // the next UI tick if the first SetForegroundWindow was refused while hidden.
@@ -8544,6 +8680,7 @@ impl AppState {
         }
         self.player = None;
         self.player_video_mode = false;
+        self.player_video_embedded = false;
         self.stalled_since = None;
         self.loaded_at = None;
         self.playback_started = false;
@@ -9322,8 +9459,25 @@ impl AppState {
                                 let _ = p.stop();
                             }
                             self.player = None;
+                            self.player_video_embedded = false;
                             let created = if want_video_window {
-                                MpvPlayer::new_video()
+                                // Prefer embedding mpv inside Aira's own child surface, matching
+                                // Kotlin's inline video. Fall back to a separate window only if the
+                                // host handles are unavailable or libmpv rejects the wid attachment.
+                                let embed_hwnd = self.ensure_video_host(ui);
+                                match embed_hwnd {
+                                    Some(hwnd) => match MpvPlayer::new_video_embedded(hwnd) {
+                                        Ok(p) => {
+                                            self.player_video_embedded = true;
+                                            Ok(p)
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[video] embedded mpv init failed ({e:#}); using separate video window");
+                                            MpvPlayer::new_video()
+                                        }
+                                    },
+                                    None => MpvPlayer::new_video(),
+                                }
                             } else {
                                 MpvPlayer::new()
                             };
@@ -9373,6 +9527,7 @@ impl AppState {
                                 Ok(p) => {
                                     self.player = Some(p);
                                     self.player_video_mode = false;
+                                    self.player_video_embedded = false;
                                     self.apply_playback_processing();
                                     if let Some(player) = &self.player {
                                         load_result = player.load(&media.audio_url);
@@ -9391,6 +9546,7 @@ impl AppState {
                             }
                             self.player = None;
                             self.player_video_mode = false;
+                            self.player_video_embedded = false;
                             self.fail_playback(ui, "playback_error");
                             eprintln!("[player] {e:#}");
                             return;
@@ -9420,6 +9576,7 @@ impl AppState {
                         self.stalled_since = None;
                         self.ended = false;
                         ui.set_is_playing(true);
+                        self.sync_video_surface(ui);
                         self.discord_key.clear();
                         if let Some(manager) = self.scrobble.clone() {
                             let scrobble_track = ScrobbleTrack::from_track(&track);
@@ -9435,6 +9592,7 @@ impl AppState {
                         }
                         self.player = None;
                         self.player_video_mode = false;
+                        self.player_video_embedded = false;
                         self.fail_playback(ui, "stream_resolve_failed");
                         eprintln!("[stream] {e}");
                     }
@@ -9738,7 +9896,10 @@ impl AppState {
         if self.last_titlebar_apply.elapsed() >= Duration::from_secs(1) {
             self.last_titlebar_apply = Instant::now();
             apply_dark_titlebar(ui, &self.settings);
+            // Guard against any shell/toolkit step leaving the main window topmost.
+            self.ensure_main_window_normal(ui);
         }
+        self.sync_video_surface(ui);
         self.maybe_run_auto_backup(ui);
         if !self.outbox_flushing && self.account_has_cookie() {
             let now = Instant::now();
@@ -10068,6 +10229,8 @@ impl AppState {
                 return;
             }
             self.player = None;
+            self.player_video_mode = false;
+            self.player_video_embedded = false;
         }
         if let Some(track) = self.current_track.clone() {
             let queue = if self.queue.is_empty() { vec![track.clone()] } else { self.queue.clone() };
@@ -10441,6 +10604,7 @@ impl AppState {
             }
             self.player = None;
             self.player_video_mode = false;
+            self.player_video_embedded = false;
             self.ended = true;
             self.loaded_at = None;
             self.last_is_playing = false;
@@ -11210,6 +11374,8 @@ impl AppState {
                     let _ = player.stop();
                 }
                 self.player = None;
+                self.player_video_mode = false;
+                self.player_video_embedded = false;
                 self.loaded_at = None;
                 self.ended = false;
                 self.last_is_playing = false;
@@ -11671,6 +11837,8 @@ impl AppState {
             }
             self.ended = true;
             self.player = None;
+            self.player_video_mode = false;
+            self.player_video_embedded = false;
             ui.set_is_playing(false);
             ui.set_status_text(self.tr("playback_failed").into());
             return;
@@ -11709,6 +11877,7 @@ impl AppState {
                 }
                 self.player = None;
                 self.player_video_mode = false;
+                self.player_video_embedded = false;
                 ui.set_is_playing(false);
                 ui.set_is_loading(false);
                 ui.set_status_text(self.tr("playback_failed").into());
