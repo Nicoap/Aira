@@ -5,6 +5,7 @@ mod background;
 mod browser_login;
 mod eyedropper;
 mod localization;
+mod media_session;
 mod playback_effects;
 mod platform_win;
 mod remix;
@@ -1091,6 +1092,12 @@ fn main() -> anyhow::Result<()> {
         discord: None,
         discord_key: String::new(),
         discord_last_attempt: None,
+        media_session: None,
+        media_open_in_flight: false,
+        media_open_failed: false,
+        media_last_open_attempt: None,
+        media_publish_key: None,
+        media_last_publish: None,
         tray,
         tray_popup: None,
         tray_popup_open: false,
@@ -1566,6 +1573,9 @@ fn main() -> anyhow::Result<()> {
     slint::run_event_loop_until_quit()?;
     {
         let mut st = state.borrow_mut();
+        if let Some(mut session) = st.media_session.take() {
+            session.close();
+        }
         st.persist_queue_state();
         st.save_window_state_now(&ui);
         st.flush_background_save();
@@ -4924,6 +4934,8 @@ enum UiEvent {
         result: Result<Vec<SkipSegment>, String>,
     },
     Platform(platform_win::WindowEvent),
+    MediaSessionOpened(Option<media_session::MediaSession>),
+    MediaCommand(media_session::MediaCommand),
     DownloadProgress {
         track_id: String,
         title: String,
@@ -5965,12 +5977,36 @@ fn upcoming_queue_indices(
     result
 }
 
+/// Host-side snapshot identity for the Windows media session. A change triggers an immediate
+/// publish; otherwise the position is re-published every 5 seconds to correct drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaPublishKey {
+    track_id: Option<String>,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    artwork_uri: Option<String>,
+    is_playing: bool,
+    can_go_next: bool,
+    can_go_previous: bool,
+    duration_ms: i64,
+    shuffle_enabled: bool,
+    repeat_mode: media_session::MediaRepeat,
+}
+
 struct AppState {
     scrobble: Option<Arc<tokio::sync::Mutex<ScrobbleManager>>>,
     scrobbled_seq: u64,
     discord: Option<DiscordRpc>,
     discord_key: String,
     discord_last_attempt: Option<Instant>,
+    /// Windows SMTC media session (None until the main window handle is available / on failure).
+    media_session: Option<media_session::MediaSession>,
+    media_open_in_flight: bool,
+    media_open_failed: bool,
+    media_last_open_attempt: Option<Instant>,
+    media_publish_key: Option<MediaPublishKey>,
+    media_last_publish: Option<Instant>,
     tray: Option<platform_win::TrayIcon>,
     tray_popup: Option<Rc<TrayPopupWindow>>,
     tray_popup_open: bool,
@@ -12578,6 +12614,18 @@ impl AppState {
                 }
             },
             UiEvent::Platform(event) => self.handle_platform_event(ui, event),
+            UiEvent::MediaSessionOpened(session) => {
+                self.media_open_in_flight = false;
+                match session {
+                    Some(session) => {
+                        self.media_session = Some(session);
+                        self.media_publish_key = None;
+                        self.media_last_publish = None;
+                    }
+                    None => self.media_open_failed = true,
+                }
+            }
+            UiEvent::MediaCommand(command) => self.handle_media_command(ui, command),
         }
     }
 
@@ -12924,6 +12972,7 @@ impl AppState {
             self.discord_last_attempt = Some(now);
             self.update_discord_presence(ui, !self.last_is_playing);
         }
+        self.sync_media_session(ui);
 
         if self.last_is_playing
             && self.scrobbled_seq != self.play_seq
@@ -13281,6 +13330,11 @@ impl AppState {
             "all" => SettingsRepeatMode::One,
             _ => SettingsRepeatMode::Off,
         };
+        self.apply_repeat_mode(ui, next);
+    }
+
+    /// Sets an absolute repeat mode (SMTC `RepeatRequested` sends the mode, not a cycle).
+    fn apply_repeat_mode(&mut self, ui: &AppWindow, next: SettingsRepeatMode) {
         self.repeat_mode = next.as_str().to_string();
         if self.settings.playback.save_state_of_playback {
             self.settings.playback.repeat_mode = next;
@@ -13288,13 +13342,22 @@ impl AppState {
             let _ = self.settings.save(&self.store);
         }
         ui.set_repeat_mode(self.repeat_mode.clone().into());
+        self.media_last_publish = None;
     }
 
     fn seek_relative(&mut self, ui: &AppWindow, delta: f64) {
         if self.duration <= 0.5 {
             return;
         }
-        let target = (self.current_time + delta).clamp(0.0, self.duration);
+        self.seek_absolute_seconds(ui, self.current_time + delta);
+    }
+
+    /// Seeks to an absolute position in seconds (shared by the ±5 s shortcut and SMTC seek).
+    fn seek_absolute_seconds(&mut self, ui: &AppWindow, target: f64) {
+        if self.duration <= 0.5 {
+            return;
+        }
+        let target = target.clamp(0.0, self.duration);
         if let Some(player) = &self.player {
             let _ = player.seek_absolute(target);
         }
@@ -13307,6 +13370,216 @@ impl AppState {
         self.last_position_text = text.clone();
         ui.set_position_text(text.into());
         self.wave_clock.seek(target, Instant::now());
+        self.media_last_publish = None;
+    }
+
+    /// Lazily opens the Windows media session once the main window has a native handle. The
+    /// WinRT initialization runs on a helper thread so a slow/failed SMTC never blocks the UI.
+    fn ensure_media_session(&mut self, ui: &AppWindow) {
+        if self.media_session.is_some() || self.media_open_in_flight || self.media_open_failed {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(at) = self.media_last_open_attempt {
+            if now.duration_since(at) < Duration::from_millis(500) {
+                return;
+            }
+        }
+        let Some(hwnd) = main_window_hwnd(ui) else {
+            return;
+        };
+        self.media_last_open_attempt = Some(now);
+        let proxy = self.image_proxy.lock().ok().and_then(|guard| guard.clone());
+        let command_tx = std::sync::Mutex::new(self.event_tx.clone());
+        let result_tx = self.event_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("Aira-Media-Open".to_string())
+            .spawn(move || {
+                let session = media_session::MediaSession::open(hwnd, proxy, move |command| {
+                    if let Ok(tx) = command_tx.lock() {
+                        let _ = tx.send(UiEvent::MediaCommand(command));
+                    }
+                });
+                let _ = result_tx.send(UiEvent::MediaSessionOpened(session));
+            });
+        match spawned {
+            Ok(_) => self.media_open_in_flight = true,
+            Err(error) => {
+                eprintln!("[smtc] could not spawn media-session opener: {error}");
+                self.media_open_failed = true;
+            }
+        }
+    }
+
+    fn media_navigation_availability(&self) -> (bool, bool) {
+        let len = self.queue.len();
+        let has_track = self.current_track.is_some();
+        let shuffle_active = self.shuffle_on && len > 0 && self.shuffle_order.len() == len;
+        let effective_index = if shuffle_active {
+            self.shuffle_cursor
+        } else {
+            self.queue_index.unwrap_or(0)
+        };
+        media_session::navigation_availability(
+            media_session::MediaRepeat::from_app_str(&self.repeat_mode),
+            len,
+            effective_index,
+            has_track,
+        )
+    }
+
+    /// Mirrors Kotlin DesktopApp's `combine(nowPlaying, controlState, timelineRefresh)`:
+    /// publish immediately on any visible/control change and otherwise every 5 seconds.
+    fn sync_media_session(&mut self, ui: &AppWindow) {
+        self.ensure_media_session(ui);
+        if self.media_session.is_none() {
+            return;
+        }
+        let (can_go_next, can_go_previous) = self.media_navigation_availability();
+        let repeat = media_session::MediaRepeat::from_app_str(&self.repeat_mode);
+        let track = self.current_track.as_ref();
+        let title = track.map(|t| t.title.clone());
+        let artist = track.map(|t| t.artists.clone());
+        let album = track.and_then(|t| t.album.clone());
+        let artwork_uri = track.and_then(|t| t.thumbnail.clone());
+        let duration_ms = (self.duration.max(0.0) * 1000.0).round() as i64;
+        let position_ms = (self.current_time.max(0.0) * 1000.0).round() as i64;
+        let is_playing = self.last_is_playing;
+        let key = MediaPublishKey {
+            track_id: track.map(|t| t.id.clone()),
+            title: title.clone().unwrap_or_default(),
+            artist: artist.clone().unwrap_or_default(),
+            album: album.clone(),
+            artwork_uri: artwork_uri.clone(),
+            is_playing,
+            can_go_next,
+            can_go_previous,
+            duration_ms,
+            shuffle_enabled: self.shuffle_on,
+            repeat_mode: repeat,
+        };
+        let now = Instant::now();
+        let due = self.media_publish_key.as_ref() != Some(&key)
+            || (is_playing
+                && self
+                    .media_last_publish
+                    .map(|at| {
+                        now.duration_since(at)
+                            >= Duration::from_millis(media_session::TIMELINE_REFRESH_INTERVAL_MS)
+                    })
+                    .unwrap_or(true));
+        if !due {
+            return;
+        }
+        self.media_publish_key = Some(key);
+        self.media_last_publish = Some(now);
+        let snapshot = media_session::MediaSnapshot {
+            title,
+            artist,
+            album,
+            artwork_uri,
+            is_playing,
+            can_go_next,
+            can_go_previous,
+            duration_ms,
+            position_ms,
+            shuffle_enabled: self.shuffle_on,
+            repeat_mode: repeat,
+        };
+        if let Some(session) = self.media_session.as_ref() {
+            session.update(snapshot);
+        }
+    }
+
+    /// Handles a Windows media flyout / hardware media-key request on the UI thread.
+    fn handle_media_command(&mut self, ui: &AppWindow, command: media_session::MediaCommand) {
+        use media_session::{MediaCommand, MediaRepeat};
+        match command {
+            MediaCommand::Play => {
+                if !self.last_is_playing {
+                    self.toggle_play_pause(ui);
+                }
+            }
+            MediaCommand::Pause => {
+                if self.last_is_playing {
+                    self.toggle_play_pause(ui);
+                }
+            }
+            MediaCommand::Stop => self.stop_from_media_session(ui),
+            MediaCommand::Next => {
+                let _ = self.step_track(ui, 1);
+            }
+            MediaCommand::Previous => {
+                let _ = self.step_track(ui, -1);
+            }
+            MediaCommand::SeekTo(position_ms) => {
+                let duration_ms = (self.duration.max(0.0) * 1000.0).round() as i64;
+                if duration_ms > 0 {
+                    let target = position_ms.clamp(0, duration_ms) as f64 / 1000.0;
+                    self.seek_absolute_seconds(ui, target);
+                }
+            }
+            MediaCommand::SetShuffle(enabled) => {
+                if self.shuffle_on != enabled {
+                    self.toggle_shuffle_state(ui);
+                    self.media_last_publish = None;
+                }
+            }
+            MediaCommand::SetRepeat(mode) => {
+                let next = match mode {
+                    MediaRepeat::Off => SettingsRepeatMode::Off,
+                    MediaRepeat::All => SettingsRepeatMode::All,
+                    MediaRepeat::One => SettingsRepeatMode::One,
+                };
+                if self.repeat_mode != mode.as_app_str() {
+                    self.apply_repeat_mode(ui, next);
+                }
+            }
+        }
+    }
+
+    /// Kotlin `PlayerEvent.Stop`: stops playback and clears the current track/now-playing
+    /// state, which makes the media session disable and clear its display.
+    fn stop_from_media_session(&mut self, ui: &AppWindow) {
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.player = None;
+        self.player_video_mode = false;
+        self.player_video_embedded = false;
+        self.last_is_playing = false;
+        self.ended = true;
+        self.loaded_at = None;
+        self.current_track = None;
+        self.current_time = 0.0;
+        self.duration = 0.0;
+        self.position_frac = 0.0;
+        self.pending_seek_secs = None;
+        self.playback_attempt.reset();
+        self.fade_stage = playback_effects::FadeStage::None;
+        self.fade_in_started = None;
+        self.wave_clock.sync(
+            0.0,
+            false,
+            playback_effects::effective_speed(&self.settings.playback),
+            0.0,
+            Instant::now(),
+        );
+        ui.set_is_playing(false);
+        ui.set_is_loading(false);
+        ui.set_position(0.0);
+        ui.set_position_text("0:00".into());
+        ui.set_duration_text("0:00".into());
+        ui.set_now_title(self.tr("select_a_track").into());
+        ui.set_now_track_id("".into());
+        clear_now_metadata(ui);
+        ui.set_liked(false);
+        ui.set_disliked(false);
+        ui.set_now_cover(Image::default());
+        ui.set_now_backdrop(Image::default());
+        self.media_publish_key = None;
+        self.media_last_publish = None;
+        self.sync_island();
     }
 
     fn handle_forwarded_payload(&mut self, ui: &AppWindow, payload: &str) {
