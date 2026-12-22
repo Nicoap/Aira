@@ -16,6 +16,8 @@
 //!
 //! Pure string/maths helpers are unit tested without libmpv.
 
+use std::time::{Duration, Instant};
+
 use aira_core::settings::{EqualizerSettings, PlaybackSettings};
 use aira_player::dsp;
 
@@ -27,6 +29,68 @@ pub const AUTOMIX_FALLBACK_MS: u32 = 8000;
 pub const CROSSFADE_FADE_IN_MS: u32 = 700;
 /// Maximum fade duration we allow, regardless of configured/AutoMix value.
 pub const MAX_CROSSFADE_MS: u32 = 15_000;
+
+/// Minimum spacing between live audio-filter rewrites while an EQ/preamp fader is dragged.
+///
+/// Every mpv `af` write tears down and rebuilds the whole libavfilter graph; doing that on each
+/// pointer-move callback (often >60 Hz) stutters both audio and the UI thread. The gate lets one
+/// latest-wins apply through per window and always performs a trailing apply after the drag.
+pub const LIVE_AUDIO_APPLY_COALESCE_MS: u64 = 70;
+/// Quiet period after the last EQ/preamp fader move before persisting settings to SQLite.
+pub const LIVE_EQ_SAVE_DEBOUNCE_MS: u64 = 260;
+
+/// Latest-wins coalescing gate for live EQ/preamp drags.
+///
+/// Callers keep updating the in-memory [`EqualizerSettings`] and the slider UI on every pointer
+/// event, then call [`Self::mark`]. The first change opens a [`LIVE_AUDIO_APPLY_COALESCE_MS`]
+/// window; further changes inside the window are folded into the pending apply, which reads the
+/// latest settings when [`Self::take_due`] fires. A final call after the pointer pauses/releases
+/// guarantees the last value is audible.
+#[derive(Debug, Default, Clone)]
+pub struct LiveAudioApplyGate {
+    due_at: Option<Instant>,
+}
+
+impl LiveAudioApplyGate {
+    /// Record an in-memory effects change at `now`. Returns `true` when this armed a new pending
+    /// apply (the caller should make sure its timer is running), `false` when coalesced into the
+    /// already pending apply.
+    pub fn mark(&mut self, now: Instant) -> bool {
+        if self.due_at.is_none() {
+            self.due_at = Some(now + Duration::from_millis(LIVE_AUDIO_APPLY_COALESCE_MS));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` once the coalescing window elapsed, clearing the pending mark.
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        match self.due_at {
+            Some(at) if now >= at => {
+                self.due_at = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True while a coalesced apply waits for its deadline.
+    pub fn is_pending(&self) -> bool {
+        self.due_at.is_some()
+    }
+
+    /// Earliest instant at which the pending apply may run (test/helper inspection).
+    #[cfg(test)]
+    pub fn due_at(&self) -> Option<Instant> {
+        self.due_at
+    }
+
+    /// Drop any pending coalesced apply (an immediate full apply already pushed current settings).
+    pub fn cancel(&mut self) {
+        self.due_at = None;
+    }
+}
 
 /// Equalizer frequencies must match `MpvPlayer::set_equalizer`.
 const EQ_FREQS: [f32; 10] = [
@@ -410,6 +474,104 @@ mod tests {
         assert!(FadeStage::FadeOut { progress: 0.5 }
             .dj_cutoffs(false)
             .is_none());
+    }
+
+    #[test]
+    fn live_audio_gate_coalesces_a_high_rate_preamp_drag_and_applies_final_value() {
+        let t0 = Instant::now();
+        let mut gate = LiveAudioApplyGate::default();
+        let mut eq = EqualizerSettings::default();
+        eq.enabled = true;
+        let mut applied = Vec::new();
+        let mut now = t0;
+        // 100 pointer moves at 4 ms spacing (250 Hz drag over ~0.4 s), each changing preamp.
+        for step in 0..100 {
+            let unit = step as f32 / 99.0;
+            eq.set_preamp_db(-20.0 + unit * 40.0);
+            gate.mark(now);
+            if gate.take_due(now) {
+                applied.push(eq.preamp);
+            }
+            now += Duration::from_millis(4);
+        }
+        // 70 ms window over ~400 ms => ~5-6 live rewrites instead of 100 af rebuilds.
+        assert!(
+            (5..=6).contains(&applied.len()),
+            "expected coalesced applies, got {} ({applied:?})",
+            applied.len()
+        );
+        // The final pointer value (+20 dB) is still pending and arrives as a trailing apply.
+        assert!(
+            gate.is_pending(),
+            "trailing apply must remain armed after last move"
+        );
+        assert!(gate.take_due(now + Duration::from_millis(LIVE_AUDIO_APPLY_COALESCE_MS)));
+        applied.push(eq.preamp);
+        assert!((applied.last().copied().unwrap() - 20.0).abs() < 0.001);
+        assert!((applied.last().copied().unwrap() - eq.preamp).abs() < 0.001);
+        // Nothing else fires once the drag stopped.
+        assert!(!gate.take_due(now + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn live_audio_gate_arms_once_and_cancels_when_an_immediate_apply_supersedes_it() {
+        let t0 = Instant::now();
+        let mut gate = LiveAudioApplyGate::default();
+        assert!(gate.mark(t0));
+        assert_eq!(
+            gate.due_at(),
+            Some(t0 + Duration::from_millis(LIVE_AUDIO_APPLY_COALESCE_MS))
+        );
+        assert!(!gate.mark(t0 + Duration::from_millis(16)));
+        assert!(!gate.take_due(t0 + Duration::from_millis(LIVE_AUDIO_APPLY_COALESCE_MS - 1)));
+        assert!(gate.is_pending());
+        // A later unrelated immediate apply (e.g. speed/remix toggle) already pushes latest EQ.
+        gate.cancel();
+        assert!(!gate.is_pending());
+        assert!(!gate.take_due(t0 + Duration::from_millis(1_000)));
+        // A new drag re-arms the window from its own first event.
+        let restart = t0 + Duration::from_millis(2_000);
+        assert!(gate.mark(restart));
+        assert!(gate.take_due(restart + Duration::from_millis(LIVE_AUDIO_APPLY_COALESCE_MS)));
+    }
+
+    #[test]
+    fn final_coalesced_preamp_keeps_bands_pitch_and_normalisation_in_the_filter() {
+        let mut playback = playback();
+        playback.normalize_volume = true;
+        playback.pitch_semitones = 2;
+        let mut eq = EqualizerSettings::default();
+        eq.enabled = true;
+        eq.preamp = -1.0;
+        eq.band_amps[0] = 3.5;
+        eq.band_amps[9] = -1.5;
+        // Simulate a drag ending at -4.5 dB; the pending apply reads this final in-memory value.
+        let t0 = Instant::now();
+        let mut gate = LiveAudioApplyGate::default();
+        for i in 0..40 {
+            eq.set_preamp_db(-1.0 - (i as f32 / 39.0) * 3.5);
+            gate.mark(t0 + Duration::from_millis(i * 5));
+        }
+        assert!(gate.take_due(t0 + Duration::from_millis(400)));
+        let filter = build_audio_filter(&playback, &eq, None).expect("effects active");
+        assert!(filter.contains("volume=-4.50dB"), "{filter}");
+        assert!(
+            filter.contains("equalizer=f=31.25:t=q:w=1.0:g=3.50"),
+            "{filter}"
+        );
+        assert!(
+            filter.contains("equalizer=f=16000.00:t=q:w=1.0:g=-1.50"),
+            "{filter}"
+        );
+        assert!(filter.contains("dynaudnorm="), "{filter}");
+        assert!(
+            filter.contains("asetrate="),
+            "pitch chain must survive: {filter}"
+        );
+        // Preamp-only move does not mutate bands or other playback effects.
+        assert_eq!(eq.band_amps[0], 3.5);
+        assert_eq!(eq.band_amps[9], -1.5);
+        assert_eq!(eq.preamp, -4.5);
     }
 
     #[test]

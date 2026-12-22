@@ -20,6 +20,20 @@ fn advance(ms: u64) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
 }
 
+fn dump_ppm(shot: &SharedPixelBuffer<Rgba8Pixel>, name: &str) {
+    let Ok(dir) = std::env::var("AIRA_BG_MIRROR_SNAPSHOT_DIR") else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let w = shot.width() as usize;
+    let h = shot.height() as usize;
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for px in shot.as_slice() {
+        ppm.extend_from_slice(&[px.r, px.g, px.b]);
+    }
+    let _ = std::fs::write(std::path::Path::new(&dir).join(name), ppm);
+}
+
 fn click(ui: &AppWindow, x: f32, y: f32) {
     let pos = LogicalPosition::new(x, y);
     ui.window()
@@ -143,6 +157,7 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
     // Preview shows the left-red / right-blue photo before mirroring (the full-window backdrop
     // also renders the same image behind the settings page, so only scan the preview box).
     let shot = ui.window().take_snapshot().expect("snapshot");
+    dump_ppm(&shot, "settings-mirror-off.ppm");
     let (red_mean, blue_mean, red_n, blue_n) =
         scan_preview(&shot, preview_x0, preview_x1, preview_top, preview_bottom);
     assert!(
@@ -183,6 +198,20 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
         changes.borrow()
     );
 
+    // Host pushes the mirrored frame buffer into the same property the preview consumes; preview
+    // then shows blue left of red (live update without touching other controls). Capture the
+    // snapshot while both switches are on.
+    ui.set_background_image(halves_image(true));
+    advance(260);
+    let shot2 = ui.window().take_snapshot().expect("snapshot mirrored");
+    dump_ppm(&shot2, "settings-mirror-on.ppm");
+    let (red_mean2, blue_mean2, red_n2, blue_n2) =
+        scan_preview(&shot2, preview_x0, preview_x1, preview_top, preview_bottom);
+    assert!(
+        red_n2 > 50 && blue_n2 > 50 && blue_mean2 < red_mean2,
+        "mirrored preview frame should show blue left of red (red={red_n2} blue={blue_n2} red mean x={red_mean2}, blue mean x={blue_mean2})"
+    );
+
     // Turning horizontal back off keeps vertical on.
     toggle_row(&ui, MIRROR_X);
     assert!(!ui.get_background_mirror_x());
@@ -191,18 +220,6 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
         .borrow()
         .iter()
         .any(|(s, v)| s == "background-mirror-x" && v == "false"));
-
-    // Host pushes the mirrored frame buffer into the same property the preview consumes; preview
-    // then shows blue left of red (live update without touching other controls).
-    ui.set_background_image(halves_image(true));
-    advance(260);
-    let shot2 = ui.window().take_snapshot().expect("snapshot mirrored");
-    let (red_mean2, blue_mean2, red_n2, blue_n2) =
-        scan_preview(&shot2, preview_x0, preview_x1, preview_top, preview_bottom);
-    assert!(
-        red_n2 > 50 && blue_n2 > 50 && blue_mean2 < red_mean2,
-        "mirrored preview frame should show blue left of red (red={red_n2} blue={blue_n2} red mean x={red_mean2}, blue mean x={blue_mean2})"
-    );
 
     // The mirror rows are only shown while a custom background is present.
     ui.set_background_image_enabled(false);

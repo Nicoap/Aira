@@ -1109,6 +1109,9 @@ fn main() -> anyhow::Result<()> {
         background_pending_spec: None,
         background_error_reported: None,
         background_save_at: None,
+        live_audio_gate: playback_effects::LiveAudioApplyGate::default(),
+        live_audio_timer: None,
+        eq_save_at: None,
         island_wave_timer: None,
         island_wave_cache: None,
         island_visualizer: VisualFrame::default(),
@@ -1440,6 +1443,24 @@ fn main() -> anyhow::Result<()> {
         );
         background_timer.stop();
     }
+    // Fast timer for coalesced live EQ/preamp applies + debounced settings persistence. Runs only
+    // while a fader drag is pending (20 ms ticks over the 70 ms coalescing window, latest-wins).
+    let live_audio_timer = slint::Timer::default();
+    {
+        let state_timer = Rc::downgrade(&state);
+        live_audio_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                if let Some(state) = state_timer.upgrade() {
+                    let mut st = state.borrow_mut();
+                    st.tick_live_eq_apply();
+                }
+            },
+        );
+        live_audio_timer.stop();
+    }
+    state.borrow_mut().live_audio_timer = Some(live_audio_timer);
     // Fast timer for the Dynamic Island visualizer (~30 fps). Reads the real WASAPI
     // process-loopback analysis of Aira's own audio, drops/blends envelope values and pushes
     // geometry props. Only runs while the island is open, playing and the style is reactive;
@@ -1549,6 +1570,7 @@ fn main() -> anyhow::Result<()> {
         st.persist_queue_state();
         st.save_window_state_now(&ui);
         st.flush_background_save();
+        st.flush_live_eq_apply();
     }
     drop(timer);
     Ok(())
@@ -4359,8 +4381,11 @@ fn install_callbacks(
                 s.settings.equalizer.save_to_custom_slot(slot);
                 let preset = s.settings.equalizer.preset_name.clone();
                 ui.set_eq_preset(preset.into());
-                let _ = s.settings.save(&s.store);
-                s.apply_playback_processing();
+                // Pointer-move callbacks fire at pointer-event speed: persist and rewrite mpv's
+                // full `af` graph are deferred/coalesced (latest-wins, ~70 ms) instead of blocking
+                // the UI and reloading the filter chain on every tick. The final value is always
+                // flushed after the drag pauses, so release ends on the exact slider value.
+                s.schedule_live_eq_apply(Instant::now());
             }
         });
     }
@@ -5951,6 +5976,10 @@ struct AppState {
     /// Debounced persistence for background slider drags (avoids a synchronous SQLite/settings
     /// save on every pointer-move tick, which made size/offset drags stutter).
     background_save_at: Option<Instant>,
+    /// Latest-wins gate/coalescer + debounced save for live EQ/preamp fader drags.
+    live_audio_gate: playback_effects::LiveAudioApplyGate,
+    live_audio_timer: Option<slint::Timer>,
+    eq_save_at: Option<Instant>,
     fade_stage: playback_effects::FadeStage,
     fade_in_started: Option<Instant>,
     last_filter_signature: String,
@@ -14008,6 +14037,9 @@ impl AppState {
     }
 
     fn apply_playback_processing(&mut self) {
+        // Pushing current settings now already includes any pending EQ/preamp edits, so the
+        // coalesced follow-up would be a duplicate `af` rewrite.
+        self.live_audio_gate.cancel();
         if let Some(player) = &self.player {
             apply_player_audio(
                 player,
@@ -14017,6 +14049,60 @@ impl AppState {
                 self.fade_stage,
                 &mut self.last_filter_signature,
             );
+        }
+    }
+
+    /// Record an in-memory EQ/preamp change from a fader callback. Applies are coalesced to one
+    /// latest-wins audio rewrite per `LIVE_AUDIO_APPLY_COALESCE_MS` window, and persistence waits
+    /// for a short quiet period after the last pointer move.
+    fn schedule_live_eq_apply(&mut self, now: Instant) {
+        let armed = self.live_audio_gate.mark(now);
+        self.eq_save_at =
+            Some(now + Duration::from_millis(playback_effects::LIVE_EQ_SAVE_DEBOUNCE_MS));
+        if armed {
+            if let Some(timer) = &self.live_audio_timer {
+                if !timer.running() {
+                    timer.restart();
+                }
+            }
+        }
+    }
+
+    /// Timer tick (20 ms while pending): apply the latest coalesced values once due and save
+    /// settings after the debounce elapses, then stop the timer when both are done.
+    fn tick_live_eq_apply(&mut self) {
+        let now = Instant::now();
+        if self.live_audio_gate.take_due(now) {
+            self.apply_playback_processing();
+        }
+        if let Some(at) = self.eq_save_at {
+            if now >= at {
+                self.eq_save_at = None;
+                let _ = self.settings.save(&self.store);
+            }
+        }
+        if !self.live_audio_gate.is_pending() && self.eq_save_at.is_none() {
+            if let Some(timer) = &self.live_audio_timer {
+                if timer.running() {
+                    timer.stop();
+                }
+            }
+        }
+    }
+
+    /// Flush any pending coalesced EQ apply/save (used on app exit so the last drag value is
+    /// applied and persisted even if the app closes inside the coalescing/debounce window).
+    fn flush_live_eq_apply(&mut self) {
+        if self.live_audio_gate.is_pending() {
+            self.apply_playback_processing();
+        }
+        if self.eq_save_at.take().is_some() {
+            let _ = self.settings.save(&self.store);
+        }
+        if let Some(timer) = &self.live_audio_timer {
+            if timer.running() {
+                timer.stop();
+            }
         }
     }
 
