@@ -439,6 +439,9 @@ msgstr "Создайте плейлист в библиотеке, чтобы д
 msgid "Create account"
 msgstr "Создать аккаунт"
 
+msgid "Create your first playlist to add tracks"
+msgstr "Создайте первый плейлист, чтобы добавлять треки"
+
 msgid "Create an account or add playlists to get personal mixes"
 msgstr "Войдите в аккаунт или добавьте плейлисты, чтобы получать персональные миксы"
 

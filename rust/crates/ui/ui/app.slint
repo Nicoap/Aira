@@ -1204,6 +1204,8 @@ component TrackRow inherits Rectangle {
     in property <CardItem> item;
     in property <int> index: 0;
     in property <bool> show-index: false;
+    // Picker rows disable the trailing like / more affordances instead of rendering dead buttons.
+    in property <bool> show-actions: true;
     in property <bool> liked: false;
     in property <bool> disliked: false;
     callback clicked();
@@ -1218,7 +1220,7 @@ component TrackRow inherits Rectangle {
 
     // Hit layer declared before content so like/more/artist controls above it win.
     ta := TouchArea {
-        x: 0; y: 0; width: max(0px, parent.width - 72px); height: 100%;
+        x: 0; y: 0; width: max(0px, parent.width - (root.show-actions ? 72px : 0px)); height: 100%;
         clicked => { root.clicked(); }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
@@ -1303,7 +1305,7 @@ component TrackRow inherits Rectangle {
                 }
             }
         }
-        Rectangle {
+        if root.show-actions : Rectangle {
             width: 30px; height: 30px;
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
@@ -1315,7 +1317,7 @@ component TrackRow inherits Rectangle {
             }
             like-ta := TouchArea { clicked => { root.like(); } }
         }
-        Rectangle {
+        if root.show-actions : Rectangle {
             width: 30px; height: 30px;
             border-radius: 15px;
             background: more-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
@@ -10538,7 +10540,7 @@ fullscreen => { root.enter-fullscreen(); }
                             horizontal-alignment: center;
                         }
                         Text {
-                            text: @tr("Create a playlist in Library to add tracks");
+                            text: @tr("Create your first playlist to add tracks");
                             color: Theme.on-surface-variant;
                             font-family: "Poppins";
                             font-size: 12px;
@@ -10558,6 +10560,7 @@ fullscreen => { root.enter-fullscreen(); }
                         spacing: 2px;
                         for item[idx] in root.local-playlists : TrackRow {
                             item: item;
+                            show-actions: false;
                             liked: item.liked;
                             disliked: item.disliked;
                             clicked => { root.add-current-to-playlist(idx); }
