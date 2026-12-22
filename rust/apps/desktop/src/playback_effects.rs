@@ -5,14 +5,21 @@
 //! * 10-band equalizer + preamp (existing behaviour)
 //! * `normalize_volume` (dynamic loudness normalisation)
 //! * `skip_silent` (trim leading/inter-track silence)
-//! * `pitch` semitone shift (sample-rate resample + tempo compensation)
+//! * effective pitch shift (manual pitch + remix presets; sample-rate resample + tempo
+//!   compensation)
+//! * remix preset tone/space chains (reverb, 8D/16D auto-pan, low/high-pass, bass, lo-fi, ...)
 //! * DJ-mode low-pass/high-pass sweep during crossfade/fade-in
 //! and computes equal-power fade gains used by `poll_player` when crossfade/AutoMix is enabled.
+//!
+//! Effective speed (manual speed x remix preset speed multipliers) is applied separately through
+//! `MpvPlayer::set_rate`; see [`effective_speed`] and [`crate::remix::compose`].
 //!
 //! Pure string/maths helpers are unit tested without libmpv.
 
 use aira_core::settings::{EqualizerSettings, PlaybackSettings};
 use aira_player::dsp;
+
+use crate::remix;
 
 /// Fallback fade duration for AutoMix when BPM metadata is unavailable.
 pub const AUTOMIX_FALLBACK_MS: u32 = 8000;
@@ -113,6 +120,70 @@ pub fn fade_stage(
     }
 }
 
+/// Effective playback speed applied to mpv: manual speed multiplied by all active remix preset
+/// speed factors and clamped to mpv's `0.25..4.0` rate range.
+pub fn effective_speed(playback: &PlaybackSettings) -> f32 {
+    remix::compose(
+        playback.playback_speed,
+        playback.pitch_semitones,
+        &playback.remix_effects,
+    )
+    .effective_speed
+}
+
+/// Tone/space DSP chain (comma-separated lavfi audio filters) for one remix preset ID.
+///
+/// Speed/pitch contributions are intentionally not here: they are composed numerically by
+/// [`remix::compose`] and applied as mpv `speed` + the asetrate/atempo pitch block. Every preset
+/// that carries tone/space DSP has a deterministic chain of long-standing FFmpeg filters
+/// (`equalizer`, `lowpass`, `highpass`, `aecho`, `apulsator`, `extrastereo`, `tremolo`,
+/// `vibrato`, `acrusher`, `acompressor`, `alimiter`, `volume`). Pure tempo/pitch presets return
+/// an empty string.
+pub fn remix_effect_dsp(id: &str) -> &'static str {
+    match id {
+        // Pure tempo/pitch presets: handled by remix::compose (mpv speed + pitch chain).
+        "slowed" | "super-slowed" | "ultra-slowed" | "sped-up" | "ultra-sped-up" => "",
+        "nightcore" => {
+            "equalizer=f=8000:t=q:w=0.8:g=2.50,equalizer=f=15000:t=q:w=0.8:g=2.00"
+        }
+        "nightcore-plus" => {
+            "equalizer=f=120:t=q:w=1.0:g=2.00,equalizer=f=8000:t=q:w=0.8:g=3.00,equalizer=f=14000:t=q:w=0.8:g=2.00"
+        }
+        "daycore" => "equalizer=f=80:t=q:w=0.9:g=2.00,equalizer=f=10000:t=q:w=0.9:g=-1.50",
+        "daycore-plus" => {
+            "equalizer=f=80:t=q:w=0.9:g=3.00,equalizer=f=12000:t=q:w=0.9:g=-2.00,lowpass=f=14000:poles=2"
+        }
+        "reverb" => "aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15",
+        "8d-audio" => "apulsator=hz=0.125:mode=sine:amount=1:width=1:timing=hz,extrastereo=m=1.6:c=true",
+        "16d-audio" => {
+            "apulsator=hz=0.3:mode=triangle:amount=1:width=0.8:timing=hz,apulsator=hz=0.07:mode=sine:amount=0.5:width=1:timing=hz,extrastereo=m=2.2:c=true,aecho=0.8:0.5:24|48:0.2|0.12"
+        }
+        "chopped-and-screwed" => {
+            "equalizer=f=50:t=q:w=0.9:g=5.00,equalizer=f=120:t=q:w=0.9:g=3.00,lowpass=f=9500:poles=2,tremolo=f=0.55:d=0.12"
+        }
+        "muffled" => "lowpass=f=650:poles=2,equalizer=f=180:t=q:w=1.0:g=2.00",
+        "vaporwave" => {
+            "lowpass=f=5500:poles=2,equalizer=f=70:t=q:w=0.9:g=2.50,equalizer=f=400:t=q:w=1.0:g=-1.50,aecho=0.8:0.5:90|180:0.35|0.22"
+        }
+        "bass-boosted" => {
+            "equalizer=f=45:t=q:w=0.8:g=7.00,equalizer=f=110:t=q:w=0.8:g=4.50,equalizer=f=250:t=q:w=1.0:g=1.50,alimiter=limit=0.95:level=false:attack=5:release=50"
+        }
+        "earrape" => {
+            "volume=9.00dB,acompressor=threshold=0.03:ratio=20:attack=1:release=30:makeup=4.0:knee=1.0,equalizer=f=45:t=q:w=0.9:g=8.00,equalizer=f=6000:t=q:w=0.8:g=4.00,acrusher=bits=5:mix=0.35:mode=log:aa=0.3,alimiter=limit=0.98:level=false:attack=1:release=30"
+        }
+        "lofi" => {
+            "highpass=f=140:poles=2,lowpass=f=3400:poles=2,equalizer=f=300:t=q:w=1.0:g=2.00,vibrato=f=0.35:d=0.07,acrusher=bits=10:mix=0.25:mode=log:aa=0.35,aecho=0.8:0.5:18|36:0.16|0.08"
+        }
+        "underwater" => {
+            "lowpass=f=480:poles=2,equalizer=f=250:t=q:w=1.2:g=2.50,aecho=0.8:0.5:160|320:0.35|0.22,tremolo=f=0.35:d=0.10"
+        }
+        "radio" => {
+            "highpass=f=480:poles=2,lowpass=f=3200:poles=2,equalizer=f=1900:t=q:w=1.2:g=4.00,acompressor=threshold=0.1:ratio=6:attack=5:release=80:makeup=2.0:knee=2.0,volume=2.50dB,alimiter=limit=0.95:level=false:attack=5:release=50"
+        }
+        _ => "",
+    }
+}
+
 /// Build the combined `af` property value (mpv `lavfi=[...]` syntax), or `None` if all effects are
 /// neutral and the filter should be cleared.
 ///
@@ -123,6 +194,11 @@ pub fn build_audio_filter(
     dj: Option<(f32, f32)>,
 ) -> Option<String> {
     let mut filters: Vec<String> = Vec::new();
+    let composition = remix::compose(
+        playback.playback_speed,
+        playback.pitch_semitones,
+        &playback.remix_effects,
+    );
 
     // ---- Equalizer + preamp ----
     if eq.enabled {
@@ -154,10 +230,10 @@ pub fn build_audio_filter(
         );
     }
 
-    // ---- Pitch shift (semitones) ----
-    let semitones = playback.pitch_semitones.clamp(-12, 12);
-    if semitones != 0 {
-        let factor = 2.0_f32.powf(semitones as f32 / 12.0);
+    // ---- Pitch shift (manual pitch + remix presets, in semitones) ----
+    let semitones = composition.effective_pitch;
+    if semitones.abs() > 0.001 {
+        let factor = 2.0_f32.powf(semitones / 12.0);
         let resampled_rate = (48_000.0 * factor).round() as u32;
         let tempo = (1.0 / factor).clamp(0.25, 4.0);
         // Resample to a known rate first so the asetrate shift is deterministic for every source,
@@ -165,6 +241,16 @@ pub fn build_audio_filter(
         filters.push(format!(
             "aformat=sample_rates=48000,asetrate={resampled_rate},aresample=48000,atempo={tempo:.6}"
         ));
+    }
+
+    // ---- Remix preset tone/space chains (catalog order, deterministic) ----
+    for id in &composition.active_ids {
+        for fragment in remix_effect_dsp(id)
+            .split(',')
+            .filter(|fragment| !fragment.is_empty())
+        {
+            filters.push(fragment.to_string());
+        }
     }
 
     // ---- DJ-mode sweep ----
@@ -332,6 +418,297 @@ mod tests {
         assert!((master_gain(0.8, false, FadeStage::None) - 0.8).abs() < 1e-4);
         let g = master_gain(0.5, false, FadeStage::FadeOut { progress: 0.0 });
         assert!((g - 0.5).abs() < 1e-4);
+    }
+
+    fn with_remix(ids: &[&str]) -> PlaybackSettings {
+        let mut p = playback();
+        p.remix_effects = ids.iter().map(|id| id.to_string()).collect();
+        p
+    }
+
+    fn filter_for(p: &PlaybackSettings) -> String {
+        build_audio_filter(p, &EqualizerSettings::default(), None)
+            .expect("active remix preset must produce a filter chain")
+    }
+
+    #[test]
+    fn every_catalog_effect_maps_to_a_valid_lavfi_fragment() {
+        // Every non-empty DSP fragment must use only known, long-standing FFmpeg audio filter
+        // names and balanced/escaped-safe option syntax (no commas/brackets/quotes inside values).
+        const ALLOWED: &[&str] = &[
+            "equalizer",
+            "lowpass",
+            "highpass",
+            "aecho",
+            "apulsator",
+            "extrastereo",
+            "tremolo",
+            "vibrato",
+            "acrusher",
+            "acompressor",
+            "alimiter",
+            "volume",
+        ];
+        let mut dsp_count = 0usize;
+        for effect in remix::REMIX_EFFECTS {
+            let dsp = remix_effect_dsp(effect.id);
+            if dsp.is_empty() {
+                assert!(effect.pitch_semitones.abs() > 0.0 || (effect.speed - 1.0).abs() > 0.0);
+                continue;
+            }
+            dsp_count += 1;
+            for fragment in dsp.split(',') {
+                let name = fragment.split('=').next().unwrap_or("");
+                assert!(
+                    ALLOWED.contains(&name),
+                    "effect {} uses unexpected filter {name:?}",
+                    effect.id
+                );
+                assert_eq!(
+                    fragment.matches('=').count(),
+                    fragment.split(':').count(),
+                    "malformed key:value pairs in {fragment:?}"
+                );
+                assert!(
+                    fragment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "=:._-|".contains(c)),
+                    "unsafe character in {fragment:?}"
+                );
+            }
+        }
+        // 5 pure tempo/pitch presets, 15 presets with tone/space DSP.
+        assert_eq!(dsp_count, 15);
+        assert_eq!(remix_effect_dsp("not-an-effect"), "");
+    }
+
+    #[test]
+    fn tempo_pitch_presets_compose_speed_and_asetrate_chain() {
+        // Slowed: x0.85 speed, -2 semitones.
+        let p = with_remix(&["slowed"]);
+        assert!((effective_speed(&p) - 0.85).abs() < 1e-6);
+        let f = filter_for(&p);
+        assert!(
+            f.starts_with(
+                "lavfi=[aformat=sample_rates=48000,asetrate=42763,aresample=48000,atempo=1.122462]"
+            ),
+            "{f}"
+        );
+        assert!(!f.contains("aecho") && !f.contains("lowpass"));
+
+        let cases: &[(&str, f32, &str, &str)] = &[
+            ("super-slowed", 0.78, "asetrate=40363", "atempo=1.189207"),
+            ("ultra-slowed", 0.68, "asetrate=38098", "atempo=1.259921"),
+            ("sped-up", 1.25, "asetrate=53878", "atempo=0.890899"),
+            ("ultra-sped-up", 1.5, "asetrate=60476", "atempo=0.793701"),
+            ("nightcore", 1.3, "asetrate=57082", "atempo=0.840896"),
+            ("nightcore-plus", 1.5, "asetrate=64072", "atempo=0.749154"),
+            ("daycore", 0.8, "asetrate=40363", "atempo=1.189207"),
+            ("daycore-plus", 0.68, "asetrate=35959", "atempo=1.334840"),
+        ];
+        for (id, speed, rate, tempo) in cases {
+            let p = with_remix(&[id]);
+            assert!(
+                (effective_speed(&p) - speed).abs() < 1e-5,
+                "{id} speed {} != {speed}",
+                effective_speed(&p)
+            );
+            let f = filter_for(&p);
+            assert!(f.contains(rate), "{id}: missing {rate} in {f}");
+            assert!(f.contains(tempo), "{id}: missing {tempo} in {f}");
+        }
+
+        // Tone tilts for the speed family.
+        assert!(
+            filter_for(&with_remix(&["nightcore"])).contains("equalizer=f=8000:t=q:w=0.8:g=2.50")
+        );
+        assert!(filter_for(&with_remix(&["nightcore-plus"]))
+            .contains("equalizer=f=14000:t=q:w=0.8:g=2.00"));
+        assert!(
+            filter_for(&with_remix(&["daycore"])).contains("equalizer=f=10000:t=q:w=0.9:g=-1.50")
+        );
+        assert!(filter_for(&with_remix(&["daycore-plus"])).contains("lowpass=f=14000:poles=2"));
+    }
+
+    #[test]
+    fn space_and_tone_presets_emit_real_dsp_filters() {
+        let reverb = filter_for(&with_remix(&["reverb"]));
+        assert_eq!(
+            reverb,
+            "lavfi=[aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15]"
+        );
+
+        let d8 = filter_for(&with_remix(&["8d-audio"]));
+        assert!(d8.contains("apulsator=hz=0.125:mode=sine:amount=1:width=1:timing=hz"));
+        assert!(d8.contains("extrastereo=m=1.6:c=true"));
+        assert!(!d8.contains("asetrate"));
+
+        let d16 = filter_for(&with_remix(&["16d-audio"]));
+        assert!(d16.contains("apulsator=hz=0.3:mode=triangle:amount=1:width=0.8:timing=hz"));
+        assert!(d16.contains("apulsator=hz=0.07:mode=sine:amount=0.5:width=1:timing=hz"));
+        assert!(d16.contains("extrastereo=m=2.2:c=true"));
+        assert!(d16.contains("aecho=0.8:0.5:24|48:0.2|0.12"));
+
+        let chopped = with_remix(&["chopped-and-screwed"]);
+        assert!((effective_speed(&chopped) - 0.72).abs() < 1e-6);
+        let chopped_f = filter_for(&chopped);
+        assert!(chopped_f.contains("equalizer=f=50:t=q:w=0.9:g=5.00"));
+        assert!(chopped_f.contains("equalizer=f=120:t=q:w=0.9:g=3.00"));
+        assert!(chopped_f.contains("lowpass=f=9500:poles=2"));
+        assert!(chopped_f.contains("tremolo=f=0.55:d=0.12"));
+        assert!(chopped_f.contains("asetrate=40363"), "{chopped_f}");
+
+        let muffled = filter_for(&with_remix(&["muffled"]));
+        assert!(muffled.contains("lowpass=f=650:poles=2"));
+        assert!(muffled.contains("equalizer=f=180:t=q:w=1.0:g=2.00"));
+
+        let vaporwave = with_remix(&["vaporwave"]);
+        assert!((effective_speed(&vaporwave) - 0.8).abs() < 1e-6);
+        let vap_f = filter_for(&vaporwave);
+        assert!(vap_f.contains("asetrate=38098"));
+        assert!(vap_f.contains("lowpass=f=5500:poles=2"));
+        assert!(vap_f.contains("equalizer=f=70:t=q:w=0.9:g=2.50"));
+        assert!(vap_f.contains("aecho=0.8:0.5:90|180:0.35|0.22"));
+
+        let bass = filter_for(&with_remix(&["bass-boosted"]));
+        assert!(bass.contains("equalizer=f=45:t=q:w=0.8:g=7.00"));
+        assert!(bass.contains("equalizer=f=110:t=q:w=0.8:g=4.50"));
+        assert!(bass.contains("equalizer=f=250:t=q:w=1.0:g=1.50"));
+        assert!(bass.contains("alimiter=limit=0.95:level=false:attack=5:release=50"));
+
+        let earrape = filter_for(&with_remix(&["earrape"]));
+        assert!(earrape.contains("volume=9.00dB"));
+        assert!(earrape.contains(
+            "acompressor=threshold=0.03:ratio=20:attack=1:release=30:makeup=4.0:knee=1.0"
+        ));
+        assert!(earrape.contains("acrusher=bits=5:mix=0.35:mode=log:aa=0.3"));
+        assert!(earrape.contains("alimiter=limit=0.98:level=false:attack=1:release=30"));
+
+        let lofi = filter_for(&with_remix(&["lofi"]));
+        assert!(lofi.contains("highpass=f=140:poles=2"));
+        assert!(lofi.contains("lowpass=f=3400:poles=2"));
+        assert!(lofi.contains("vibrato=f=0.35:d=0.07"));
+        assert!(lofi.contains("acrusher=bits=10:mix=0.25:mode=log:aa=0.35"));
+        assert!(lofi.contains("aecho=0.8:0.5:18|36:0.16|0.08"));
+
+        let underwater = filter_for(&with_remix(&["underwater"]));
+        assert!(underwater.contains("lowpass=f=480:poles=2"));
+        assert!(underwater.contains("aecho=0.8:0.5:160|320:0.35|0.22"));
+        assert!(underwater.contains("tremolo=f=0.35:d=0.10"));
+
+        let radio = filter_for(&with_remix(&["radio"]));
+        assert!(radio.contains("highpass=f=480:poles=2"));
+        assert!(radio.contains("lowpass=f=3200:poles=2"));
+        assert!(radio.contains("equalizer=f=1900:t=q:w=1.2:g=4.00"));
+        assert!(radio
+            .contains("acompressor=threshold=0.1:ratio=6:attack=5:release=80:makeup=2.0:knee=2.0"));
+        assert!(radio.contains("alimiter=limit=0.95:level=false:attack=5:release=50"));
+    }
+
+    #[test]
+    fn remix_effects_combine_with_manual_speed_pitch_eq_and_dj_sweep() {
+        let mut p = playback();
+        p.playback_speed = 1.2;
+        p.pitch_semitones = 3;
+        p.remix_effects = vec![
+            "slowed".to_string(),
+            "reverb".to_string(),
+            "8d-audio".to_string(),
+        ];
+        let mut eq = EqualizerSettings::default();
+        eq.enabled = true;
+        eq.preamp = -2.0;
+        eq.band_amps[0] = 4.5;
+        assert!((effective_speed(&p) - 1.2 * 0.85).abs() < 1e-5);
+        let f = build_audio_filter(&p, &eq, Some((0.0, 800.0))).unwrap();
+        assert!(f.starts_with("lavfi=["));
+        assert!(f.ends_with("]"));
+        // EQ/preamp -> effective pitch (3 - 2 = +1 semitone) -> remix chains -> DJ sweep.
+        let pos = |needle: &str| {
+            f.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in {f}"))
+        };
+        assert!(pos("volume=-2.00dB") < pos("equalizer=f=31.25:t=q:w=1.0:g=4.50"));
+        assert!(pos("equalizer=f=31.25:t=q:w=1.0:g=4.50") < pos("asetrate=50854"));
+        assert!(pos("asetrate=50854") < pos("atempo=0.943874"));
+        assert!(pos("atempo=0.943874") < pos("aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15"));
+        assert!(pos("aecho=0.8:0.5:60|120|180|240") < pos("apulsator=hz=0.125"));
+        assert!(pos("apulsator=hz=0.125") < pos("lowpass=f=800.0:poles=2"));
+
+        // Another layered combination: nightcore + bass boost + reverb.
+        let p = with_remix(&["nightcore", "reverb", "bass-boosted"]);
+        let f = filter_for(&p);
+        assert!((effective_speed(&p) - 1.3).abs() < 1e-6);
+        assert!(f.contains("asetrate=57082"));
+        assert!(f.contains("equalizer=f=8000:t=q:w=0.8:g=2.50"));
+        assert!(f.contains("aecho=0.8:0.5:60|120|180|240:0.45|0.32|0.22|0.15"));
+        assert!(f.contains("equalizer=f=45:t=q:w=0.8:g=7.00"));
+        assert!(f.contains("alimiter=limit=0.95:level=false:attack=5:release=50"));
+        // Catalog order keeps reverb before bass boost before limiter.
+        assert!(f.find("aecho").unwrap() < f.find("equalizer=f=45").unwrap());
+        assert!(f.find("equalizer=f=45").unwrap() < f.find("alimiter").unwrap());
+    }
+
+    #[test]
+    fn all_effects_enabled_produce_one_deterministic_valid_chain() {
+        let p = with_remix(
+            &remix::REMIX_EFFECTS
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+        );
+        let f = filter_for(&p);
+        assert!(f.starts_with("lavfi=[") && f.ends_with(']'));
+        for effect in remix::REMIX_EFFECTS {
+            let dsp = remix_effect_dsp(effect.id);
+            for fragment in dsp.split(',').filter(|fragment| !fragment.is_empty()) {
+                assert_eq!(
+                    f.matches(fragment).count(),
+                    1,
+                    "fragment {fragment:?} from {} must appear exactly once",
+                    effect.id
+                );
+            }
+        }
+        // Only one pitch block even with many speed presets active.
+        assert_eq!(f.matches("asetrate=").count(), 1);
+        // Product of all speed factors = 0.516511; pitch sum = -9 semitones (within range).
+        let comp = remix::compose(1.0, 0, &p.remix_effects);
+        assert!((comp.effective_speed - 0.516511).abs() < 1e-4);
+        assert!((comp.effective_pitch + 9.0).abs() < 1e-5);
+        assert!(!comp.clipped_speed && !comp.clipped_pitch);
+        assert!(f.contains("asetrate=28541") && f.contains("atempo=1.681793"));
+        assert_eq!(comp.active_count, 20);
+    }
+
+    #[test]
+    fn remix_clamps_combined_pitch_and_speed_and_ignores_unknown_ids() {
+        let mut p = with_remix(&["nightcore-plus", "ultra-sped-up"]);
+        p.playback_speed = 2.0;
+        p.pitch_semitones = 12;
+        assert_eq!(effective_speed(&p), remix::MAX_EFFECTIVE_SPEED);
+        let f = filter_for(&p);
+        assert!(f.contains("asetrate=96000"));
+        assert!(f.contains("atempo=0.500000"));
+
+        let mut p = with_remix(&["slowed"]);
+        p.playback_speed = 0.2;
+        p.pitch_semitones = -12;
+        assert_eq!(effective_speed(&p), remix::MIN_EFFECTIVE_SPEED);
+        let f = filter_for(&p);
+        assert!(f.contains("asetrate=24000"));
+        assert!(f.contains("atempo=2.000000"));
+
+        // Unknown / duplicate IDs are ignored (no crash, no double-applied speed).
+        let p = with_remix(&["made-up", "reverb", "reverb"]);
+        assert_eq!(effective_speed(&p), 1.0);
+        let f = filter_for(&p);
+        assert_eq!(f.matches("aecho").count(), 1);
+        assert_eq!(
+            build_audio_filter(&with_remix(&["bogus"]), &EqualizerSettings::default(), None),
+            None
+        );
+        assert_eq!(effective_speed(&with_remix(&["bogus"])), 1.0);
     }
 
     #[test]

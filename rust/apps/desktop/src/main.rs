@@ -5,6 +5,7 @@ mod browser_login;
 mod localization;
 mod playback_effects;
 mod platform_win;
+mod remix;
 mod video_surface;
 
 use std::cell::RefCell;
@@ -52,7 +53,7 @@ use video_surface::VideoRect;
 use aira_ui::{
     island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
     GenreChip, HomeRowItem, IslandWindow,
-    LyricLineItem, LyricWordItem, TrayPopupWindow,
+    LyricLineItem, LyricWordItem, RemixEffectItem, TrayPopupWindow,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -143,6 +144,18 @@ fn playback_speed_label(speed: f32) -> String {
         1.0
     };
     format!("x{speed:.1}")
+}
+
+/// Map a normalized 0..1 speed slider position onto the persisted base speed (0.2x..2.0x,
+/// quantised to 0.05x steps so the value stays readable and matches the stepper's 0.1x steps).
+fn playback_speed_from_unit(value: f32) -> f32 {
+    let v = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let raw = MIN_PLAYBACK_SPEED + v * (MAX_PLAYBACK_SPEED - MIN_PLAYBACK_SPEED);
+    ((raw * 20.0).round() / 20.0).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
 }
 
 /// Apply a whole-semitone pitch step, clamped to -12..+12.
@@ -556,7 +569,8 @@ fn apply_player_audio(
         let _ = player.set_audio_filter(&signature);
         *last_signature = signature;
     }
-    let _ = player.set_rate(settings.playback.playback_speed as f64);
+    // Manual base speed multiplied by all active remix preset factors (clamped 0.25..4.0).
+    let _ = player.set_rate(playback_effects::effective_speed(&settings.playback) as f64);
     let gain = playback_effects::master_gain(volume, muted, stage);
     let _ = player.set_volume((gain * 100.0) as f64);
     let _ = player.set_mute(muted);
@@ -1598,8 +1612,6 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_crossfade_dj_mode(settings.playback.crossfade_dj_mode);
     ui.set_normalize_volume(settings.playback.normalize_volume);
     ui.set_skip_silent(settings.playback.skip_silent);
-    ui.set_pitch_semitones(settings.playback.pitch_semitones.to_string().into());
-    ui.set_playback_speed_label(playback_speed_label(settings.playback.playback_speed).into());
     ui.set_crossfade_duration(
         if settings.playback.crossfade_duration_ms == 0 || settings.playback.automix_enabled {
             "Auto".to_string()
@@ -1673,6 +1685,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_eq_band8(eq_to_unit(eq.band_amps[7]));
     ui.set_eq_band9(eq_to_unit(eq.band_amps[8]));
     ui.set_eq_band10(eq_to_unit(eq.band_amps[9]));
+    sync_remix_to_ui(ui, settings);
     ui.set_app_fullscreen(false);
     ui.set_listenbrainz_enabled(settings.scrobbling.listen_brainz.enabled);
     ui.set_listenbrainz_token(settings.scrobbling.listen_brainz.token.clone().into());
@@ -1680,6 +1693,56 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_lastfm_connected(!settings.scrobbling.last_fm.session_key.is_empty());
     ui.set_lastfm_username(settings.scrobbling.last_fm.username.clone().into());
     ui.set_show_login(false);
+}
+
+/// Push the combined speed/pitch state and the localized remix chip models into the UI.
+///
+/// Effective values are manual base composed with all enabled presets (`remix::compose`), so the
+/// sheet always shows what the host actually sends to mpv (`set_rate` + asetrate/atempo chain).
+fn sync_remix_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    let comp = remix::compose(
+        settings.playback.playback_speed,
+        settings.playback.pitch_semitones,
+        &settings.playback.remix_effects,
+    );
+    let speed_label = remix::effective_speed_label(comp.effective_speed);
+    ui.set_playback_speed_label(speed_label.clone().into());
+    ui.set_effective_speed_label(speed_label.into());
+    ui.set_effective_pitch_label(remix::effective_pitch_label(comp.effective_pitch).into());
+    ui.set_base_speed(comp.base_speed);
+    ui.set_base_pitch(comp.base_pitch as f32);
+    ui.set_base_speed_label(playback_speed_label(comp.base_speed).into());
+    ui.set_pitch_semitones(comp.base_pitch.to_string().into());
+    ui.set_remix_active_count(comp.active_count as i32);
+
+    let lang = settings.content.language.as_str();
+    let items = |group: remix::RemixGroup| -> Vec<RemixEffectItem> {
+        remix::REMIX_EFFECTS
+            .iter()
+            .filter(|effect| effect.group == group)
+            .map(|effect| RemixEffectItem {
+                id: effect.id.into(),
+                label: remix::effect_label(effect, lang).into(),
+                active: comp.active_ids.iter().any(|id| *id == effect.id),
+            })
+            .collect()
+    };
+    ui.set_remix_speed_effects(model_rc(items(remix::RemixGroup::Speed)));
+    ui.set_remix_tone_effects(model_rc(items(remix::RemixGroup::SpaceAndTone)));
+    let names: Vec<&str> = comp
+        .active_ids
+        .iter()
+        .filter_map(|id| remix::find(id))
+        .map(|effect| remix::effect_label(effect, lang))
+        .collect();
+    ui.set_remix_active_names(
+        if names.is_empty() {
+            String::new()
+        } else {
+            names.join(" · ")
+        }
+        .into(),
+    );
 }
 
 fn open_external_url(url: &str) {
@@ -3788,6 +3851,12 @@ fn install_callbacks(
         ui.on_eq_value_changed(move |field, value| {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                // Moving a band/preamp fader is an explicit equalizer change: auto-enable it so
+                // the user hears the adjustment immediately instead of a silent dimmed control.
+                if !s.settings.equalizer.enabled {
+                    s.settings.equalizer.enabled = true;
+                    ui.set_eq_enabled(true);
+                }
                 let db = value.clamp(0.0, 1.0) * 40.0 - 20.0;
                 let name = field.as_str();
                 if name == "preamp" {
@@ -4145,7 +4214,20 @@ fn install_callbacks(
                 s.settings.playback.playback_speed = next;
                 s.apply_playback_processing();
                 let _ = s.settings.save(&s.store);
-                ui.set_playback_speed_label(playback_speed_label(next).into());
+                sync_remix_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_speed_set(move |value| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.settings.playback.playback_speed = playback_speed_from_unit(value);
+                s.apply_playback_processing();
+                let _ = s.settings.save(&s.store);
+                sync_remix_to_ui(&ui, &s.settings);
             }
         });
     }
@@ -4159,7 +4241,56 @@ fn install_callbacks(
                 s.settings.playback.pitch_semitones = next;
                 s.apply_playback_processing();
                 let _ = s.settings.save(&s.store);
-                ui.set_pitch_semitones(next.to_string().into());
+                sync_remix_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_pitch_set(move |value| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let next = if value.is_finite() {
+                    (value.round() as i32).clamp(-12, 12)
+                } else {
+                    0
+                };
+                s.settings.playback.pitch_semitones = next;
+                s.apply_playback_processing();
+                let _ = s.settings.save(&s.store);
+                sync_remix_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_toggle_remix_effect(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let mut enabled = s.settings.playback.remix_effects.clone();
+                if remix::toggle_effect(&mut enabled, id.as_str()) {
+                    s.settings.playback.remix_effects = enabled;
+                    s.apply_playback_processing();
+                    let _ = s.settings.save(&s.store);
+                    sync_remix_to_ui(&ui, &s.settings);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_clear_remix_effects(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if !s.settings.playback.remix_effects.is_empty() {
+                    s.settings.playback.remix_effects.clear();
+                    s.apply_playback_processing();
+                    let _ = s.settings.save(&s.store);
+                    sync_remix_to_ui(&ui, &s.settings);
+                }
             }
         });
     }
@@ -4169,12 +4300,17 @@ fn install_callbacks(
         ui.on_reset_speed_pitch(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                // Header Reset neutralises the whole popover: manual speed/pitch, every remix
+                // preset and the equalizer (flat, disabled). The EQ section also has its own
+                // per-section reset via `eq-reset`.
                 s.settings.playback.playback_speed = 1.0;
                 s.settings.playback.pitch_semitones = 0;
+                s.settings.playback.remix_effects.clear();
+                s.settings.equalizer.enabled = false;
+                s.settings.equalizer.apply_preset("Flat");
                 s.apply_playback_processing();
                 let _ = s.settings.save(&s.store);
-                ui.set_playback_speed_label(playback_speed_label(1.0).into());
-                ui.set_pitch_semitones("0".into());
+                sync_settings_to_ui(&ui, &s.settings);
             }
         });
     }
@@ -6682,6 +6818,10 @@ impl AppState {
                         }
                     }
                 }
+                // Selecting an EQ preset from the popover should be audible right away, so turn
+                // the equalizer on automatically when it was disabled.
+                self.settings.equalizer.enabled = true;
+                ui.set_eq_enabled(true);
                 let eq = &self.settings.equalizer;
                 ui.set_eq_preset(if eq.preset_name.is_empty() {
                     "Flat".to_string()
@@ -14552,6 +14692,22 @@ mod tests {
         assert_eq!(adjusted_pitch_semitones(-12, -1), -12);
         assert_eq!(adjusted_pitch_semitones(12, 1), 12);
         assert_eq!(adjusted_pitch_semitones(3, -5), -2);
+
+        // Slider mapping (normalized 0..1 -> 0.2x..2.0x in 0.05 steps).
+        assert_eq!(playback_speed_from_unit(-1.0), 0.2);
+        assert_eq!(playback_speed_from_unit(0.0), 0.2);
+        assert_eq!(playback_speed_from_unit(0.5), 1.1);
+        assert_eq!(playback_speed_from_unit(1.0), 2.0);
+        assert_eq!(playback_speed_from_unit(9.0), 2.0);
+        assert_eq!(playback_speed_from_unit(f32::NAN), 1.1);
+        assert_eq!(playback_speed_from_unit(0.25), 0.65);
+        assert_eq!(playback_speed_from_unit(0.1), 0.4);
+        // Every slider position lands on a 0.05x grid inside the base range.
+        for step in 0..=100 {
+            let speed = playback_speed_from_unit(step as f32 / 100.0);
+            assert!((MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED).contains(&speed));
+            assert!(((speed * 20.0).round() - speed * 20.0).abs() < 1e-4);
+        }
     }
 
     #[test]
