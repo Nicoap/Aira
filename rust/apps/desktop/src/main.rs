@@ -76,6 +76,10 @@ const RECENT_PAGE_SIZE: usize = 20;
 /// Maximum YouTube Music Home / Explore shelves rendered as horizontal rows.
 const MAX_HOME_ROWS: usize = 16;
 const MAX_EXPLORE_ROWS: usize = 12;
+/// Decoded artwork events drained per UI tick; keeps bursts from blocking input/render.
+const IMAGE_EVENTS_PER_TICK: usize = 16;
+/// Maximum UI-thread time spent applying artwork events per 100 ms tick.
+const IMAGE_EVENT_BUDGET_MS: u64 = 6;
 
 fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
@@ -116,6 +120,17 @@ fn now_track_id_matches(now_track_id: &str, track_id: &str) -> bool {
 /// Rating flags shown by rows/queues for a track (`Like`, `Dislike`, `None`).
 fn track_rating_flags(store: &Store, track_id: &str) -> (bool, bool) {
     (store.is_liked(track_id), store.is_disliked(track_id))
+}
+
+fn rating_flags_from_map(
+    ratings: &HashMap<String, LikeStatus>,
+    track_id: &str,
+) -> (bool, bool) {
+    match ratings.get(track_id).copied().unwrap_or(LikeStatus::None) {
+        LikeStatus::Like => (true, false),
+        LikeStatus::Dislike => (false, true),
+        LikeStatus::None => (false, false),
+    }
 }
 
 /// Playback speed bounds shared by the speed/pitch sheet (old sheet clamps 0.2x–2.0x in 0.1 steps).
@@ -777,18 +792,20 @@ fn main() -> anyhow::Result<()> {
     }
 
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
+    let (image_event_tx, image_event_rx) = mpsc::channel::<ImageEvent>();
     let image_queue = Arc::new(ImageQueue::default());
     let image_proxy = Arc::new(Mutex::new(
         network::proxy_url(&settings.network).ok().flatten(),
     ));
     for n in 0..IMAGE_WORKER_THREADS {
         let queue = image_queue.clone();
-        let tx = event_tx.clone();
+        let tx = image_event_tx.clone();
         let proxy = image_proxy.clone();
         let _ = std::thread::Builder::new()
             .name(format!("aira-image-{n}"))
             .spawn(move || image_worker(queue, tx, proxy));
     }
+    drop(image_event_tx);
 
     let platform_window = match platform_win::MessageWindow::new({
         let tx = event_tx.clone();
@@ -896,6 +913,15 @@ fn main() -> anyhow::Result<()> {
         settings.content.language.clone(),
         settings.content.location.clone(),
     );
+    let lyrics_cache_bytes = store
+        .lyrics_cache_stats()
+        .map(|(_, bytes)| bytes.max(0) as u64)
+        .unwrap_or(0);
+    let (bg_request_tx, bg_request_rx) = mpsc::channel::<background::BackgroundRequest>();
+    let (bg_response_tx, bg_response_rx) = mpsc::channel::<background::BackgroundResponse>();
+    let _ = std::thread::Builder::new()
+        .name("aira-background".into())
+        .spawn(move || background::run_worker(bg_request_rx, bg_response_tx));
     let state = Rc::new(RefCell::new(AppState {
         last_window_observed: None,
         window_dirty_since: None,
@@ -924,6 +950,16 @@ fn main() -> anyhow::Result<()> {
         _hotkeys: hotkeys,
         background: background::BackgroundState::default(),
         background_dirty_at: None,
+        background_timer: None,
+        background_tx: Some(bg_request_tx),
+        background_seq: 0,
+        background_pending_spec: None,
+        background_error_reported: None,
+        island_wave_timer: None,
+        island_wave_cache: None,
+        lyrics_cache_bytes,
+        cache_ui_dirty: false,
+        recorded_queue_albums: HashSet::new(),
         fade_stage: playback_effects::FadeStage::None,
         fade_in_started: None,
         last_filter_signature: String::new(),
@@ -1182,6 +1218,28 @@ fn main() -> anyhow::Result<()> {
                     while let Ok(event) = event_rx.try_recv() {
                         st.handle_event(&ui, event);
                     }
+                    // Artwork arrives concurrently from several workers; apply a bounded
+                    // batch per tick so a Home/Search cover burst cannot monopolise the
+                    // UI thread for hundreds of milliseconds.
+                    let image_started = Instant::now();
+                    let mut applied = 0usize;
+                    while applied < IMAGE_EVENTS_PER_TICK {
+                        match image_event_rx.try_recv() {
+                            Ok(event) => {
+                                st.handle_image_event(&ui, event);
+                                applied += 1;
+                                if image_started.elapsed()
+                                    >= Duration::from_millis(IMAGE_EVENT_BUDGET_MS)
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    while let Ok(response) = bg_response_rx.try_recv() {
+                        st.handle_background_response(&ui, response);
+                    }
                     st.poll_player(&ui);
                     st.tick_integrations(&ui);
                 }
@@ -1189,36 +1247,47 @@ fn main() -> anyhow::Result<()> {
         );
     }
     // Dedicated fast timer for the animated background so GIF delays (20-100 ms) are honoured
-    // without polling player/integrations at 60 Hz. `tick_background` itself pauses when the
-    // window is hidden/minimised and applies brightness/blur only after the debounce.
+    // without polling player/integrations at 60 Hz. It stays stopped while no animated
+    // background is loaded or the window is hidden/minimised; main tick re-evaluates.
     let background_timer = slint::Timer::default();
     {
-        let state_timer = state.clone();
+        let state_timer = Rc::downgrade(&state);
         let ui_weak = ui.as_weak();
         background_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(16),
             move || {
-                if let Some(ui) = ui_weak.upgrade() {
-                    let mut st = state_timer.borrow_mut();
+                if let (Some(ui), Some(state)) = (ui_weak.upgrade(), state_timer.upgrade()) {
+                    let mut st = state.borrow_mut();
                     st.tick_background(&ui);
+                    st.sync_background_timer(&ui);
                 }
             },
         );
+        background_timer.stop();
     }
     // Fast timer for the Dynamic Island bottom waveform so its synthetic playback phase
     // advances smoothly (~25 fps, close to Kotlin AudioVisualizer's 28 ms capture loop) while
-    // the rest of the player UI stays on the 100 ms integration tick.
+    // the rest of the player UI stays on the 100 ms integration tick. Only runs while the
+    // island is open and playing; stopped otherwise.
     let island_wave_timer = slint::Timer::default();
     {
-        let state_timer = state.clone();
+        let state_timer = Rc::downgrade(&state);
         island_wave_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(40),
             move || {
-                state_timer.borrow_mut().tick_island_wave();
+                if let Some(state) = state_timer.upgrade() {
+                    state.borrow_mut().tick_island_wave();
+                }
             },
         );
+        island_wave_timer.stop();
+    }
+    {
+        let mut st = state.borrow_mut();
+        st.background_timer = Some(background_timer);
+        st.island_wave_timer = Some(island_wave_timer);
     }
 
     if !startup_silent {
@@ -1280,7 +1349,6 @@ fn main() -> anyhow::Result<()> {
         st.persist_queue_state();
         st.save_window_state_now(&ui);
     }
-    drop(background_timer);
     drop(timer);
     Ok(())
 }
@@ -3509,9 +3577,9 @@ fn install_callbacks(
         ui.on_nav_statistics(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                s.current_page = "statistics".into();
                 ui.set_active_page("statistics".into());
                 s.refresh_library(&ui);
-                s.refresh_statistics(&ui);
             }
         });
     }
@@ -4386,15 +4454,6 @@ enum UiEvent {
         track: Track,
         result: Result<ResolvedMedia, String>,
     },
-    Image {
-        key: String,
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
-    },
-    ImageFailed {
-        key: String,
-    },
     SkipSegments {
         seq: u64,
         result: Result<Vec<SkipSegment>, String>,
@@ -4873,9 +4932,24 @@ fn fetch_image_job(
     }
 }
 
+/// Decoded artwork delivered off the UI thread. Building the `slint::Image`
+/// (and accent sampling for priority art) on the worker avoids copying/building
+/// on the UI event loop for every cover in a Home/Search burst.
+enum ImageEvent {
+    Loaded {
+        key: String,
+        buffer: SharedPixelBuffer<Rgba8Pixel>,
+        bytes: usize,
+        glow: Option<Rgba>,
+    },
+    Failed {
+        key: String,
+    },
+}
+
 fn image_worker(
     queue: Arc<ImageQueue>,
-    tx: Sender<UiEvent>,
+    tx: Sender<ImageEvent>,
     proxy_url: Arc<Mutex<Option<String>>>,
 ) {
     let mut current_proxy: Option<String> = None;
@@ -4889,22 +4963,32 @@ fn image_worker(
             current_proxy = wanted;
         }
         let Some(client) = client.as_ref() else {
-            let _ = tx.send(UiEvent::ImageFailed { key: job.key });
+            let _ = tx.send(ImageEvent::Failed { key: job.key });
             continue;
         };
         let event = match fetch_image_job(client, &job) {
-            Ok((width, height, pixels)) => UiEvent::Image {
-                key: job.key,
-                width,
-                height,
-                pixels,
-            },
+            Ok((width, height, pixels)) => {
+                let glow = if job.priority <= 1 {
+                    accent_from_pixels(&pixels)
+                } else {
+                    None
+                };
+                let bytes = pixels.len();
+                let buffer =
+                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+                ImageEvent::Loaded {
+                    key: job.key,
+                    buffer,
+                    bytes,
+                    glow,
+                }
+            }
             Err(err) => {
                 eprintln!(
                     "[image] failed to load {} image: {err:#}",
                     if job.avatar { "avatar" } else { "artwork" }
                 );
-                UiEvent::ImageFailed { key: job.key }
+                ImageEvent::Failed { key: job.key }
             }
         };
         if tx.send(event).is_err() {
@@ -4968,6 +5052,9 @@ struct CardList {
     entries: Vec<Card>,
     keys: Vec<Option<String>>,
     covers: Vec<Image>,
+    /// Map from artwork cache key to row indices so a decoded cover updates only the
+    /// matching rows instead of scanning every list (and every queue row) linearly.
+    key_index: HashMap<String, Vec<usize>>,
 }
 
 impl CardList {
@@ -4977,6 +5064,7 @@ impl CardList {
             entries: Vec::new(),
             keys: Vec::new(),
             covers: Vec::new(),
+            key_index: HashMap::new(),
         }
     }
 
@@ -5012,50 +5100,42 @@ impl CardList {
         self.covers = covers;
         self.entries = cards;
         self.keys = keys;
+        self.key_index.clear();
+        for (i, key) in self.keys.iter().enumerate() {
+            if let Some(key) = key {
+                self.key_index.entry(key.clone()).or_default().push(i);
+            }
+        }
         self.model.set_vec(items);
     }
 
     fn apply_image(&mut self, key: &str, image: &Image) -> bool {
+        let Some(indices) = self.key_index.get(key).cloned() else {
+            return false;
+        };
         let mut changed = false;
-        for i in 0..self.keys.len() {
-            if self.keys[i].as_deref() == Some(key) {
-                self.covers[i] = image.clone();
-                if let Some(card) = self.entries.get(i) {
-                    let item = CardItem {
-                        id: card.key.clone().into(),
-                        title: card.title.clone().into(),
-                        subtitle: card.subtitle.clone().into(),
-                        artists: card
-                            .track
-                            .as_ref()
-                            .map(|t| t.artists.clone())
-                            .unwrap_or_else(|| {
-                                self.model
-                                    .row_data(i)
-                                    .map(|old| old.artists.to_string())
-                                    .unwrap_or_default()
-                            })
-                            .into(),
-                        cover: image.clone(),
-                        is_round: card.round,
-                        liked: self.model.row_data(i).map(|old| old.liked).unwrap_or(false),
-                        disliked: self.model.row_data(i).map(|old| old.disliked).unwrap_or(false),
-                    };
-                    self.model.set_row_data(i, item);
-                    changed = true;
-                }
+        for i in indices {
+            if i >= self.covers.len() {
+                continue;
+            }
+            self.covers[i] = image.clone();
+            if let Some(mut item) = self.model.row_data(i) {
+                item.cover = image.clone();
+                self.model.set_row_data(i, item);
+                changed = true;
             }
         }
         changed
     }
 
-    /// Refresh the heart/rating flag of every track card from the local rating store.
-    fn sync_liked_from_store(&mut self, store: &Store) {
+    /// Refresh the heart/rating flag of every track card from a snapshot taken once per
+    /// refresh instead of issuing two SQLite point queries per card on the UI thread.
+    fn sync_liked_from_ratings(&mut self, ratings: &HashMap<String, LikeStatus>) {
         for (i, card) in self.entries.iter().enumerate() {
             if card.kind != CardKind::Track {
                 continue;
             }
-            let (liked, disliked) = track_rating_flags(store, &card.id);
+            let (liked, disliked) = rating_flags_from_map(ratings, &card.id);
             if let Some(mut item) = self.model.row_data(i) {
                 if item.liked != liked || item.disliked != disliked {
                     item.liked = liked;
@@ -5239,6 +5319,16 @@ struct AppState {
     _hotkeys: Option<platform_win::HotkeyManager>,
     background: background::BackgroundState,
     background_dirty_at: Option<Instant>,
+    background_timer: Option<slint::Timer>,
+    background_tx: Option<Sender<background::BackgroundRequest>>,
+    background_seq: u64,
+    background_pending_spec: Option<(String, f32, f32)>,
+    background_error_reported: Option<String>,
+    island_wave_timer: Option<slint::Timer>,
+    island_wave_cache: Option<(u32, bool, bool)>,
+    lyrics_cache_bytes: u64,
+    cache_ui_dirty: bool,
+    recorded_queue_albums: HashSet<String>,
     fade_stage: playback_effects::FadeStage,
     fade_in_started: Option<Instant>,
     last_filter_signature: String,
@@ -5851,6 +5941,9 @@ impl AppState {
     }
 
     fn sync_island(&mut self) {
+        if !self.island_open {
+            return;
+        }
         let Some(island) = self.island.clone() else {
             return;
         };
@@ -5882,8 +5975,9 @@ impl AppState {
         if let Some(track) = &self.current_track {
             island.set_track_title(track.title.clone().into());
             island.set_track_subtitle(track.artists.clone().into());
-            island.set_liked(self.store.is_liked(&track.id));
-            island.set_disliked(self.store.is_disliked(&track.id));
+            let rating = self.store.rating_of(&track.id);
+            island.set_liked(rating == LikeStatus::Like);
+            island.set_disliked(rating == LikeStatus::Dislike);
         } else {
             island.set_track_title("Aira".into());
             island.set_track_subtitle("".into());
@@ -5911,7 +6005,12 @@ impl AppState {
     }
 
     /// Update the compact/expanded bottom-edge waveform polylines from the current phase.
-    fn push_island_wave(&self, island: &IslandWindow, playing: bool, has_track: bool) {
+    fn push_island_wave(&mut self, island: &IslandWindow, playing: bool, has_track: bool) {
+        let wave_key = (self.island_wave_phase.to_bits(), playing, has_track);
+        if self.island_wave_cache == Some(wave_key) {
+            return;
+        }
+        self.island_wave_cache = Some(wave_key);
         island.set_silhouette_path_compact(
             island_silhouette_path(
                 ISLAND_COMPACT_WIDTH,
@@ -5967,34 +6066,124 @@ impl AppState {
         }
     }
 
+    /// Request the background be decoded/processed on the dedicated worker thread. The
+    /// Slint transforms (fit/scale/offset/opacity) update immediately; the decoded frames
+    /// arrive later via `handle_background_response`, so slider drags never block the UI.
     fn reload_background(&mut self, ui: &AppWindow) {
-        let previous_error = self.background.error.clone();
-        let _ = self.background.apply(&self.settings.appearance);
+        let path = self.settings.appearance.background_image.trim().to_string();
+        if path.is_empty() {
+            self.background_seq = self.background_seq.wrapping_add(1);
+            self.background_pending_spec = None;
+            self.background_error_reported = None;
+            self.background.clear();
+            sync_background_to_ui(ui, &self.settings, &self.background);
+            self.sync_background_timer(ui);
+            return;
+        }
+        let brightness = self.settings.appearance.background_brightness.clamp(0.25, 1.75);
+        let blur = self.settings.appearance.background_blur.clamp(0.0, 40.0);
+        let spec = (path.clone(), brightness, blur);
         sync_background_to_ui(ui, &self.settings, &self.background);
-        if self.background.error.is_some() && self.background.error != previous_error {
-            let lang = &self.settings.content.language;
-            let headline = localization::host_text(lang, "background_load_error");
-            ui.set_status_text(
-                format!("{headline}: {}", self.background.error.as_deref().unwrap_or(""))
-                    .into(),
-            );
+        if self.background_pending_spec.as_ref() == Some(&spec) {
+            return;
+        }
+        self.background_pending_spec = Some(spec);
+        self.background_seq = self.background_seq.wrapping_add(1);
+        let seq = self.background_seq;
+        if let Some(tx) = &self.background_tx {
+            let _ = tx.send(background::BackgroundRequest {
+                seq,
+                path,
+                brightness,
+                blur,
+            });
+        }
+    }
+
+    fn handle_background_response(
+        &mut self,
+        ui: &AppWindow,
+        response: background::BackgroundResponse,
+    ) {
+        if response.seq != self.background_seq {
+            return;
+        }
+        self.background_pending_spec = None;
+        match response.result {
+            Ok(processed) => {
+                self.background_error_reported = None;
+                // Wrapping pixel buffers into Slint images is cheap on the UI thread; the
+                // expensive decode/blur happened on the background worker.
+                let frames: Vec<background::BackgroundFrame> = processed
+                    .frames
+                    .into_iter()
+                    .map(|frame| background::BackgroundFrame {
+                        image: Image::from_rgba8(frame.buffer),
+                        delay: frame.delay,
+                    })
+                    .collect();
+                self.background.install_loaded(
+                    response.path,
+                    response.params,
+                    frames,
+                    processed.aspect,
+                    processed.animated,
+                );
+                sync_background_to_ui(ui, &self.settings, &self.background);
+                self.sync_background_timer(ui);
+            }
+            Err(error) => {
+                eprintln!("[background] failed to load {}: {error}", response.path);
+                self.background.install_error(response.path, error.clone());
+                sync_background_to_ui(ui, &self.settings, &self.background);
+                self.sync_background_timer(ui);
+                if self.background_error_reported.as_deref() != Some(error.as_str()) {
+                    self.background_error_reported = Some(error.clone());
+                    let lang = &self.settings.content.language;
+                    let headline = localization::host_text(lang, "background_load_error");
+                    ui.set_status_text(format!("{headline}: {error}").into());
+                }
+            }
+        }
+    }
+
+    fn sync_background_timer(&mut self, ui: &AppWindow) {
+        let should_run = if self.background.should_animate() {
+            main_window_native_visible(ui) && !ui.window().is_minimized()
+        } else {
+            false
+        };
+        if let Some(timer) = &self.background_timer {
+            if should_run {
+                if !timer.running() {
+                    timer.restart();
+                }
+            } else if timer.running() {
+                timer.stop();
+            }
+        }
+    }
+
+    fn sync_island_wave_timer(&mut self) {
+        let playing = island_playing(self.last_is_playing, self.current_track.is_some());
+        let should_run = self.island_open && playing;
+        if let Some(timer) = &self.island_wave_timer {
+            if should_run {
+                if !timer.running() {
+                    timer.restart();
+                }
+            } else if timer.running() {
+                timer.stop();
+            }
         }
     }
 
     fn tick_background(&mut self, ui: &AppWindow) {
-        let now = Instant::now();
-        if let Some(at) = self.background_dirty_at {
-            if now >= at {
-                self.background_dirty_at = None;
-                self.reload_background(ui);
-                return;
-            }
-        }
         // Pause GIF animation while the main window is hidden to tray or minimised.
         if !main_window_native_visible(ui) || ui.window().is_minimized() {
             return;
         }
-        if let background::TickResult::Frame(image) = self.background.tick(now) {
+        if let background::TickResult::Frame(image) = self.background.tick(Instant::now()) {
             ui.set_background_image(image);
         }
     }
@@ -6260,6 +6449,7 @@ impl AppState {
             let _ = island.show();
             reposition_island(&island, false);
         }
+        self.sync_island_wave_timer();
     }
 
     fn handle_setting_changed(&mut self, ui: &AppWindow, section: &str, value: &str) {
@@ -7425,41 +7615,112 @@ impl AppState {
     }
 
     fn refresh_all_rating_marks(&mut self) {
-        let store = &self.store;
-        self.quick.sync_liked_from_store(store);
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        self.quick.sync_liked_from_ratings(&ratings);
         for row in &mut self.rows {
-            row.sync_liked_from_store(store);
+            row.sync_liked_from_ratings(&ratings);
         }
         for row in &mut self.explore_rows {
-            row.sync_liked_from_store(store);
+            row.sync_liked_from_ratings(&ratings);
         }
-        self.account_mixes.sync_liked_from_store(store);
-        self.search.sync_liked_from_store(store);
-        self.search_videos.sync_liked_from_store(store);
-        self.search_suggestions.sync_liked_from_store(store);
-        self.search_albums.sync_liked_from_store(store);
-        self.search_artists.sync_liked_from_store(store);
-        self.search_playlists.sync_liked_from_store(store);
-        self.liked.sync_liked_from_store(store);
-        self.disliked.sync_liked_from_store(store);
-        self.recent.sync_liked_from_store(store);
-        self.followed_artists.sync_liked_from_store(store);
-        self.saved_albums.sync_liked_from_store(store);
-        self.saved_playlists.sync_liked_from_store(store);
-        self.saved_tracks.sync_liked_from_store(store);
-        self.downloaded_tracks.sync_liked_from_store(store);
-        self.queue_list.sync_liked_from_store(store);
-        self.local_playlists.sync_liked_from_store(store);
-        self.local_mix.sync_liked_from_store(store);
-        self.recently_added.sync_liked_from_store(store);
-        self.more_albums.sync_liked_from_store(store);
-        self.detail_tracks.sync_liked_from_store(store);
+        self.account_mixes.sync_liked_from_ratings(&ratings);
+        self.search.sync_liked_from_ratings(&ratings);
+        self.search_videos.sync_liked_from_ratings(&ratings);
+        self.search_suggestions.sync_liked_from_ratings(&ratings);
+        self.search_albums.sync_liked_from_ratings(&ratings);
+        self.search_artists.sync_liked_from_ratings(&ratings);
+        self.search_playlists.sync_liked_from_ratings(&ratings);
+        self.liked.sync_liked_from_ratings(&ratings);
+        self.disliked.sync_liked_from_ratings(&ratings);
+        self.recent.sync_liked_from_ratings(&ratings);
+        self.followed_artists.sync_liked_from_ratings(&ratings);
+        self.saved_albums.sync_liked_from_ratings(&ratings);
+        self.saved_playlists.sync_liked_from_ratings(&ratings);
+        self.saved_tracks.sync_liked_from_ratings(&ratings);
+        self.downloaded_tracks.sync_liked_from_ratings(&ratings);
+        self.queue_list.sync_liked_from_ratings(&ratings);
+        self.local_playlists.sync_liked_from_ratings(&ratings);
+        self.local_mix.sync_liked_from_ratings(&ratings);
+        self.recently_added.sync_liked_from_ratings(&ratings);
+        self.more_albums.sync_liked_from_ratings(&ratings);
+        self.detail_tracks.sync_liked_from_ratings(&ratings);
         for cards in &mut self.detail_cards {
-            cards.sync_liked_from_store(store);
+            cards.sync_liked_from_ratings(&ratings);
         }
-        self.stats_artists.sync_liked_from_store(store);
-        self.stats_albums.sync_liked_from_store(store);
-        self.stats_tracks.sync_liked_from_store(store);
+        self.stats_artists.sync_liked_from_ratings(&ratings);
+        self.stats_albums.sync_liked_from_ratings(&ratings);
+        self.stats_tracks.sync_liked_from_ratings(&ratings);
+    }
+
+    /// Reload only the lists whose membership depends on local like/dislike state. In-place
+    /// rating marks on Home/search/queue/detail are already updated by
+    /// `refresh_all_rating_marks`, so a heart click no longer reloads the whole library.
+    fn refresh_rating_lists(&mut self, _ui: &AppWindow) {
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        let liked = self.store.liked_tracks(i64::MAX).unwrap_or_default();
+        self.set_track_list_with_ratings(
+            ListRef::Liked,
+            &liked,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+        let disliked = self.store.disliked_tracks(i64::MAX).unwrap_or_default();
+        self.set_track_list_with_ratings(
+            ListRef::Disliked,
+            &disliked,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+    }
+
+    fn refresh_saved_tracks_list(&mut self, _ui: &AppWindow) {
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        let saved = self.store.saved_tracks(i64::MAX).unwrap_or_default();
+        self.set_track_list_with_ratings(
+            ListRef::SavedTracks,
+            &saved,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+    }
+
+    fn refresh_recent_list(&mut self, _ui: &AppWindow) {
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        let recent = self.store.recent_tracks(i64::MAX).unwrap_or_default();
+        self.set_track_list_with_ratings(
+            ListRef::Recent,
+            &recent,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+    }
+
+    fn refresh_downloaded_list(&mut self, _ui: &AppWindow) {
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        let downloaded: Vec<Track> = self
+            .store
+            .downloaded_tracks(i64::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| record.track)
+            .collect();
+        self.set_track_list_with_ratings(
+            ListRef::DownloadedTracks,
+            &downloaded,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+    }
+
+    /// Called after playback records the current track into Recent / play history. Only the
+    /// recent list (and visible statistics when needed) changes; the rest of the library
+    /// was previously reloaded and rebuilt on the UI thread for every stream resolve.
+    fn on_play_recorded(&mut self, ui: &AppWindow) {
+        self.refresh_recent_list(ui);
+        let stats_visible = self.current_page == "statistics" || self.current_page == "library";
+        if stats_visible {
+            self.refresh_statistics(ui);
+        }
     }
 
     /// Read the server-side rating for the current track when signed in with a
@@ -7757,8 +8018,10 @@ impl AppState {
         // Any pending remote read is now stale relative to the user's click.
         self.rating_status_seq += 1;
         self.refresh_all_rating_marks();
-        self.refresh_library(ui);
-        self.refresh_queue();
+        self.refresh_rating_lists(ui);
+        if self.account_has_cookie() {
+            self.refresh_saved_tracks_list(ui);
+        }
         if self
             .current_track
             .as_ref()
@@ -7843,8 +8106,10 @@ impl AppState {
         }
         self.rating_status_seq += 1;
         self.refresh_all_rating_marks();
-        self.refresh_library(ui);
-        self.refresh_queue();
+        self.refresh_rating_lists(ui);
+        if queued {
+            self.refresh_saved_tracks_list(ui);
+        }
         let current_matches = self
             .current_track
             .as_ref()
@@ -8246,7 +8511,6 @@ impl AppState {
         self.fetch_account_mixes(ui);
         self.refresh_library(ui);
         self.refresh_local_playlists(ui);
-        self.refresh_statistics(ui);
         self.library_refresh_at = Some(Instant::now());
         ui.set_library_refreshing(true);
     }
@@ -8407,7 +8671,12 @@ impl AppState {
         String::new()
     }
 
-    fn build_cards(&mut self, cards: &[Card], size: u32) -> (Vec<CardItem>, Vec<Option<String>>) {
+    fn build_cards(
+        &mut self,
+        cards: &[Card],
+        size: u32,
+        ratings: &HashMap<String, LikeStatus>,
+    ) -> (Vec<CardItem>, Vec<Option<String>>) {
         let mut items = Vec::with_capacity(cards.len());
         let mut keys = Vec::with_capacity(cards.len());
         for card in cards {
@@ -8421,7 +8690,7 @@ impl AppState {
             );
             keys.push(key);
             let (liked, disliked) = if card.kind == CardKind::Track {
-                track_rating_flags(&self.store, &card.id)
+                rating_flags_from_map(ratings, &card.id)
             } else {
                 (false, false)
             };
@@ -8440,7 +8709,18 @@ impl AppState {
     }
 
     fn set_card_list(&mut self, which: ListRef, cards: &[Card], size: u32) {
-        let (items, keys) = self.build_cards(cards, size);
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        self.set_card_list_with_ratings(which, cards, size, &ratings);
+    }
+
+    fn set_card_list_with_ratings(
+        &mut self,
+        which: ListRef,
+        cards: &[Card],
+        size: u32,
+        ratings: &HashMap<String, LikeStatus>,
+    ) {
+        let (items, keys) = self.build_cards(cards, size, ratings);
         let target = match which {
             ListRef::Quick => &mut self.quick,
             ListRef::Row(i) if i < MAX_HOME_ROWS => &mut self.rows[i],
@@ -8476,8 +8756,19 @@ impl AppState {
     }
 
     fn set_track_list(&mut self, which: ListRef, tracks: &[Track], size: u32) {
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        self.set_track_list_with_ratings(which, tracks, size, &ratings);
+    }
+
+    fn set_track_list_with_ratings(
+        &mut self,
+        which: ListRef,
+        tracks: &[Track],
+        size: u32,
+        ratings: &HashMap<String, LikeStatus>,
+    ) {
         let cards: Vec<Card> = tracks.iter().cloned().map(card_from_track).collect();
-        self.set_card_list(which, &cards, size);
+        self.set_card_list_with_ratings(which, &cards, size, ratings);
     }
 
     /// (Re)build the local "For you" mix from local play history and show it on the
@@ -8627,13 +8918,30 @@ impl AppState {
 
     fn refresh_library(&mut self, ui: &AppWindow) {
         let lists = load_library_track_lists(&self.store);
-        self.set_track_list(ListRef::Liked, &lists.liked, ROW_COVER_SIZE);
-        self.set_track_list(ListRef::Disliked, &lists.disliked, ROW_COVER_SIZE);
-        self.set_track_list(ListRef::Recent, &lists.recent, ROW_COVER_SIZE);
-        self.set_track_list(
+        let ratings = self.store.all_ratings().unwrap_or_default();
+        self.set_track_list_with_ratings(
+            ListRef::Liked,
+            &lists.liked,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+        self.set_track_list_with_ratings(
+            ListRef::Disliked,
+            &lists.disliked,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+        self.set_track_list_with_ratings(
+            ListRef::Recent,
+            &lists.recent,
+            ROW_COVER_SIZE,
+            &ratings,
+        );
+        self.set_track_list_with_ratings(
             ListRef::DownloadedTracks,
             &lists.downloaded,
             ROW_COVER_SIZE,
+            &ratings,
         );
         let followed: Vec<Card> = self
             .store
@@ -8651,17 +8959,38 @@ impl AppState {
                 track: None,
             })
             .collect();
-        self.set_card_list(ListRef::FollowedArtists, &followed, COVER_SIZE);
+        self.set_card_list_with_ratings(
+            ListRef::FollowedArtists,
+            &followed,
+            COVER_SIZE,
+            &ratings,
+        );
         let saved_albums = self.store.saved_albums(i64::MAX).unwrap_or_default();
         let saved_playlists = self.store.saved_playlists(i64::MAX).unwrap_or_default();
-        self.set_card_list(ListRef::SavedAlbums, &saved_albums, COVER_SIZE);
-        self.set_card_list(ListRef::SavedPlaylists, &saved_playlists, COVER_SIZE);
-        self.set_track_list(
+        self.set_card_list_with_ratings(
+            ListRef::SavedAlbums,
+            &saved_albums,
+            COVER_SIZE,
+            &ratings,
+        );
+        self.set_card_list_with_ratings(
+            ListRef::SavedPlaylists,
+            &saved_playlists,
+            COVER_SIZE,
+            &ratings,
+        );
+        self.set_track_list_with_ratings(
             ListRef::SavedTracks,
             &lists.saved_tracks,
             ROW_COVER_SIZE,
+            &ratings,
         );
-        self.refresh_statistics(ui);
+        // Statistics are only rendered on the Statistics page or Library tabs.
+        // Building 5000-row analytics during Home/settings/detail refreshes is wasted work.
+        let stats_visible = self.current_page == "statistics" || self.current_page == "library";
+        if stats_visible {
+            self.refresh_statistics(ui);
+        }
     }
 
     fn refresh_local_playlists(&mut self, _ui: &AppWindow) {
@@ -8691,12 +9020,8 @@ impl AppState {
     }
 
     fn total_cache_bytes(&self) -> u64 {
-        let lyrics_bytes = self
-            .store
-            .lyrics_cache_stats()
-            .map(|(_, bytes)| bytes.max(0) as u64)
-            .unwrap_or(0);
-        lyrics_bytes.saturating_add(self.image_cache.bytes() as u64)
+        self.lyrics_cache_bytes
+            .saturating_add(self.image_cache.bytes() as u64)
     }
 
     fn sync_cache_ui(&self, ui: &AppWindow) {
@@ -8727,6 +9052,7 @@ impl AppState {
             let limit_bytes = (limit_mb as u64).saturating_mul(1024 * 1024);
             if self.total_cache_bytes() > limit_bytes {
                 let _ = self.store.clear_lyrics_cache();
+                self.lyrics_cache_bytes = 0;
                 let remaining_limit = limit_bytes.min(usize::MAX as u64) as usize;
                 // Trim least-recently-used artwork instead of wiping every visible cover.
                 // Current now-playing/detail widgets keep their already displayed image.
@@ -8739,6 +9065,7 @@ impl AppState {
     fn clear_local_caches(&mut self, ui: &AppWindow) {
         let freed = self.total_cache_bytes();
         let _ = self.store.clear_lyrics_cache();
+        self.lyrics_cache_bytes = 0;
         self.clear_image_cache();
         ui.set_now_cover(Image::default());
         ui.set_now_backdrop(Image::default());
@@ -10254,6 +10581,12 @@ impl AppState {
             }
             UiEvent::LyricsCache { track_id, provider, raw, doc } => {
                 let _ = save_cached(&self.store, &track_id, provider, &raw, &doc);
+                self.lyrics_cache_bytes = self
+                    .store
+                    .lyrics_cache_stats()
+                    .map(|(_, bytes)| bytes.max(0) as u64)
+                    .unwrap_or(self.lyrics_cache_bytes);
+                self.cache_ui_dirty = true;
             }
             UiEvent::SharedTrack(result) => match result {
                 Ok(track) => {
@@ -10459,7 +10792,7 @@ impl AppState {
                         } else {
                             let _ = self.store.add_recent(&track);
                         }
-                        self.refresh_library(ui);
+                        self.on_play_recorded(ui);
                         self.loaded_at = Some(Instant::now());
                         self.playback_started = false;
                         self.stalled_since = None;
@@ -10485,91 +10818,6 @@ impl AppState {
                         self.fail_playback(ui, "stream_resolve_failed");
                         eprintln!("[stream] {e}");
                     }
-                }
-            }
-            UiEvent::Image {
-                key,
-                width,
-                height,
-                pixels,
-            } => {
-                if self.now_cover_key.as_deref() == Some(key.as_str())
-                    || self.now_backdrop_key.as_deref() == Some(key.as_str())
-                {
-                    if let Some(glow) = accent_from_pixels(&pixels) {
-                        ui.set_now_glow_color(slint_color(glow));
-                    }
-                }
-                let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
-                let image = Image::from_rgba8(buffer);
-                let entry_bytes = pixels.len();
-                self.image_cache.insert(key.clone(), image.clone(), entry_bytes);
-                let limit_bytes = if self.settings.storage.max_song_cache_size_mb > 0 {
-                    (self.settings.storage.max_song_cache_size_mb as usize)
-                        .saturating_mul(1024 * 1024)
-                } else {
-                    usize::MAX
-                };
-                // LRU-trim instead of dropping all decoded artwork at the 400-entry mark.
-                self.evict_image_cache_lru(limit_bytes);
-                self.sync_cache_ui(ui);
-                self.quick.apply_image(&key, &image);
-                for row in &mut self.rows {
-                    row.apply_image(&key, &image);
-                }
-                for row in &mut self.explore_rows {
-                    row.apply_image(&key, &image);
-                }
-                self.account_mixes.apply_image(&key, &image);
-                self.search.apply_image(&key, &image);
-                self.search_videos.apply_image(&key, &image);
-                self.search_suggestions.apply_image(&key, &image);
-                self.search_albums.apply_image(&key, &image);
-                self.search_artists.apply_image(&key, &image);
-                self.search_playlists.apply_image(&key, &image);
-                self.liked.apply_image(&key, &image);
-                self.recent.apply_image(&key, &image);
-                self.followed_artists.apply_image(&key, &image);
-                self.downloaded_tracks.apply_image(&key, &image);
-                self.queue_list.apply_image(&key, &image);
-                self.local_playlists.apply_image(&key, &image);
-                self.detail_tracks.apply_image(&key, &image);
-                for cards in &mut self.detail_cards {
-                    cards.apply_image(&key, &image);
-                }
-                self.stats_artists.apply_image(&key, &image);
-                self.stats_albums.apply_image(&key, &image);
-                self.stats_tracks.apply_image(&key, &image);
-                if self.accounts.apply_image(&key, &image) {
-                    ui.set_account_items(ModelRc::from(self.accounts.model.clone()));
-                }
-                if self.account_thumb_key.as_deref() == Some(key.as_str()) {
-                    ui.set_account_thumb(image.clone());
-                }
-                if self.detail_cover_key.as_deref() == Some(key.as_str()) {
-                    ui.set_detail_cover(image.clone());
-                }
-                if self.now_author_key.as_deref() == Some(key.as_str()) {
-                    ui.set_now_author_thumbnail(image.clone());
-                }
-                if self.now_cover_key.as_deref() == Some(key.as_str()) {
-                    ui.set_now_cover(image.clone());
-                    self.sync_island();
-                }
-                if self.track_menu_cover_key.as_deref() == Some(key.as_str()) {
-                    ui.set_track_menu_cover(image.clone());
-                }
-                if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
-                    ui.set_now_backdrop(image);
-                }
-            }
-            UiEvent::ImageFailed { key } => {
-                // Allow a later sync/settings change to retry the same URL instead of
-                // leaving it stuck in the requested set forever. Keep any previously shown
-                // artwork/thumbnail in place rather than flashing a blank placeholder.
-                self.requested_images.remove(&key);
-                if self.account_thumb_key.as_deref() == Some(key.as_str()) {
-                    self.account_thumb_key = None;
                 }
             }
             UiEvent::SkipSegments { seq, result } => {
@@ -10640,7 +10888,7 @@ impl AppState {
                                 self.trf("downloaded_status", &[&track.title, &bytes.to_string()]).into(),
                             );
                         }
-                        self.refresh_library(ui);
+                        self.refresh_downloaded_list(ui);
                         if let Some(id) = self.detail_local_id {
                             self.apply_local_detail(ui, id);
                         }
@@ -10718,6 +10966,96 @@ impl AppState {
         }
     }
 
+    fn handle_image_event(&mut self, ui: &AppWindow, event: ImageEvent) {
+        match event {
+            ImageEvent::Loaded {
+                key,
+                buffer,
+                bytes,
+                glow,
+            } => {
+                let image = Image::from_rgba8(buffer);
+                if self.now_cover_key.as_deref() == Some(key.as_str())
+                    || self.now_backdrop_key.as_deref() == Some(key.as_str())
+                {
+                    if let Some(glow) = glow {
+                        ui.set_now_glow_color(slint_color(glow));
+                    }
+                }
+                self.image_cache.insert(key.clone(), image.clone(), bytes);
+                let limit_bytes = if self.settings.storage.max_song_cache_size_mb > 0 {
+                    (self.settings.storage.max_song_cache_size_mb as usize)
+                        .saturating_mul(1024 * 1024)
+                } else {
+                    usize::MAX
+                };
+                // LRU-trim instead of dropping all decoded artwork at the 400-entry mark.
+                self.evict_image_cache_lru(limit_bytes);
+                // Cache labels are refreshed once per UI tick instead of querying SQLite
+                // and rewriting labels for every decoded cover event.
+                self.cache_ui_dirty = true;
+                self.quick.apply_image(&key, &image);
+                for row in &mut self.rows {
+                    row.apply_image(&key, &image);
+                }
+                for row in &mut self.explore_rows {
+                    row.apply_image(&key, &image);
+                }
+                self.account_mixes.apply_image(&key, &image);
+                self.search.apply_image(&key, &image);
+                self.search_videos.apply_image(&key, &image);
+                self.search_suggestions.apply_image(&key, &image);
+                self.search_albums.apply_image(&key, &image);
+                self.search_artists.apply_image(&key, &image);
+                self.search_playlists.apply_image(&key, &image);
+                self.liked.apply_image(&key, &image);
+                self.recent.apply_image(&key, &image);
+                self.followed_artists.apply_image(&key, &image);
+                self.downloaded_tracks.apply_image(&key, &image);
+                self.queue_list.apply_image(&key, &image);
+                self.local_playlists.apply_image(&key, &image);
+                self.detail_tracks.apply_image(&key, &image);
+                for cards in &mut self.detail_cards {
+                    cards.apply_image(&key, &image);
+                }
+                self.stats_artists.apply_image(&key, &image);
+                self.stats_albums.apply_image(&key, &image);
+                self.stats_tracks.apply_image(&key, &image);
+                if self.accounts.apply_image(&key, &image) {
+                    ui.set_account_items(ModelRc::from(self.accounts.model.clone()));
+                }
+                if self.account_thumb_key.as_deref() == Some(key.as_str()) {
+                    ui.set_account_thumb(image.clone());
+                }
+                if self.detail_cover_key.as_deref() == Some(key.as_str()) {
+                    ui.set_detail_cover(image.clone());
+                }
+                if self.now_author_key.as_deref() == Some(key.as_str()) {
+                    ui.set_now_author_thumbnail(image.clone());
+                }
+                if self.now_cover_key.as_deref() == Some(key.as_str()) {
+                    ui.set_now_cover(image.clone());
+                    self.sync_island();
+                }
+                if self.track_menu_cover_key.as_deref() == Some(key.as_str()) {
+                    ui.set_track_menu_cover(image.clone());
+                }
+                if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
+                    ui.set_now_backdrop(image);
+                }
+            }
+            ImageEvent::Failed { key } => {
+                // Allow a later sync/settings change to retry the same URL instead of
+                // leaving it stuck in the requested set forever. Keep any previously shown
+                // artwork/thumbnail in place rather than flashing a blank placeholder.
+                self.requested_images.remove(&key);
+                if self.account_thumb_key.as_deref() == Some(key.as_str()) {
+                    self.account_thumb_key = None;
+                }
+            }
+        }
+    }
+
     fn check_for_updates(&mut self, ui: &AppWindow, manual: bool) {
         if self.settings.updates.channel != UpdateChannel::GitHubRelease {
             // F-Droid / nightly channels are Android-only in the old client; desktop updates
@@ -10777,14 +11115,24 @@ impl AppState {
     }
 
     fn tick_integrations(&mut self, ui: &AppWindow) {
+        // debounced background brightness/blur reprocessing requested by settings sliders
+        if let Some(at) = self.background_dirty_at {
+            if Instant::now() >= at {
+                self.background_dirty_at = None;
+                self.reload_background(ui);
+            }
+        }
         // Windows/winit may reset DWM caption colors during first activation,
         // monitor changes or Explorer restarts. Re-apply the theme surface colour
-        // periodically so the native titlebar always matches the selected theme.
+        // periodically so the native titlebar always matches the selected theme,
+        // but don't poke DWM/Win32 while the window is hidden or minimised.
         if self.last_titlebar_apply.elapsed() >= Duration::from_secs(1) {
             self.last_titlebar_apply = Instant::now();
-            apply_dark_titlebar(ui, &self.settings);
-            // Guard against any shell/toolkit step leaving the main window topmost.
-            self.ensure_main_window_normal(ui);
+            if main_window_native_visible(ui) && !ui.window().is_minimized() {
+                apply_dark_titlebar(ui, &self.settings);
+                // Guard against any shell/toolkit step leaving the main window topmost.
+                self.ensure_main_window_normal(ui);
+            }
         }
         self.sync_video_surface(ui);
         self.maybe_run_auto_backup(ui);
@@ -10809,8 +11157,14 @@ impl AppState {
                 ui.set_library_refreshing(false);
             }
         }
-        if self.island.is_some() {
+        if self.island.is_some() && self.island_open {
             self.sync_island();
+        }
+        self.sync_island_wave_timer();
+        self.sync_background_timer(ui);
+        if self.cache_ui_dirty {
+            self.cache_ui_dirty = false;
+            self.sync_cache_ui(ui);
         }
         let detail_playing = self.last_is_playing
             && self
@@ -10825,7 +11179,9 @@ impl AppState {
                     })
                 })
                 .unwrap_or(false);
-        ui.set_detail_is_playing(detail_playing);
+        if ui.get_detail_is_playing() != detail_playing {
+            ui.set_detail_is_playing(detail_playing);
+        }
         let now = Instant::now();
         self.tick_tray_popup(ui);
         if let Some(at) = self.island_shrink_at {
@@ -11909,13 +12265,37 @@ impl AppState {
         self.set_card_list(ListRef::StatsTracks, &track_cards, DETAIL_COVER_SIZE);
     }
 
-    fn persist_queue_state(&self) {
+    fn persist_queue_state(&mut self) {
         // Keep the local track->album map current so restored/legacy rows keep albums.
-        for track in &self.queue {
-            let _ = self.store.remember_track_album(track);
+        // New/changed album mappings are written in one transaction and remembered, instead
+        // of issuing hundreds of autocommit upserts on the UI thread every 10 seconds.
+        let mut new_album_rows: Vec<Track> = Vec::new();
+        for track in self.queue.iter().chain(self.current_track.iter()) {
+            let album = track
+                .album
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let album_id = track
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if album.is_none() && album_id.is_none() {
+                continue;
+            }
+            let key = format!(
+                "{}|{}|{}",
+                track.id.trim(),
+                album.unwrap_or(""),
+                album_id.unwrap_or("")
+            );
+            if self.recorded_queue_albums.insert(key) {
+                new_album_rows.push(track.clone());
+            }
         }
-        if let Some(track) = &self.current_track {
-            let _ = self.store.remember_track_album(track);
+        if !new_album_rows.is_empty() {
+            let _ = self.store.remember_track_albums(&new_album_rows);
         }
         if !self.settings.playback.save_recent_song_and_queue || self.queue.is_empty() {
             return;
@@ -12824,6 +13204,7 @@ impl AppState {
     }
 }
 
+
 struct LibraryTrackLists {
     liked: Vec<Track>,
     disliked: Vec<Track>,
@@ -13667,6 +14048,76 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rating_snapshot_flags_cover_like_dislike_none_and_missing() {
+        let mut ratings = HashMap::new();
+        ratings.insert("liked".to_string(), LikeStatus::Like);
+        ratings.insert("disliked".to_string(), LikeStatus::Dislike);
+        ratings.insert("none".to_string(), LikeStatus::None);
+        assert_eq!(rating_flags_from_map(&ratings, "liked"), (true, false));
+        assert_eq!(rating_flags_from_map(&ratings, "disliked"), (false, true));
+        assert_eq!(rating_flags_from_map(&ratings, "none"), (false, false));
+        assert_eq!(rating_flags_from_map(&ratings, "missing"), (false, false));
+    }
+
+    #[test]
+    fn card_list_apply_image_matches_indexed_rows_and_preserves_row_text() {
+        let mut list = CardList::new();
+        let mut card = Card {
+            key: "track:t1".into(),
+            kind: CardKind::Track,
+            id: "t1".into(),
+            title: "First title".into(),
+            subtitle: "First subtitle".into(),
+            thumbnail: Some("https://example/one.jpg".into()),
+            round: false,
+            track: None,
+        };
+        let mut card2 = card.clone();
+        card2.key = "track:t2".into();
+        card2.id = "t2".into();
+        card2.title = "Second title".into();
+        card.thumbnail = Some("https://example/dup.jpg".into());
+        card2.thumbnail = Some("https://example/dup.jpg".into());
+        let item = CardItem {
+            id: "track:t1".into(),
+            title: "First title".into(),
+            subtitle: "First subtitle".into(),
+            artists: "Artist One".into(),
+            cover: Image::default(),
+            is_round: false,
+            liked: true,
+            disliked: false,
+        };
+        let item2 = CardItem {
+            id: "track:t2".into(),
+            title: "Second title".into(),
+            subtitle: "Second subtitle".into(),
+            artists: "Artist Two".into(),
+            cover: Image::default(),
+            is_round: false,
+            liked: false,
+            disliked: true,
+        };
+        let keys = vec![
+            Some("96:false:https://example/dup.jpg".to_string()),
+            Some("96:false:https://example/dup.jpg".to_string()),
+        ];
+        list.set_cards(vec![card, card2], vec![item, item2], keys);
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::new(3, 2);
+        let image = Image::from_rgba8(buffer);
+        assert!(list.apply_image("96:false:https://example/dup.jpg", &image));
+        for i in 0..2 {
+            let row = list.model.row_data(i).unwrap();
+            assert_eq!(row.cover.size().width, 3);
+            assert_eq!(row.liked, i == 0);
+            assert_eq!(row.disliked, i == 1);
+        }
+        assert_eq!(list.model.row_data(0).unwrap().title, "First title");
+        assert_eq!(list.model.row_data(1).unwrap().artists, "Artist Two");
+        assert!(!list.apply_image("missing-key", &image));
     }
 
     #[test]
@@ -14753,6 +15204,25 @@ mod tests {
         assert!(!island_playing(true, false));
         assert!(!island_playing(false, true));
         assert!(!island_playing(false, false));
+    }
+
+    #[test]
+    fn hidden_now_playing_panels_do_not_build_duplicate_queue_rows() {
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        // Only the visible compact/maximized panel may build the SidePane tab body.
+        assert!(src.contains("in property <bool> panel-active: true;"));
+        assert!(src.contains("panel-active: root.compact-panel;"));
+        assert!(src.contains("panel-active: root.now-visible && root.now-maximized;"));
+        assert_eq!(src.matches("active: root.panel-active;").count(), 2);
+        assert!(src.contains("if root.active && root.tab == \"queue\" : VerticalLayout {"));
+        assert!(src.contains("if root.active && root.tab == \"lyrics\" : VerticalLayout {"));
+        assert!(src.contains("if root.active && root.tab == \"description\" : ScrollView {"));
+        // Drag ghost is one conditional row, not a second full copy of the queue model.
+        assert!(!src.contains("for item2[jdx] in root.queue-items"));
+        assert!(src.contains(
+            "if root.queue-drag-index >= 0 && root.queue-drag-index < root.queue-items.length : QueueRow {"
+        ));
+        assert!(src.contains("item: root.queue-items[root.queue-drag-index];"));
     }
 
     #[test]

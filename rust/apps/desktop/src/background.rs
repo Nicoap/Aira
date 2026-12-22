@@ -9,6 +9,7 @@
 //! tested without creating a Slint window.
 
 use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use aira_core::settings::AppearanceSettings;
@@ -60,10 +61,97 @@ pub enum TickResult {
     Idle,
 }
 
+/// Raw processed RGBA frame that can be sent from the worker thread (`slint::Image`
+/// itself is not `Send`); the UI thread wraps it into an `Image` without copying pixels.
+pub struct ProcessedFrame {
+    pub buffer: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    pub delay: Duration,
+}
+
+/// Request sent to the dedicated background decode/process worker.
+pub struct BackgroundRequest {
+    pub seq: u64,
+    pub path: String,
+    pub brightness: f32,
+    pub blur: f32,
+}
+
+/// Decoded and processed frames produced off the UI thread.
+pub struct ProcessedBackground {
+    pub frames: Vec<ProcessedFrame>,
+    pub aspect: Option<f32>,
+    pub animated: bool,
+}
+
+/// Worker reply; stale replies are ignored by comparing `seq` with the latest request.
+pub struct BackgroundResponse {
+    pub seq: u64,
+    pub path: String,
+    pub params: (f32, f32),
+    pub result: Result<ProcessedBackground, String>,
+}
+
+/// Dedicated worker loop: caches the last decoded raw file so brightness/blur slider
+/// changes re-process the cached frames instead of blocking the UI thread on file IO,
+/// GIF decoding and box blur. Only one request is processed at a time.
+pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse>) {
+    let mut cached_path = String::new();
+    let mut raw: Option<RawBackground> = None;
+    while let Ok(req) = rx.recv() {
+        let params = (req.brightness.clamp(0.25, 1.75), req.blur.clamp(0.0, 40.0));
+        if req.path != cached_path || raw.is_none() {
+            cached_path = req.path.clone();
+            raw = None;
+            match load_raw_background(Path::new(&req.path)) {
+                Ok(loaded) => raw = Some(loaded),
+                Err(error) => {
+                    let _ = tx.send(BackgroundResponse {
+                        seq: req.seq,
+                        path: req.path,
+                        params,
+                        result: Err(error),
+                    });
+                    continue;
+                }
+            }
+        }
+        let Some(frames_raw) = raw.as_ref() else {
+            continue;
+        };
+        let frames = process_background_buffers(frames_raw, params.0, params.1);
+        if frames.is_empty() {
+            let _ = tx.send(BackgroundResponse {
+                seq: req.seq,
+                path: req.path,
+                params,
+                result: Err("background produced no frames".to_string()),
+            });
+            continue;
+        }
+        let aspect = frames_raw
+            .frames
+            .first()
+            .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+        let animated = frames_raw.animated && frames.len() > 1;
+        let _ = tx.send(BackgroundResponse {
+            seq: req.seq,
+            path: req.path,
+            params,
+            result: Ok(ProcessedBackground {
+                frames,
+                aspect,
+                animated,
+            }),
+        });
+    }
+}
+
 /// Loaded background plus animation cursor. Kept in `AppState`.
 pub struct BackgroundState {
     pub path: String,
     raw: Option<RawBackground>,
+    aspect: Option<f32>,
     params: (f32, f32),
     frames: Vec<BackgroundFrame>,
     current: usize,
@@ -77,6 +165,7 @@ impl Default for BackgroundState {
         Self {
             path: String::new(),
             raw: None,
+            aspect: None,
             params: (f32::NAN, f32::NAN),
             frames: Vec::new(),
             current: 0,
@@ -93,6 +182,12 @@ impl BackgroundState {
         !self.frames.is_empty()
     }
 
+    /// True while there is more than one processed frame to cycle through. The host
+    /// only runs the 16 ms background timer while this is true and the window is visible.
+    pub fn should_animate(&self) -> bool {
+        self.is_animated && self.frames.len() > 1
+    }
+
     /// Current frame image (also used immediately after a reload).
     pub fn current_image(&self) -> Option<slint::Image> {
         self.frames.get(self.current).map(|f| f.image.clone())
@@ -101,11 +196,57 @@ impl BackgroundState {
     /// Aspect ratio (`width / height`) of the decoded source frame, used by the Slint
     /// `BackgroundPhoto` component to reproduce cover-fit sizing before applying zoom/offsets.
     pub fn aspect_ratio(&self) -> Option<f32> {
-        self.raw
-            .as_ref()
-            .and_then(|raw| raw.frames.first())
-            .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
-            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+        self.aspect.or_else(|| {
+            self.raw
+                .as_ref()
+                .and_then(|raw| raw.frames.first())
+                .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
+        })
+    }
+
+    /// Install frames decoded/processed on the background worker thread.
+    pub fn install_loaded(
+        &mut self,
+        path: String,
+        params: (f32, f32),
+        frames: Vec<BackgroundFrame>,
+        aspect: Option<f32>,
+        animated: bool,
+    ) {
+        self.path = path;
+        self.raw = None;
+        self.params = params;
+        self.frames = frames;
+        self.current = 0;
+        self.frame_started = Instant::now();
+        self.error = None;
+        self.is_animated = animated && self.frames.len() > 1;
+        self.aspect = aspect;
+    }
+
+    /// Install a load/decode failure from the worker, discarding stale frames.
+    pub fn install_error(&mut self, path: String, error: String) {
+        self.path = path;
+        self.raw = None;
+        self.aspect = None;
+        self.frames.clear();
+        self.current = 0;
+        self.is_animated = false;
+        self.params = (f32::NAN, f32::NAN);
+        self.error = Some(error);
+    }
+
+    /// Clear the active background (empty path).
+    pub fn clear(&mut self) {
+        self.path.clear();
+        self.raw = None;
+        self.aspect = None;
+        self.frames.clear();
+        self.current = 0;
+        self.is_animated = false;
+        self.params = (f32::NAN, f32::NAN);
+        self.error = None;
+        self.frame_started = Instant::now();
     }
 
     #[cfg(test)]
@@ -124,6 +265,7 @@ impl BackgroundState {
     /// the UI). Reparameterising brightness/blur reuses the decoded raw frames; only a path change
     /// re-reads the file. Returns `false` and keeps the previous good image if loading fails, while
     /// `error` is populated for the caller to surface.
+    #[allow(dead_code)]
     pub fn apply(&mut self, settings: &AppearanceSettings) -> bool {
         let path = settings.background_image.trim().to_string();
         let params = (
@@ -134,6 +276,7 @@ impl BackgroundState {
         if path_changed {
             self.path = path.clone();
             self.raw = None;
+            self.aspect = None;
             self.frames.clear();
             self.current = 0;
             self.is_animated = false;
@@ -150,6 +293,11 @@ impl BackgroundState {
             match load_raw_background(Path::new(&path)) {
                 Ok(raw) => {
                     self.is_animated = raw.animated;
+                    self.aspect = raw
+                        .frames
+                        .first()
+                        .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
+                        .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
                     self.raw = Some(raw);
                     self.error = None;
                 }
@@ -361,8 +509,13 @@ fn fit_within(img: DynamicImage, max_edge: u32) -> DynamicImage {
     img.resize_exact(nw, nh, FilterType::Triangle)
 }
 
-/// Process all raw frames with the current brightness/blur parameters.
-pub fn process_background(raw: &RawBackground, brightness: f32, blur: f32) -> Vec<BackgroundFrame> {
+/// Process all raw frames with the current brightness/blur parameters into plain RGBA
+/// buffers (no `slint::Image`), suitable for handing from the worker to the UI thread.
+pub fn process_background_buffers(
+    raw: &RawBackground,
+    brightness: f32,
+    blur: f32,
+) -> Vec<ProcessedFrame> {
     let blur = blur.clamp(0.0, 40.0);
     let brightness = brightness.clamp(0.25, 1.75);
     // Large blurs are computed at reduced resolution and upscaled by the renderer; this is both
@@ -394,11 +547,24 @@ pub fn process_background(raw: &RawBackground, brightness: f32, blur: f32) -> Ve
                 apply_brightness(&mut rgba, brightness);
             }
             ensure_opaque(&mut rgba);
-            let image = rgba_to_slint_image(&rgba, w, h);
-            BackgroundFrame {
-                image,
+            let buffer =
+                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+            ProcessedFrame {
+                buffer,
                 delay: Duration::from_millis(frame.delay_ms.max(20) as u64),
             }
+        })
+        .collect()
+}
+
+/// Insert all raw frames with the current brightness/blur parameters as Slint images.
+#[allow(dead_code)]
+pub fn process_background(raw: &RawBackground, brightness: f32, blur: f32) -> Vec<BackgroundFrame> {
+    process_background_buffers(raw, brightness, blur)
+        .into_iter()
+        .map(|frame| BackgroundFrame {
+            image: slint::Image::from_rgba8(frame.buffer),
+            delay: frame.delay,
         })
         .collect()
 }
@@ -516,6 +682,7 @@ pub fn box_blur_rgba(rgba: &mut [u8], width: usize, height: usize, radius: usize
 }
 
 /// Upload an RGBA8 buffer to Slint.
+#[allow(dead_code)]
 pub fn rgba_to_slint_image(rgba: &[u8], width: u32, height: u32) -> slint::Image {
     let buffer =
         slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba, width, height);
@@ -638,6 +805,101 @@ mod tests {
             }
         }
         gif_bytes
+    }
+
+    #[test]
+    fn worker_processes_animated_backgrounds_off_the_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-worker-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("anim.gif");
+        std::fs::write(&path, sample_gif()).unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<BackgroundRequest>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<BackgroundResponse>();
+        let worker = std::thread::spawn(move || run_worker(req_rx, res_tx));
+        req_tx
+            .send(BackgroundRequest {
+                seq: 1,
+                path: path.to_string_lossy().into_owned(),
+                brightness: 1.0,
+                blur: 0.0,
+            })
+            .unwrap();
+        let response = res_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker response");
+        assert_eq!(response.seq, 1);
+        let processed = response.result.expect("GIF processed");
+        assert!(processed.animated);
+        assert_eq!(processed.frames.len(), 2);
+        assert!((processed.aspect.unwrap() - 1.0).abs() < 0.001);
+
+        // Same path with different params reuses the cached raw frames in the worker.
+        req_tx
+            .send(BackgroundRequest {
+                seq: 2,
+                path: path.to_string_lossy().into_owned(),
+                brightness: 0.75,
+                blur: 2.0,
+            })
+            .unwrap();
+        let response = res_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker reprocess response");
+        assert_eq!(response.seq, 2);
+        assert_eq!(response.params, (0.75, 2.0));
+        assert!(response.result.is_ok());
+
+        // Missing path reports an error instead of panicking the worker.
+        req_tx
+            .send(BackgroundRequest {
+                seq: 3,
+                path: dir.join("missing.png").to_string_lossy().into_owned(),
+                brightness: 1.0,
+                blur: 0.0,
+            })
+            .unwrap();
+        let response = res_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker error response");
+        assert_eq!(response.seq, 3);
+        assert!(response.result.is_err());
+
+        drop(req_tx);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_processed_frames_expose_aspect_and_animation_state() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-install-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("anim.gif");
+        std::fs::write(&path, sample_gif()).unwrap();
+        let raw = load_raw_background(&path).unwrap();
+        let frames = process_background(&raw, 1.0, 0.0);
+        let mut state = BackgroundState::default();
+        assert!(!state.is_active());
+        assert!(!state.should_animate());
+        state.install_loaded(
+            path.to_string_lossy().into_owned(),
+            (1.0, 0.0),
+            frames,
+            Some(1.0),
+            true,
+        );
+        assert!(state.is_active());
+        assert!(state.should_animate());
+        assert_eq!(state.frame_count(), 2);
+        assert_eq!(state.aspect_ratio(), Some(1.0));
+        assert!(state.error.is_none());
+        state.clear();
+        assert!(!state.is_active());
+        assert!(!state.should_animate());
+        assert!(state.aspect_ratio().is_none());
+        state.install_error("missing.png".into(), "file not found".into());
+        assert!(!state.is_active());
+        assert_eq!(state.error.as_deref(), Some("file not found"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
