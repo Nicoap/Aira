@@ -930,6 +930,15 @@ fn main() -> anyhow::Result<()> {
         outbox_flushing: false,
         pending_sync_after_outbox: false,
         last_outbox_check: None,
+        remote_sync_in_flight: false,
+        remote_sync_pending: false,
+        last_library_sync_at: None,
+        offline_sync_in_progress: false,
+        offline_sync_pending: false,
+        offline_sync_total: 0,
+        offline_sync_done: 0,
+        offline_active_track: None,
+        offline_status_text: String::new(),
         resume_candidate: restored_track.as_ref().filter(|_| restored_time > 0.5).map(|t| (t.id.clone(), restored_time)),
         pending_seek_secs: None,
         last_tray_toggle: Instant::now() - Duration::from_secs(10),
@@ -1201,6 +1210,10 @@ fn main() -> anyhow::Result<()> {
         }
         st.fetch_home(&ui);
         st.fetch_genres(&ui);
+        if st.settings.content.keep_youtube_playlist_offline {
+            st.request_offline_playlist_sync(&ui);
+        }
+        st.update_offline_playlist_status(&ui);
     }
 
     let timer = slint::Timer::default();
@@ -1667,7 +1680,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_autoplay_video(settings.playback.watch_video_instead_of_playing_audio);
     ui.set_download_video(settings.downloads.download_video_enabled);
     ui.set_download_folder(settings.downloads.download_folder.clone().into());
-    ui.set_send_listening_data(settings.privacy.send_back_to_google);
+    ui.set_send_listening_data(false);
     ui.set_explicit_enabled(settings.content.explicit_content_enabled);
     ui.set_keep_playlist_offline(settings.content.keep_youtube_playlist_offline);
     ui.set_combine_local_youtube_liked(settings.content.combine_local_and_youtube_liked);
@@ -4484,6 +4497,12 @@ enum UiEvent {
         quality: String,
         result: Result<u64, String>,
     },
+    OfflinePlaylistFetched {
+        playlist_id: String,
+        title: String,
+        result: Result<(String, Vec<Track>), String>,
+    },
+    OfflinePlaylistScanDone,
     LastFmLogin(Result<String, String>),
     LoginCode { user_code: String, url: String },
     LoginDone(Result<(), String>),
@@ -5504,6 +5523,15 @@ struct AppState {
     outbox_flushing: bool,
     pending_sync_after_outbox: bool,
     last_outbox_check: Option<Instant>,
+    remote_sync_in_flight: bool,
+    remote_sync_pending: bool,
+    last_library_sync_at: Option<Instant>,
+    offline_sync_in_progress: bool,
+    offline_sync_pending: bool,
+    offline_sync_total: usize,
+    offline_sync_done: usize,
+    offline_active_track: Option<String>,
+    offline_status_text: String,
     resume_candidate: Option<(String, f64)>,
     pending_seek_secs: Option<f64>,
     last_tray_toggle: Instant,
@@ -6517,10 +6545,30 @@ impl AppState {
                 }
                 ui.set_download_folder(self.settings.downloads.download_folder.clone().into());
             }
-            "send-listening-data" => self.settings.privacy.send_back_to_google = bool_val,
+            "send-listening-data" => {
+                // InnerTube/YouTube Music has no public watch-history upload API;
+                // keep the persisted legacy flag off so the control never pretends to work.
+                self.settings.privacy.send_back_to_google = false;
+                ui.set_send_listening_data(false);
+            }
             "explicit-enabled" => self.settings.content.explicit_content_enabled = bool_val,
             "keep-playlist-offline" => {
-                self.settings.content.keep_youtube_playlist_offline = bool_val
+                self.settings.content.keep_youtube_playlist_offline = bool_val;
+                if bool_val {
+                    let _ = self.store.retry_failed_offline_tracks(unix_now());
+                    self.request_offline_playlist_sync(ui);
+                } else {
+                    if let Some(track_id) = self.offline_active_track.clone() {
+                        if let Some(flag) = self.download_cancels.get(&track_id) {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        let _ = self
+                            .store
+                            .reset_offline_track_pending(&track_id, unix_now());
+                    }
+                    ui.set_status_text(self.tr("offline_playlist_paused").into());
+                }
+                self.update_offline_playlist_status(ui);
             }
             "combine-local-youtube-liked" => {
                 self.settings
@@ -7935,10 +7983,16 @@ impl AppState {
         });
     }
 
-    fn spawn_remote_library_fetch(&self) {
+    fn spawn_remote_library_fetch(&mut self) {
         if !self.account_has_cookie() {
             return;
         }
+        if self.remote_sync_in_flight {
+            self.remote_sync_pending = true;
+            return;
+        }
+        self.remote_sync_in_flight = true;
+        self.last_library_sync_at = Some(Instant::now());
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let started_at = unix_now();
@@ -8034,6 +8088,7 @@ impl AppState {
             thumbnail: None,
             round: kind == CardKind::Artist,
             track: None,
+            playlist_id: None,
         }
     }
 
@@ -8104,6 +8159,12 @@ impl AppState {
                 .enqueue_remote_write(RemoteTargetKind::Playlist, id, action);
             self.spawn_outbox_flush(false);
         }
+        if self.settings.content.keep_youtube_playlist_offline {
+            if save {
+                let _ = self.store.retry_failed_offline_tracks(unix_now());
+            }
+            self.request_offline_playlist_sync(ui);
+        }
     }
 
     fn toggle_album_saved(&mut self, ui: &AppWindow, id: &str) {
@@ -8112,6 +8173,12 @@ impl AppState {
         let playlist_id = self
             .detail_playlist_id
             .clone()
+            .or_else(|| {
+                self.detail_entity
+                    .as_ref()
+                    .filter(|card| card.kind == CardKind::Album && card.id == id)
+                    .and_then(|card| card.playlist_id.clone())
+            })
             .or_else(|| self.store.saved_album_playlist_id(id))
             .or_else(|| self.store.album_playlist_id(id));
         let _ = self
@@ -8394,6 +8461,11 @@ impl AppState {
         self.fetch_home(ui);
         self.fetch_genres(ui);
         self.fetch_account_mixes(ui);
+        self.spawn_library_sync();
+        if self.settings.content.keep_youtube_playlist_offline {
+            let _ = self.store.retry_failed_offline_tracks(unix_now());
+            self.request_offline_playlist_sync(ui);
+        }
     }
 
     fn fetch_account_mixes(&mut self, ui: &AppWindow) {
@@ -8469,9 +8541,14 @@ impl AppState {
         if !self.settings.account.cookie.trim().is_empty() {
             self.spawn_library_sync();
         }
+        if self.settings.content.keep_youtube_playlist_offline {
+            let _ = self.store.retry_failed_offline_tracks(unix_now());
+            self.request_offline_playlist_sync(ui);
+        }
         self.fetch_account_mixes(ui);
         self.refresh_library(ui);
         self.refresh_local_playlists(ui);
+        self.update_offline_playlist_status(ui);
         self.library_refresh_at = Some(Instant::now());
         ui.set_library_refreshing(true);
     }
@@ -8918,6 +8995,7 @@ impl AppState {
                 thumbnail: artist.thumbnail,
                 round: true,
                 track: None,
+                playlist_id: None,
             })
             .collect();
         self.set_card_list_with_ratings(
@@ -8975,6 +9053,7 @@ impl AppState {
             thumbnail: p.thumbnail.clone(),
                 round: false,
                 track: None,
+                playlist_id: None,
             })
             .collect();
         self.set_card_list(ListRef::LocalPlaylists, &cards, ROW_COVER_SIZE);
@@ -9509,6 +9588,7 @@ impl AppState {
             thumbnail: cover.clone(),
             round: kind == CardKind::Artist,
             track: None,
+            playlist_id: playlist_id.clone(),
         });
         self.detail_playlist_id = playlist_id.clone();
         self.detail_continuation = continuation
@@ -10124,6 +10204,7 @@ impl AppState {
                 saved_playlists,
                 saved_tracks,
             } => {
+                self.remote_sync_in_flight = false;
                 if let Ok(collection) = liked {
                     reconcile_remote_likes(
                         &self.store,
@@ -10132,9 +10213,13 @@ impl AppState {
                         started_at,
                         self.settings.content.combine_local_and_youtube_liked,
                     );
+                } else if let Err(e) = &liked {
+                    eprintln!("[sync] liked songs: {e}");
                 }
                 if let Ok(collection) = history {
                     reconcile_remote_history(&self.store, &collection.items, started_at);
+                } else if let Err(e) = &history {
+                    eprintln!("[sync] history: {e}");
                 }
                 if let Ok(collection) = artists {
                     reconcile_remote_artists(
@@ -10143,6 +10228,8 @@ impl AppState {
                         collection.complete,
                         started_at,
                     );
+                } else if let Err(e) = &artists {
+                    eprintln!("[sync] saved artists: {e}");
                 }
                 if let Ok(collection) = saved_albums {
                     reconcile_remote_saved_albums(
@@ -10151,6 +10238,8 @@ impl AppState {
                         collection.complete,
                         started_at,
                     );
+                } else if let Err(e) = &saved_albums {
+                    eprintln!("[sync] saved albums: {e}");
                 }
                 if let Ok(collection) = saved_playlists {
                     reconcile_remote_saved_playlists(
@@ -10159,6 +10248,8 @@ impl AppState {
                         collection.complete,
                         started_at,
                     );
+                } else if let Err(e) = &saved_playlists {
+                    eprintln!("[sync] saved playlists: {e}");
                 }
                 if let Ok(collection) = saved_tracks {
                     reconcile_remote_saved_tracks(
@@ -10167,6 +10258,8 @@ impl AppState {
                         collection.complete,
                         started_at,
                     );
+                } else if let Err(e) = &saved_tracks {
+                    eprintln!("[sync] saved tracks: {e}");
                 }
                 self.refresh_all_rating_marks();
                 self.refresh_library(ui);
@@ -10178,6 +10271,13 @@ impl AppState {
                 self.refresh_detail_liked(ui);
                 self.sync_island();
                 self.refresh_statistics(ui);
+                if self.settings.content.keep_youtube_playlist_offline {
+                    self.request_offline_playlist_sync(ui);
+                }
+                if self.remote_sync_pending {
+                    self.remote_sync_pending = false;
+                    self.spawn_remote_library_fetch();
+                }
                 if let Some(track) = self.current_track.clone() {
                     self.request_remote_rating(&track);
                 }
@@ -10842,6 +10942,10 @@ impl AppState {
             } => {
                 self.downloading.remove(&track.id);
                 self.download_cancels.remove(&track.id);
+                let was_offline = self.offline_active_track.as_deref() == Some(track.id.as_str());
+                if was_offline {
+                    self.offline_active_track = None;
+                }
                 match result {
                     Ok(bytes) => {
                         let now = std::time::SystemTime::now()
@@ -10856,18 +10960,45 @@ impl AppState {
                         };
                         if let Err(e) = self.store.save_download(&record) {
                             ui.set_status_text(format!("{}: {e:#}", self.tr("error_download_save")).into());
+                            if was_offline {
+                                let _ = self.store.fail_offline_track(
+                                    &track.id,
+                                    &format!("save download: {e:#}"),
+                                    unix_now(),
+                                );
+                            }
                         } else {
+                            if was_offline {
+                                let _ = self.store.mark_offline_track_done(&track.id);
+                            }
                             ui.set_status_text(
                                 self.trf("downloaded_status", &[&track.title, &bytes.to_string()]).into(),
                             );
                         }
                         self.refresh_downloaded_list(ui);
+                        if was_offline {
+                            self.update_offline_playlist_status(ui);
+                        }
                         if let Some(id) = self.detail_local_id {
                             self.apply_local_detail(ui, id);
                         }
                     }
                     Err(e) => {
-                        if is_cancel_error(&e) {
+                        if was_offline {
+                            if is_cancel_error(&e) {
+                                let _ = self.store.reset_offline_track_pending(&track.id, unix_now());
+                                if self.settings.content.keep_youtube_playlist_offline {
+                                    ui.set_status_text(self.tr("download_cancelled").into());
+                                }
+                            } else {
+                                let _ = self.store.fail_offline_track(&track.id, &e, unix_now());
+                                ui.set_status_text(
+                                    format!("{}: {e}", self.tr("error_download")).into(),
+                                );
+                                eprintln!("[offline] download {}: {e}", track.id);
+                            }
+                            self.update_offline_playlist_status(ui);
+                        } else if is_cancel_error(&e) {
                             ui.set_status_text(self.tr("download_cancelled").into());
                         } else {
                             ui.set_status_text(format!("{}: {e}", self.tr("error_download")).into());
@@ -10876,6 +11007,50 @@ impl AppState {
                     }
                 }
                 self.sync_track_menu_download(ui, &track.id);
+            }
+            UiEvent::OfflinePlaylistFetched {
+                playlist_id,
+                title,
+                result,
+            } => {
+                self.offline_sync_done = self.offline_sync_done.saturating_add(1);
+                match result {
+                    Ok((fetched_title, tracks)) => {
+                        let display_title = if fetched_title.trim().is_empty() {
+                            title
+                        } else {
+                            fetched_title
+                        };
+                        let now = unix_now();
+                        if let Err(e) = self.store.sync_offline_playlist(
+                            &playlist_id,
+                            &display_title,
+                            &tracks,
+                            now,
+                        ) {
+                            eprintln!("[offline] sync playlist {playlist_id}: {e:#}");
+                        }
+                        // A download row whose file vanished must be re-downloaded.
+                        for track in &tracks {
+                            if self.store.is_downloaded(&track.id)
+                                && !self.download_file_present(&track.id)
+                            {
+                                let _ = self.store.remove_download(&track.id);
+                                let _ = self.store.reset_offline_track_pending(&track.id, now);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("[offline] playlist {playlist_id} ({title}): {e}"),
+                }
+                self.update_offline_playlist_status(ui);
+            }
+            UiEvent::OfflinePlaylistScanDone => {
+                self.offline_sync_in_progress = false;
+                self.update_offline_playlist_status(ui);
+                if self.offline_sync_pending {
+                    self.offline_sync_pending = false;
+                    self.request_offline_playlist_sync(ui);
+                }
             }
             UiEvent::LastFmLogin(result) => {
                 match result {
@@ -11119,11 +11294,21 @@ impl AppState {
                 self.last_outbox_check = Some(now);
                 if let Some(due) = self.store.next_remote_write_due_at() {
                     if due <= unix_now() {
-                        self.spawn_outbox_flush(false);
+                        // After a scheduled outbox flush, refresh the remote library
+                        // snapshot so acknowledged writes reconcile with YouTube Music.
+                        self.spawn_outbox_flush(true);
                     }
                 }
             }
+            let periodic_due = self
+                .last_library_sync_at
+                .map(|at| at.elapsed() >= Duration::from_secs(300))
+                .unwrap_or(true);
+            if periodic_due && !self.remote_sync_in_flight && !self.outbox_flushing {
+                self.spawn_library_sync();
+            }
         }
+        self.tick_offline_playlists(ui);
         if let Some(at) = self.library_refresh_at {
             if at.elapsed() >= Duration::from_millis(700) {
                 self.library_refresh_at = None;
@@ -12187,6 +12372,7 @@ impl AppState {
                 thumbnail: None,
                 round: true,
                 track: None,
+                playlist_id: None,
             })
             .collect();
         self.set_card_list(ListRef::StatsArtists, &artist_cards, COVER_SIZE);
@@ -12204,6 +12390,7 @@ impl AppState {
                 thumbnail: a.thumbnail.clone(),
                 round: false,
                 track: None,
+                playlist_id: None,
             })
             .collect();
         self.set_card_list(ListRef::StatsAlbums, &album_cards, COVER_SIZE);
@@ -12232,6 +12419,7 @@ impl AppState {
                     thumbnail: track.thumbnail.clone(),
                     round: false,
                     track: Some(track.clone()),
+                    playlist_id: None,
                 }
             })
             .collect();
@@ -12448,8 +12636,169 @@ impl AppState {
         self.fade_in_started = None;
     }
 
+    fn update_offline_playlist_status(&mut self, ui: &AppWindow) {
+        let enabled = self.settings.content.keep_youtube_playlist_offline;
+        let text = if !enabled {
+            String::new()
+        } else if self.offline_sync_in_progress {
+            localization::host_format(
+                &self.settings.content.language,
+                "offline_playlist_preparing",
+                &[
+                    &self.offline_sync_done.to_string(),
+                    &self.offline_sync_total.to_string(),
+                ],
+            )
+        } else {
+            match self.store.offline_playlist_progress() {
+                Ok(progress) if progress.total > 0 => {
+                    let lang = &self.settings.content.language;
+                    if progress.done >= progress.total {
+                        localization::host_format(
+                            lang,
+                            "offline_playlist_done",
+                            &[&progress.total.to_string()],
+                        )
+                    } else if let Some(title) = progress
+                        .active_playlist
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                    {
+                        localization::host_format(
+                            lang,
+                            "offline_playlist_progress_title",
+                            &[
+                                &progress.done.to_string(),
+                                &progress.total.to_string(),
+                                title,
+                            ],
+                        )
+                    } else {
+                        localization::host_format(
+                            lang,
+                            "offline_playlist_progress",
+                            &[&progress.done.to_string(), &progress.total.to_string()],
+                        )
+                    }
+                }
+                _ => String::new(),
+            }
+        };
+        if text != self.offline_status_text {
+            self.offline_status_text = text.clone();
+            ui.set_offline_playlist_status(text.into());
+        }
+    }
+
+    fn download_file_present(&self, video_id: &str) -> bool {
+        self.store
+            .download_record(video_id)
+            .ok()
+            .flatten()
+            .map(|record| Path::new(&record.file_path).exists())
+            .unwrap_or(false)
+    }
+
+    /// Refresh the persisted track list of every saved YouTube playlist and
+    /// enqueue missing tracks for automatic offline downloading.
+    fn request_offline_playlist_sync(&mut self, ui: &AppWindow) {
+        if !self.settings.content.keep_youtube_playlist_offline {
+            return;
+        }
+        let saved = self.store.saved_playlists(i64::MAX).unwrap_or_default();
+        let keep: HashSet<String> = saved
+            .iter()
+            .map(|card| normalize_playlist_target(&card.id))
+            .collect();
+        if let Err(e) = self.store.prune_offline_playlists(&keep) {
+            eprintln!("[offline] prune queue: {e:#}");
+        }
+        let playlists: Vec<(String, String)> = saved
+            .into_iter()
+            .filter(|card| !aira_core::ratings::is_radio_playlist_id(&card.id))
+            .map(|card| (normalize_playlist_target(&card.id), card.title))
+            .collect();
+        if playlists.is_empty() {
+            self.offline_sync_in_progress = false;
+            self.offline_sync_pending = false;
+            self.offline_sync_total = 0;
+            self.offline_sync_done = 0;
+            self.update_offline_playlist_status(ui);
+            return;
+        }
+        if self.offline_sync_in_progress {
+            self.offline_sync_pending = true;
+            return;
+        }
+        self.offline_sync_in_progress = true;
+        self.offline_sync_pending = false;
+        self.offline_sync_total = playlists.len();
+        self.offline_sync_done = 0;
+        self.update_offline_playlist_status(ui);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            for (id, title) in playlists {
+                let result = catalog
+                    .playlist_all_tracks(&id)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::OfflinePlaylistFetched {
+                    playlist_id: id,
+                    title,
+                    result,
+                });
+            }
+            let _ = tx.send(UiEvent::OfflinePlaylistScanDone);
+        });
+    }
+
+    fn tick_offline_playlists(&mut self, ui: &AppWindow) {
+        if !self.settings.content.keep_youtube_playlist_offline {
+            return;
+        }
+        if self.offline_active_track.is_some() || self.offline_sync_in_progress {
+            return;
+        }
+        let now = unix_now();
+        let candidates = match self.store.due_offline_playlist_tracks(now, 8) {
+            Ok(candidates) => candidates,
+            Err(e) => {
+                eprintln!("[offline] queue read failed: {e:#}");
+                return;
+            }
+        };
+        for candidate in candidates {
+            let id = candidate.track.id.clone();
+            if self.downloading.contains(&id) {
+                continue;
+            }
+            if self.store.is_downloaded(&id) {
+                if self.download_file_present(&id) {
+                    let _ = self.store.mark_offline_track_done(&id);
+                    continue;
+                }
+                // The file vanished from disk: drop the stale download row and
+                // queue the track again.
+                let _ = self.store.remove_download(&id);
+                let _ = self.store.reset_offline_track_pending(&id, now);
+            }
+            self.download_track_inner(ui, candidate.track, true);
+            break;
+        }
+        self.update_offline_playlist_status(ui);
+    }
+
     fn download_track(&mut self, ui: &AppWindow, track: Track) {
+        self.download_track_inner(ui, track, false);
+    }
+
+    fn download_track_inner(&mut self, ui: &AppWindow, track: Track, auto_offline: bool) {
         if self.downloading.contains(&track.id) {
+            if auto_offline {
+                return;
+            }
             if let Some(flag) = self.download_cancels.get(&track.id) {
                 flag.store(true, Ordering::Relaxed);
                 ui.set_status_text(self.tr("download_cancelling").into());
@@ -12459,7 +12808,12 @@ impl AppState {
             return;
         }
         if self.store.is_downloaded(&track.id) {
-            ui.set_status_text(self.tr("download_already_downloaded").into());
+            if auto_offline {
+                let _ = self.store.mark_offline_track_done(&track.id);
+                self.update_offline_playlist_status(ui);
+            } else {
+                ui.set_status_text(self.tr("download_already_downloaded").into());
+            }
             return;
         }
         let folder = {
@@ -12471,7 +12825,14 @@ impl AppState {
             }
         };
         if let Err(e) = std::fs::create_dir_all(&folder) {
-            ui.set_status_text(format!("{}: {e}", self.tr("error_create_download_folder")).into());
+            if auto_offline {
+                let _ = self
+                    .store
+                    .fail_offline_track(&track.id, &format!("create download folder: {e}"), unix_now());
+                self.update_offline_playlist_status(ui);
+            } else {
+                ui.set_status_text(format!("{}: {e}", self.tr("error_create_download_folder")).into());
+            }
             return;
         }
         let safe_id: String = track
@@ -12480,6 +12841,9 @@ impl AppState {
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
         self.downloading.insert(track.id.clone());
+        if auto_offline {
+            self.offline_active_track = Some(track.id.clone());
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.download_cancels.insert(track.id.clone(), cancel.clone());
         let catalog = self.catalog.clone();
@@ -13696,6 +14060,13 @@ fn reconcile_remote_artists(
     }
 }
 
+/// Normalize a playlist/album target id the same way the store outbox does
+/// (`VL` browse prefix stripped), used when matching pending album writes.
+fn normalize_playlist_target(id: &str) -> String {
+    let trimmed = id.trim();
+    trimmed.strip_prefix("VL").unwrap_or(trimmed).to_string()
+}
+
 /// Reconcile saved albums with YouTube Music's library albums. Album remote
 /// writes are addressed by the album's `audioPlaylistId`, so pending playlist
 /// targets matching either the album id or its stored `playlist_id` protect it.
@@ -13709,8 +14080,11 @@ fn reconcile_remote_saved_albums(
         .pending_remote_targets(RemoteTargetKind::Playlist)
         .unwrap_or_default();
     let remote_ids: HashSet<String> = remote.iter().map(|card| card.id.clone()).collect();
-    let is_pending_album = |id: &str| {
+    let is_pending_album = |id: &str, card_playlist_id: Option<&str>| {
         pending.contains(id)
+            || card_playlist_id
+                .map(|pid| pending.contains(&normalize_playlist_target(pid)))
+                .unwrap_or(false)
             || store
                 .saved_album_playlist_id(id)
                 .map(|pid| pending.contains(&pid))
@@ -13721,7 +14095,7 @@ fn reconcile_remote_saved_albums(
                 .unwrap_or(false)
     };
     for (index, card) in remote.iter().enumerate() {
-        if is_pending_album(&card.id) {
+        if is_pending_album(&card.id, card.playlist_id.as_deref()) {
             continue;
         }
         let locally_changed = store
@@ -13731,8 +14105,10 @@ fn reconcile_remote_saved_albums(
         if locally_changed {
             continue;
         }
-        let playlist_id = store
-            .saved_album_playlist_id(&card.id)
+        let playlist_id = card
+            .playlist_id
+            .clone()
+            .or_else(|| store.saved_album_playlist_id(&card.id))
             .or_else(|| store.album_playlist_id(&card.id));
         let _ = store.upsert_saved_album_remote(
             card,
@@ -13745,7 +14121,9 @@ fn reconcile_remote_saved_albums(
         return;
     }
     for local in store.saved_albums(i64::MAX).unwrap_or_default() {
-        if remote_ids.contains(&local.id) || is_pending_album(&local.id) {
+        if remote_ids.contains(&local.id)
+            || is_pending_album(&local.id, local.playlist_id.as_deref())
+        {
             continue;
         }
         let locally_changed = store
@@ -13909,6 +14287,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: Some(track),
+            playlist_id: None,
         };
         assert_eq!(AppState::card_artist_text(&track_card), "Artist A, Artist B");
 
@@ -13921,6 +14300,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         };
         assert_eq!(AppState::card_artist_text(&album_card), "Artist A");
 
@@ -13941,6 +14321,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         };
         assert_eq!(AppState::card_artist_text(&playlist_card), "");
     }
@@ -14963,6 +15344,7 @@ mod tests {
             thumbnail: Some("https://example/thumb.jpg".into()),
             round: true,
             track: None,
+            playlist_id: None,
         };
         reconcile_remote_artists(
             &store,
@@ -15014,6 +15396,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         };
         let playlist = |id: &str| Card {
             key: format!("playlist:{id}"),
@@ -15024,6 +15407,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         };
         store
             .set_saved_album(&album("stale"), Some("OLAK5uy_stale"), true)
@@ -15083,6 +15467,31 @@ mod tests {
         assert!(store.is_saved_playlist("fresh"));
         assert!(!store.is_saved_track("stale"));
         assert!(store.is_saved_track("remote"));
+
+        // A remote album tile carrying its audioPlaylistId stores the mapping so
+        // later unsave writes can address the right playlist target.
+        let mut with_playlist = album("remote-pid");
+        with_playlist.playlist_id = Some("OLAK5uy_remote_pid".into());
+        reconcile_remote_saved_albums(&store, &[with_playlist.clone()], false, started);
+        assert!(store.is_saved_album("remote-pid"));
+        assert_eq!(
+            store.saved_album_playlist_id("remote-pid").as_deref(),
+            Some("OLAK5uy_remote_pid")
+        );
+        // A pending playlist write matched through the card's playlist_id also
+        // prevents an older remote snapshot from resurrecting the album.
+        store
+            .enqueue_remote_write_at(
+                RemoteTargetKind::Playlist,
+                "OLAK5uy_pending_card",
+                RemoteAction::Like,
+                started - 3,
+            )
+            .unwrap();
+        let mut pending_card = album("pending-card");
+        pending_card.playlist_id = Some("OLAK5uy_pending_card".into());
+        reconcile_remote_saved_albums(&store, &[pending_card], false, started);
+        assert!(!store.is_saved_album("pending-card"));
 
         // Pending local removal wins over a remote snapshot that still contains the track.
         store.set_saved_track(&track("remote"), false).unwrap();

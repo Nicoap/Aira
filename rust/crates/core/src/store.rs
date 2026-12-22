@@ -5,8 +5,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::{
-    outbox_backoff_secs, Card, CardKind, DownloadRecord, FollowedArtist, GoogleAccount, LikeStatus,
-    LocalPlaylistSummary, RemoteAction, RemoteOutboxEntry, RemoteTargetKind, TopAlbum, TopArtist,
+    offline_retry_backoff_secs, outbox_backoff_secs, Card, CardKind, DownloadRecord,
+    FollowedArtist, GoogleAccount, LikeStatus, LocalPlaylistSummary, OfflinePlaylistProgress,
+    OfflinePlaylistTrack, RemoteAction, RemoteOutboxEntry, RemoteTargetKind, TopAlbum, TopArtist,
     Track,
 };
 
@@ -170,6 +171,25 @@ impl Store {
                 position INTEGER NOT NULL DEFAULT 0,
                 saved_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS offline_playlist_tracks (
+                playlist_id TEXT NOT NULL,
+                playlist_title TEXT NOT NULL DEFAULT '',
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL DEFAULT '',
+                album TEXT,
+                album_id TEXT,
+                duration_secs INTEGER,
+                thumbnail TEXT,
+                state TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, video_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_offline_playlist_due
+                ON offline_playlist_tracks(state, next_attempt_at);
             CREATE INDEX IF NOT EXISTS idx_play_history_played_at
                 ON play_history(played_at);
             CREATE INDEX IF NOT EXISTS idx_play_history_video_id
@@ -586,6 +606,7 @@ impl Store {
                 thumbnail: row.get(3)?,
                 round: false,
                 track: None,
+                playlist_id: None,
             })
         })?;
         let mut out = Vec::new();
@@ -760,7 +781,7 @@ impl Store {
 
     pub fn saved_albums(&self, limit: i64) -> Result<Vec<Card>> {
         let mut stmt = self.conn.prepare(
-            "SELECT album_id, title, subtitle, thumbnail FROM saved_albums
+            "SELECT album_id, title, subtitle, thumbnail, playlist_id FROM saved_albums
              ORDER BY position ASC, saved_at DESC, album_id ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |row| {
@@ -774,6 +795,7 @@ impl Store {
                 thumbnail: row.get(3)?,
                 round: false,
                 track: None,
+                playlist_id: row.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1695,6 +1717,246 @@ impl Store {
         Ok(out)
     }
 
+    // ---- Automatic offline sync of saved YouTube playlists ----
+
+    /// Replace the known track list of one saved YouTube playlist with a fresh
+    /// remote snapshot. Tracks already in `downloads` are marked done; existing
+    /// pending/failed retry state is preserved; removed tracks are deleted.
+    pub fn sync_offline_playlist(
+        &self,
+        playlist_id: &str,
+        playlist_title: &str,
+        tracks: &[Track],
+        now_ts: i64,
+    ) -> Result<()> {
+        let playlist_id = playlist_id.trim();
+        if playlist_id.is_empty() {
+            return Ok(());
+        }
+        let mut existing: std::collections::HashMap<String, (String, i64, i64, Option<String>)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT video_id, state, attempts, next_attempt_at, last_error
+                 FROM offline_playlist_tracks WHERE playlist_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![playlist_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ),
+                ))
+            })?;
+            for row in rows {
+                let (id, state) = row?;
+                existing.insert(id, state);
+            }
+        }
+        self.conn.execute(
+            "DELETE FROM offline_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        let mut insert = self.conn.prepare(
+            "INSERT OR REPLACE INTO offline_playlist_tracks
+                (playlist_id, playlist_title, video_id, title, artists, album, album_id,
+                 duration_secs, thumbnail, state, attempts, next_attempt_at, last_error, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        let mut seen = HashSet::new();
+        for track in tracks {
+            let id = track.id.trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let (state, attempts, next_attempt_at, last_error) = if self.is_downloaded(id) {
+                ("done".to_string(), 0i64, 0i64, None)
+            } else if let Some((prev_state, prev_attempts, prev_next, prev_error)) =
+                existing.get(id)
+            {
+                if prev_state == "done" {
+                    // Download record/file disappeared: re-download.
+                    ("pending".to_string(), 0i64, 0i64, None)
+                } else {
+                    (
+                        prev_state.clone(),
+                        *prev_attempts,
+                        *prev_next,
+                        prev_error.clone(),
+                    )
+                }
+            } else {
+                ("pending".to_string(), 0i64, 0i64, None)
+            };
+            insert.execute(params![
+                playlist_id,
+                playlist_title.trim(),
+                id,
+                track.title,
+                track.artists,
+                track.album,
+                track.album_id,
+                track.duration_secs,
+                track.thumbnail,
+                state,
+                attempts,
+                next_attempt_at,
+                last_error,
+                now_ts
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Drop offline queue rows for playlists that are no longer saved.
+    pub fn prune_offline_playlists(&self, keep_playlist_ids: &HashSet<String>) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT playlist_id FROM offline_playlist_tracks")?;
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = 0usize;
+        for id in ids {
+            if !keep_playlist_ids.contains(&id) {
+                removed += self.conn.execute(
+                    "DELETE FROM offline_playlist_tracks WHERE playlist_id = ?1",
+                    params![id],
+                )?;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn due_offline_playlist_tracks(
+        &self,
+        now_ts: i64,
+        limit: i64,
+    ) -> Result<Vec<OfflinePlaylistTrack>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT playlist_id, playlist_title, video_id, title, artists, album, album_id,
+                    duration_secs, thumbnail, state, attempts, next_attempt_at, last_error
+             FROM offline_playlist_tracks
+             WHERE state IN ('pending', 'failed') AND next_attempt_at <= ?1
+             ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, rowid ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now_ts, limit], |row| {
+            Ok(OfflinePlaylistTrack {
+                playlist_id: row.get(0)?,
+                playlist_title: row.get(1)?,
+                track: Track {
+                    id: row.get(2)?,
+                    title: row.get(3)?,
+                    artists: row.get(4)?,
+                    album: row.get(5)?,
+                    album_id: row.get(6)?,
+                    duration_secs: row.get(7)?,
+                    thumbnail: row.get(8)?,
+                },
+                state: row.get(9)?,
+                attempts: row.get(10)?,
+                next_attempt_at: row.get(11)?,
+                last_error: row.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_offline_track_done(&self, video_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE offline_playlist_tracks
+             SET state = 'done', attempts = 0, next_attempt_at = 0, last_error = NULL
+             WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_offline_track(&self, video_id: &str, error: &str, now_ts: i64) -> Result<bool> {
+        let attempts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(attempts) FROM offline_playlist_tracks WHERE video_id = ?1",
+                params![video_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(attempts) = attempts else {
+            return Ok(false);
+        };
+        let next_attempts = attempts.saturating_add(1);
+        let next_attempt_at = now_ts.saturating_add(offline_retry_backoff_secs(next_attempts));
+        let message: String = error.chars().take(300).collect();
+        self.conn.execute(
+            "UPDATE offline_playlist_tracks
+             SET state = 'failed', attempts = ?1, next_attempt_at = ?2, last_error = ?3
+             WHERE video_id = ?4 AND state != 'done'",
+            params![next_attempts, next_attempt_at, message, video_id],
+        )?;
+        Ok(true)
+    }
+
+    /// Pause/cancel a queued download: put its rows back to pending without
+    /// counting the cancellation as a failure, so enabling the setting resumes.
+    pub fn reset_offline_track_pending(&self, video_id: &str, now_ts: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE offline_playlist_tracks
+             SET state = 'pending', attempts = 0, next_attempt_at = ?1, last_error = NULL
+             WHERE video_id = ?2 AND state != 'done'",
+            params![now_ts, video_id],
+        )?;
+        Ok(())
+    }
+
+    /// Manual retry (toggle on / library refresh): make failed tracks due now.
+    pub fn retry_failed_offline_tracks(&self, now_ts: i64) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE offline_playlist_tracks
+             SET state = 'pending', attempts = 0, next_attempt_at = ?1, last_error = NULL
+             WHERE state = 'failed'",
+            params![now_ts],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn offline_playlist_progress(&self) -> Result<OfflinePlaylistProgress> {
+        let (total, done, failed, pending): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END), 0)
+             FROM offline_playlist_tracks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let active_playlist = self
+            .conn
+            .query_row(
+                "SELECT playlist_title FROM offline_playlist_tracks
+                 WHERE state != 'done' AND playlist_title != ''
+                 ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, rowid ASC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(OfflinePlaylistProgress {
+            total,
+            done,
+            pending,
+            failed,
+            active_playlist,
+        })
+    }
+
     pub fn cache_lyrics(
         &self,
         track_id: &str,
@@ -2311,6 +2573,7 @@ mod tests {
             thumbnail: Some(format!("https://example/{id}.jpg")),
             round: false,
             track: None,
+            playlist_id: None,
         };
         let album = card(CardKind::Album, "MPREb_album", "Album");
         let playlist = card(CardKind::Playlist, "PLplaylist", "Playlist");
@@ -2454,6 +2717,128 @@ mod tests {
         let ratings = store.all_ratings().unwrap();
         assert!(!ratings.contains_key("like-1"));
         assert_eq!(ratings.get("dislike-1"), Some(&LikeStatus::Dislike));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn offline_playlist_sync_tracks_progress_retries_and_pruning() {
+        let path = temp_db_path("offline-playlist");
+        let store = Store::open(&path).unwrap();
+        let now = 1_700_000_000;
+        // v1 is already downloaded; v2/v3 need downloading.
+        store
+            .save_download(&DownloadRecord {
+                track: track("v1"),
+                file_path: "/tmp/v1.m4a".into(),
+                quality: "high".into(),
+                downloaded_at: now - 10,
+            })
+            .unwrap();
+        store
+            .sync_offline_playlist(
+                "PLmix",
+                "Road trip",
+                &[track("v1"), track("v2"), track("v3")],
+                now,
+            )
+            .unwrap();
+        let progress = store.offline_playlist_progress().unwrap();
+        assert_eq!(progress.total, 3);
+        assert_eq!(progress.done, 1);
+        assert_eq!(progress.pending, 2);
+        assert_eq!(progress.failed, 0);
+        assert_eq!(progress.active_playlist.as_deref(), Some("Road trip"));
+
+        let due = store.due_offline_playlist_tracks(now, 10).unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0].track.id, "v2");
+        assert_eq!(due[1].track.id, "v3");
+        assert_eq!(due[0].playlist_title, "Road trip");
+
+        // Failure backs off and persists; not due again immediately.
+        assert!(store.fail_offline_track("v2", "network down", now).unwrap());
+        assert!(!store.fail_offline_track("missing", "x", now).unwrap());
+        let due_now = store.due_offline_playlist_tracks(now, 10).unwrap();
+        assert_eq!(due_now.len(), 1);
+        assert_eq!(due_now[0].track.id, "v3");
+        let later = now + offline_retry_backoff_secs(1);
+        let due_later = store.due_offline_playlist_tracks(later, 10).unwrap();
+        assert!(due_later.iter().any(|t| t.track.id == "v2"));
+        let progress = store.offline_playlist_progress().unwrap();
+        assert_eq!(progress.failed, 1);
+
+        // Cancellation resets the active track to pending without a failure count.
+        store.reset_offline_track_pending("v3", now).unwrap();
+        assert_eq!(
+            store
+                .due_offline_playlist_tracks(now, 10)
+                .unwrap()
+                .iter()
+                .filter(|t| t.track.id == "v3")
+                .count(),
+            1
+        );
+        // Manual retry makes failed rows due immediately.
+        assert_eq!(store.retry_failed_offline_tracks(now).unwrap(), 1);
+        assert_eq!(store.due_offline_playlist_tracks(now, 10).unwrap().len(), 2);
+
+        // Download success marks the track done across every playlist row.
+        store
+            .sync_offline_playlist("PLother", "Other", &[track("v2")], now)
+            .unwrap();
+        store
+            .save_download(&DownloadRecord {
+                track: track("v2"),
+                file_path: "/tmp/v2.m4a".into(),
+                quality: "high".into(),
+                downloaded_at: now,
+            })
+            .unwrap();
+        store.mark_offline_track_done("v2").unwrap();
+        let progress = store.offline_playlist_progress().unwrap();
+        assert_eq!(progress.total, 4);
+        assert_eq!(progress.done, 3);
+        assert!(store
+            .due_offline_playlist_tracks(now, 10)
+            .unwrap()
+            .iter()
+            .all(|t| t.track.id != "v2"));
+
+        // Re-syncing a playlist drops removed tracks but preserves failed state.
+        store
+            .sync_offline_playlist(
+                "PLmix",
+                "Road trip",
+                &[track("v1"), track("v2"), track("v4")],
+                now + 1,
+            )
+            .unwrap();
+        let due = store.due_offline_playlist_tracks(now + 1, 10).unwrap();
+        assert!(due.iter().any(|t| t.track.id == "v4"));
+        assert!(!due.iter().any(|t| t.track.id == "v3"));
+
+        // Pruning removes playlists that are no longer saved.
+        let keep: HashSet<String> = ["PLmix".to_string()].into_iter().collect();
+        assert_eq!(store.prune_offline_playlists(&keep).unwrap(), 1);
+        let progress = store.offline_playlist_progress().unwrap();
+        assert_eq!(progress.total, 3);
+
+        // A downloaded track removed from disk gets queued again on re-sync.
+        store.remove_download("v1").unwrap();
+        store
+            .sync_offline_playlist(
+                "PLmix",
+                "Road trip",
+                &[track("v1"), track("v2"), track("v4")],
+                now + 2,
+            )
+            .unwrap();
+        assert!(store
+            .due_offline_playlist_tracks(now + 2, 10)
+            .unwrap()
+            .iter()
+            .any(|t| t.track.id == "v1"));
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

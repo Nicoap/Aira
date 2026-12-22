@@ -33,7 +33,8 @@ pub use downloads::{
 };
 pub use lyrics::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
 pub use models::{
-    Card, CardKind, ExploreFeed, ExploreShortcut, HomeFeed, HomeSection, LikeStatus, RemoteAction,
+    offline_retry_backoff_secs, Card, CardKind, ExploreFeed, ExploreShortcut, HomeFeed,
+    HomeSection, LikeStatus, OfflinePlaylistProgress, OfflinePlaylistTrack, RemoteAction,
     RemoteCollection, RemoteOutboxEntry, RemoteTargetKind, Track, outbox_backoff_secs,
 };
 pub use scrobble::{ScrobbleManager, ScrobbleSettings};

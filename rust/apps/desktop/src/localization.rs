@@ -380,6 +380,31 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Скачано: {0} ({1} байт)",
     ),
     (
+        "offline_playlist_preparing",
+        "Preparing offline YouTube playlists: {0}/{1}",
+        "Подготовка плейлистов YouTube офлайн: {0}/{1}",
+    ),
+    (
+        "offline_playlist_progress",
+        "YouTube playlists offline: {0}/{1} tracks",
+        "Плейлисты YouTube офлайн: {0}/{1} треков",
+    ),
+    (
+        "offline_playlist_progress_title",
+        "YouTube playlists offline: {0}/{1} — {2}",
+        "Плейлисты YouTube офлайн: {0}/{1} — {2}",
+    ),
+    (
+        "offline_playlist_done",
+        "YouTube playlists saved offline ({0} tracks)",
+        "Плейлисты YouTube сохранены офлайн ({0} треков)",
+    ),
+    (
+        "offline_playlist_paused",
+        "Automatic offline YouTube playlists paused",
+        "Автосохранение плейлистов YouTube офлайн приостановлено",
+    ),
+    (
         "download_cancelled",
         "Download cancelled",
         "Загрузка отменена",

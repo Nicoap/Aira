@@ -262,6 +262,9 @@ msgstr "AutoMix"
 msgid "Automatic check for update"
 msgstr "Автоматическая проверка обновлений"
 
+msgid "Automatically download tracks from your saved YouTube playlists for offline listening"
+msgstr "Автоматически скачивать треки из сохранённых плейлистов YouTube для прослушивания офлайн"
+
 msgid "Automatically keep your YouTube playlists offline"
 msgstr "Автоматически сохранять плейлисты YouTube офлайн"
 
@@ -1894,11 +1897,8 @@ msgstr "Сначала новые"
 msgid "Nightly (Android only)"
 msgstr "Nightly (только Android)"
 
-msgid "Not supported in this build — YouTube playlists are not downloaded automatically"
-msgstr "Не поддерживается в этой сборке — плейлисты YouTube не скачиваются автоматически"
-
-msgid "Not supported in this build — listening history is not uploaded to YouTube"
-msgstr "Не поддерживается в этой сборке — история прослушивания не загружается в YouTube"
+msgid "Not available: YouTube Music does not provide a history-upload API; history is only recorded by the official YouTube player. Local listening history and statistics still work."
+msgstr "Недоступно: YouTube Music не предоставляет API для загрузки истории — её записывает только официальный плеер YouTube. Локальная история и статистика работают."
 
 msgid "Older first"
 msgstr "Сначала старые"

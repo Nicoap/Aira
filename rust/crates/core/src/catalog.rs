@@ -555,7 +555,16 @@ impl Catalog {
                             let status = response.status();
                             let text = response.text().await.unwrap_or_default();
                             match parse_web_browse_text(status, &text) {
-                                Ok(value) => return Ok(value),
+                                Ok(value) => {
+                                    if require_auth
+                                        && crate::ytmusic_account::is_sign_in_required(&value)
+                                    {
+                                        return Err(anyhow!(
+                                            "YouTube Music session is not signed in (cookie may have expired)"
+                                        ));
+                                    }
+                                    return Ok(value);
+                                }
                                 Err(e) if require_auth => return Err(e),
                                 Err(_) => {}
                             }
@@ -681,13 +690,29 @@ impl Catalog {
             if authenticated {
                 let qh = self.rp.query().authenticated();
                 let ql = self.rp.query().authenticated();
-                let qa = self.rp.query().authenticated();
                 let qr = self.rp.query().authenticated();
                 let qp = self.rp.query().authenticated();
-                let (hist_res, liked_res, albums_res, artists_res, playlists_res) = tokio::join!(
+                let saved_albums_fut = async {
+                    match timed_section(self.fetch_web_browse(
+                        Some(crate::ytmusic_account::LIBRARY_ALBUMS_BROWSE_ID),
+                        Some(crate::ytmusic_account::LIBRARY_ALBUMS_PARAMS),
+                        None,
+                        true,
+                    ))
+                    .await
+                    {
+                        Ok(value) => crate::ytmusic_account::parse_library_albums(&value)
+                            .cards
+                            .into_iter()
+                            .take(18)
+                            .collect::<Vec<Card>>(),
+                        Err(_) => Vec::new(),
+                    }
+                };
+                let (hist_res, liked_res, albums_cards, artists_res, playlists_res) = tokio::join!(
                     timed_section(qh.music_history()),
                     timed_section(ql.music_liked_tracks()),
-                    timed_section(qa.music_saved_albums()),
+                    saved_albums_fut,
                     timed_section(qr.music_saved_artists()),
                     timed_section(qp.music_saved_playlists())
                 );
@@ -717,11 +742,11 @@ impl Catalog {
                         cards: liked_tracks.iter().take(18).cloned().map(card_from_track).collect(),
                     });
                 }
-                if let Ok(p) = albums_res {
-                    let cards: Vec<Card> = p.items.iter().take(18).map(album_card).collect();
-                    if !cards.is_empty() {
-                        personal_sections.push(HomeSection { title: "Your albums".into(), cards });
-                    }
+                if !albums_cards.is_empty() {
+                    personal_sections.push(HomeSection {
+                        title: "Your albums".into(),
+                        cards: albums_cards,
+                    });
                 }
                 if let Ok(p) = artists_res {
                     let cards: Vec<Card> = p.items.iter().take(18).map(artist_card).collect();
@@ -2081,32 +2106,56 @@ impl Catalog {
     }
 
     pub async fn saved_albums_full(&self) -> Result<RemoteCollection<Card>> {
-        let mut p = self
-            .rp
-            .query()
-            .authenticated()
-            .music_saved_albums()
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
+        let mut cards: Vec<Card> = Vec::new();
+        let mut continuation: Option<String> = None;
         let mut pages = 0usize;
-        while p.ctoken.is_some()
-            && p.items.len() < LIBRARY_SYNC_ITEM_LIMIT
-            && pages < LIBRARY_SYNC_MAX_PAGES
-        {
-            let before = p.items.len();
-            p.extend(&self.rp.query().authenticated())
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
+        let mut incomplete = false;
+        loop {
+            let value = self
+                .fetch_web_browse(
+                    if pages == 0 {
+                        Some(crate::ytmusic_account::LIBRARY_ALBUMS_BROWSE_ID)
+                    } else {
+                        None
+                    },
+                    if pages == 0 {
+                        Some(crate::ytmusic_account::LIBRARY_ALBUMS_PARAMS)
+                    } else {
+                        None
+                    },
+                    continuation.as_deref(),
+                    true,
+                )
+                .await?;
+            if crate::ytmusic_account::is_sign_in_required(&value) {
+                return Err(anyhow!(
+                    "YouTube Music session is not signed in (cookie may have expired)"
+                ));
+            }
+            let parsed = crate::ytmusic_account::parse_library_albums(&value);
+            let before = cards.len();
+            cards.extend(parsed.cards);
             pages += 1;
-            if p.items.len() == before {
+            let next = parsed
+                .continuation
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty());
+            let Some(next) = next else { break };
+            if cards.len() >= LIBRARY_SYNC_ITEM_LIMIT || pages >= LIBRARY_SYNC_MAX_PAGES {
+                incomplete = true;
                 break;
             }
+            if cards.len() == before || continuation.as_deref() == Some(next.as_str()) {
+                // A continuation that yields no new albums (or repeats its token)
+                // must stop, but the snapshot stays incomplete so stale rows are kept.
+                incomplete = true;
+                break;
+            }
+            continuation = Some(next);
         }
-        let has_more = p.ctoken.is_some();
-        let items: Vec<Card> = p.items.iter().map(album_card).collect();
         Ok(finalize_remote_collection(
-            items,
-            has_more,
+            cards,
+            incomplete,
             LIBRARY_SYNC_ITEM_LIMIT,
             |card| card.id.clone(),
         ))
@@ -2736,6 +2785,39 @@ impl Catalog {
         Ok(self.playlist_details(playlist_id).await?.tracks)
     }
 
+    /// Fetch every track page of a saved YouTube playlist for automatic offline
+    /// downloads. Radio/mix playlists cannot be saved and are rejected. Returns
+    /// the playlist title and all collected tracks (bounded by the same safety
+    /// caps as library sync).
+    pub async fn playlist_all_tracks(&self, playlist_id: &str) -> Result<(String, Vec<Track>)> {
+        let normalized = ratings::normalize_playlist_id(playlist_id);
+        if normalized.is_empty() {
+            return Err(anyhow!("Cannot load an empty playlist id"));
+        }
+        if ratings::is_radio_playlist_id(&normalized) {
+            return Err(anyhow!("Radio playlists cannot be saved offline"));
+        }
+        let mut page = self.playlist_details(&normalized).await?;
+        let title = page.title.clone();
+        let mut tracks = std::mem::take(&mut page.tracks);
+        let mut continuation = page.continuation.take();
+        let mut pages = 0usize;
+        while let Some(token) = continuation.take() {
+            if tracks.len() >= LIBRARY_SYNC_ITEM_LIMIT || pages >= LIBRARY_SYNC_MAX_PAGES {
+                break;
+            }
+            let next = self.playlist_continuation(&normalized, &token).await?;
+            let before = tracks.len();
+            tracks.extend(next.tracks);
+            pages += 1;
+            if tracks.len() == before {
+                break;
+            }
+            continuation = next.continuation;
+        }
+        Ok((title, tracks))
+    }
+
     pub async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         Ok(self.artist_details(artist_id).await?.tracks)
     }
@@ -2976,6 +3058,7 @@ pub fn card_from_track(track: Track) -> Card {
         thumbnail: track.thumbnail.clone(),
         round: false,
         track: Some(track),
+        playlist_id: None,
     }
 }
 
@@ -3007,6 +3090,7 @@ fn artist_card(item: &ArtistItem) -> Card {
         thumbnail: pick_thumbnail(&item.avatar),
         round: true,
         track: None,
+        playlist_id: None,
     }
 }
 
@@ -3025,6 +3109,7 @@ fn album_card(item: &AlbumItem) -> Card {
         thumbnail: pick_thumbnail(&item.cover),
         round: false,
         track: None,
+        playlist_id: None,
     }
 }
 
@@ -3042,6 +3127,7 @@ fn playlist_card(item: &MusicPlaylistItem) -> Card {
         thumbnail: pick_thumbnail(&item.thumbnail),
         round: false,
         track: None,
+        playlist_id: None,
     }
 }
 
@@ -3180,6 +3266,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         });
         assert!(!results.is_empty());
     }
@@ -3374,6 +3461,9 @@ mod tests {
                 .set_artist_subscription("UCabc123", false)
                 .await
                 .is_err());
+            // Saved albums are a signed-in-only raw WEB_REMIX feed; no cookie must
+            // fail locally instead of sending an anonymous request.
+            assert!(catalog.saved_albums_full().await.is_err());
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3445,6 +3535,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         });
         catalog.store_search_cache("alpha", &results);
         assert_eq!(catalog.cached_search("alpha").map(|r| r.videos.len()), Some(1));

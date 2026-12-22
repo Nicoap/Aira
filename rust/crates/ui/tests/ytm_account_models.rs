@@ -130,4 +130,21 @@ fn account_home_explore_and_mix_models_render() {
         differing_pixels(&base_library, &with_mixes) > 500,
         "Library Mixes tab must render account mixes"
     );
+
+    let (_, base_albums) = snapshot(|ui| {
+        ui.set_active_page("library".into());
+        ui.set_library_tab("albums".into());
+    });
+    let (_, with_saved_albums) = snapshot(|ui| {
+        ui.set_active_page("library".into());
+        ui.set_library_tab("albums".into());
+        ui.set_saved_albums(model(vec![
+            card("Night Drive", "Neon Artist • 2021"),
+            card("Two Artists", "Artist One, Artist Two • 2023"),
+        ]));
+    });
+    assert!(
+        differing_pixels(&base_albums, &with_saved_albums) > 500,
+        "Library Saved albums tab must render saved album cards"
+    );
 }

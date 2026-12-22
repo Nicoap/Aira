@@ -4944,6 +4944,7 @@ export component AppWindow inherits Window {
     in-out property <bool> autoplay-video: false;
     in-out property <bool> download-video: false;
     in-out property <bool> send-listening-data: false;
+    in-out property <string> offline-playlist-status: "";
     in-out property <bool> explicit-enabled: true;
     in-out property <bool> keep-playlist-offline: false;
     in-out property <bool> combine-local-youtube-liked: true;
@@ -6453,6 +6454,7 @@ export component AppWindow inherits Window {
                                         { id: "mixes", name: @tr("Mixes for you") },
                                         { id: "local", name: @tr("Your local playlists") },
                                         { id: "favorite", name: @tr("Favorite playlists") },
+                                        { id: "albums", name: @tr("Saved albums") },
                                         { id: "downloaded", name: @tr("Downloaded") }
                                     ];
                                     selected-id: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "disliked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed" ? "your" : root.library-tab;
@@ -6519,6 +6521,22 @@ export component AppWindow inherits Window {
                                                 x: (parent.width + 10px) / 2; y: 176px; width: (parent.width - 10px) / 2; height: 78px;
                                                 label: @tr("Recently played"); glyph: "history"; meta: @tr("Your listening history");
                                                 clicked => { root.library-tab = "recent"; }
+                                            }
+                                        }
+                                        if root.saved-albums.length > 0 : VerticalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: @tr("Saved albums");
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                            CardGrid {
+                                                items: root.saved-albums;
+                                                card-clicked(idx) => { root.open-saved-album(idx); }
+                                                artist-clicked(name) => { root.open-artist(name); }
                                             }
                                         }
                                         VerticalLayout {
@@ -6855,6 +6873,17 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         if root.saved-tracks.length == 0 : Text { text: @tr("No saved songs"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                    }
+
+                                    if root.library-tab == "albums" : VerticalLayout {
+                                        spacing: 8px;
+                                        Text { text: @tr("Saved albums"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
+                                        if root.saved-albums.length > 0 : CardGrid {
+                                            items: root.saved-albums;
+                                            card-clicked(idx) => { root.open-saved-album(idx); }
+                                            artist-clicked(name) => { root.open-artist(name); }
+                                        }
+                                        if root.saved-albums.length == 0 : Text { text: @tr("No saved albums"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                     }
 
                                     if root.library-tab == "downloaded" : VerticalLayout {
@@ -7867,7 +7896,7 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Send listening data to Google");
-                                        subtitle: @tr("Not supported in this build — listening history is not uploaded to YouTube");
+                                        subtitle: @tr("Not available: YouTube Music does not provide a history-upload API; history is only recorded by the official YouTube player. Local listening history and statistics still work.");
                                         small-subtitle: true;
                                         enabled: false;
                                         show-switch: true;
@@ -7882,11 +7911,11 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Keep your YouTube playlist offline");
-                                        subtitle: @tr("Not supported in this build — YouTube playlists are not downloaded automatically");
+                                        subtitle: root.offline-playlist-status != "" ? root.offline-playlist-status : @tr("Automatically download tracks from your saved YouTube playlists for offline listening");
                                         small-subtitle: true;
-                                        enabled: false;
                                         show-switch: true;
                                         checked <=> root.keep-playlist-offline;
+                                        toggled(v) => { root.setting-changed("keep-playlist-offline", v ? "true" : "false"); }
                                     }
                                     SettingRow {
                                         title: @tr("Combine local and YouTube likes");

@@ -269,6 +269,7 @@ fn finish_card(
         thumbnail,
         round: kind == CardKind::Artist,
         track,
+        playlist_id: None,
     })
 }
 

@@ -23,6 +23,9 @@ pub const MOODS_AND_GENRES_BROWSE_ID: &str = "FEmusic_moods_and_genres";
 pub const MIXED_FOR_YOU_BROWSE_ID: &str = "FEmusic_mixed_for_you";
 pub const LIBRARY_PLAYLISTS_BROWSE_ID: &str = "FEmusic_liked_playlists";
 pub const LIBRARY_ALBUMS_BROWSE_ID: &str = "FEmusic_liked_albums";
+/// Params used by YouTube Music's library albums grid (decoded from the legacy
+/// `FEmusic_liked_albums` continuation token so both request shapes agree).
+pub const LIBRARY_ALBUMS_PARAMS: &str = "ggMGKgQIABABoAYB";
 
 pub fn browse_url() -> String {
     format!("{}/browse?prettyPrint=false", ratings::MUSIC_API_BASE)
@@ -114,6 +117,29 @@ pub struct ParsedPlaylistGrid {
     pub title: String,
     pub cards: Vec<Card>,
     pub continuation: Option<String>,
+}
+
+/// Result of parsing a `FEmusic_liked_albums` page (initial browse or continuation).
+#[derive(Clone, Debug, Default)]
+pub struct ParsedLibraryAlbums {
+    pub cards: Vec<Card>,
+    pub continuation: Option<String>,
+}
+
+/// True when an authenticated InnerTube response is actually the signed-out
+/// "Sign in" prompt (expired cookie / wrong account scope). Used to fail the
+/// sync instead of treating the response as a complete empty library.
+pub fn is_sign_in_required(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("signInEndpoint") {
+                return true;
+            }
+            map.values().any(is_sign_in_required)
+        }
+        Value::Array(items) => items.iter().any(is_sign_in_required),
+        _ => false,
+    }
 }
 
 /// Whether a shelf title is YouTube Music's personalized "Quick picks"
@@ -213,6 +239,28 @@ pub fn parse_playlist_grid(value: &Value) -> ParsedPlaylistGrid {
     }
     ParsedPlaylistGrid {
         title,
+        cards,
+        continuation: continuation_token(value),
+    }
+}
+
+/// Parse a `FEmusic_liked_albums` page into album cards (name, artists/year
+/// subtitle, cover, album browse id and optional `OLAK5uy_` playlist id) plus
+/// the next continuation token. Only album cards are kept so unrelated shelf
+/// entries in a signed-in response never leak into the saved albums list.
+pub fn parse_library_albums(value: &Value) -> ParsedLibraryAlbums {
+    let mut shortcuts = Vec::new();
+    let sections = parse_sections(value, &mut shortcuts);
+    let mut cards = Vec::new();
+    let mut seen = HashSet::new();
+    for section in sections {
+        for card in section.cards {
+            if card.kind == CardKind::Album && seen.insert(card.id.clone()) {
+                cards.push(card);
+            }
+        }
+    }
+    ParsedLibraryAlbums {
         cards,
         continuation: continuation_token(value),
     }
@@ -530,14 +578,22 @@ fn card_from_two_row(row: &Value) -> Option<Card> {
     if title.is_empty() {
         return None;
     }
-    let subtitle = text_of(row.get("subtitle"));
+    let raw_subtitle = text_of(row.get("subtitle"));
     let thumbnail = first_thumbnail(row);
     let endpoint = row
         .get("navigationEndpoint")
         .filter(|v| v.is_object())
         .or_else(|| row.pointer("/title/runs/0/navigationEndpoint"));
     let (kind, id) = classify_endpoint(endpoint?)?;
-    finish_card(kind, id, title, subtitle, thumbnail, None)
+    let (subtitle, playlist_id) = if kind == CardKind::Album {
+        (
+            album_subtitle(row, &raw_subtitle),
+            extract_album_playlist_id(row),
+        )
+    } else {
+        (raw_subtitle, None)
+    };
+    finish_card(kind, id, title, subtitle, thumbnail, None, playlist_id)
 }
 
 fn card_from_responsive_row(row: &Value) -> Option<Card> {
@@ -586,6 +642,7 @@ fn card_from_responsive_row(row: &Value) -> Option<Card> {
         subtitle,
         thumbnail,
         Some((duration_secs, album)),
+        None,
     )
 }
 
@@ -601,7 +658,15 @@ fn card_from_multi_row(row: &Value) -> Option<Card> {
         .filter(|v| v.is_object())
         .or_else(|| row.get("navigationEndpoint"));
     let (kind, id) = classify_endpoint(endpoint?)?;
-    finish_card(kind, id, title, subtitle, thumbnail, Some((None, None)))
+    finish_card(
+        kind,
+        id,
+        title,
+        subtitle,
+        thumbnail,
+        Some((None, None)),
+        None,
+    )
 }
 
 fn finish_card(
@@ -611,6 +676,7 @@ fn finish_card(
     subtitle: String,
     thumbnail: Option<String>,
     track_extra: Option<(Option<u32>, Option<String>)>,
+    playlist_id: Option<String>,
 ) -> Option<Card> {
     let id = id.trim().trim_start_matches("VL").to_string();
     let title = title.trim().to_string();
@@ -641,7 +707,149 @@ fn finish_card(
         thumbnail,
         round,
         track,
+        playlist_id,
     })
+}
+
+fn album_subtitle(row: &Value, raw: &str) -> String {
+    let mut artists: Vec<String> = Vec::new();
+    let mut year: Option<String> = None;
+    if let Some(runs) = row.pointer("/subtitle/runs").and_then(Value::as_array) {
+        for run in runs {
+            let text = run
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(found) = extract_year(text) {
+                year = Some(found);
+            }
+            let is_artist = run
+                .get("navigationEndpoint")
+                .map(is_artist_endpoint)
+                .unwrap_or(false);
+            if is_artist
+                && !is_album_type_token(text)
+                && !artists.iter().any(|existing| existing == text)
+            {
+                artists.push(text.to_string());
+            }
+        }
+    }
+    if !artists.is_empty() {
+        let mut out = artists.join(", ");
+        if let Some(y) = year {
+            out.push_str(&format!(" • {y}"));
+        }
+        return out;
+    }
+    let parts: Vec<&str> = raw
+        .split(['•', '·'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut found_year: Option<String> = None;
+    for part in &parts {
+        if let Some(y) = extract_year(part) {
+            found_year = Some(y);
+            continue;
+        }
+        if is_album_type_token(part) {
+            continue;
+        }
+        kept.push((*part).to_string());
+    }
+    if kept.is_empty() {
+        if let Some(y) = found_year {
+            return format!("Album • {y}");
+        }
+        return raw.trim().to_string();
+    }
+    let mut out = kept.join(" • ");
+    if let Some(y) = found_year.or_else(|| extract_year(raw)) {
+        out.push_str(&format!(" • {y}"));
+    }
+    out
+}
+
+fn extract_year(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 4 {
+        return None;
+    }
+    for window in chars.windows(4) {
+        if window.iter().all(|c| c.is_ascii_digit()) {
+            let value: String = window.iter().collect();
+            if let Ok(year) = value.parse::<u32>() {
+                if (1900..=2099).contains(&year) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_album_type_token(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "album"
+            | "single"
+            | "ep"
+            | "lp"
+            | "mixtape"
+            | "compilation"
+            | "альбом"
+            | "сингл"
+            | "мини-альбом"
+            | "сборник"
+            | "playlist"
+            | "плейлист"
+    )
+}
+
+fn is_artist_endpoint(endpoint: &Value) -> bool {
+    let Some(browse) = endpoint.get("browseEndpoint") else {
+        return false;
+    };
+    if let Some(page_type) = browse
+        .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str)
+    {
+        if page_type.contains("ARTIST") {
+            return true;
+        }
+    }
+    browse
+        .get("browseId")
+        .and_then(Value::as_str)
+        .map(|id| id.starts_with("UC") || id.starts_with("MPLA"))
+        .unwrap_or(false)
+}
+
+fn extract_album_playlist_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for key in ["audioPlaylistId", "playlistId", "browseId"] {
+                if let Some(id) = map
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| id.starts_with("OLAK5uy_"))
+                {
+                    return Some(id.to_string());
+                }
+            }
+            map.values().find_map(extract_album_playlist_id)
+        }
+        Value::Array(items) => items.iter().find_map(extract_album_playlist_id),
+        _ => None,
+    }
 }
 
 fn classify_endpoint(endpoint: &Value) -> Option<(CardKind, String)> {
@@ -859,6 +1067,11 @@ mod tests {
     const EXPLORE: &str = include_str!("../tests/fixtures/ytm_account/explore.json");
     const MIXED_FOR_YOU: &str = include_str!("../tests/fixtures/ytm_account/mixed_for_you.json");
     const MOODS: &str = include_str!("../tests/fixtures/ytm_account/moods_and_genres.json");
+    const SAVED_ALBUMS: &str = include_str!("../tests/fixtures/ytm_account/saved_albums.json");
+    const SAVED_ALBUMS_CONTINUATION: &str =
+        include_str!("../tests/fixtures/ytm_account/saved_albums_continuation.json");
+    const SAVED_ALBUMS_SIGNIN: &str =
+        include_str!("../tests/fixtures/ytm_account/saved_albums_signin_required.json");
 
     fn fixture(raw: &str) -> Value {
         serde_json::from_str(raw).expect("valid fixture JSON")
@@ -967,6 +1180,59 @@ mod tests {
         assert!(grid.cards.iter().all(|c| !c.id.starts_with("VL")));
         assert!(grid.cards.iter().any(|c| c.id == "RDCLAK5uy_my_mix_1"));
         assert!(grid.continuation.is_some());
+    }
+
+    #[test]
+    fn saved_albums_grid_preserves_name_artists_year_cover_and_ids() {
+        let parsed = parse_library_albums(&fixture(SAVED_ALBUMS));
+        assert_eq!(parsed.cards.len(), 3);
+        assert!(parsed.cards.iter().all(|c| c.kind == CardKind::Album));
+        let night = &parsed.cards[0];
+        assert_eq!(night.id, "MPREb_nightdrive");
+        assert_eq!(night.title, "Night Drive");
+        assert_eq!(night.subtitle, "Neon Artist • 2021");
+        assert_eq!(
+            night.thumbnail.as_deref(),
+            Some("https://lh3.googleusercontent.com/album1=w544-h544-l90-rj")
+        );
+        assert_eq!(night.playlist_id.as_deref(), Some("OLAK5uy_nightdrive"));
+
+        let two = &parsed.cards[1];
+        assert_eq!(two.id, "MPREb_twoartists");
+        assert_eq!(two.title, "Two Artists");
+        assert_eq!(two.subtitle, "Artist One, Artist Two • 2023");
+        assert_eq!(two.playlist_id, None);
+
+        let old = &parsed.cards[2];
+        assert_eq!(old.id, "MPREb_oldsingle");
+        assert_eq!(old.subtitle, "Solo Artist • 2019");
+        assert_eq!(
+            old.thumbnail.as_deref(),
+            Some("https://lh3.googleusercontent.com/album3=w544-h544-l90-rj")
+        );
+
+        assert_eq!(parsed.continuation.as_deref(), Some("ALBUM_GRID_PAGE_2"));
+    }
+
+    #[test]
+    fn saved_albums_continuation_parses_grid_continuation_and_next_token() {
+        let parsed = parse_library_albums(&fixture(SAVED_ALBUMS_CONTINUATION));
+        assert_eq!(parsed.cards.len(), 1);
+        let card = &parsed.cards[0];
+        assert_eq!(card.kind, CardKind::Album);
+        assert_eq!(card.id, "MPREb_secondpage");
+        assert_eq!(card.title, "Second Page Album");
+        assert_eq!(card.subtitle, "Page Artist • 2024");
+        assert_eq!(card.playlist_id.as_deref(), Some("OLAK5uy_secondpage"));
+        assert_eq!(parsed.continuation.as_deref(), Some("ALBUM_GRID_PAGE_3"));
+    }
+
+    #[test]
+    fn saved_albums_signin_prompt_is_detected_instead_of_empty_complete_library() {
+        let value = fixture(SAVED_ALBUMS_SIGNIN);
+        assert!(is_sign_in_required(&value));
+        assert!(parse_library_albums(&value).cards.is_empty());
+        assert!(!is_sign_in_required(&fixture(SAVED_ALBUMS)));
     }
 
     #[test]

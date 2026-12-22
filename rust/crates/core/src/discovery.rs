@@ -371,6 +371,7 @@ mod tests {
             thumbnail: None,
             round: false,
             track: None,
+            playlist_id: None,
         }
     }
 

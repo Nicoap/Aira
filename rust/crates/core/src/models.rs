@@ -221,6 +221,36 @@ pub fn outbox_backoff_secs(attempts: i64) -> i64 {
     5i64.saturating_mul(1i64 << exp).min(3600)
 }
 
+/// Exponential retry delay for automatic offline playlist downloads
+/// (30s, 60s, 120s, ... capped at 1 hour) after the given failed attempt count.
+pub fn offline_retry_backoff_secs(attempts: i64) -> i64 {
+    let attempts = attempts.max(1);
+    let exp = (attempts - 1).min(7) as u32;
+    30i64.saturating_mul(1i64 << exp).min(3600)
+}
+
+/// One queued/known track of a saved YouTube playlist kept offline.
+#[derive(Clone, Debug)]
+pub struct OfflinePlaylistTrack {
+    pub playlist_id: String,
+    pub playlist_title: String,
+    pub track: Track,
+    pub state: String,
+    pub attempts: i64,
+    pub next_attempt_at: i64,
+    pub last_error: Option<String>,
+}
+
+/// Aggregate persisted progress of automatic offline playlist downloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfflinePlaylistProgress {
+    pub total: i64,
+    pub done: i64,
+    pub pending: i64,
+    pub failed: i64,
+    pub active_playlist: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardKind {
     Track,
@@ -250,6 +280,9 @@ pub struct Card {
     pub thumbnail: Option<String>,
     pub round: bool,
     pub track: Option<Track>,
+    /// Remote playlist id for album cards when YouTube Music exposes the
+    /// album's `audioPlaylistId` in the tile response.
+    pub playlist_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
