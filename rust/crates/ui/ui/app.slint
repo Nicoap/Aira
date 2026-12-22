@@ -780,6 +780,97 @@ component FilterChip inherits Rectangle {
     }
 }
 
+// Horizontal strip for filter chips: fixed-height ScrollView with hidden scrollbars,
+// mouse-wheel (vertical or horizontal delta) mapped to horizontal scroll, mouse drag-pan,
+// and edge arrow buttons as a visible affordance whenever the row overflows.
+component ChipStrip inherits Rectangle {
+    in property <[GenreChip]> chips;
+    in property <string> selected-id: "";
+    in property <bool> show-check: true;
+    in property <length> row-height: 44px;
+    in property <length> pad-left: 15px;
+    in property <length> pad-right: 15px;
+    in property <length> chip-gap: 4px;
+    callback chip-clicked(string);
+    out property <bool> overflowing: root.max-scroll > 0px;
+    out property <length> scroll-x: scroll-area.content-x;
+    property <length> max-scroll: max(0px, scroll-area.content-width - scroll-area.width);
+    property <length> arrow-size: 24px;
+
+    wheel-catcher := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        scroll-event(ev) => {
+            let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+            if delta != 0px && root.max-scroll > 0px {
+                scroll-area.content-x = max(-root.max-scroll, min(0px, scroll-area.content-x + delta));
+                return accept;
+            }
+            return reject;
+        }
+        scroll-area := ScrollView {
+            x: 0; y: 0; width: 100%; height: 100%;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            mouse-drag-pan-enabled: true;
+            content-width: max(self.width, chips-row.preferred-width + root.pad-left + root.pad-right);
+            content-height: root.row-height;
+            chips-row := HorizontalLayout {
+                x: root.pad-left;
+                y: (root.row-height - self.preferred-height) / 2;
+                spacing: root.chip-gap;
+                alignment: start;
+                cross-axis-alignment: center;
+                for chip in root.chips : FilterChip {
+                    label: chip.name;
+                    selected: root.selected-id == chip.id;
+                    show-check: root.show-check;
+                    clicked => { root.chip-clicked(chip.id); }
+                }
+            }
+        }
+    }
+    if root.scroll-x < -1px : Rectangle {
+        x: 3px; y: (root.height - root.arrow-size) / 2;
+        width: root.arrow-size; height: root.arrow-size;
+        border-radius: root.arrow-size / 2;
+        background: #000000B8;
+        opacity: prev-ta.has-hover ? 0.72 : 1.0;
+        Icon {
+            name: "chevron-left";
+            icon-size: root.arrow-size * 0.62;
+            tint: #ffffff;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+        prev-ta := TouchArea {
+            clicked => {
+                let step = max(120px, scroll-area.width * 0.72);
+                scroll-area.content-x = min(0px, scroll-area.content-x + step);
+            }
+        }
+    }
+    if root.scroll-x > -root.max-scroll + 1px : Rectangle {
+        x: parent.width - root.arrow-size - 3px; y: (root.height - root.arrow-size) / 2;
+        width: root.arrow-size; height: root.arrow-size;
+        border-radius: root.arrow-size / 2;
+        background: #000000B8;
+        opacity: next-ta.has-hover ? 0.72 : 1.0;
+        Icon {
+            name: "chevron-right";
+            icon-size: root.arrow-size * 0.62;
+            tint: #ffffff;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+        next-ta := TouchArea {
+            clicked => {
+                let step = max(120px, scroll-area.width * 0.72);
+                scroll-area.content-x = max(-root.max-scroll, scroll-area.content-x - step);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Common building blocks
 // ---------------------------------------------------------------------------
@@ -1704,6 +1795,44 @@ component MoodTile inherits Rectangle {
         Icon { name: "chevron-right"; icon-size: 18px; tint: Theme.on-surface-variant; }
     }
     ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// 3-row MoodTile grid with horizontal scroll (wheel mapped to horizontal + drag pan).
+component MoodGrid inherits Rectangle {
+    in property <[GenreChip]> items;
+    in property <string> selected-id: "";
+    callback chip-clicked(string);
+    property <length> content-w: max(self.width, Math.ceil(root.items.length / 3) * 168px);
+    property <length> max-scroll: max(0px, scroll-area.content-width - scroll-area.width);
+
+    wheel-catcher := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        scroll-event(ev) => {
+            let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+            if delta != 0px && root.max-scroll > 0px {
+                scroll-area.content-x = max(-root.max-scroll, min(0px, scroll-area.content-x + delta));
+                return accept;
+            }
+            return reject;
+        }
+        scroll-area := ScrollView {
+            x: 0; y: 0; width: 100%; height: 100%;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            mouse-drag-pan-enabled: true;
+            content-width: root.content-w;
+            content-height: 210px;
+            for item[idx] in root.items : MoodTile {
+                x: Math.floor(idx / 3) * 168px;
+                y: Math.mod(idx, 3) * 62px;
+                width: 160px;
+                height: 50px;
+                label: item.name;
+                selected: root.selected-id == item.id;
+                clicked => { root.chip-clicked(item.id); }
+            }
+        }
+    }
 }
 
 component PaneTab inherits Rectangle {
@@ -4907,25 +5036,15 @@ export component AppWindow inherits Window {
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
                                 }
-                                ScrollView {
+                                ChipStrip {
                                     x: 0; y: 64px;
                                     width: parent.width - 44px; height: 46px;
-                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    content-width: max(self.width, home-chips.preferred-width + 24px);
-                                    content-height: 46px;
-                                    home-chips := HorizontalLayout {
-                                        x: 15px; y: 4px;
-                                        spacing: 4px;
-                                        alignment: start;
-                                        for chip in root.home-chips : FilterChip {
-                                            label: chip.name;
-                                            selected: root.home-chip-id == chip.id;
-                                            clicked => {
-                                                root.home-chip-id = chip.id;
-                                                root.home-genre-selected(chip.id);
-                                            }
-                                        }
+                                    row-height: 46px; pad-left: 15px; pad-right: 15px; chip-gap: 4px;
+                                    chips: root.home-chips;
+                                    selected-id: root.home-chip-id;
+                                    chip-clicked(id) => {
+                                        root.home-chip-id = id;
+                                        root.home-genre-selected(id);
                                     }
                                 }
                                 IconButton {
@@ -5054,23 +5173,13 @@ export component AppWindow inherits Window {
                                             font-weight: 700;
                                             horizontal-alignment: left;
                                         }
-                                        ScrollView {
+                                        MoodGrid {
                                             width: 100%; height: 210px;
-                                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                            content-width: max(self.width, Math.ceil(root.home-moods.length / 3) * 168px);
-                                            content-height: 210px;
-                                            for item[idx] in root.home-moods : MoodTile {
-                                                x: Math.floor(idx / 3) * 168px;
-                                                y: Math.mod(idx, 3) * 62px;
-                                                width: 160px;
-                                                height: 50px;
-                                                label: item.name;
-                                                selected: root.home-chip-id == item.id;
-                                                clicked => {
-                                                    root.home-chip-id = item.id;
-                                                    root.home-genre-selected(item.id);
-                                                }
+                                            items: root.home-moods;
+                                            selected-id: root.home-chip-id;
+                                            chip-clicked(id) => {
+                                                root.home-chip-id = id;
+                                                root.home-genre-selected(id);
                                             }
                                         }
                                     }
@@ -5086,23 +5195,13 @@ export component AppWindow inherits Window {
                                             font-weight: 700;
                                             horizontal-alignment: left;
                                         }
-                                        ScrollView {
+                                        MoodGrid {
                                             width: 100%; height: 210px;
-                                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                            content-width: max(self.width, Math.ceil(root.home-genres.length / 3) * 168px);
-                                            content-height: 210px;
-                                            for item[idx] in root.home-genres : MoodTile {
-                                                x: Math.floor(idx / 3) * 168px;
-                                                y: Math.mod(idx, 3) * 62px;
-                                                width: 160px;
-                                                height: 50px;
-                                                label: item.name;
-                                                selected: root.home-chip-id == item.id;
-                                                clicked => {
-                                                    root.home-chip-id = item.id;
-                                                    root.home-genre-selected(item.id);
-                                                }
+                                            items: root.home-genres;
+                                            selected-id: root.home-chip-id;
+                                            chip-clicked(id) => {
+                                                root.home-chip-id = id;
+                                                root.home-genre-selected(id);
                                             }
                                         }
                                     }
@@ -5300,23 +5399,19 @@ export component AppWindow inherits Window {
                                 }
 
                                 // Filter chips appear once a search was submitted (old results screen)
-                                if root.search-text != "" && !root.search-field-active : ScrollView {
+                                if root.search-text != "" && !root.search-field-active : ChipStrip {
                                     width: 100%; height: 42px;
-                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    content-width: max(self.width, search-chips.preferred-width + 24px);
-                                    content-height: 42px;
-                                    search-chips := HorizontalLayout {
-                                        x: 12px; y: 4px;
-                                        spacing: 4px;
-                                        alignment: start;
-                                        FilterChip { label: @tr("All"); selected: root.search-tab == "all"; clicked => { root.set-search-tab("all"); } }
-                                        FilterChip { label: @tr("Songs"); selected: root.search-tab == "tracks" || root.search-tab == "songs"; clicked => { root.set-search-tab("tracks"); } }
-                                        FilterChip { label: @tr("Videos"); selected: root.search-tab == "videos"; clicked => { root.set-search-tab("videos"); } }
-                                        FilterChip { label: @tr("Albums"); selected: root.search-tab == "albums"; clicked => { root.set-search-tab("albums"); } }
-                                        FilterChip { label: @tr("Artists"); selected: root.search-tab == "artists"; clicked => { root.set-search-tab("artists"); } }
-                                        FilterChip { label: @tr("Playlists"); selected: root.search-tab == "playlists"; clicked => { root.set-search-tab("playlists"); } }
-                                    }
+                                    row-height: 42px; pad-left: 12px; pad-right: 12px; chip-gap: 4px;
+                                    chips: [
+                                        { id: "all", name: @tr("All") },
+                                        { id: "tracks", name: @tr("Songs") },
+                                        { id: "videos", name: @tr("Videos") },
+                                        { id: "albums", name: @tr("Albums") },
+                                        { id: "artists", name: @tr("Artists") },
+                                        { id: "playlists", name: @tr("Playlists") }
+                                    ];
+                                    selected-id: root.search-tab == "all" ? "all" : (root.search-tab == "tracks" || root.search-tab == "songs") ? "tracks" : root.search-tab;
+                                    chip-clicked(id) => { root.set-search-tab(id); }
                                 }
 
                                 // Results / suggestions / history / empty / loading
@@ -5704,23 +5799,19 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                 }
-                                ScrollView {
+                                ChipStrip {
                                     x: 0; y: 56px;
                                     width: 100%; height: 44px;
-                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    content-width: max(self.width, lib-chips.preferred-width + 30px);
-                                    content-height: 44px;
-                                    lib-chips := HorizontalLayout {
-                                        x: 15px; y: 4px;
-                                        spacing: 4px;
-                                        alignment: start;
-                                        FilterChip { label: @tr("Your library"); selected: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "disliked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed"; clicked => { root.library-tab = "your"; } }
-                                        FilterChip { label: @tr("Mixes for you"); selected: root.library-tab == "mixes"; clicked => { root.library-tab = "mixes"; } }
-                                        FilterChip { label: @tr("Your local playlists"); selected: root.library-tab == "local"; clicked => { root.library-tab = "local"; } }
-                                        FilterChip { label: @tr("Favorite playlists"); selected: root.library-tab == "favorite"; clicked => { root.library-tab = "favorite"; } }
-                                        FilterChip { label: @tr("Downloaded"); selected: root.library-tab == "downloaded"; clicked => { root.library-tab = "downloaded"; } }
-                                    }
+                                    row-height: 44px; pad-left: 15px; pad-right: 15px; chip-gap: 4px;
+                                    chips: [
+                                        { id: "your", name: @tr("Your library") },
+                                        { id: "mixes", name: @tr("Mixes for you") },
+                                        { id: "local", name: @tr("Your local playlists") },
+                                        { id: "favorite", name: @tr("Favorite playlists") },
+                                        { id: "downloaded", name: @tr("Downloaded") }
+                                    ];
+                                    selected-id: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "disliked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed" ? "your" : root.library-tab;
+                                    chip-clicked(id) => { root.library-tab = id; }
                                 }
                             }
 
@@ -6844,23 +6935,20 @@ export component AppWindow inherits Window {
                                         height: 48px;
                                         HorizontalLayout {
                                             x: 16px; y: 4px;
-                                            width: parent.width - 32px; height: 40px;
+                                            width: parent.width - 32px; height: 42px;
                                             spacing: 8px; alignment: start; cross-axis-alignment: center;
                                             Text { width: 184px; text: @tr("Background fit"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            FilterChip {
-                                                label: @tr("Cover");
-                                                selected: root.background-fit == "cover";
-                                                clicked => { root.background-fit = "cover"; root.setting-changed("background-fit", "cover"); }
-                                            }
-                                            FilterChip {
-                                                label: @tr("Contain");
-                                                selected: root.background-fit == "contain";
-                                                clicked => { root.background-fit = "contain"; root.setting-changed("background-fit", "contain"); }
-                                            }
-                                            FilterChip {
-                                                label: @tr("Tile");
-                                                selected: root.background-fit == "tile";
-                                                clicked => { root.background-fit = "tile"; root.setting-changed("background-fit", "tile"); }
+                                            ChipStrip {
+                                                horizontal-stretch: 1;
+                                                height: 42px;
+                                                row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 8px;
+                                                chips: [
+                                                    { id: "cover", name: @tr("Cover") },
+                                                    { id: "contain", name: @tr("Contain") },
+                                                    { id: "tile", name: @tr("Tile") }
+                                                ];
+                                                selected-id: root.background-fit;
+                                                chip-clicked(id) => { root.background-fit = id; root.setting-changed("background-fit", id); }
                                             }
                                         }
                                     }
@@ -7654,30 +7742,39 @@ export component AppWindow inherits Window {
                                     }
                                     HorizontalLayout {
                                         width: 100%; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                        FilterChip { label: @tr("Custom 1"); selected: root.eq-preset == "Custom 1"; show-check: false; clicked => { root.setting-changed("eq-preset", "Custom 1"); } }
-                                        FilterChip { label: @tr("Custom 2"); selected: root.eq-preset == "Custom 2"; show-check: false; clicked => { root.setting-changed("eq-preset", "Custom 2"); } }
-                                        Rectangle { horizontal-stretch: 1; }
+                                        ChipStrip {
+                                            horizontal-stretch: 1;
+                                            height: 42px;
+                                            row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 8px;
+                                            show-check: false;
+                                            chips: [
+                                                { id: "Custom 1", name: @tr("Custom 1") },
+                                                { id: "Custom 2", name: @tr("Custom 2") }
+                                            ];
+                                            selected-id: root.eq-preset;
+                                            chip-clicked(id) => { root.setting-changed("eq-preset", id); }
+                                        }
                                         TextButton { label: @tr("Reset"); small: true; base-width: 76px; clicked => { root.setting-changed("eq-reset", "reset"); } }
                                     }
                                     Text { text: @tr("Equalizer presets"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
-                                    ScrollView {
+                                    ChipStrip {
                                         width: 100%; height: 42px;
-                                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off; vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        content-width: max(self.width, eq-chips.preferred-width);
-                                        content-height: 42px;
-                                        eq-chips := HorizontalLayout {
-                                            spacing: 8px; alignment: start; cross-axis-alignment: center;
-                                            FilterChip { label: @tr("Flat"); show-check: false; selected: root.eq-preset == "Flat"; clicked => { root.setting-changed("eq-preset", "Flat"); } }
-                                            FilterChip { label: @tr("Bass Boost"); show-check: false; selected: root.eq-preset == "Bass Boost"; clicked => { root.setting-changed("eq-preset", "Bass Boost"); } }
-                                            FilterChip { label: @tr("Vocal Boost"); show-check: false; selected: root.eq-preset == "Vocal Boost"; clicked => { root.setting-changed("eq-preset", "Vocal Boost"); } }
-                                            FilterChip { label: @tr("Treble Boost"); show-check: false; selected: root.eq-preset == "Treble Boost"; clicked => { root.setting-changed("eq-preset", "Treble Boost"); } }
-                                            FilterChip { label: @tr("V-Shape"); show-check: false; selected: root.eq-preset == "V-Shape"; clicked => { root.setting-changed("eq-preset", "V-Shape"); } }
-                                            FilterChip { label: @tr("Podcast"); show-check: false; selected: root.eq-preset == "Podcast"; clicked => { root.setting-changed("eq-preset", "Podcast"); } }
-                                            FilterChip { label: @tr("Rock"); show-check: false; selected: root.eq-preset == "Rock"; clicked => { root.setting-changed("eq-preset", "Rock"); } }
-                                            FilterChip { label: @tr("Pop"); show-check: false; selected: root.eq-preset == "Pop"; clicked => { root.setting-changed("eq-preset", "Pop"); } }
-                                            FilterChip { label: @tr("Electronic"); show-check: false; selected: root.eq-preset == "Electronic"; clicked => { root.setting-changed("eq-preset", "Electronic"); } }
-                                            FilterChip { label: @tr("Acoustic"); show-check: false; selected: root.eq-preset == "Acoustic"; clicked => { root.setting-changed("eq-preset", "Acoustic"); } }
-                                        }
+                                        row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 8px;
+                                        show-check: false;
+                                        chips: [
+                                            { id: "Flat", name: @tr("Flat") },
+                                            { id: "Bass Boost", name: @tr("Bass Boost") },
+                                            { id: "Vocal Boost", name: @tr("Vocal Boost") },
+                                            { id: "Treble Boost", name: @tr("Treble Boost") },
+                                            { id: "V-Shape", name: @tr("V-Shape") },
+                                            { id: "Podcast", name: @tr("Podcast") },
+                                            { id: "Rock", name: @tr("Rock") },
+                                            { id: "Pop", name: @tr("Pop") },
+                                            { id: "Electronic", name: @tr("Electronic") },
+                                            { id: "Acoustic", name: @tr("Acoustic") }
+                                        ];
+                                        selected-id: root.eq-preset;
+                                        chip-clicked(id) => { root.setting-changed("eq-preset", id); }
                                     }
                                     Rectangle { opacity: root.eq-enabled ? 1.0 : 0.55; height: eq-sliders.preferred-height; background: transparent;
                                     eq-sliders := VerticalLayout { spacing: 10px; width: 100%;
@@ -9090,25 +9187,24 @@ fullscreen => { root.enter-fullscreen(); }
                             Text { horizontal-stretch: 1; text: @tr("Equalizer"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: left; vertical-alignment: center; }
                             GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
                         }
-                        ScrollView {
-                            width: 100%; height: 36px;
-                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                            content-width: max(self.width, eq-pop-chips.preferred-width);
-                            content-height: 36px;
-                            eq-pop-chips := HorizontalLayout {
-                                spacing: 6px;
-                                            FilterChip { label: @tr("Flat"); show-check: false; selected: root.eq-preset == "Flat"; clicked => { root.setting-changed("eq-preset", "Flat"); } }
-                                            FilterChip { label: @tr("Bass Boost"); show-check: false; selected: root.eq-preset == "Bass Boost"; clicked => { root.setting-changed("eq-preset", "Bass Boost"); } }
-                                            FilterChip { label: @tr("Vocal Boost"); show-check: false; selected: root.eq-preset == "Vocal Boost"; clicked => { root.setting-changed("eq-preset", "Vocal Boost"); } }
-                                            FilterChip { label: @tr("Treble Boost"); show-check: false; selected: root.eq-preset == "Treble Boost"; clicked => { root.setting-changed("eq-preset", "Treble Boost"); } }
-                                            FilterChip { label: @tr("V-Shape"); show-check: false; selected: root.eq-preset == "V-Shape"; clicked => { root.setting-changed("eq-preset", "V-Shape"); } }
-                                            FilterChip { label: @tr("Podcast"); show-check: false; selected: root.eq-preset == "Podcast"; clicked => { root.setting-changed("eq-preset", "Podcast"); } }
-                                            FilterChip { label: @tr("Rock"); show-check: false; selected: root.eq-preset == "Rock"; clicked => { root.setting-changed("eq-preset", "Rock"); } }
-                                            FilterChip { label: @tr("Pop"); show-check: false; selected: root.eq-preset == "Pop"; clicked => { root.setting-changed("eq-preset", "Pop"); } }
-                                            FilterChip { label: @tr("Electronic"); show-check: false; selected: root.eq-preset == "Electronic"; clicked => { root.setting-changed("eq-preset", "Electronic"); } }
-                                            FilterChip { label: @tr("Acoustic"); show-check: false; selected: root.eq-preset == "Acoustic"; clicked => { root.setting-changed("eq-preset", "Acoustic"); } }
-                            }
+                        ChipStrip {
+                            width: 100%; height: 38px;
+                            row-height: 38px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
+                            show-check: false;
+                            chips: [
+                                { id: "Flat", name: @tr("Flat") },
+                                { id: "Bass Boost", name: @tr("Bass Boost") },
+                                { id: "Vocal Boost", name: @tr("Vocal Boost") },
+                                { id: "Treble Boost", name: @tr("Treble Boost") },
+                                { id: "V-Shape", name: @tr("V-Shape") },
+                                { id: "Podcast", name: @tr("Podcast") },
+                                { id: "Rock", name: @tr("Rock") },
+                                { id: "Pop", name: @tr("Pop") },
+                                { id: "Electronic", name: @tr("Electronic") },
+                                { id: "Acoustic", name: @tr("Acoustic") }
+                            ];
+                            selected-id: root.eq-preset;
+                            chip-clicked(id) => { root.setting-changed("eq-preset", id); }
                         }
                         Rectangle {
                             opacity: root.eq-enabled ? 1.0 : 0.5;

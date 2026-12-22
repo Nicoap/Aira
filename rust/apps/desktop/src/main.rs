@@ -63,6 +63,12 @@ const ROW_COVER_SIZE: u32 = 96;
 const NOW_COVER_SIZE: u32 = 360;
 const DETAIL_COVER_SIZE: u32 = 320;
 const BACKDROP_SIZE: u32 = 64;
+/// Decoded artwork kept in memory before LRU eviction starts (old hard clear was at >400).
+const IMAGE_CACHE_MAX_ENTRIES: usize = 400;
+/// Cover fetch worker threads; old single/dual worker serialized large home/search bursts.
+const IMAGE_WORKER_THREADS: usize = 6;
+/// Transient image fetch attempts per URL (covers network resets and flaky thumbnail CDNs).
+const IMAGE_MAX_ATTEMPTS: u32 = 3;
 const AUTHOR_THUMB_SIZE: u32 = 176;
 /// Old RecentlySongsViewModel PagingConfig pageSize.
 const RECENT_PAGE_SIZE: usize = 20;
@@ -761,7 +767,7 @@ fn main() -> anyhow::Result<()> {
     let image_proxy = Arc::new(Mutex::new(
         network::proxy_url(&settings.network).ok().flatten(),
     ));
-    for n in 0..2 {
+    for n in 0..IMAGE_WORKER_THREADS {
         let queue = image_queue.clone();
         let tx = event_tx.clone();
         let proxy = image_proxy.clone();
@@ -918,8 +924,7 @@ fn main() -> anyhow::Result<()> {
         artist_seq: 0,
         song_info_seq: 0,
         song_info_cache: HashMap::new(),
-        image_cache: HashMap::new(),
-        image_cache_bytes: 0,
+        image_cache: ImageCache::new(),
         requested_images: HashSet::new(),
         account_thumb_key: None,
         accounts: AccountListState::new(),
@@ -4222,6 +4227,103 @@ fn version_newer(latest: &str, current: &str) -> bool {
 }
 
 
+#[derive(Clone)]
+struct ImageCacheEntry {
+    image: Image,
+    bytes: usize,
+}
+
+/// Bounded LRU cache of decoded artwork. Entries are touched on lookup so home/search
+/// scroll bursts evict least-recently-shown covers instead of wiping the whole cache
+/// (which caused visible covers to disappear and be re-downloaded on every refresh).
+struct ImageCache {
+    entries: HashMap<String, ImageCacheEntry>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl ImageCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn get(&mut self, key: &str) -> Option<&Image> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+        self.entries.get(key).map(|entry| &entry.image)
+    }
+
+    fn insert(&mut self, key: String, image: Image, bytes: usize) -> Option<Image> {
+        if let Some(old) = self.entries.get(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries
+            .insert(key, ImageCacheEntry { image, bytes })
+            .map(|entry| entry.image)
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, key: &str) -> Option<Image> {
+        let entry = self.entries.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        Some(entry.image)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    /// Evict least-recently-used entries until both limits hold. Returns evicted keys so
+    /// callers can drop them from the in-flight dedup set and allow a later re-request.
+    fn evict_to_limits(&mut self, max_entries: usize, max_bytes: usize) -> Vec<String> {
+        let mut evicted = Vec::new();
+        loop {
+            let over_entries = self.entries.len() > max_entries;
+            let over_bytes = self.bytes > max_bytes;
+            if !over_entries && !over_bytes {
+                break;
+            }
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
+}
+
 struct ImageJob {
     key: String,
     url: String,
@@ -4230,23 +4332,35 @@ struct ImageJob {
     blur: bool,
     avatar: bool,
     cookie: Option<String>,
+    /// Lower values fetch first: 0 = now-playing cover/detail art, 1 = backdrop/avatar, 2 = rows/cards.
+    priority: u8,
+}
+
+#[derive(Default)]
+struct ImageQueueInner {
+    high: VecDeque<ImageJob>,
+    normal: VecDeque<ImageJob>,
 }
 
 #[derive(Default)]
 struct ImageQueue {
-    inner: Mutex<VecDeque<ImageJob>>,
+    inner: Mutex<ImageQueueInner>,
     cv: Condvar,
 }
 
 enum ImageRequestKind<'a> {
-    Cover { blur: bool },
+    Cover { blur: bool, priority: u8 },
     Avatar { cookie: Option<&'a str> },
 }
 
 impl ImageQueue {
     fn push(&self, job: ImageJob) {
         if let Ok(mut q) = self.inner.lock() {
-            q.push_back(job);
+            if job.priority <= 1 {
+                q.high.push_back(job);
+            } else {
+                q.normal.push_back(job);
+            }
             self.cv.notify_one();
         }
     }
@@ -4254,11 +4368,19 @@ impl ImageQueue {
     fn pop(&self) -> ImageJob {
         let mut q = self.inner.lock().unwrap();
         loop {
-            if let Some(job) = q.pop_front() {
+            if let Some(job) = q.high.pop_front().or_else(|| q.normal.pop_front()) {
                 return job;
             }
             q = self.cv.wait(q).unwrap();
         }
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|q| q.high.len() + q.normal.len())
+            .unwrap_or(0)
     }
 }
 
@@ -4321,6 +4443,89 @@ fn image_request(
     req
 }
 
+fn decode_image_job(bytes: &[u8], size: u32, blur: bool) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes)?;
+    let rgba = if blur {
+        let small = img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle);
+        image::imageops::blur(&small, 3.0)
+    } else {
+        img.resize_to_fill(size, size, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    };
+    let (width, height) = rgba.dimensions();
+    Ok((width, height, rgba.into_raw()))
+}
+
+fn is_retryable_image_error(err: &anyhow::Error) -> bool {
+    if let Some(req_err) = err.downcast_ref::<reqwest::Error>() {
+        if let Some(status) = req_err.status() {
+            return status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429;
+        }
+        // Timeouts, resets, DNS/TLS handshake hiccups are transient.
+        return true;
+    }
+    // Invalid/truncated image payloads and other local decode errors won't heal on retry.
+    if err.downcast_ref::<image::ImageError>().is_some() {
+        return false;
+    }
+    true
+}
+
+fn image_retry_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(150 * (1u64 << attempt.min(4)))
+}
+
+fn fetch_image_url(
+    client: &reqwest::blocking::Client,
+    job: &ImageJob,
+    url: &str,
+) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    let mut last_err = None;
+    for attempt in 0..IMAGE_MAX_ATTEMPTS {
+        let result = (|| -> anyhow::Result<(u32, u32, Vec<u8>)> {
+            let resp = image_request(client, url, job)
+                .send()?
+                .error_for_status()?;
+            let bytes = resp.bytes()?;
+            decode_image_job(&bytes, job.size, job.blur)
+        })();
+        match result {
+            Ok(decoded) => return Ok(decoded),
+            Err(err) => {
+                let retryable = is_retryable_image_error(&err);
+                last_err = Some(err);
+                if !retryable || attempt + 1 >= IMAGE_MAX_ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(image_retry_backoff(attempt));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("image fetch failed")))
+}
+
+fn fetch_image_job(
+    client: &reqwest::blocking::Client,
+    job: &ImageJob,
+) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    match fetch_image_url(client, job, &job.url) {
+        Ok(decoded) => Ok(decoded),
+        Err(primary_err) => {
+            if let Some(fallback) = job
+                .fallback_url
+                .as_deref()
+                .filter(|fallback| *fallback != job.url)
+            {
+                fetch_image_url(client, job, fallback).map_err(|fallback_err| {
+                    anyhow::anyhow!("{primary_err}; fallback: {fallback_err}")
+                })
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
 fn image_worker(
     queue: Arc<ImageQueue>,
     tx: Sender<UiEvent>,
@@ -4340,42 +4545,7 @@ fn image_worker(
             let _ = tx.send(UiEvent::ImageFailed { key: job.key });
             continue;
         };
-        let decode = |bytes: &[u8]| -> anyhow::Result<(u32, u32, Vec<u8>)> {
-            let img = image::load_from_memory(bytes)?;
-            let rgba = if job.blur {
-                let small = img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle);
-                image::imageops::blur(&small, 3.0)
-            } else {
-                img.resize_to_fill(job.size, job.size, image::imageops::FilterType::Triangle)
-                    .to_rgba8()
-            };
-            let (width, height) = rgba.dimensions();
-            Ok((width, height, rgba.into_raw()))
-        };
-        let fetch = |url: &str| -> anyhow::Result<(u32, u32, Vec<u8>)> {
-            let resp = image_request(client, url, &job)
-                .send()?
-                .error_for_status()?;
-            let bytes = resp.bytes()?;
-            decode(&bytes)
-        };
-        let result = match fetch(&job.url) {
-            Ok(decoded) => Ok(decoded),
-            Err(primary_err) => {
-                if let Some(fallback) = job
-                    .fallback_url
-                    .as_deref()
-                    .filter(|fallback| *fallback != job.url)
-                {
-                    fetch(fallback).map_err(|fallback_err| {
-                        anyhow::anyhow!("{primary_err}; fallback: {fallback_err}")
-                    })
-                } else {
-                    Err(primary_err)
-                }
-            }
-        };
-        let event = match result {
+        let event = match fetch_image_job(client, &job) {
             Ok((width, height, pixels)) => UiEvent::Image {
                 key: job.key,
                 width,
@@ -4463,8 +4633,36 @@ impl CardList {
         }
     }
 
-    fn set_cards(&mut self, cards: Vec<Card>, items: Vec<CardItem>, keys: Vec<Option<String>>) {
-        self.covers = vec![Image::default(); items.len()];
+    fn set_cards(&mut self, cards: Vec<Card>, mut items: Vec<CardItem>, keys: Vec<Option<String>>) {
+        // Preserve already decoded covers by cache key across list refreshes. A cover that
+        // was LRU-evicted (or is still loading) otherwise reset to `Image::default()` and
+        // visibly disappeared until the fetch worker delivered it again.
+        let mut previous_by_key: HashMap<String, Image> = HashMap::new();
+        for (i, key) in self.keys.iter().enumerate() {
+            if let Some(key) = key {
+                if let Some(cover) = self.covers.get(i) {
+                    if cover.size().width > 0 {
+                        previous_by_key.insert(key.clone(), cover.clone());
+                    }
+                }
+            }
+        }
+        let mut covers = Vec::with_capacity(items.len());
+        for (i, item) in items.iter_mut().enumerate() {
+            let mut cover = item.cover.clone();
+            if cover.size().width == 0 {
+                if let Some(previous) = keys
+                    .get(i)
+                    .and_then(|key| key.as_ref())
+                    .and_then(|key| previous_by_key.get(key))
+                {
+                    cover = previous.clone();
+                    item.cover = cover.clone();
+                }
+            }
+            covers.push(cover);
+        }
+        self.covers = covers;
         self.entries = cards;
         self.keys = keys;
         self.model.set_vec(items);
@@ -4715,8 +4913,7 @@ struct AppState {
     artist_seq: u64,
     song_info_seq: u64,
     song_info_cache: HashMap<String, SongInfo>,
-    image_cache: HashMap<String, Image>,
-    image_cache_bytes: usize,
+    image_cache: ImageCache,
     requested_images: HashSet<String>,
     account_thumb_key: Option<String>,
     accounts: AccountListState,
@@ -5348,8 +5545,8 @@ impl AppState {
         island.set_position_text(format_duration_short(self.current_time.max(0.0) as u32).into());
         island.set_duration_text(format_duration_short(self.duration.max(0.0) as u32).into());
         island.set_volume(self.volume);
-        let cover = self
-            .now_cover_key
+        let cover_key = self.now_cover_key.clone();
+        let cover = cover_key
             .as_ref()
             .and_then(|k| self.image_cache.get(k))
             .cloned()
@@ -7339,6 +7536,8 @@ impl AppState {
 
     fn begin_refresh_home(&mut self, ui: &AppWindow) {
         ui.set_home_refreshing(true);
+        // Pull-to-refresh / refresh button must bypass the short Home TTL cache.
+        self.catalog.invalidate_home_cache();
         self.fetch_home(ui);
         self.fetch_genres(ui);
         self.fetch_account_mixes(ui);
@@ -7451,7 +7650,7 @@ impl AppState {
     }
 
     fn cover_for(
-        cache: &mut HashMap<String, Image>,
+        cache: &mut ImageCache,
         requested: &mut HashSet<String>,
         queue: &Arc<ImageQueue>,
         url: Option<&str>,
@@ -7464,12 +7663,31 @@ impl AppState {
             queue,
             url,
             size,
-            ImageRequestKind::Cover { blur },
+            ImageRequestKind::Cover { blur, priority: 2 },
+        )
+    }
+
+    fn cover_for_priority(
+        cache: &mut ImageCache,
+        requested: &mut HashSet<String>,
+        queue: &Arc<ImageQueue>,
+        url: Option<&str>,
+        size: u32,
+        blur: bool,
+        priority: u8,
+    ) -> (Image, Option<String>) {
+        Self::cover_for_ex(
+            cache,
+            requested,
+            queue,
+            url,
+            size,
+            ImageRequestKind::Cover { blur, priority },
         )
     }
 
     fn cover_for_avatar(
-        cache: &mut HashMap<String, Image>,
+        cache: &mut ImageCache,
         requested: &mut HashSet<String>,
         queue: &Arc<ImageQueue>,
         url: Option<&str>,
@@ -7487,16 +7705,16 @@ impl AppState {
     }
 
     fn cover_for_ex(
-        cache: &mut HashMap<String, Image>,
+        cache: &mut ImageCache,
         requested: &mut HashSet<String>,
         queue: &Arc<ImageQueue>,
         url: Option<&str>,
         size: u32,
         kind: ImageRequestKind<'_>,
     ) -> (Image, Option<String>) {
-        let (avatar, blur, cookie) = match kind {
-            ImageRequestKind::Cover { blur } => (false, blur, None),
-            ImageRequestKind::Avatar { cookie } => (true, false, cookie),
+        let (avatar, blur, cookie, priority) = match kind {
+            ImageRequestKind::Cover { blur, priority } => (false, blur, None, priority),
+            ImageRequestKind::Avatar { cookie } => (true, false, cookie, 1),
         };
         let normalized = match url {
             Some(raw) if avatar => ratings::clean_avatar_url(raw).unwrap_or_default(),
@@ -7536,6 +7754,7 @@ impl AppState {
                 } else {
                     None
                 },
+                priority,
             });
         }
         (Image::default(), Some(key))
@@ -7850,7 +8069,7 @@ impl AppState {
             .lyrics_cache_stats()
             .map(|(_, bytes)| bytes.max(0) as u64)
             .unwrap_or(0);
-        lyrics_bytes.saturating_add(self.image_cache_bytes as u64)
+        lyrics_bytes.saturating_add(self.image_cache.bytes() as u64)
     }
 
     fn sync_cache_ui(&self, ui: &AppWindow) {
@@ -7860,8 +8079,17 @@ impl AppState {
 
     fn clear_image_cache(&mut self) {
         self.image_cache.clear();
-        self.image_cache_bytes = 0;
         self.requested_images.clear();
+    }
+
+    fn evict_image_cache_lru(&mut self, limit_bytes: usize) -> usize {
+        let evicted = self
+            .image_cache
+            .evict_to_limits(IMAGE_CACHE_MAX_ENTRIES, limit_bytes);
+        for key in &evicted {
+            self.requested_images.remove(key);
+        }
+        evicted.len()
     }
 
     /// Apply `storage.max_song_cache_size_mb` as a budget for the desktop's local caches
@@ -7872,10 +8100,10 @@ impl AppState {
             let limit_bytes = (limit_mb as u64).saturating_mul(1024 * 1024);
             if self.total_cache_bytes() > limit_bytes {
                 let _ = self.store.clear_lyrics_cache();
-                self.clear_image_cache();
-                ui.set_now_cover(Image::default());
-                ui.set_now_backdrop(Image::default());
-                self.request_now_images(ui);
+                let remaining_limit = limit_bytes.min(usize::MAX as u64) as usize;
+                // Trim least-recently-used artwork instead of wiping every visible cover.
+                // Current now-playing/detail widgets keep their already displayed image.
+                self.evict_image_cache_lru(remaining_limit);
             }
         }
         self.sync_cache_ui(ui);
@@ -7935,7 +8163,10 @@ impl AppState {
             cookie,
         );
         self.account_thumb_key = key;
-        ui.set_account_thumb(image);
+        let had_avatar = ui.get_account_thumb().size().width > 0;
+        if image.size().width > 0 || self.account_thumb_key.is_none() || !had_avatar {
+            ui.set_account_thumb(image);
+        }
     }
 
     fn refresh_accounts_ui(&mut self, ui: &AppWindow) {
@@ -8254,24 +8485,34 @@ impl AppState {
 
     fn request_now_images(&mut self, ui: &AppWindow) {
         let url = self.current_track.as_ref().and_then(|t| t.thumbnail.clone());
-        let (cover, cover_key) = Self::cover_for(
+        let (cover, cover_key) = Self::cover_for_priority(
             &mut self.image_cache,
             &mut self.requested_images,
             &self.image_tx,
             url.as_deref(),
             NOW_COVER_SIZE,
             false,
+            0,
         );
-        let (backdrop, backdrop_key) = Self::cover_for(
+        let (backdrop, backdrop_key) = Self::cover_for_priority(
             &mut self.image_cache,
             &mut self.requested_images,
             &self.image_tx,
             url.as_deref(),
             BACKDROP_SIZE,
             true,
+            1,
         );
-        ui.set_now_cover(cover);
-        ui.set_now_backdrop(backdrop);
+        // Keep the previously displayed art while a fresh download is in flight instead of
+        // flashing a blank artwork placeholder; clear only when there is no cover URL at all.
+        let had_cover = ui.get_now_cover().size().width > 0;
+        let had_backdrop = ui.get_now_backdrop().size().width > 0;
+        if cover.size().width > 0 || cover_key.is_none() || !had_cover {
+            ui.set_now_cover(cover);
+        }
+        if backdrop.size().width > 0 || backdrop_key.is_none() || !had_backdrop {
+            ui.set_now_backdrop(backdrop);
+        }
         self.now_cover_key = cover_key;
         self.now_backdrop_key = backdrop_key;
         if self.now_cover_key.is_none() {
@@ -8373,16 +8614,20 @@ impl AppState {
         ui.set_detail_title(title.into());
         ui.set_detail_subtitle(subtitle.into());
         ui.set_detail_description(description.into());
-        let (cover_img, key) = Self::cover_for(
+        let (cover_img, key) = Self::cover_for_priority(
             &mut self.image_cache,
             &mut self.requested_images,
             &self.image_tx,
             cover.as_deref(),
             DETAIL_COVER_SIZE,
             false,
+            0,
         );
         self.detail_cover_key = key;
-        ui.set_detail_cover(cover_img);
+        let had_detail_cover = ui.get_detail_cover().size().width > 0;
+        if cover_img.size().width > 0 || self.detail_cover_key.is_none() || !had_detail_cover {
+            ui.set_detail_cover(cover_img);
+        }
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
         for i in 0..3 {
             let section = sections.get(i);
@@ -8565,16 +8810,20 @@ impl AppState {
             .into(),
         );
         ui.set_detail_description(localization::host_text(&lang, "local_playlist_description").into());
-        let (cover_img, key) = Self::cover_for(
+        let (cover_img, key) = Self::cover_for_priority(
             &mut self.image_cache,
             &mut self.requested_images,
             &self.image_tx,
             cover.as_deref(),
             DETAIL_COVER_SIZE,
             false,
+            0,
         );
         self.detail_cover_key = key;
-        ui.set_detail_cover(cover_img);
+        let had_detail_cover = ui.get_detail_cover().size().width > 0;
+        if cover_img.size().width > 0 || self.detail_cover_key.is_none() || !had_detail_cover {
+            ui.set_detail_cover(cover_img);
+        }
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
         self.clear_detail_sections(ui);
         self.refresh_detail_liked(ui);
@@ -9614,21 +9863,15 @@ impl AppState {
                 let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
                 let image = Image::from_rgba8(buffer);
                 let entry_bytes = pixels.len();
-                if self.image_cache.insert(key.clone(), image.clone()).is_none() {
-                    self.image_cache_bytes = self.image_cache_bytes.saturating_add(entry_bytes);
-                }
+                self.image_cache.insert(key.clone(), image.clone(), entry_bytes);
                 let limit_bytes = if self.settings.storage.max_song_cache_size_mb > 0 {
                     (self.settings.storage.max_song_cache_size_mb as usize)
                         .saturating_mul(1024 * 1024)
                 } else {
                     usize::MAX
                 };
-                if self.image_cache.len() > 400
-                    || (self.settings.storage.max_song_cache_size_mb > 0
-                        && self.image_cache_bytes > limit_bytes)
-                {
-                    self.clear_image_cache();
-                }
+                // LRU-trim instead of dropping all decoded artwork at the 400-entry mark.
+                self.evict_image_cache_lru(limit_bytes);
                 self.sync_cache_ui(ui);
                 self.quick.apply_image(&key, &image);
                 for row in &mut self.rows {
@@ -9679,11 +9922,11 @@ impl AppState {
             }
             UiEvent::ImageFailed { key } => {
                 // Allow a later sync/settings change to retry the same URL instead of
-                // leaving it stuck in the requested set forever.
+                // leaving it stuck in the requested set forever. Keep any previously shown
+                // artwork/thumbnail in place rather than flashing a blank placeholder.
                 self.requested_images.remove(&key);
                 if self.account_thumb_key.as_deref() == Some(key.as_str()) {
                     self.account_thumb_key = None;
-                    ui.set_account_thumb(Image::default());
                 }
             }
             UiEvent::SkipSegments { seq, result } => {
@@ -12254,6 +12497,39 @@ fn format_duration_short(secs: u32) -> String {
     format!("{m}:{s:02}")
 }
 
+/// Rewrite YouTube video stills to compact thumbnail renditions for small targets.
+/// Full signed `hq720/sddefault` stills are 10-100x larger and noticeably slower for
+/// 96-320 px cards; `mqdefault.jpg` (320x180) is served quickly from the thumbnail CDN.
+fn ytimg_sized_url(url: &str, size: u32) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let host_ok = lower.starts_with("https://i.ytimg.com/")
+        || lower.starts_with("https://img.youtube.com/")
+        || lower.starts_with("https://i9.ytimg.com/")
+        || lower.starts_with("https://i3.ytimg.com/");
+    if !host_ok {
+        return None;
+    }
+    let (host, path) = url.split_once("://")?.1.split_once('/')?;
+    let path = format!("/{path}");
+    let id = if let Some(rest) = path
+        .strip_prefix("/vi/")
+        .or_else(|| path.strip_prefix("/vi_webp/"))
+    {
+        rest.split('/').next()?.split('?').next()?
+    } else {
+        return None;
+    };
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let quality = if size <= 320 { "mqdefault.jpg" } else { "hq720.jpg" };
+    Some(format!("https://{host}/vi/{id}/{quality}"))
+}
+
 fn sized_url(url: &str, size: u32) -> String {
     if url.contains("googleusercontent.com") || url.contains("ggpht.com") {
         let (base, query) = match url.split_once('?') {
@@ -12267,6 +12543,8 @@ fn sized_url(url: &str, size: u32) -> String {
             out.push_str(q);
         }
         out
+    } else if let Some(optimized) = ytimg_sized_url(url, size) {
+        optimized
     } else {
         url.to_string()
     }
@@ -13153,6 +13431,148 @@ mod tests {
         assert_eq!(account_initials("Иван Петров", ""), "ИП");
     }
 
+    fn test_image(width: u32) -> Image {
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+            &vec![200u8; (width * width * 4) as usize],
+            width,
+            width,
+        );
+        Image::from_rgba8(buffer)
+    }
+
+    fn test_job(key: &str, priority: u8) -> ImageJob {
+        ImageJob {
+            key: key.into(),
+            url: format!("https://example.invalid/{key}.jpg"),
+            fallback_url: None,
+            size: 96,
+            blur: false,
+            avatar: false,
+            cookie: None,
+            priority,
+        }
+    }
+
+    #[test]
+    fn image_cache_lru_keeps_recent_covers_and_evicts_oldest() {
+        let mut cache = ImageCache::new();
+        cache.insert("a".into(), test_image(4), 64);
+        cache.insert("b".into(), test_image(4), 64);
+        cache.insert("c".into(), test_image(4), 64);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.bytes(), 192);
+        // Touch "a" so "b" becomes the least-recently-used entry.
+        assert!(cache.get("a").is_some());
+        let evicted = cache.evict_to_limits(2, usize::MAX);
+        assert_eq!(evicted, vec!["b".to_string()]);
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("b").is_none());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 128);
+    }
+
+    #[test]
+    fn image_cache_byte_budget_evicts_lru_and_reports_bytes() {
+        let mut cache = ImageCache::new();
+        cache.insert("a".into(), test_image(4), 64);
+        cache.insert("b".into(), test_image(4), 64);
+        cache.insert("c".into(), test_image(4), 64);
+        let evicted = cache.evict_to_limits(10, 128);
+        assert_eq!(evicted, vec!["a".to_string()]);
+        assert_eq!(cache.bytes(), 128);
+        assert_eq!(cache.len(), 2);
+        // Replacing an existing key updates byte accounting instead of double-counting.
+        cache.insert("c".into(), test_image(4), 64);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 128);
+        let removed = cache.remove("b");
+        assert!(removed.is_some());
+        assert_eq!(cache.bytes(), 64);
+    }
+
+    #[test]
+    fn cover_requests_dedup_and_use_fast_ytimg_thumbnail_url() {
+        let queue = Arc::new(ImageQueue::default());
+        let mut cache = ImageCache::new();
+        let mut requested = HashSet::new();
+        let source = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg?sqp=abc&rs=def";
+        let (_img, key) = AppState::cover_for(
+            &mut cache,
+            &mut requested,
+            &queue,
+            Some(source),
+            96,
+            false,
+        );
+        assert_eq!(key.as_deref(), Some("96:false:https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg?sqp=abc&rs=def"));
+        assert_eq!(queue.pending_len(), 1);
+        let job = queue.pop();
+        assert_eq!(job.url, "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg");
+        assert_eq!(job.fallback_url.as_deref(), Some(source));
+        assert_eq!(job.priority, 2);
+
+        // Same key requested again while in-flight: no duplicate job is queued.
+        let (_img, key2) = AppState::cover_for(
+            &mut cache,
+            &mut requested,
+            &queue,
+            Some(source),
+            96,
+            false,
+        );
+        assert_eq!(key2, key);
+        assert_eq!(queue.pending_len(), 0);
+
+        // 320 px detail art and smaller list covers use the compact 320x180 rendition;
+        // 360 px now-playing art gets the 720p rendition (still much smaller than signed originals).
+        let (_img, _key) = AppState::cover_for_priority(
+            &mut cache,
+            &mut requested,
+            &queue,
+            Some("https://i.ytimg.com/vi/abcDEF12345/sddefault.jpg"),
+            320,
+            false,
+            0,
+        );
+        let job = queue.pop();
+        assert_eq!(job.url, "https://i.ytimg.com/vi/abcDEF12345/mqdefault.jpg");
+        assert_eq!(job.priority, 0);
+
+        let (_img, _key) = AppState::cover_for_priority(
+            &mut cache,
+            &mut requested,
+            &queue,
+            Some("https://i.ytimg.com/vi/abcDEF12345/sddefault.jpg"),
+            360,
+            false,
+            0,
+        );
+        let job = queue.pop();
+        assert_eq!(job.url, "https://i.ytimg.com/vi/abcDEF12345/hq720.jpg");
+    }
+
+    #[test]
+    fn image_queue_serves_high_priority_jobs_first() {
+        let queue = ImageQueue::default();
+        queue.push(test_job("normal-1", 2));
+        queue.push(test_job("normal-2", 2));
+        queue.push(test_job("cover", 0));
+        queue.push(test_job("backdrop", 1));
+        let order: Vec<String> = (0..4).map(|_| queue.pop().key).collect();
+        assert_eq!(order, vec!["cover", "backdrop", "normal-1", "normal-2"]);
+    }
+
+    #[test]
+    fn image_retry_classifies_decode_errors_as_permanent_and_network_as_transient() {
+        let decode_err = decode_image_job(b"not an image", 96, false).unwrap_err();
+        assert!(!is_retryable_image_error(&decode_err));
+        let network_err = anyhow::anyhow!("connection reset by peer");
+        assert!(is_retryable_image_error(&network_err));
+        assert!(image_retry_backoff(0) < image_retry_backoff(1));
+        assert!(image_retry_backoff(4) >= Duration::from_millis(2000));
+    }
+
     #[test]
     fn avatar_requests_only_send_cookies_to_google_media_hosts() {
         assert!(is_trusted_avatar_host(
@@ -13168,7 +13588,7 @@ mod tests {
         assert!(!is_trusted_avatar_host("not a url"));
 
         let queue = Arc::new(ImageQueue::default());
-        let mut cache = HashMap::new();
+        let mut cache = ImageCache::new();
         let mut requested = HashSet::new();
         let (_image, key) = AppState::cover_for_avatar(
             &mut cache,

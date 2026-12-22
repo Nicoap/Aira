@@ -1,8 +1,10 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use rustypipe::client::{ClientType, RustyPipe};
@@ -29,6 +31,49 @@ use crate::yt_tv::{self, TvPlayerJs};
 /// the collection is returned as incomplete so reconciliation skips deletions.
 pub const LIBRARY_SYNC_ITEM_LIMIT: usize = 1000;
 const LIBRARY_SYNC_MAX_PAGES: usize = 60;
+
+/// How long a fetched Home feed / search result / genre list can be reused before
+/// hitting the network again. Manual refresh invalidates the Home cache explicitly.
+const HOME_CACHE_TTL: Duration = Duration::from_secs(90);
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 32;
+const GENRES_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Per-section network deadline for Home/Search categories so one stalled YouTube
+/// Music shelf cannot hold the whole screen hostage; already-successful sections
+/// are still returned as partial results.
+const SECTION_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone)]
+struct CachedHome {
+    key: String,
+    at: Instant,
+    feed: HomeFeed,
+}
+
+#[derive(Clone)]
+struct CachedSearch {
+    query: String,
+    at: Instant,
+    results: SearchResults,
+}
+
+#[derive(Clone)]
+struct CachedGenres {
+    at: Instant,
+    items: Vec<GenreItem>,
+}
+
+async fn timed_section<F, T, E>(future: F) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(SECTION_TIMEOUT, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("timeout".to_string()),
+    }
+}
 
 fn dedupe_preserving_order<T, K: Eq + std::hash::Hash>(
     items: Vec<T>,
@@ -80,6 +125,9 @@ pub struct Catalog {
     /// `network.direct_stream_enabled`: when true, resolved googlevideo URLs are handed to the
     /// player directly instead of being rewritten through the local chunk/range proxy.
     direct_stream: AtomicBool,
+    home_cache: Mutex<Option<CachedHome>>,
+    search_cache: Mutex<Vec<CachedSearch>>,
+    genres_cache: Mutex<Option<CachedGenres>>,
 }
 
 /// Map a persisted Aira locale code (e.g. `zh-Hant-TW`, `iw-IL`, `ru-RU`) to rustypipe's
@@ -154,6 +202,9 @@ impl Catalog {
             page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
             direct_stream: AtomicBool::new(false),
+            home_cache: Mutex::new(None),
+            search_cache: Mutex::new(Vec::new()),
+            genres_cache: Mutex::new(None),
         })
     }
 
@@ -196,6 +247,9 @@ impl Catalog {
             page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
             direct_stream: AtomicBool::new(false),
+            home_cache: Mutex::new(None),
+            search_cache: Mutex::new(Vec::new()),
+            genres_cache: Mutex::new(None),
         })
     }
 
@@ -213,6 +267,107 @@ impl Catalog {
             chart_key.trim().to_ascii_uppercase()
         };
         self.home_limit = normalize_home_limit(home_limit);
+    }
+
+    /// Drop the cached Home feed (used by explicit pull-to-refresh / refresh button).
+    pub fn invalidate_home_cache(&self) {
+        if let Ok(mut guard) = self.home_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn invalidate_search_cache(&self) {
+        if let Ok(mut guard) = self.search_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Session-sensitive cache key: logging in, switching accounts or overriding the
+    /// delegated page id must never reuse another user's personalized Home shelves.
+    fn session_cache_fingerprint(&self) -> String {
+        let cookie = self.current_auth_cookie().unwrap_or_default();
+        let page_id = self
+            .page_id_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        let mut hasher = DefaultHasher::new();
+        cookie.hash(&mut hasher);
+        page_id.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    }
+
+    fn home_cache_key(&self, chart_key: &str, home_limit: u32) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            chart_key.trim().to_ascii_uppercase(),
+            normalize_home_limit(home_limit),
+            self.hl,
+            self.gl,
+            self.session_cache_fingerprint()
+        )
+    }
+
+    fn cached_home(&self, key: &str) -> Option<HomeFeed> {
+        let guard = self.home_cache.lock().ok()?;
+        let cached = guard.as_ref()?;
+        if cached.key == key && cached.at.elapsed() < HOME_CACHE_TTL {
+            Some(cached.feed.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store_home_cache(&self, key: String, feed: &HomeFeed) {
+        if let Ok(mut guard) = self.home_cache.lock() {
+            *guard = Some(CachedHome {
+                key,
+                at: Instant::now(),
+                feed: feed.clone(),
+            });
+        }
+    }
+
+    fn cached_search(&self, query: &str) -> Option<SearchResults> {
+        let guard = self.search_cache.lock().ok()?;
+        guard
+            .iter()
+            .find(|entry| entry.query == query && entry.at.elapsed() < SEARCH_CACHE_TTL)
+            .map(|entry| entry.results.clone())
+    }
+
+    fn store_search_cache(&self, query: &str, results: &SearchResults) {
+        if let Ok(mut guard) = self.search_cache.lock() {
+            guard.retain(|entry| entry.query != query);
+            guard.push(CachedSearch {
+                query: query.to_string(),
+                at: Instant::now(),
+                results: results.clone(),
+            });
+            while guard.len() > SEARCH_CACHE_MAX_ENTRIES {
+                guard.remove(0);
+            }
+        }
+    }
+
+    fn cached_genres(&self) -> Option<Vec<GenreItem>> {
+        let guard = self.genres_cache.lock().ok()?;
+        let cached = guard.as_ref()?;
+        if cached.at.elapsed() < GENRES_CACHE_TTL {
+            Some(cached.items.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store_genres_cache(&self, items: &[GenreItem]) {
+        if let Ok(mut guard) = self.genres_cache.lock() {
+            *guard = Some(CachedGenres {
+                at: Instant::now(),
+                items: items.to_vec(),
+            });
+        }
     }
 
     /// Use the app's configured HTTP client (proxy settings) for YouTube TV playback requests.
@@ -504,6 +659,10 @@ impl Catalog {
     /// Loads the home feed using explicit `chart_key` (`"ZZ"` = Global) and
     /// section `home_limit` values without mutating the catalog.
     pub async fn home_with_preferences(&self, chart_key: &str, home_limit: u32) -> Result<HomeFeed> {
+        let cache_key = self.home_cache_key(chart_key, home_limit);
+        if let Some(cached) = self.cached_home(&cache_key) {
+            return Ok(cached);
+        }
         let rp = &self.rp;
         // Signed-in Home: pull the user's own YouTube Music data (history, likes, saved
         // albums/artists/playlists) so recommendations/listen-again reflect the actual account.
@@ -512,89 +671,99 @@ impl Catalog {
         // requires browser cookie auth. TV OAuth tokens are only valid for TV/account APIs.
         let authenticated = auth_query.auth_enabled(ClientType::Desktop)
             || auth_query.auth_enabled(ClientType::DesktopMusic);
-        if authenticated {
-            // make sure every user-data call below uses the cookie session
-        }
-        let mut personal_sections: Vec<HomeSection> = Vec::new();
-        let mut personal_picks: Vec<Card> = Vec::new();
-        if authenticated {
-            let qh = self.rp.query().authenticated();
-            let ql = self.rp.query().authenticated();
-            let qa = self.rp.query().authenticated();
-            let qr = self.rp.query().authenticated();
-            let qp = self.rp.query().authenticated();
-            let (hist_res, liked_res, albums_res, artists_res, playlists_res) = tokio::join!(
-                qh.music_history(),
-                ql.music_liked_tracks(),
-                qa.music_saved_albums(),
-                qr.music_saved_artists(),
-                qp.music_saved_playlists()
-            );
-            let mut history_tracks: Vec<Track> = Vec::new();
-            if let Ok(p) = hist_res {
-                for h in p.items {
-                    history_tracks.push(track_from_item(&h.item));
-                }
-            }
-            let mut liked_tracks: Vec<Track> = Vec::new();
-            if let Ok(p) = liked_res {
-                liked_tracks = p.tracks.items.iter().map(track_from_item).collect();
-            }
-            if !history_tracks.is_empty() {
-                personal_picks = history_tracks.iter().take(12).cloned().map(card_from_track).collect();
-                personal_sections.push(HomeSection {
-                    title: "Listen again".into(),
-                    cards: history_tracks.iter().take(18).cloned().map(card_from_track).collect(),
-                });
-            }
-            if !liked_tracks.is_empty() {
-                if personal_picks.is_empty() {
-                    personal_picks = liked_tracks.iter().take(12).cloned().map(card_from_track).collect();
-                }
-                personal_sections.push(HomeSection {
-                    title: "Liked songs".into(),
-                    cards: liked_tracks.iter().take(18).cloned().map(card_from_track).collect(),
-                });
-            }
-            if let Ok(p) = albums_res {
-                let cards: Vec<Card> = p.items.iter().take(18).map(album_card).collect();
-                if !cards.is_empty() {
-                    personal_sections.push(HomeSection { title: "Your albums".into(), cards });
-                }
-            }
-            if let Ok(p) = artists_res {
-                let cards: Vec<Card> = p.items.iter().take(18).map(artist_card).collect();
-                if !cards.is_empty() {
-                    personal_sections.push(HomeSection { title: "Your artists".into(), cards });
-                }
-            }
-            if let Ok(p) = playlists_res {
-                let cards: Vec<Card> = p.items.iter().take(18).map(playlist_card).collect();
-                if !cards.is_empty() {
-                    personal_sections.push(HomeSection { title: "Your playlists".into(), cards });
-                }
-            }
-        }
         let chart_country = chart_country_for_key(chart_key, self.country);
-        let charts_fut = async {
-            match rp.query().music_charts(Some(chart_country)).await {
-                Ok(c) => Ok(c),
-                Err(_) => rp.query().music_charts(None).await,
+
+        // Start personalized user-data calls and public discovery shelves together instead of
+        // awaiting the personal group before issuing charts/new-releases/new-videos.
+        let personal_fut = async {
+            let mut personal_sections: Vec<HomeSection> = Vec::new();
+            let mut personal_picks: Vec<Card> = Vec::new();
+            if authenticated {
+                let qh = self.rp.query().authenticated();
+                let ql = self.rp.query().authenticated();
+                let qa = self.rp.query().authenticated();
+                let qr = self.rp.query().authenticated();
+                let qp = self.rp.query().authenticated();
+                let (hist_res, liked_res, albums_res, artists_res, playlists_res) = tokio::join!(
+                    timed_section(qh.music_history()),
+                    timed_section(ql.music_liked_tracks()),
+                    timed_section(qa.music_saved_albums()),
+                    timed_section(qr.music_saved_artists()),
+                    timed_section(qp.music_saved_playlists())
+                );
+                let mut history_tracks: Vec<Track> = Vec::new();
+                if let Ok(p) = hist_res {
+                    for h in p.items {
+                        history_tracks.push(track_from_item(&h.item));
+                    }
+                }
+                let mut liked_tracks: Vec<Track> = Vec::new();
+                if let Ok(p) = liked_res {
+                    liked_tracks = p.tracks.items.iter().map(track_from_item).collect();
+                }
+                if !history_tracks.is_empty() {
+                    personal_picks = history_tracks.iter().take(12).cloned().map(card_from_track).collect();
+                    personal_sections.push(HomeSection {
+                        title: "Listen again".into(),
+                        cards: history_tracks.iter().take(18).cloned().map(card_from_track).collect(),
+                    });
+                }
+                if !liked_tracks.is_empty() {
+                    if personal_picks.is_empty() {
+                        personal_picks = liked_tracks.iter().take(12).cloned().map(card_from_track).collect();
+                    }
+                    personal_sections.push(HomeSection {
+                        title: "Liked songs".into(),
+                        cards: liked_tracks.iter().take(18).cloned().map(card_from_track).collect(),
+                    });
+                }
+                if let Ok(p) = albums_res {
+                    let cards: Vec<Card> = p.items.iter().take(18).map(album_card).collect();
+                    if !cards.is_empty() {
+                        personal_sections.push(HomeSection { title: "Your albums".into(), cards });
+                    }
+                }
+                if let Ok(p) = artists_res {
+                    let cards: Vec<Card> = p.items.iter().take(18).map(artist_card).collect();
+                    if !cards.is_empty() {
+                        personal_sections.push(HomeSection { title: "Your artists".into(), cards });
+                    }
+                }
+                if let Ok(p) = playlists_res {
+                    let cards: Vec<Card> = p.items.iter().take(18).map(playlist_card).collect();
+                    if !cards.is_empty() {
+                        personal_sections.push(HomeSection { title: "Your playlists".into(), cards });
+                    }
+                }
             }
+            (personal_sections, personal_picks)
         };
-        let q_albums = self.rp.query();
-        let q_videos = self.rp.query();
-        let (raw_home_res, charts_res, albums_res, videos_res) = tokio::join!(
-            self.fetch_web_browse(
-                Some(crate::ytmusic_account::HOME_BROWSE_ID),
-                None,
-                None,
-                false
-            ),
-            charts_fut,
-            q_albums.music_new_albums(),
-            q_videos.music_new_videos()
-        );
+        let public_fut = async {
+            let charts_fut = async {
+                match timed_section(rp.query().music_charts(Some(chart_country))).await {
+                    Ok(c) => Ok(c),
+                    Err(_) => timed_section(rp.query().music_charts(None)).await,
+                }
+            };
+            let q_albums = rp.query();
+            let q_videos = rp.query();
+            tokio::join!(
+                timed_section(self.fetch_web_browse(
+                    Some(crate::ytmusic_account::HOME_BROWSE_ID),
+                    None,
+                    None,
+                    false
+                )),
+                charts_fut,
+                timed_section(q_albums.music_new_albums()),
+                timed_section(q_videos.music_new_videos())
+            )
+        };
+
+        let (
+            (mut personal_sections, personal_picks),
+            (raw_home_res, charts_res, albums_res, videos_res),
+        ) = tokio::join!(personal_fut, public_fut);
 
         let mut errors: Vec<String> = Vec::new();
         let charts = match charts_res {
@@ -712,7 +881,9 @@ impl Catalog {
         let _ = home_limit;
         sections.truncate(30);
 
-        Ok(HomeFeed { quick_picks, quick_title, sections })
+        let feed = HomeFeed { quick_picks, quick_title, sections };
+        self.store_home_cache(cache_key, &feed);
+        Ok(feed)
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Card>> {
@@ -721,17 +892,20 @@ impl Catalog {
     }
 
     pub async fn search_all(&self, query: &str) -> Result<SearchResults> {
+        if let Some(cached) = self.cached_search(query) {
+            return Ok(cached);
+        }
         let q_tracks = self.rp.query();
         let q_albums = self.rp.query();
         let q_artists = self.rp.query();
         let q_playlists = self.rp.query();
         let q_videos = self.rp.query();
         let (tracks_res, albums_res, artists_res, playlists_res, videos_res) = tokio::join!(
-            q_tracks.music_search_tracks(query),
-            q_albums.music_search_albums(query),
-            q_artists.music_search_artists(query),
-            q_playlists.music_search_playlists(query, false),
-            q_videos.music_search_videos(query),
+            timed_section(q_tracks.music_search_tracks(query)),
+            timed_section(q_albums.music_search_albums(query)),
+            timed_section(q_artists.music_search_artists(query)),
+            timed_section(q_playlists.music_search_playlists(query, false)),
+            timed_section(q_videos.music_search_videos(query)),
         );
         let mut errors = Vec::new();
         let mut succeeded = 0usize;
@@ -775,6 +949,10 @@ impl Catalog {
 
         if succeeded == 0 && !errors.is_empty() {
             return Err(anyhow!("Поиск не удался: {}", errors.join("; ")));
+        }
+        // Only cache complete responses; partial timeout/error results stay retryable.
+        if succeeded == 5 && errors.is_empty() {
+            self.store_search_cache(query, &out);
         }
         Ok(out)
     }
@@ -829,8 +1007,11 @@ impl Catalog {
     }
 
     pub async fn genres(&self) -> Result<Vec<GenreItem>> {
+        if let Some(items) = self.cached_genres() {
+            return Ok(items);
+        }
         let items = self.rp.query().music_genres().await.map_err(|e| anyhow!("{e}"))?;
-        Ok(items
+        let mapped: Vec<GenreItem> = items
             .into_iter()
             .map(|g| GenreItem {
                 id: g.id,
@@ -838,7 +1019,9 @@ impl Catalog {
                 is_mood: g.is_mood,
                 color: g.color,
             })
-            .collect())
+            .collect();
+        self.store_genres_cache(&mapped);
+        Ok(mapped)
     }
 
     pub async fn genre_page(&self, genre_id: &str) -> Result<GenrePage> {
@@ -2828,5 +3011,77 @@ mod tests {
         assert_eq!(parse_content_country("us"), Country::Us);
         assert_eq!(parse_content_country(""), Country::Vn);
         assert_eq!(parse_content_country("not-a-country"), Country::Vn);
+    }
+
+    #[test]
+    fn home_cache_key_isolates_sessions_and_manual_refresh_invalidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-catalog-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let catalog = Catalog::new(&dir).expect("catalog");
+        let guest_key = catalog.home_cache_key("zz", 5);
+        assert_eq!(guest_key, catalog.home_cache_key("ZZ", 5));
+        catalog.store_home_cache(guest_key.clone(), &HomeFeed::default());
+        assert!(catalog.cached_home(&guest_key).is_some());
+
+        catalog.prime_auth_cookie("SAPISID=one");
+        let user_key = catalog.home_cache_key("ZZ", 5);
+        assert_ne!(guest_key, user_key);
+        assert!(catalog.cached_home(&user_key).is_none(), "auth session must not read guest cache");
+        catalog.set_page_id_override("page-2");
+        let delegated_key = catalog.home_cache_key("ZZ", 5);
+        assert_ne!(user_key, delegated_key);
+
+        catalog.invalidate_home_cache();
+        assert!(catalog.cached_home(&guest_key).is_none());
+        catalog.prime_auth_cookie("");
+        catalog.set_page_id_override("");
+        assert_eq!(catalog.home_cache_key("ZZ", 5), guest_key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_cache_hits_dedupes_and_is_bounded_and_invalidated() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-catalog-search-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let catalog = Catalog::new(&dir).expect("catalog");
+        let mut results = SearchResults::default();
+        results.videos.push(Card {
+            key: "track:v1".into(),
+            kind: CardKind::Track,
+            id: "v1".into(),
+            title: "Video".into(),
+            subtitle: "Artist".into(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        });
+        catalog.store_search_cache("alpha", &results);
+        assert_eq!(catalog.cached_search("alpha").map(|r| r.videos.len()), Some(1));
+        assert!(catalog.cached_search("beta").is_none());
+        for i in 0..(SEARCH_CACHE_MAX_ENTRIES + 5) {
+            catalog.store_search_cache(&format!("q{i}"), &SearchResults::default());
+        }
+        assert!(catalog.cached_search("q0").is_none(), "oldest search entry evicted");
+        assert!(catalog.cached_search("alpha").is_none(), "cache remains bounded");
+        assert!(catalog
+            .cached_search(&format!("q{}", SEARCH_CACHE_MAX_ENTRIES + 4))
+            .is_some());
+        catalog.invalidate_search_cache();
+        assert!(catalog
+            .cached_search(&format!("q{}", SEARCH_CACHE_MAX_ENTRIES + 4))
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
