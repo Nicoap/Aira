@@ -5935,7 +5935,6 @@ struct AppState {
     background_error_reported: Option<String>,
     island_wave_timer: Option<slint::Timer>,
     island_wave_cache: Option<IslandWaveCacheKey>,
-    island_wave_cache: Option<(u32, bool, bool, bool, bool)>,
     island_morph_until: Option<Instant>,
     video_timer: Option<slint::Timer>,
     /// Last active page/library tab/now-visible seen from Slint; drives per-page artwork retention.
