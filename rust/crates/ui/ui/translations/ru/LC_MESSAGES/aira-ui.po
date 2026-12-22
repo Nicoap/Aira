@@ -2082,3 +2082,147 @@ msgstr "Прозрачность правой панели в полном пл�
 
 msgid "Open all"
 msgstr "Открыть все"
+
+msgid "Key color"
+msgstr "Ключевой цвет"
+
+msgid "Overridden"
+msgstr "Переопределён"
+
+msgid "Derived"
+msgstr "Производный"
+
+msgid "Restore"
+msgstr "Восстановить"
+
+msgid "Theme Studio"
+msgstr "Студия темы"
+
+msgid "Themes"
+msgstr "Темы"
+
+msgid "Wallpaper"
+msgstr "Обои"
+
+msgid "Theme presets"
+msgstr "Пресеты тем"
+
+msgid "Import"
+msgstr "Импорт"
+
+msgid "Export"
+msgstr "Экспорт"
+
+msgid "Add Theme"
+msgstr "Добавить тему"
+
+msgid "Enter a name for the new theme"
+msgstr "Введите название новой темы"
+
+msgid "Save as Preset"
+msgstr "Сохранить как пресет"
+
+msgid "Tune Theme"
+msgstr "Настроить тему"
+
+msgid "Reset Theme"
+msgstr "Сбросить тему"
+
+msgid "Save Override"
+msgstr "Сохранить переопределение"
+
+msgid "Built-in preset"
+msgstr "Встроенный пресет"
+
+msgid "Custom preset"
+msgstr "Свой пресет"
+
+msgid "Duplicate"
+msgstr "Дублировать"
+
+msgid "Duplicate theme"
+msgstr "Дублировать тему"
+
+msgid "Enter a name for the copy"
+msgstr "Введите название копии"
+
+msgid "Rename"
+msgstr "Переименовать"
+
+msgid "Rename theme"
+msgstr "Переименовать тему"
+
+msgid "Enter a new name"
+msgstr "Введите новое название"
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Delete theme"
+msgstr "Удалить тему"
+
+msgid "Delete this custom theme? This cannot be undone."
+msgstr "Удалить эту свою тему? Это действие нельзя отменить."
+
+msgid "Common"
+msgstr "Общие"
+
+msgid "Sidebar"
+msgstr "Боковая панель"
+
+msgid "Cards & Lists"
+msgstr "Карточки и списки"
+
+msgid "Mini-player"
+msgstr "Мини-плеер"
+
+msgid "Dialogs"
+msgstr "Диалоги"
+
+msgid "Opacity"
+msgstr "Прозрачность"
+
+msgid "All tokens"
+msgstr "Все токены"
+
+msgid "Live preview"
+msgstr "Живой просмотр"
+
+msgid "Tune Group"
+msgstr "Настроить группу"
+
+msgid "Restore Group"
+msgstr "Восстановить группу"
+
+msgid "Chips opacity"
+msgstr "Прозрачность чипов"
+
+msgid "Cards opacity"
+msgstr "Прозрачность карточек"
+
+msgid "Dialogs opacity"
+msgstr "Прозрачность диалогов"
+
+msgid "Panels opacity"
+msgstr "Прозрачность панелей"
+
+msgid "Dynamic Dropper"
+msgstr "Динамическая пипетка"
+
+msgid "Live magnifier - click to pick"
+msgstr "Живая лупа — нажмите, чтобы выбрать"
+
+msgid "Left click or Enter picks a colour, right click or Esc cancels. Arrow keys move 1 px (Shift: 10 px)."
+msgstr "Левый клик или Enter выбирает цвет, правый клик или Esc отменяет. Стрелки сдвигают на 1 px (Shift: 10 px)."
+
+msgid "Recent colors"
+msgstr "Недавние цвета"
+
+msgid "No colors picked yet"
+msgstr "Цвета ещё не выбраны"
+
+msgid "Choose a photo or animated GIF as the app wallpaper. Fit, mirror and tone controls apply to the whole app."
+msgstr "Выберите фото или анимированный GIF как обои приложения. Настройки вписывания, отражения и тона применяются ко всему приложению."
+
+msgid "Now Playing"
+msgstr "Сейчас играет"

@@ -358,6 +358,257 @@ pub struct GeneralSettings {
     pub open_app_time: u32,
 }
 
+/// Per-element translucent background opacities (30%..=100%). Only the element background
+/// fades; text, icons and controls stay opaque. Stored per preset/override and applied live
+/// as semantic theme surface colours with alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeOpacities {
+    pub navigation_rail_opacity: f32,
+    pub mini_player_bar_opacity: f32,
+    pub now_playing_pane_opacity: f32,
+    pub chips_opacity: f32,
+    pub cards_opacity: f32,
+    pub dialogs_opacity: f32,
+    pub panels_opacity: f32,
+}
+
+/// Element ids accepted by [`ThemeOpacities::set_normalized`] (also the Slint callback ids).
+pub const THEME_OPACITY_ELEMENTS: [&str; 7] = [
+    "navigation-rail",
+    "mini-player-bar",
+    "now-playing-pane",
+    "chips",
+    "cards",
+    "dialogs",
+    "panels",
+];
+
+impl Default for ThemeOpacities {
+    fn default() -> Self {
+        Self {
+            navigation_rail_opacity: PANEL_OPACITY_DEFAULT,
+            mini_player_bar_opacity: PANEL_OPACITY_DEFAULT,
+            now_playing_pane_opacity: PANEL_OPACITY_DEFAULT,
+            chips_opacity: PANEL_OPACITY_DEFAULT,
+            cards_opacity: PANEL_OPACITY_DEFAULT,
+            dialogs_opacity: PANEL_OPACITY_DEFAULT,
+            panels_opacity: PANEL_OPACITY_DEFAULT,
+        }
+    }
+}
+
+impl ThemeOpacities {
+    pub fn clamp_in_place(&mut self) {
+        for value in [
+            &mut self.navigation_rail_opacity,
+            &mut self.mini_player_bar_opacity,
+            &mut self.now_playing_pane_opacity,
+            &mut self.chips_opacity,
+            &mut self.cards_opacity,
+            &mut self.dialogs_opacity,
+            &mut self.panels_opacity,
+        ] {
+            if !value.is_finite() {
+                *value = PANEL_OPACITY_DEFAULT;
+            }
+            *value = value.clamp(PANEL_OPACITY_MIN, PANEL_OPACITY_DEFAULT);
+        }
+    }
+
+    pub fn get(&self, element: &str) -> Option<f32> {
+        match element {
+            "navigation-rail" => Some(self.navigation_rail_opacity),
+            "mini-player-bar" => Some(self.mini_player_bar_opacity),
+            "now-playing-pane" => Some(self.now_playing_pane_opacity),
+            "chips" => Some(self.chips_opacity),
+            "cards" => Some(self.cards_opacity),
+            "dialogs" => Some(self.dialogs_opacity),
+            "panels" => Some(self.panels_opacity),
+            _ => None,
+        }
+    }
+
+    /// Sets one element from its 0..=1 slider value (0 = 30%, 1 = 100%).
+    pub fn set_normalized(&mut self, element: &str, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+        let v = normalized.clamp(0.0, 1.0);
+        let opacity = PANEL_OPACITY_MIN + v * (PANEL_OPACITY_DEFAULT - PANEL_OPACITY_MIN);
+        match element {
+            "navigation-rail" => self.navigation_rail_opacity = opacity,
+            "mini-player-bar" => self.mini_player_bar_opacity = opacity,
+            "now-playing-pane" => self.now_playing_pane_opacity = opacity,
+            "chips" => self.chips_opacity = opacity,
+            "cards" => self.cards_opacity = opacity,
+            "dialogs" => self.dialogs_opacity = opacity,
+            "panels" => self.panels_opacity = opacity,
+            _ => return false,
+        }
+        self.clamp_in_place();
+        true
+    }
+}
+
+/// A user-saved Theme Studio preset: the four key colours plus advanced token overrides,
+/// per-element opacities and the optional wallpaper path that was active when it was saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThemePreset {
+    pub id: String,
+    pub name: String,
+    /// Built-in preset id this theme was derived from (`graphite`, `paper`, ...) or `"custom"`.
+    pub base_preset: String,
+    pub theme_mode: ThemeMode,
+    pub background_color: String,
+    pub surface_color: String,
+    pub text_color: String,
+    pub primary_color: String,
+    pub secondary_text_color: String,
+    /// Non-core semantic token overrides (`token id -> #RRGGBB`).
+    pub overrides: std::collections::BTreeMap<String, String>,
+    pub opacities: ThemeOpacities,
+    /// Wallpaper file path active when the preset was saved (empty = theme colour only).
+    pub wallpaper: String,
+}
+
+impl Default for CustomThemePreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_preset: "graphite".to_string(),
+            theme_mode: ThemeMode::Dark,
+            background_color: "#0F0E27".to_string(),
+            surface_color: "#06050F".to_string(),
+            text_color: "#F2F2F2".to_string(),
+            primary_color: "#FDC5E2".to_string(),
+            secondary_text_color: "auto".to_string(),
+            overrides: std::collections::BTreeMap::new(),
+            opacities: ThemeOpacities::default(),
+            wallpaper: String::new(),
+        }
+    }
+}
+
+impl CustomThemePreset {
+    pub fn sanitize(&mut self) {
+        self.name = self.name.trim().chars().take(64).collect();
+        if self.name.is_empty() {
+            self.name = "Custom".to_string();
+        }
+        self.id = self.id.trim().to_string();
+        self.base_preset = self.base_preset.trim().to_string();
+        if self.base_preset.is_empty() {
+            self.base_preset = "custom".to_string();
+        }
+        self.background_color = crate::theme::parse_hex(&self.background_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#0F0E27".to_string());
+        self.surface_color = crate::theme::parse_hex(&self.surface_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#06050F".to_string());
+        self.text_color = crate::theme::parse_hex(&self.text_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#F2F2F2".to_string());
+        self.primary_color = crate::theme::parse_hex(&self.primary_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#FDC5E2".to_string());
+        let secondary = self.secondary_text_color.trim();
+        self.secondary_text_color =
+            if secondary.eq_ignore_ascii_case("auto") || secondary.is_empty() {
+                "auto".to_string()
+            } else {
+                crate::theme::parse_hex(secondary)
+                    .map(|c| c.hex())
+                    .unwrap_or_else(|| "auto".to_string())
+            };
+        self.overrides = std::mem::take(&mut self.overrides)
+            .into_iter()
+            .filter_map(|(key, raw)| {
+                if crate::theme::is_overridable_theme_token(&key) {
+                    crate::theme::parse_hex(&raw).map(|c| (key, c.hex()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.opacities.clamp_in_place();
+    }
+}
+
+/// Saved override of a built-in preset ("Save Override"): starting from the built-in preset,
+/// the user's tuned colours, advanced tokens and opacities are remembered and re-applied
+/// whenever that built-in preset is selected again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeOverride {
+    pub base: String,
+    pub theme_mode: ThemeMode,
+    pub background_color: String,
+    pub surface_color: String,
+    pub text_color: String,
+    pub primary_color: String,
+    pub secondary_text_color: String,
+    pub overrides: std::collections::BTreeMap<String, String>,
+    pub opacities: ThemeOpacities,
+}
+
+impl Default for ThemeOverride {
+    fn default() -> Self {
+        Self {
+            base: "graphite".to_string(),
+            theme_mode: ThemeMode::Dark,
+            background_color: "#0F0E27".to_string(),
+            surface_color: "#06050F".to_string(),
+            text_color: "#F2F2F2".to_string(),
+            primary_color: "#FDC5E2".to_string(),
+            secondary_text_color: "auto".to_string(),
+            overrides: std::collections::BTreeMap::new(),
+            opacities: ThemeOpacities::default(),
+        }
+    }
+}
+
+impl ThemeOverride {
+    pub fn sanitize(&mut self) {
+        self.base = self.base.trim().to_ascii_lowercase();
+        self.background_color = crate::theme::parse_hex(&self.background_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#0F0E27".to_string());
+        self.surface_color = crate::theme::parse_hex(&self.surface_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#06050F".to_string());
+        self.text_color = crate::theme::parse_hex(&self.text_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#F2F2F2".to_string());
+        self.primary_color = crate::theme::parse_hex(&self.primary_color)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "#FDC5E2".to_string());
+        let secondary = self.secondary_text_color.trim();
+        self.secondary_text_color =
+            if secondary.eq_ignore_ascii_case("auto") || secondary.is_empty() {
+                "auto".to_string()
+            } else {
+                crate::theme::parse_hex(secondary)
+                    .map(|c| c.hex())
+                    .unwrap_or_else(|| "auto".to_string())
+            };
+        self.overrides = std::mem::take(&mut self.overrides)
+            .into_iter()
+            .filter_map(|(key, raw)| {
+                if crate::theme::is_overridable_theme_token(&key) {
+                    crate::theme::parse_hex(&raw).map(|c| (key, c.hex()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.opacities.clamp_in_place();
+    }
+}
+
 /// Theme / visual appearance settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -417,6 +668,28 @@ pub struct AppearanceSettings {
     /// Right Lyrics/Queue/Description side pane background opacity in maximized Now Playing
     /// (`0.30..=1.0`, default `1.0`).
     pub now_playing_pane_opacity: f32,
+    /// Chips (genre/mood/remix filter chips) background opacity (`0.30..=1.0`, default `1.0`).
+    pub chips_opacity: f32,
+    /// Cards and list rows background opacity (`0.30..=1.0`, default `1.0`).
+    pub cards_opacity: f32,
+    /// Dialog / sheet panel background opacity (`0.30..=1.0`, default `1.0`).
+    pub dialogs_opacity: f32,
+    /// Generic panels (search field, popovers, overlays) background opacity (`0.30..=1.0`).
+    pub panels_opacity: f32,
+    /// Active non-core semantic token overrides (`token id -> #RRGGBB`) applied on top of the
+    /// four key colours. Core tokens (`background`, `surface`, `primary`, `text`) live in the
+    /// `*_color` fields above.
+    pub theme_overrides: std::collections::BTreeMap<String, String>,
+    /// `"builtin:<id>"` (default `"builtin:graphite"`) or `"custom:<id>"` selecting the active
+    /// Theme Studio preset.
+    pub theme_active_preset: String,
+    /// User-saved custom theme presets (Theme Studio "Add Theme").
+    pub theme_presets: Vec<CustomThemePreset>,
+    /// Saved overrides of built-in presets ("Save Override").
+    pub theme_builtin_overrides: Vec<ThemeOverride>,
+    /// Most recent colours sampled with the Dynamic Dropper / colour dialog (newest first,
+    /// up to 12 canonical `#RRGGBB` values).
+    pub theme_recent_colors: Vec<String>,
 }
 
 /// Lowest selectable opacity for the translucent application panels (30%).
@@ -451,6 +724,15 @@ impl Default for AppearanceSettings {
             navigation_rail_opacity: PANEL_OPACITY_DEFAULT,
             mini_player_bar_opacity: PANEL_OPACITY_DEFAULT,
             now_playing_pane_opacity: PANEL_OPACITY_DEFAULT,
+            chips_opacity: PANEL_OPACITY_DEFAULT,
+            cards_opacity: PANEL_OPACITY_DEFAULT,
+            dialogs_opacity: PANEL_OPACITY_DEFAULT,
+            panels_opacity: PANEL_OPACITY_DEFAULT,
+            theme_overrides: std::collections::BTreeMap::new(),
+            theme_active_preset: "builtin:graphite".to_string(),
+            theme_presets: Vec::new(),
+            theme_builtin_overrides: Vec::new(),
+            theme_recent_colors: Vec::new(),
         }
     }
 }
@@ -486,12 +768,42 @@ impl AppearanceSettings {
         self.clamp_panel_opacities_in_place();
     }
 
-    /// Heal and clamp the three translucent-panel opacity values (30%..100%).
+    /// Snapshot of the seven translucent element opacities.
+    pub fn opacities(&self) -> ThemeOpacities {
+        ThemeOpacities {
+            navigation_rail_opacity: self.navigation_rail_opacity,
+            mini_player_bar_opacity: self.mini_player_bar_opacity,
+            now_playing_pane_opacity: self.now_playing_pane_opacity,
+            chips_opacity: self.chips_opacity,
+            cards_opacity: self.cards_opacity,
+            dialogs_opacity: self.dialogs_opacity,
+            panels_opacity: self.panels_opacity,
+        }
+    }
+
+    /// Replace the seven opacity fields from a validated snapshot.
+    pub fn set_opacities(&mut self, opacities: ThemeOpacities) {
+        let mut opacities = opacities;
+        opacities.clamp_in_place();
+        self.navigation_rail_opacity = opacities.navigation_rail_opacity;
+        self.mini_player_bar_opacity = opacities.mini_player_bar_opacity;
+        self.now_playing_pane_opacity = opacities.now_playing_pane_opacity;
+        self.chips_opacity = opacities.chips_opacity;
+        self.cards_opacity = opacities.cards_opacity;
+        self.dialogs_opacity = opacities.dialogs_opacity;
+        self.panels_opacity = opacities.panels_opacity;
+    }
+
+    /// Heal and clamp the translucent element opacity values (30%..100%).
     pub fn clamp_panel_opacities_in_place(&mut self) {
         for value in [
             &mut self.navigation_rail_opacity,
             &mut self.mini_player_bar_opacity,
             &mut self.now_playing_pane_opacity,
+            &mut self.chips_opacity,
+            &mut self.cards_opacity,
+            &mut self.dialogs_opacity,
+            &mut self.panels_opacity,
         ] {
             if !value.is_finite() {
                 *value = PANEL_OPACITY_DEFAULT;
@@ -500,8 +812,8 @@ impl AppearanceSettings {
         }
     }
 
-    /// Apply a normalized (`0.0..=1.0`) panel-opacity slider value. Returns `false` for an unknown
-    /// control or a non-finite value so the host can ignore malformed UI callbacks.
+    /// Apply a normalized (`0.0..=1.0`) opacity slider value for one UI element. Returns `false`
+    /// for an unknown control or a non-finite value so the host can ignore malformed callbacks.
     pub fn apply_panel_opacity_slider(&mut self, control: &str, normalized: f32) -> bool {
         if !normalized.is_finite() {
             return false;
@@ -512,10 +824,84 @@ impl AppearanceSettings {
             "navigation-rail" => self.navigation_rail_opacity = opacity,
             "mini-player-bar" => self.mini_player_bar_opacity = opacity,
             "now-playing-pane" => self.now_playing_pane_opacity = opacity,
+            "chips" => self.chips_opacity = opacity,
+            "cards" => self.cards_opacity = opacity,
+            "dialogs" => self.dialogs_opacity = opacity,
+            "panels" => self.panels_opacity = opacity,
             _ => return false,
         }
         self.clamp_panel_opacities_in_place();
         true
+    }
+
+    /// Sanitize every Theme Studio field after load / restore / hand-edited JSON: keep only
+    /// known semantic token overrides with valid HEX values, clamp preset/override opacities,
+    /// deduplicate preset ids and repair the active preset pointer.
+    pub fn sanitize_theme_studio_in_place(&mut self) {
+        self.theme_overrides = std::mem::take(&mut self.theme_overrides)
+            .into_iter()
+            .filter_map(|(key, raw)| {
+                if crate::theme::is_overridable_theme_token(&key) {
+                    crate::theme::parse_hex(&raw).map(|c| (key, c.hex()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        self.theme_presets.retain_mut(|preset| {
+            preset.sanitize();
+            if preset.id.is_empty() || !seen.insert(preset.id.clone()) {
+                return false;
+            }
+            true
+        });
+        self.theme_presets.truncate(64);
+        self.theme_recent_colors.truncate(64);
+        let mut recent = Vec::new();
+        for raw in std::mem::take(&mut self.theme_recent_colors) {
+            if let Some(color) = crate::theme::parse_hex(&raw) {
+                let hex = color.hex();
+                if !recent.contains(&hex) {
+                    recent.push(hex);
+                }
+            }
+            if recent.len() >= 12 {
+                break;
+            }
+        }
+        self.theme_recent_colors = recent;
+        let mut seen_overrides = BTreeSet::new();
+        self.theme_builtin_overrides.retain_mut(|entry| {
+            entry.sanitize();
+            if entry.base.is_empty() || !seen_overrides.insert(entry.base.clone()) {
+                return false;
+            }
+            true
+        });
+        let active = self.theme_active_preset.trim().to_string();
+        let valid = if let Some(id) = active.strip_prefix("custom:") {
+            self.theme_presets.iter().any(|p| p.id == id)
+        } else if let Some(base) = active.strip_prefix("builtin:") {
+            crate::theme::WAVORA_THEME_PRESETS
+                .iter()
+                .any(|p| p.id == base)
+        } else {
+            false
+        };
+        self.theme_active_preset = if valid {
+            active
+        } else {
+            "builtin:graphite".to_string()
+        };
+    }
+
+    pub fn find_custom_preset(&self, id: &str) -> Option<&CustomThemePreset> {
+        self.theme_presets.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_builtin_override(&self, base: &str) -> Option<&ThemeOverride> {
+        self.theme_builtin_overrides.iter().find(|o| o.base == base)
     }
 
     /// Apply a normalized (`0.0..=1.0`) custom background slider value. Returns `false` for an
@@ -1878,6 +2264,7 @@ impl AppSettings {
         self.playback.remix_effects = normalize_remix_effect_ids(&self.playback.remix_effects);
         self.equalizer.clamp_in_place();
         self.appearance.clamp_background_in_place();
+        self.appearance.sanitize_theme_studio_in_place();
 
         if !self.desktop.window.width.is_finite() || self.desktop.window.width <= 0.0 {
             self.desktop.window.width = WindowStateSettings::default().width;
@@ -1971,6 +2358,14 @@ impl AppSettings {
         self.appearance.navigation_rail_opacity = defaults.navigation_rail_opacity;
         self.appearance.mini_player_bar_opacity = defaults.mini_player_bar_opacity;
         self.appearance.now_playing_pane_opacity = defaults.now_playing_pane_opacity;
+        self.appearance.chips_opacity = defaults.chips_opacity;
+        self.appearance.cards_opacity = defaults.cards_opacity;
+        self.appearance.dialogs_opacity = defaults.dialogs_opacity;
+        self.appearance.panels_opacity = defaults.panels_opacity;
+        self.appearance.theme_overrides.clear();
+        self.appearance.theme_active_preset = defaults.theme_active_preset;
+        // User-saved custom presets and built-in overrides survive "Reset theme": only the
+        // active draft returns to default Graphite.
         self.desktop.mini_player.theme_enabled = false;
         self.desktop.mini_player.background_color = "auto".to_string();
         self.desktop.mini_player.accent_color = "auto".to_string();
@@ -2990,5 +3385,104 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_studio_presets_overrides_opacities_roundtrip_and_sanitize() {
+        let mut settings = AppSettings::default();
+        let a = &mut settings.appearance;
+        assert_eq!(a.theme_active_preset, "builtin:graphite");
+        a.apply_panel_opacity_slider("chips", 0.0);
+        a.apply_panel_opacity_slider("cards", 0.5);
+        a.apply_panel_opacity_slider("dialogs", 1.0);
+        a.apply_panel_opacity_slider("panels", 0.25);
+        assert!((a.chips_opacity - 0.30).abs() < 1e-6);
+        assert!((a.cards_opacity - 0.65).abs() < 1e-6);
+        assert!((a.dialogs_opacity - 1.0).abs() < 1e-6);
+        assert!((a.panels_opacity - 0.475).abs() < 1e-6);
+        assert!(a.apply_panel_opacity_slider("navigation-rail", f32::NAN) == false);
+        assert!(a.apply_panel_opacity_slider("unknown", 0.5) == false);
+
+        a.theme_overrides
+            .insert("surface_container_high".into(), "#112233".into());
+        a.theme_overrides
+            .insert("background".into(), "#FF0000".into());
+        a.theme_overrides.insert("bogus".into(), "#445566".into());
+        a.theme_overrides.insert("outline".into(), "nope".into());
+        let mut preset = CustomThemePreset {
+            id: "custom-1".into(),
+            name: "  My Ocean  ".into(),
+            background_color: "#0b1d2a".into(),
+            primary_color: "bad".into(),
+            ..CustomThemePreset::default()
+        };
+        preset.overrides.insert("surface".into(), "#000000".into());
+        preset.opacities.mini_player_bar_opacity = 0.05;
+        let mut override_entry = ThemeOverride {
+            base: "nord".into(),
+            primary_color: "#ffcc00".into(),
+            ..ThemeOverride::default()
+        };
+        override_entry.opacities.now_playing_pane_opacity = 9.0;
+        a.theme_presets = vec![preset.clone(), preset];
+        a.theme_builtin_overrides = vec![override_entry];
+        a.theme_active_preset = "custom:custom-1".into();
+
+        settings.clamp_in_place();
+        let a = &settings.appearance;
+        // Unknown / core / invalid overrides are dropped and HEX is canonicalised.
+        assert_eq!(a.theme_overrides.len(), 1);
+        assert_eq!(
+            a.theme_overrides
+                .get("surface_container_high")
+                .map(String::as_str),
+            Some("#112233")
+        );
+        // Duplicate preset ids collapse; colours and opacities are repaired.
+        assert_eq!(a.theme_presets.len(), 1);
+        let p = &a.theme_presets[0];
+        assert_eq!(p.name, "My Ocean");
+        assert_eq!(p.background_color, "#0B1D2A");
+        assert_eq!(p.primary_color, "#FDC5E2");
+        assert!(p.overrides.is_empty());
+        assert!((p.opacities.mini_player_bar_opacity - 0.30).abs() < 1e-6);
+        let o = &a.theme_builtin_overrides[0];
+        assert_eq!(o.primary_color, "#FFCC00");
+        assert!((o.opacities.now_playing_pane_opacity - 1.0).abs() < 1e-6);
+
+        // JSON round-trip preserves presets, override and opacity state; older JSON defaults.
+        let json = settings.to_json().unwrap();
+        let mut back = AppSettings::from_json(&json).unwrap();
+        back.clamp_in_place();
+        assert_eq!(
+            back.appearance.theme_presets,
+            settings.appearance.theme_presets
+        );
+        assert_eq!(
+            back.appearance.theme_builtin_overrides,
+            settings.appearance.theme_builtin_overrides
+        );
+        assert_eq!(back.appearance.theme_active_preset, "custom:custom-1");
+        assert_eq!(back.appearance.opacities(), settings.appearance.opacities());
+        let legacy =
+            AppSettings::from_json(r#"{"appearance":{"navigation_rail_opacity":0.5}}"#).unwrap();
+        assert_eq!(legacy.appearance.theme_active_preset, "builtin:graphite");
+        assert!(legacy.appearance.theme_presets.is_empty());
+        assert_eq!(legacy.appearance.chips_opacity, 1.0);
+
+        // Broken active pointer falls back to Graphite.
+        let mut broken = settings.clone();
+        broken.appearance.theme_active_preset = "custom:missing".into();
+        broken.clamp_in_place();
+        assert_eq!(broken.appearance.theme_active_preset, "builtin:graphite");
+
+        // Reset Theme restores Graphite + opacity defaults but keeps user presets/overrides.
+        settings.reset_theme_to_defaults();
+        assert_eq!(settings.appearance.theme_active_preset, "builtin:graphite");
+        assert!(settings.appearance.theme_overrides.is_empty());
+        assert_eq!(settings.appearance.chips_opacity, 1.0);
+        assert_eq!(settings.appearance.cards_opacity, 1.0);
+        assert_eq!(settings.appearance.theme_presets.len(), 1);
+        assert_eq!(settings.appearance.theme_builtin_overrides.len(), 1);
     }
 }

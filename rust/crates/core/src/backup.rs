@@ -1035,6 +1035,36 @@ mod tests {
         settings.appearance.navigation_rail_opacity = 0.42;
         settings.appearance.mini_player_bar_opacity = 0.58;
         settings.appearance.now_playing_pane_opacity = 0.76;
+        settings.appearance.chips_opacity = 0.55;
+        settings.appearance.cards_opacity = 0.6;
+        settings.appearance.dialogs_opacity = 0.7;
+        settings.appearance.panels_opacity = 0.45;
+        settings
+            .appearance
+            .theme_overrides
+            .insert("surface_container_high".into(), "#112233".into());
+        settings.appearance.theme_active_preset = "custom:p1".into();
+        settings.appearance.theme_recent_colors = vec!["#112233".into(), "#445566".into()];
+        let mut preset = crate::settings::CustomThemePreset {
+            id: "p1".into(),
+            name: "Backup Theme".into(),
+            background_color: "#0B1D2A".into(),
+            surface_color: "#102A3A".into(),
+            text_color: "#E6F4FF".into(),
+            primary_color: "#3EC6FF".into(),
+            ..crate::settings::CustomThemePreset::default()
+        };
+        preset.overrides.insert("outline".into(), "#AABBCC".into());
+        preset.opacities.chips_opacity = 0.5;
+        settings.appearance.theme_presets.push(preset);
+        settings
+            .appearance
+            .theme_builtin_overrides
+            .push(crate::settings::ThemeOverride {
+                base: "nord".into(),
+                primary_color: "#FFCC00".into(),
+                ..crate::settings::ThemeOverride::default()
+            });
         settings.save(&source).unwrap();
 
         let backup_path = dir.join("panel-opacity-backup.json");
@@ -1051,6 +1081,39 @@ mod tests {
         assert!((restored.appearance.navigation_rail_opacity - 0.42).abs() < 1e-6);
         assert!((restored.appearance.mini_player_bar_opacity - 0.58).abs() < 1e-6);
         assert!((restored.appearance.now_playing_pane_opacity - 0.76).abs() < 1e-6);
+        assert!((restored.appearance.chips_opacity - 0.55).abs() < 1e-6);
+        assert!((restored.appearance.cards_opacity - 0.6).abs() < 1e-6);
+        assert!((restored.appearance.dialogs_opacity - 0.7).abs() < 1e-6);
+        assert!((restored.appearance.panels_opacity - 0.45).abs() < 1e-6);
+        // Theme Studio data survives backup/restore: custom preset, override map, built-in
+        // override, active preset pointer and recent dropper colours.
+        assert_eq!(restored.appearance.theme_active_preset, "custom:p1");
+        assert_eq!(restored.appearance.theme_presets.len(), 1);
+        let restored_preset = &restored.appearance.theme_presets[0];
+        assert_eq!(restored_preset.name, "Backup Theme");
+        assert_eq!(restored_preset.primary_color, "#3EC6FF");
+        assert_eq!(
+            restored_preset.overrides.get("outline").map(String::as_str),
+            Some("#AABBCC")
+        );
+        assert!((restored_preset.opacities.chips_opacity - 0.5).abs() < 1e-6);
+        assert_eq!(restored.appearance.theme_builtin_overrides.len(), 1);
+        assert_eq!(
+            restored.appearance.theme_builtin_overrides[0].primary_color,
+            "#FFCC00"
+        );
+        assert_eq!(
+            restored
+                .appearance
+                .theme_overrides
+                .get("surface_container_high")
+                .map(String::as_str),
+            Some("#112233")
+        );
+        assert_eq!(
+            restored.appearance.theme_recent_colors,
+            vec!["#112233".to_string(), "#445566".to_string()]
+        );
     }
 
     fn seed_store(store: &Store) {

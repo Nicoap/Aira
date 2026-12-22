@@ -161,7 +161,11 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
     let _ = slint::select_bundled_translation("ru");
     let ui = AppWindow::new().expect("create AppWindow");
     ui.set_active_page("settings".into());
-    ui.show().expect("show settings");
+    // Dedicated Theme Studio page opened from Settings > Theme, Opacity group in the editor.
+    ui.set_settings_page("theme".into());
+    ui.set_studio_tab("themes".into());
+    ui.set_studio_group("opacity".into());
+    ui.show().expect("show studio");
     ui.window().set_size(LogicalSize::new(1280.0, 1600.0));
     settle();
 
@@ -177,6 +181,10 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
                     "navigation-rail" => ui.set_navigation_rail_opacity(opacity),
                     "mini-player-bar" => ui.set_mini_player_bar_opacity(opacity),
                     "now-playing-pane" => ui.set_now_playing_pane_opacity(opacity),
+                    "chips" => ui.set_chips_opacity(opacity),
+                    "cards" => ui.set_cards_opacity(opacity),
+                    "dialogs" => ui.set_dialogs_opacity(opacity),
+                    "panels" => ui.set_panels_opacity(opacity),
                     _ => return,
                 }
             }
@@ -184,7 +192,7 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         });
     }
 
-    let labels: [&[&str]; 3] = [
+    let labels: [&[&str]; 7] = [
         &["Left panel opacity", "Прозрачность левой панели"],
         &[
             "Bottom player bar opacity",
@@ -194,6 +202,10 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
             "Right panel opacity (full player)",
             "Прозрачность правой панели в полном плеере",
         ],
+        &["Chips opacity", "Прозрачность чипов"],
+        &["Cards opacity", "Прозрачность карточек"],
+        &["Dialogs opacity", "Прозрачность диалогов"],
+        &["Panels opacity", "Прозрачность панелей"],
     ];
     for label in labels {
         let (x, y, w) = slider_center(&ui, label).unwrap_or_else(|| {
@@ -226,6 +238,12 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
             .any(|(p, v)| p == "now-playing-pane" && *v > 0.95),
         "right pane slider emits high-end normalized value: {recorded:?}"
     );
+    for panel in ["chips", "cards", "dialogs", "panels"] {
+        assert!(
+            recorded.iter().any(|(p, v)| p == panel && *v > 0.95),
+            "{panel} opacity slider emits high-end normalized value: {recorded:?}"
+        );
+    }
     drop(recorded);
     // Slider values drive the root properties immediately (live preview).
     assert!(
@@ -272,6 +290,17 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         slider_center(&ui, &["Прозрачность правой панели в полном плеере"]).is_some(),
         "RU right panel opacity label is bundled"
     );
+    for ru in [
+        "Прозрачность чипов",
+        "Прозрачность карточек",
+        "Прозрачность диалогов",
+        "Прозрачность панелей",
+    ] {
+        assert!(
+            slider_center(&ui, &[ru]).is_some(),
+            "RU opacity label {ru:?} is bundled"
+        );
+    }
 
     // EN source labels and callback wiring are present for both locales.
     let src = include_str!("../ui/app.slint");
@@ -280,9 +309,17 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         "panel-opacity-changed(\"navigation-rail\", v);",
         "panel-opacity-changed(\"mini-player-bar\", v);",
         "panel-opacity-changed(\"now-playing-pane\", v);",
+        "panel-opacity-changed(\"chips\", v);",
+        "panel-opacity-changed(\"cards\", v);",
+        "panel-opacity-changed(\"dialogs\", v);",
+        "panel-opacity-changed(\"panels\", v);",
         "@tr(\"Left panel opacity\")",
         "@tr(\"Bottom player bar opacity\")",
         "@tr(\"Right panel opacity (full player)\")",
+        "@tr(\"Chips opacity\")",
+        "@tr(\"Cards opacity\")",
+        "@tr(\"Dialogs opacity\")",
+        "@tr(\"Panels opacity\")",
         "component PaneCollapsePill inherits Rectangle",
         "glyph: root.side-collapsed ? \"chevron-left\" : \"chevron-right\";",
         "accessible-name: root.side-collapsed ? @tr(\"Expand side panel\") : @tr(\"Collapse side panel\");",

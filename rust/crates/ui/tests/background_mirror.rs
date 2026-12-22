@@ -116,7 +116,9 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
     let ui = AppWindow::new().expect("create AppWindow");
     ui.window().set_size(LogicalSize::new(1280.0, 1200.0));
     ui.set_active_page("settings".into());
-    ui.set_settings_page("".into());
+    // Wallpaper controls now live on the dedicated Theme Studio page (Settings > Theme > Wallpaper).
+    ui.set_settings_page("theme".into());
+    ui.set_studio_tab("wallpaper".into());
     ui.set_background_image_enabled(true);
     ui.set_background_image_path("C:/pics/wall.png".into());
     ui.set_background_image_aspect(1.0);
@@ -145,14 +147,15 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
     let mirror_x_handle = find_label(&ui, MIRROR_X).expect("Mirror horizontally label must exist");
     let row_center_y = mirror_x_handle.absolute_position().y + mirror_x_handle.size().height / 2.0;
 
-    // The preview thumbnail sits above the fit selector (82 px) and the mirror row (44 px);
-    // the settings content area starts after the 80 px rail + 16 px column padding. Derive the
-    // preview window from the row position so the check follows the real layout.
+    // The 208x116 preview thumbnail (inside a 128 px block) sits above the fit selector
+    // (82 px) and the mirror row (44 px); the wallpaper column starts after the 80 px rail +
+    // 16 px column padding + 16 px thumbnail inset. Derive the preview window from the row
+    // position so the check follows the real layout.
     let row_top = row_center_y - 22.0;
-    let preview_bottom = (row_top - 82.0 - 4.0).max(0.0) as u32;
+    let preview_bottom = (row_top - 82.0 - 128.0 + 122.0).max(0.0) as u32;
     let preview_top = preview_bottom.saturating_sub(112);
     let preview_x0 = 80u32 + 16 + 16 + 8;
-    let preview_x1 = 80u32 + 16 + 16 + 184;
+    let preview_x1 = 80u32 + 16 + 16 + 204;
 
     // Preview shows the left-red / right-blue photo before mirroring (the full-window backdrop
     // also renders the same image behind the settings page, so only scan the preview box).

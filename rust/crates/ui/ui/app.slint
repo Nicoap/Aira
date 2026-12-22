@@ -65,6 +65,46 @@ export struct RemixEffectItem {
     active: bool,
 }
 
+// Theme Studio gallery card: mini Aira mockup colours + 4-zone key colour strip.
+export struct ThemePresetCard {
+    id: string,
+    name: string,
+    badge: string,
+    builtin: bool,
+    active: bool,
+    overridden: bool,
+    background: color,
+    surface: color,
+    surface-low: color,
+    surface-high: color,
+    surface-highest: color,
+    accent: color,
+    on-accent: color,
+    text: color,
+    muted: color,
+    outline: color,
+    preview-wallpaper: image,
+    has-wallpaper: bool,
+    dark: bool,
+}
+
+// One editable semantic token row in the Theme Studio editor.
+export struct ThemeTokenRow {
+    id: string,
+    group: string,
+    label: string,
+    hex: string,
+    swatch: color,
+    overridden: bool,
+    core: bool,
+}
+
+// Recent Dynamic Dropper colour chip in the Theme Studio editor.
+export struct RecentColor {
+    hex: string,
+    swatch: color,
+}
+
 // ---------------------------------------------------------------------------
 // Theme tokens. Defaults are the old Kotlin app's "Graphite" preset, derived
 // with the same rules as AppTheme() in ui/theme/Theme.kt.
@@ -118,6 +158,13 @@ export global Theme {
     in-out property <color> palette-muted: #B2B2B9;
     in-out property <color> accent-gradient-start: #FDC5E2;
     in-out property <color> accent-gradient-end: #FBCCE5;
+    // Element background opacities (0.30..=1.0) mirrored from AppWindow for components that
+    // cannot reach the root directly (chips, cards, dialogs, panels). Applied only to
+    // background colour alpha so text/icons stay opaque.
+    in-out property <float> chips-opacity: 1.0;
+    in-out property <float> cards-opacity: 1.0;
+    in-out property <float> dialogs-opacity: 1.0;
+    in-out property <float> panels-opacity: 1.0;
     // Liquid volume vessel semantic tokens. Host-derived from the active theme palette
     // (aira_core::theme::liquid_control_tokens) on every preset/custom colour change; defaults
     // match Graphite so headless component runs render coherently before the host attaches.
@@ -1791,10 +1838,10 @@ component FilterChip inherits Rectangle {
         width: parent.width - (root.loading ? 2px : 0px);
         height: parent.height - (root.loading ? 2px : 0px);
         border-radius: (root.height / 2) - (root.height / 2 - 10px) * root.press-shape;
-        background: root.selected
+        background: (root.selected
             ? Theme.primary
             : (ta.pressed ? Theme.surface.mix(Theme.on-surface, 0.12)
-                : (ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface));
+                : (ta.has-hover ? Theme.surface.mix(Theme.on-surface, 0.07) : Theme.surface))).with-alpha(clamp(Theme.chips-opacity, 0.0, 1.0));
         border-width: root.selected || root.loading ? 0px : 1px;
         border-color: Theme.outline-variant;
         animate background { duration: 160ms; easing: ease-out; }
@@ -2365,7 +2412,7 @@ component TrackRow inherits Rectangle {
     }
 
     height: 58px;
-    background: ta.has-hover ? Theme.surface-container-high : transparent;
+    background: ta.has-hover ? Theme.surface-container-high.with-alpha(clamp(Theme.cards-opacity, 0.0, 1.0)) : transparent;
     animate background { duration: 140ms; easing: ease-out; }
 
     // Hit layer declared before content so like/more/artist controls above it win.
@@ -3191,6 +3238,8 @@ component SettingRow inherits Rectangle {
 
     ta := TouchArea {
         x: 0; y: 0; width: 100%; height: 100%;
+        accessible-role: button;
+        accessible-label: root.title;
         clicked => {
             if (root.enabled) {
                 if (root.show-switch) {
@@ -6531,7 +6580,7 @@ component LibraryCard inherits Rectangle {
     width: 100%;
     height: card-col.preferred-height + 24px;
     border-radius: 10px;
-    background: Theme.surface-container;
+    background: Theme.surface-container.with-alpha(clamp(Theme.cards-opacity, 0.0, 1.0));
     border-width: 1px;
     border-color: Theme.outline-variant;
     card-col := VerticalLayout {
@@ -6716,6 +6765,538 @@ component ColorGradientSlider inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// Theme Studio components
+// ---------------------------------------------------------------------------
+
+// One semantic token row: colour swatch (opens the HSV/HEX dialog), label + state badge,
+// editable HEX field (Enter commits), eyedropper button and Restore.
+component ThemeTokenRowView inherits Rectangle {
+    in property <string> token-id: "";
+    in property <string> token-label: "";
+    in property <string> token-hex: "";
+    in property <color> token-swatch: #000000;
+    in property <bool> token-overridden: false;
+    in property <bool> token-core: false;
+    callback hex-committed(string, string);
+    callback swatch-clicked(string, string);
+    callback eyedropper(string);
+    callback restore(string);
+
+    // Local HEX draft so typing never fights host model rebuilds; re-syncs when the host
+    // pushes a new resolved value (swatch dialog, eyedropper, restore, preset switch).
+    property <string> draft: root.token-hex;
+    changed token-hex => { root.draft = root.token-hex; }
+
+    width: 100%;
+    height: 42px;
+    border-radius: 10px;
+    background: swatch-ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
+
+    HorizontalLayout {
+        x: 4px; y: 0;
+        width: parent.width - 8px; height: 100%;
+        spacing: 8px;
+        alignment: stretch;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: 26px; height: 26px;
+            border-radius: 13px;
+            background: root.token-swatch;
+            border-width: 1px;
+            border-color: root.token-overridden ? Theme.primary : Theme.outline;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 70px;
+            height: 100%;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                width: 100%;
+                text: root.token-label;
+                color: Theme.on-surface;
+                font-family: "Poppins";
+                font-size: 12px;
+                font-weight: 600;
+                overflow: elide;
+                wrap: no-wrap;
+                horizontal-alignment: left;
+            }
+            Text {
+                width: 100%;
+                text: root.token-core ? @tr("Key color") : (root.token-overridden ? @tr("Overridden") : @tr("Derived"));
+                color: root.token-core ? Theme.primary : (root.token-overridden ? Theme.primary : Theme.on-surface-variant);
+                font-family: "Poppins";
+                font-size: 10px;
+                font-weight: 500;
+                overflow: elide;
+                wrap: no-wrap;
+                horizontal-alignment: left;
+            }
+        }
+
+        Rectangle {
+            width: 92px; height: 30px;
+            border-radius: 8px;
+            background: Theme.surface-container;
+            border-width: 1px;
+            border-color: hex-input.has-focus ? Theme.primary : Theme.outline-variant;
+            hex-input := EditTextInput {
+                x: 7px; y: 0;
+                width: parent.width - 14px; height: 100%;
+                text <=> root.draft;
+                color: Theme.on-surface;
+                font-family: "monospace";
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => { root.hex-committed(root.token-id, root.draft); }
+            }
+        }
+
+        IconButton {
+            glyph: "eyedropper";
+            btn-size: 30px;
+            glyph-size: 16px;
+            label: @tr("Eyedropper");
+            fg: Theme.on-surface-variant;
+            clicked => { root.eyedropper(root.token-id); }
+        }
+
+        TextButton {
+            label: @tr("Restore");
+            small: true;
+            base-width: 74px;
+            clicked => { root.restore(root.token-id); }
+        }
+    }
+
+    swatch-ta := TouchArea {
+        x: 4px; y: 8px; width: 26px; height: 26px;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.token-label;
+        clicked => { root.swatch-clicked(root.token-id, root.token-label); }
+    }
+}
+
+// One preset card in the Themes gallery: mini Aira window mockup drawn with the preset
+// colours (optionally over its wallpaper thumbnail) and the 4-zone key colour strip
+// Background / Surface / Accent / Text along the bottom.
+component ThemePresetCardView inherits Rectangle {
+    in property <string> preset-id: "";
+    in property <string> preset-name: "";
+    in property <string> preset-badge: "";
+    in property <bool> builtin: true;
+    in property <bool> active: false;
+    in property <bool> overridden: false;
+    in property <color> c-bg: #0F0E27;
+    in property <color> c-surface: #06050F;
+    in property <color> c-surface-low: #0D0C16;
+    in property <color> c-surface-high: #1B1A23;
+    in property <color> c-surface-highest: #25242D;
+    in property <color> c-accent: #FDC5E2;
+    in property <color> c-on-accent: #1B1B1F;
+    in property <color> c-text: #F2F2F2;
+    in property <color> c-muted: #F2F2F2B8;
+    in property <color> c-outline: #FFFFFF4D;
+    in property <image> preview-wallpaper;
+    in property <bool> has-wallpaper: false;
+    callback selected(string);
+
+    width: 204px;
+    height: 150px;
+    border-radius: 14px;
+    background: root.active ? Theme.surface-container : Theme.surface-container-low;
+    border-width: root.active ? 2px : 1px;
+    border-color: root.active ? Theme.primary : Theme.outline-variant;
+    animate border-color { duration: 140ms; easing: ease-out; }
+    animate background { duration: 140ms; easing: ease-out; }
+
+    // ---- Mini Aira mockup ----
+    Rectangle {
+        x: 8px; y: 8px;
+        width: parent.width - 16px; height: 94px;
+        border-radius: 8px;
+        background: root.c-bg;
+        clip: true;
+
+        if root.has-wallpaper : Image {
+            x: 0; y: 0; width: 100%; height: 100%;
+            source: root.preview-wallpaper;
+            image-fit: cover;
+        }
+        if root.has-wallpaper : Rectangle {
+            x: 0; y: 0; width: 100%; height: 100%;
+            background: root.c-bg.with-alpha(0.35);
+        }
+
+        // Sidebar rail.
+        Rectangle {
+            x: 0; y: 0; width: 20px; height: 100%;
+            background: root.c-surface;
+        }
+        Rectangle { x: 6px; y: 7px; width: 8px; height: 8px; border-radius: 4px; background: root.c-accent; }
+        Rectangle { x: 7px; y: 25px; width: 6px; height: 6px; border-radius: 3px; background: root.c-accent; }
+        Rectangle { x: 7px; y: 36px; width: 6px; height: 6px; border-radius: 3px; background: root.c-muted; }
+        Rectangle { x: 7px; y: 47px; width: 6px; height: 6px; border-radius: 3px; background: root.c-muted; }
+        Rectangle { x: 7px; y: 80px; width: 6px; height: 6px; border-radius: 3px; background: root.c-muted; }
+
+        // Header title + search pill.
+        Text {
+            x: 28px; y: 4px;
+            text: "Aira";
+            color: root.c-text;
+            font-family: "Poppins";
+            font-size: 9px;
+            font-weight: 700;
+        }
+        Rectangle { x: 130px; y: 7px; width: 48px; height: 8px; border-radius: 4px; background: root.c-surface-high; }
+
+        // Chips row.
+        Rectangle { x: 28px; y: 22px; width: 34px; height: 9px; border-radius: 4px; background: root.c-accent; }
+        Rectangle { x: 66px; y: 22px; width: 28px; height: 9px; border-radius: 4px; background: root.c-surface-high; }
+        Rectangle { x: 98px; y: 22px; width: 24px; height: 9px; border-radius: 4px; background: root.c-surface-high; }
+
+        // Content cards.
+        Rectangle {
+            x: 28px; y: 36px; width: 46px; height: 36px;
+            border-radius: 5px; background: root.c-surface-high;
+            Rectangle { x: 4px; y: 4px; width: 14px; height: 14px; border-radius: 4px; background: root.c-accent; }
+            Rectangle { x: 4px; y: 22px; width: 30px; height: 3px; border-radius: 1px; background: root.c-text; }
+            Rectangle { x: 4px; y: 28px; width: 20px; height: 2px; border-radius: 1px; background: root.c-muted; }
+        }
+        Rectangle {
+            x: 80px; y: 36px; width: 46px; height: 36px;
+            border-radius: 5px; background: root.c-surface-low;
+            Rectangle { x: 4px; y: 4px; width: 14px; height: 14px; border-radius: 7px; background: root.c-accent; }
+            Rectangle { x: 4px; y: 22px; width: 28px; height: 3px; border-radius: 1px; background: root.c-text; }
+            Rectangle { x: 4px; y: 28px; width: 18px; height: 2px; border-radius: 1px; background: root.c-muted; }
+        }
+        Rectangle {
+            x: 132px; y: 36px; width: 46px; height: 36px;
+            border-radius: 5px; background: root.c-surface-high;
+            Rectangle { x: 4px; y: 4px; width: 14px; height: 14px; border-radius: 4px; background: root.c-surface-highest; }
+            Rectangle { x: 4px; y: 22px; width: 26px; height: 3px; border-radius: 1px; background: root.c-text; }
+            Rectangle { x: 4px; y: 28px; width: 22px; height: 2px; border-radius: 1px; background: root.c-muted; }
+        }
+
+        // Mini-player bar.
+        Rectangle { x: 20px; y: 78px; width: 168px; height: 16px; background: root.c-surface; }
+        Rectangle { x: 26px; y: 82px; width: 8px; height: 8px; border-radius: 4px; background: root.c-accent; }
+        Rectangle { x: 38px; y: 84px; width: 36px; height: 3px; border-radius: 1px; background: root.c-text; }
+        Rectangle { x: 38px; y: 89px; width: 24px; height: 2px; border-radius: 1px; background: root.c-muted; }
+        Rectangle { x: 86px; y: 86px; width: 68px; height: 2px; border-radius: 1px; background: root.c-surface-highest; }
+        Rectangle { x: 86px; y: 86px; width: 30px; height: 2px; border-radius: 1px; background: root.c-accent; }
+        Rectangle { x: 164px; y: 83px; width: 6px; height: 6px; border-radius: 3px; background: root.c-muted; }
+        Rectangle { x: 175px; y: 83px; width: 6px; height: 6px; border-radius: 3px; background: root.c-accent; }
+    }
+
+    // Preset name + kind badge.
+    Text {
+        x: 12px; y: 105px;
+        width: parent.width - 86px; height: 18px;
+        text: root.preset-name;
+        color: Theme.on-surface;
+        font-family: "Poppins";
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    Text {
+        x: parent.width - 78px; y: 105px;
+        width: 66px; height: 18px;
+        text: root.preset-badge;
+        color: root.overridden ? Theme.primary : Theme.on-surface-variant;
+        font-family: "Poppins";
+        font-size: 9px;
+        font-weight: 600;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+
+    // 4-zone key colour strip: Background / Surface / Accent / Text.
+    Rectangle {
+        x: 10px; y: 131px;
+        width: parent.width - 20px; height: 8px;
+        border-radius: 4px;
+        clip: true;
+        HorizontalLayout {
+            x: 0; y: 0; width: 100%; height: 100%;
+            spacing: 2px;
+            Rectangle { horizontal-stretch: 1; height: 100%; background: root.c-bg; }
+            Rectangle { horizontal-stretch: 1; height: 100%; background: root.c-surface; }
+            Rectangle { horizontal-stretch: 1; height: 100%; background: root.c-accent; }
+            Rectangle { horizontal-stretch: 1; height: 100%; background: root.c-text; }
+        }
+    }
+
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.preset-name;
+        clicked => { root.selected(root.preset-id); }
+    }
+}
+
+// One 30%..100% element opacity slider row in the editor's Opacity group (and covered by the
+// existing panel-opacity-changed callback so the host persists per preset/override).
+component StudioSliderRow inherits Rectangle {
+    in property <string> label: "";
+    in property <float> value: 1.0;
+    callback changed(float);
+
+    width: 100%;
+    height: 36px;
+    background: transparent;
+    HorizontalLayout {
+        x: 0; y: 0; width: 100%; height: 100%;
+        spacing: 10px;
+        alignment: stretch;
+        cross-axis-alignment: center;
+        Text {
+            width: 176px;
+            text: root.label;
+            color: Theme.on-surface;
+            font-family: "Poppins";
+            font-size: 12px;
+            font-weight: 500;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        SeekBar {
+            horizontal-stretch: 1;
+            label: root.label;
+            value: (root.value - 0.3) / 0.7;
+            changed(v) => { root.changed(v); }
+        }
+        Text {
+            width: 44px;
+            text: "" + Math.round(root.value * 100) + "%";
+            color: Theme.on-surface-variant;
+            font-family: "Poppins";
+            font-size: 11px;
+            font-weight: 500;
+            horizontal-alignment: right;
+        }
+    }
+}
+
+// Left navigation button of the Theme Studio colour groups.
+component StudioGroupButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+    width: 100%;
+    height: 34px;
+    border-radius: 10px;
+    background: root.active ? Theme.primary-container : (ta.has-hover ? Theme.on-surface.with-alpha(0.06) : transparent);
+    Rectangle {
+        x: 0; y: 8px; width: 3px; height: 18px;
+        border-radius: 2px;
+        background: root.active ? Theme.primary : transparent;
+    }
+    Text {
+        x: 12px; y: 0;
+        width: parent.width - 20px; height: 100%;
+        text: root.label;
+        color: root.active ? Theme.on-primary-container : Theme.on-surface-variant;
+        font-family: "Poppins";
+        font-size: 12px;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Live Theme Studio preview: a representative Aira window (rail, header, chips, cards,
+// floating dialog, mini-player bar and Now Playing side pane) drawn entirely from the current
+// draft colours/opacities (+ optional wallpaper) passed by the host. It never touches the
+// runtime Theme, so the editor previews without repainting the whole app.
+component ThemeStudioPreview inherits Rectangle {
+    in property <color> pv-bg: #0F0E27;
+    in property <color> pv-surface: #06050F;
+    in property <color> pv-surface-low: #0D0C16;
+    in property <color> pv-surface-high: #1B1A23;
+    in property <color> pv-surface-highest: #25242D;
+    in property <color> pv-accent: #FDC5E2;
+    in property <color> pv-on-accent: #1B1B1F;
+    in property <color> pv-text: #F2F2F2;
+    in property <color> pv-muted: #F2F2F2B8;
+    in property <color> pv-outline: #FFFFFF4D;
+    in property <bool> pv-dark: true;
+    in property <float> rail-opacity: 1.0;
+    in property <float> mini-opacity: 1.0;
+    in property <float> pane-opacity: 1.0;
+    in property <float> chips-opacity: 1.0;
+    in property <float> cards-opacity: 1.0;
+    in property <float> dialog-opacity: 1.0;
+    in property <float> panel-opacity: 1.0;
+    in property <bool> wallpaper-enabled: false;
+    in property <image> wallpaper;
+    in property <float> wallpaper-opacity: 0.85;
+    in property <float> wallpaper-aspect: 1.7777778;
+    in property <string> fit: "cover";
+    in property <float> photo-scale: 1.0;
+    in property <float> offset-x: 0.0;
+    in property <float> offset-y: 0.0;
+
+    width: 100%;
+    height: 252px;
+    border-radius: 14px;
+    background: root.pv-bg;
+    border-width: 1px;
+    border-color: Theme.outline-variant;
+    clip: true;
+
+    if root.wallpaper-enabled : BackgroundPhoto {
+        x: 1px; y: 1px;
+        width: parent.width - 2px; height: parent.height - 2px;
+        photo: root.wallpaper;
+        photo-aspect: root.wallpaper-aspect;
+        fit: root.fit;
+        photo-scale: root.photo-scale;
+        offset-x: root.offset-x;
+        offset-y: root.offset-y;
+        photo-opacity: root.wallpaper-opacity;
+        theme-background: root.pv-bg;
+        scrim-alpha: root.pv-dark ? 0.50 : 0.38;
+    }
+
+    // ---- Left navigation rail ----
+    Rectangle {
+        x: 0; y: 0; width: 48px; height: 100%;
+        background: root.pv-surface.with-alpha(clamp(root.rail-opacity, 0.0, 1.0));
+        Rectangle { x: 16px; y: 12px; width: 16px; height: 16px; border-radius: 8px; background: root.pv-accent; }
+        Rectangle { x: 17px; y: 48px; width: 14px; height: 14px; border-radius: 7px; background: root.pv-accent; }
+        Rectangle { x: 18px; y: 78px; width: 12px; height: 12px; border-radius: 6px; background: root.pv-muted; }
+        Rectangle { x: 18px; y: 104px; width: 12px; height: 12px; border-radius: 6px; background: root.pv-muted; }
+        Rectangle { x: 18px; y: 206px; width: 12px; height: 12px; border-radius: 6px; background: root.pv-muted; }
+    }
+
+    // ---- Header: title + search field ----
+    Text {
+        x: 62px; y: 6px;
+        text: "Aira";
+        color: root.pv-text;
+        font-family: "Poppins";
+        font-size: 15px;
+        font-weight: 700;
+    }
+    Rectangle {
+        x: 62px; y: 30px; width: 132px; height: 22px;
+        border-radius: 11px;
+        background: root.pv-surface-high.with-alpha(clamp(root.panel-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+        Text { x: 10px; y: 0; height: 100%; text: "Search"; color: root.pv-muted; font-family: "Poppins"; font-size: 9px; vertical-alignment: center; }
+    }
+
+    // ---- Chips row (chips opacity) ----
+    Rectangle {
+        x: 62px; y: 60px; width: 48px; height: 20px; border-radius: 10px;
+        background: root.pv-accent.with-alpha(clamp(root.chips-opacity, 0.0, 1.0));
+        Text { x: 0; y: 0; width: 100%; height: 100%; text: "All"; color: root.pv-on-accent; font-family: "Poppins"; font-size: 9px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Rectangle {
+        x: 116px; y: 60px; width: 52px; height: 20px; border-radius: 10px;
+        background: root.pv-surface-high.with-alpha(clamp(root.chips-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+    }
+    Rectangle {
+        x: 174px; y: 60px; width: 44px; height: 20px; border-radius: 10px;
+        background: root.pv-surface-high.with-alpha(clamp(root.chips-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+    }
+
+    // ---- Cards (cards opacity) ----
+    Rectangle {
+        x: 62px; y: 90px; width: 78px; height: 96px;
+        border-radius: 10px;
+        background: root.pv-surface-high.with-alpha(clamp(root.cards-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+        Rectangle { x: 8px; y: 8px; width: 62px; height: 48px; border-radius: 8px; background: root.pv-accent.with-alpha(0.85); }
+        Rectangle { x: 8px; y: 62px; width: 52px; height: 5px; border-radius: 2px; background: root.pv-text; }
+        Rectangle { x: 8px; y: 72px; width: 34px; height: 4px; border-radius: 2px; background: root.pv-muted; }
+    }
+    Rectangle {
+        x: 148px; y: 90px; width: 78px; height: 96px;
+        border-radius: 10px;
+        background: root.pv-surface-highest.with-alpha(clamp(root.cards-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+        Rectangle { x: 8px; y: 8px; width: 62px; height: 48px; border-radius: 8px; background: root.pv-surface-low; }
+        Rectangle { x: 8px; y: 62px; width: 44px; height: 5px; border-radius: 2px; background: root.pv-text; }
+        Rectangle { x: 8px; y: 72px; width: 28px; height: 4px; border-radius: 2px; background: root.pv-muted; }
+    }
+
+    // ---- Now Playing / queue side pane (pane opacity) ----
+    Rectangle {
+        x: parent.width - 104px; y: 8px; width: 96px; height: parent.height - 60px;
+        border-radius: 10px;
+        background: root.pv-surface-low.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+        Text { x: 8px; y: 6px; text: "Up next"; color: root.pv-muted; font-family: "Poppins"; font-size: 8px; font-weight: 600; }
+        Rectangle { x: 8px; y: 24px; width: 14px; height: 14px; border-radius: 4px; background: root.pv-accent; }
+        Rectangle { x: 26px; y: 26px; width: 46px; height: 4px; border-radius: 2px; background: root.pv-text; }
+        Rectangle { x: 26px; y: 33px; width: 30px; height: 3px; border-radius: 2px; background: root.pv-muted; }
+        Rectangle { x: 8px; y: 48px; width: 14px; height: 14px; border-radius: 4px; background: root.pv-surface-highest; }
+        Rectangle { x: 26px; y: 50px; width: 40px; height: 4px; border-radius: 2px; background: root.pv-muted; }
+        Rectangle { x: 8px; y: 70px; width: 14px; height: 14px; border-radius: 4px; background: root.pv-surface-highest; }
+        Rectangle { x: 26px; y: 72px; width: 36px; height: 4px; border-radius: 2px; background: root.pv-muted; }
+    }
+
+    // ---- Dialog / sheet sample (dialogs opacity) ----
+    Rectangle {
+        x: 104px; y: 118px; width: 136px; height: 60px;
+        border-radius: 12px;
+        background: root.pv-surface-highest.with-alpha(clamp(root.dialog-opacity, 0.0, 1.0));
+        border-width: 1px; border-color: root.pv-outline;
+        Text { x: 10px; y: 7px; text: "Save changes"; color: root.pv-text; font-family: "Poppins"; font-size: 9px; font-weight: 600; }
+        Rectangle { x: 10px; y: 24px; width: 92px; height: 4px; border-radius: 2px; background: root.pv-muted; }
+        Rectangle {
+            x: 10px; y: 36px; width: 50px; height: 17px; border-radius: 8px;
+            background: root.pv-surface-high.with-alpha(clamp(root.dialog-opacity, 0.0, 1.0));
+            Text { x: 0; y: 0; width: 100%; height: 100%; text: "Cancel"; color: root.pv-text; font-family: "Poppins"; font-size: 7px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Rectangle {
+            x: 66px; y: 36px; width: 58px; height: 17px; border-radius: 8px;
+            background: root.pv-accent.with-alpha(clamp(root.dialog-opacity, 0.0, 1.0));
+            Text { x: 0; y: 0; width: 100%; height: 100%; text: "Apply"; color: root.pv-on-accent; font-family: "Poppins"; font-size: 7px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+
+    // ---- Bottom MiniPlayerBar (mini-player bar opacity) ----
+    Rectangle {
+        x: 0; y: parent.height - 44px; width: 100%; height: 44px;
+        background: root.pv-surface.with-alpha(clamp(root.mini-opacity, 0.0, 1.0));
+        Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: root.pv-outline; }
+        Rectangle { x: 56px; y: 10px; width: 24px; height: 24px; border-radius: 6px; background: root.pv-accent; }
+        Rectangle { x: 90px; y: 13px; width: 74px; height: 5px; border-radius: 2px; background: root.pv-text; }
+        Rectangle { x: 90px; y: 23px; width: 48px; height: 4px; border-radius: 2px; background: root.pv-muted; }
+        Rectangle { x: 190px; y: 21px; width: 120px; height: 3px; border-radius: 2px; background: root.pv-surface-highest; }
+        Rectangle { x: 190px; y: 21px; width: 66px; height: 3px; border-radius: 2px; background: root.pv-accent; }
+        Rectangle { x: parent.width - 46px; y: 16px; width: 12px; height: 12px; border-radius: 6px; background: root.pv-accent; }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AppWindow
 // ---------------------------------------------------------------------------
 export component AppWindow inherits Window {
@@ -6819,7 +7400,48 @@ export component AppWindow inherits Window {
     in-out property <float> navigation-rail-opacity: 1.0;
     in-out property <float> mini-player-bar-opacity: 1.0;
     in-out property <float> now-playing-pane-opacity: 1.0;
+    in-out property <float> chips-opacity: 1.0;
+    in-out property <float> cards-opacity: 1.0;
+    in-out property <float> dialogs-opacity: 1.0;
+    in-out property <float> panels-opacity: 1.0;
     in-out property <float> background-image-aspect: 1.7777778;
+
+    // ---- Theme Studio (dedicated page opened from Settings > Theme) ----
+    in-out property <string> studio-tab: "themes";
+    in-out property <[ThemePresetCard]> studio-presets;
+    in-out property <string> studio-active-id: "builtin:graphite";
+    in-out property <string> studio-active-name: "Graphite";
+    in-out property <bool> studio-active-builtin: true;
+    in-out property <bool> studio-active-overridden: false;
+    in-out property <string> studio-group: "common";
+    in-out property <string> studio-group-label: "Common";
+    in-out property <[ThemeTokenRow]> studio-token-rows;
+    in-out property <[RecentColor]> studio-recent;
+    in-out property <string> studio-dropper-target: "primary";
+    in-out property <string> studio-dropper-target-label: "Accent";
+    in-out property <string> studio-status: "";
+    // Non-empty = contrast validation warning for the current draft (localized by the host).
+    in-out property <string> studio-contrast: "";
+    in-out property <string> studio-active-color-note: "";
+    // Draft preview tokens (independent from the runtime Theme until Tune Theme / Save).
+    in-out property <color> studio-pv-bg: #0F0E27;
+    in-out property <color> studio-pv-surface: #06050F;
+    in-out property <color> studio-pv-surface-low: #0D0C16;
+    in-out property <color> studio-pv-surface-high: #1B1A23;
+    in-out property <color> studio-pv-surface-highest: #25242D;
+    in-out property <color> studio-pv-accent: #FDC5E2;
+    in-out property <color> studio-pv-on-accent: #1B1B1F;
+    in-out property <color> studio-pv-text: #F2F2F2;
+    in-out property <color> studio-pv-muted: #F2F2F2B8;
+    in-out property <color> studio-pv-outline: #FFFFFF4D;
+    in-out property <bool> studio-pv-dark: true;
+    in-out property <float> studio-pv-rail-opacity: 1.0;
+    in-out property <float> studio-pv-mini-opacity: 1.0;
+    in-out property <float> studio-pv-pane-opacity: 1.0;
+    in-out property <float> studio-pv-chips-opacity: 1.0;
+    in-out property <float> studio-pv-cards-opacity: 1.0;
+    in-out property <float> studio-pv-dialogs-opacity: 1.0;
+    in-out property <float> studio-pv-panels-opacity: 1.0;
     // A custom background is only layered over the maximized/Zen base when a decoded image/frame
     // is actually present (enabled-without-image keeps the plain opaque theme/black backdrop).
     property <bool> custom-bg-photo-ready: root.background-image-enabled && root.background-image.width > 0 && root.background-image.height > 0;
@@ -7352,8 +7974,27 @@ export component AppWindow inherits Window {
     callback color-dialog-eyedropper();
     // Live background slider preview: ("brightness" | "blur" | "opacity" | "scale" | "offset-x" | "offset-y", normalized 0..1).
     callback background-setting-changed(string, float);
-    // Live panel opacity preview: ("navigation-rail" | "mini-player-bar" | "now-playing-pane", normalized 0..1).
+    // Live element opacity preview: ("navigation-rail" | "mini-player-bar" | "now-playing-pane" |
+    // "chips" | "cards" | "dialogs" | "panels", normalized 0..1).
     callback panel-opacity-changed(string, float);
+    // Theme Studio: host rebuilds the gallery/token rows/preview from settings on entry.
+    callback studio-opened();
+    callback studio-preset-selected(string);
+    callback studio-tune-theme();
+    callback studio-save-override();
+    callback studio-save-preset(string);
+    callback studio-duplicate-preset(string);
+    callback studio-rename-preset(string);
+    callback studio-delete-preset();
+    callback studio-export-preset();
+    callback studio-import-preset();
+    callback studio-token-committed(string, string);
+    callback studio-token-eyedropper(string);
+    callback studio-token-restore(string);
+    callback studio-restore-group(string);
+    callback studio-group-changed(string);
+    callback studio-dropper-toolbar();
+    callback studio-recent-clicked(string);
     callback speed-step(float);
     callback pitch-step(int);
     callback reset-speed-pitch();
@@ -7424,6 +8065,22 @@ export component AppWindow inherits Window {
     changed theme-volume-icon-accent => { Theme.volume-icon-accent = root.theme-volume-icon-accent; }
     changed theme-volume-icon-on-open => { Theme.volume-icon-on-open = root.theme-volume-icon-on-open; }
     changed theme-volume-shadow => { Theme.volume-shadow = root.theme-volume-shadow; }
+    changed chips-opacity => { Theme.chips-opacity = root.chips-opacity; }
+    changed cards-opacity => { Theme.cards-opacity = root.cards-opacity; }
+    changed dialogs-opacity => { Theme.dialogs-opacity = root.dialogs-opacity; }
+    changed panels-opacity => { Theme.panels-opacity = root.panels-opacity; }
+
+    // Opens the dedicated Theme Studio page from Settings > Theme (also callable by tests).
+    public function open-theme-studio() {
+        root.settings-page = "theme";
+        root.studio-tab = "themes";
+        root.studio-opened();
+    }
+
+    // Returns from the Theme Studio (or any Settings sub-page) to the Settings main list.
+    public function close-theme-studio() {
+        root.settings-page = "";
+    }
 
     // Opens the HSV/HEX colour picker for a theme section. The host resolves the initial draft
     // (stored colour or the resolved "auto" secondary text) through color-dialog-init.
@@ -7556,6 +8213,10 @@ export component AppWindow inherits Window {
         Theme.volume-icon-on-open = root.theme-volume-icon-on-open;
         Theme.volume-shadow = root.theme-volume-shadow;
         Theme.dark = root.theme-dark;
+        Theme.chips-opacity = root.chips-opacity;
+        Theme.cards-opacity = root.cards-opacity;
+        Theme.dialogs-opacity = root.dialogs-opacity;
+        Theme.panels-opacity = root.panels-opacity;
     }
 
     changed theme-dark => {
@@ -9792,13 +10453,14 @@ export component AppWindow inherits Window {
                                     x: 12px; y: 8px;
                                     glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px;
                                     fg: Theme.on-surface;
-                                    clicked => { root.settings-page = ""; }
+                                    label: @tr("Back");
+                                    clicked => { root.close-theme-studio(); }
                                 }
                                 Text {
                                     x: root.settings-page != "" ? 60px : 16px;
                                     y: 0;
                                     height: 100%;
-                                    text: root.settings-page == "scrobbling" ? @tr("Scrobbling") : root.settings-page == "about" ? @tr("About Aira") : @tr("Settings");
+                                    text: root.settings-page == "theme" ? @tr("Theme Studio") : root.settings-page == "scrobbling" ? @tr("Scrobbling") : root.settings-page == "about" ? @tr("About Aira") : @tr("Settings");
                                     color: Theme.on-surface;
                                     font-family: "Poppins";
                                     font-size: 18px;
@@ -9807,70 +10469,521 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // ---- Settings main list ----
-                            if root.settings-page == "" : ScrollView {
+                            // ---- Theme Studio tabs (Themes / Wallpaper) ----
+                            if root.settings-page == "theme" : Rectangle {
                                 x: 0; y: 56px;
-                                width: 100%; height: parent.height - 56px;
+                                width: 100%; height: 44px;
+                                background: transparent;
+                                HorizontalLayout {
+                                    x: 16px; y: 0;
+                                    width: parent.width - 32px; height: 42px;
+                                    spacing: 8px;
+                                    alignment: start;
+                                    cross-axis-alignment: center;
+                                    Rectangle {
+                                        width: 108px; height: 32px;
+                                        border-radius: 16px;
+                                        background: root.studio-tab == "themes" ? Theme.primary : Theme.surface-container;
+                                        Text { x: 0; y: 0; width: 100%; height: 100%; text: @tr("Themes"); color: root.studio-tab == "themes" ? Theme.on-primary : Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; accessible-role: button; accessible-label: @tr("Themes"); clicked => { root.studio-tab = "themes"; root.studio-opened(); } }
+                                    }
+                                    Rectangle {
+                                        width: 118px; height: 32px;
+                                        border-radius: 16px;
+                                        background: root.studio-tab == "wallpaper" ? Theme.primary : Theme.surface-container;
+                                        Text { x: 0; y: 0; width: 100%; height: 100%; text: @tr("Wallpaper"); color: root.studio-tab == "wallpaper" ? Theme.on-primary : Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; accessible-role: button; accessible-label: @tr("Wallpaper"); clicked => { root.studio-tab = "wallpaper"; } }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Text { text: root.studio-active-name; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; vertical-alignment: center; overflow: elide; }
+                                }
+                                Rectangle { x: 0; y: 42px; width: 100%; height: 1px; background: Theme.outline-variant; }
+                            }
+
+                            // ---- Theme Studio: Themes tab ----
+                            if root.settings-page == "theme" && root.studio-tab == "themes" : ScrollView {
+                                x: 0; y: 100px;
+                                width: 100%; height: parent.height - 100px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
-                                content-height: settings-col.preferred-height;
-                                settings-col := VerticalLayout {
+                                content-height: studio-col.preferred-height;
+                                studio-col := VerticalLayout {
                                     padding-left: 16px;
                                     padding-right: 16px;
-                                    padding-top: 4px;
+                                    padding-top: 8px;
+                                    padding-bottom: 24px;
+                                    spacing: 8px;
+
+                                    // Gallery header actions.
+                                    HorizontalLayout {
+                                        width: 100%; height: 38px;
+                                        spacing: 8px;
+                                        alignment: stretch;
+                                        cross-axis-alignment: center;
+                                        Text {
+                                            text: @tr("Theme presets");
+                                            color: Theme.on-surface;
+                                            font-family: "Poppins";
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            horizontal-alignment: left;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        TextButton { label: @tr("Import"); small: true; base-width: 82px; clicked => { root.studio-import-preset(); } }
+                                        TextButton { label: @tr("Export"); small: true; base-width: 82px; clicked => { root.studio-export-preset(); } }
+                                        TextButton {
+                                            label: @tr("Add Theme");
+                                            small: true;
+                                            primary: true;
+                                            base-width: 112px;
+                                            clicked => {
+                                                root.dlg-kind = "text";
+                                                root.dlg-section = "studio-save-preset";
+                                                root.dlg-title = @tr("Add Theme");
+                                                root.dlg-message = @tr("Enter a name for the new theme");
+                                                root.dlg-input = root.studio-active-name + " Copy";
+                                                root.dlg-confirm-label = @tr("Save");
+                                                root.dlg-dismiss-label = @tr("Cancel");
+                                                root.dlg-visible = true;
+                                            }
+                                        }
+                                    }
+
+                                    // Preset gallery: built-in + custom cards (horizontal scroll).
+                                    ScrollView {
+                                        width: 100%; height: 160px;
+                                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                        content-width: max(self.width, root.studio-presets.length * 212px);
+                                        content-height: 154px;
+                                        HorizontalLayout {
+                                            x: 0; y: 0;
+                                            height: 154px;
+                                            spacing: 8px;
+                                            alignment: start;
+                                            for p in root.studio-presets : ThemePresetCardView {
+                                                horizontal-stretch: 0;
+                                                preset-id: p.id;
+                                                preset-name: p.name;
+                                                preset-badge: p.badge;
+                                                builtin: p.builtin;
+                                                active: p.active;
+                                                overridden: p.overridden;
+                                                c-bg: p.background;
+                                                c-surface: p.surface;
+                                                c-surface-low: p.surface-low;
+                                                c-surface-high: p.surface-high;
+                                                c-surface-highest: p.surface-highest;
+                                                c-accent: p.accent;
+                                                c-on-accent: p.on-accent;
+                                                c-text: p.text;
+                                                c-muted: p.muted;
+                                                c-outline: p.outline;
+                                                preview-wallpaper: p.preview-wallpaper;
+                                                has-wallpaper: p.has-wallpaper;
+                                                selected(id) => { root.studio-preset-selected(id); }
+                                            }
+                                        }
+                                    }
+
+                                    if root.studio-status != "" : Text {
+                                        width: 100%;
+                                        text: root.studio-status;
+                                        color: Theme.primary;
+                                        font-family: "Poppins";
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
+                                    }
+                                    if root.studio-contrast != "" : Rectangle {
+                                        width: 100%; height: 40px;
+                                        border-radius: 10px;
+                                        background: Theme.error-container.with-alpha(0.88);
+                                        border-width: 1px;
+                                        border-color: Theme.error;
+                                        Text {
+                                            x: 10px; y: 0;
+                                            width: parent.width - 20px; height: 100%;
+                                            text: root.studio-contrast;
+                                            color: Theme.on-error-container;
+                                            font-family: "Poppins";
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: left;
+                                        }
+                                    }
+
+                                    Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
+
+                                    // Global editor actions.
+                                    HorizontalLayout {
+                                        width: 100%; height: 38px;
+                                        spacing: 6px;
+                                        alignment: stretch;
+                                        cross-axis-alignment: center;
+                                        Text {
+                                            text: root.studio-active-name;
+                                            color: Theme.on-surface;
+                                            font-family: "Poppins";
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            horizontal-alignment: left;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        TextButton { label: @tr("Tune Theme"); small: true; primary: true; base-width: 102px; clicked => { root.studio-tune-theme(); } }
+                                        TextButton {
+                                            label: @tr("Reset Theme");
+                                            small: true;
+                                            base-width: 104px;
+                                            clicked => {
+                                                root.dlg-kind = "confirm";
+                                                root.dlg-section = "reset-theme";
+                                                root.dlg-title = @tr("Reset Theme");
+                                                root.dlg-message = @tr("Restore the default Graphite theme and Aira colors");
+                                                root.dlg-confirm-label = @tr("Reset");
+                                                root.dlg-dismiss-label = @tr("Cancel");
+                                                root.dlg-visible = true;
+                                            }
+                                        }
+                                        TextButton { label: @tr("Save Override"); small: true; base-width: 110px; enabled: root.studio-active-builtin; clicked => { root.studio-save-override(); } }
+                                        TextButton {
+                                            label: @tr("Save as Preset");
+                                            small: true;
+                                            primary: !root.studio-active-builtin;
+                                            base-width: 118px;
+                                            clicked => {
+                                                if (root.studio-active-builtin) {
+                                                    root.dlg-kind = "text";
+                                                    root.dlg-section = "studio-save-preset";
+                                                    root.dlg-title = @tr("Save as Preset");
+                                                    root.dlg-message = @tr("Enter a name for the new theme");
+                                                    root.dlg-input = root.studio-active-name + " Custom";
+                                                    root.dlg-confirm-label = @tr("Save");
+                                                    root.dlg-dismiss-label = @tr("Cancel");
+                                                    root.dlg-visible = true;
+                                                } else {
+                                                    root.studio-save-preset("");
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Preset management row (custom themes: duplicate / rename / delete).
+                                    HorizontalLayout {
+                                        width: 100%; height: 34px;
+                                        spacing: 6px;
+                                        alignment: start;
+                                        cross-axis-alignment: center;
+                                        Text {
+                                            text: root.studio-active-builtin ? @tr("Built-in preset") : @tr("Custom preset");
+                                            color: Theme.on-surface-variant;
+                                            font-family: "Poppins";
+                                            font-size: 11px;
+                                            font-weight: 500;
+                                            horizontal-stretch: 1;
+                                            horizontal-alignment: left;
+                                            vertical-alignment: center;
+                                        }
+                                        if !root.studio-active-builtin : TextButton {
+                                            label: @tr("Duplicate");
+                                            small: true;
+                                            base-width: 86px;
+                                            clicked => {
+                                                root.dlg-kind = "text";
+                                                root.dlg-section = "studio-duplicate-preset";
+                                                root.dlg-title = @tr("Duplicate theme");
+                                                root.dlg-message = @tr("Enter a name for the copy");
+                                                root.dlg-input = root.studio-active-name + " Copy";
+                                                root.dlg-confirm-label = @tr("Save");
+                                                root.dlg-dismiss-label = @tr("Cancel");
+                                                root.dlg-visible = true;
+                                            }
+                                        }
+                                        if !root.studio-active-builtin : TextButton {
+                                            label: @tr("Rename");
+                                            small: true;
+                                            base-width: 78px;
+                                            clicked => {
+                                                root.dlg-kind = "text";
+                                                root.dlg-section = "studio-rename-preset";
+                                                root.dlg-title = @tr("Rename theme");
+                                                root.dlg-message = @tr("Enter a new name");
+                                                root.dlg-input = root.studio-active-name;
+                                                root.dlg-confirm-label = @tr("Save");
+                                                root.dlg-dismiss-label = @tr("Cancel");
+                                                root.dlg-visible = true;
+                                            }
+                                        }
+                                        if !root.studio-active-builtin : TextButton {
+                                            label: @tr("Delete");
+                                            small: true;
+                                            base-width: 74px;
+                                            clicked => {
+                                                root.dlg-kind = "confirm";
+                                                root.dlg-section = "studio-delete-preset";
+                                                root.dlg-title = @tr("Delete theme");
+                                                root.dlg-message = @tr("Delete this custom theme? This cannot be undone.");
+                                                root.dlg-confirm-label = @tr("Delete");
+                                                root.dlg-dismiss-label = @tr("Cancel");
+                                                root.dlg-visible = true;
+                                            }
+                                        }
+                                    }
+
+                                    // ---- Editor: group nav | token rows | live preview + dropper ----
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        spacing: 12px;
+                                        alignment: stretch;
+
+                                        // Left: colour group navigation.
+                                        VerticalLayout {
+                                            width: 158px;
+                                            spacing: 2px;
+                                            alignment: start;
+                                            StudioGroupButton { label: @tr("Common"); active: root.studio-group == "common"; clicked => { root.studio-group = "common"; root.studio-group-changed("common"); } }
+                                            StudioGroupButton { label: @tr("Sidebar"); active: root.studio-group == "sidebar"; clicked => { root.studio-group = "sidebar"; root.studio-group-changed("sidebar"); } }
+                                            StudioGroupButton { label: @tr("Cards & Lists"); active: root.studio-group == "cards"; clicked => { root.studio-group = "cards"; root.studio-group-changed("cards"); } }
+                                            StudioGroupButton { label: @tr("Mini-player"); active: root.studio-group == "mini"; clicked => { root.studio-group = "mini"; root.studio-group-changed("mini"); } }
+                                            StudioGroupButton { label: @tr("Now Playing"); active: root.studio-group == "nowplaying"; clicked => { root.studio-group = "nowplaying"; root.studio-group-changed("nowplaying"); } }
+                                            StudioGroupButton { label: @tr("Settings"); active: root.studio-group == "settings"; clicked => { root.studio-group = "settings"; root.studio-group-changed("settings"); } }
+                                            StudioGroupButton { label: @tr("Dialogs"); active: root.studio-group == "dialogs"; clicked => { root.studio-group = "dialogs"; root.studio-group-changed("dialogs"); } }
+                                            StudioGroupButton { label: @tr("Opacity"); active: root.studio-group == "opacity"; clicked => { root.studio-group = "opacity"; root.studio-group-changed("opacity"); } }
+                                            StudioGroupButton { label: @tr("All tokens"); active: root.studio-group == "all"; clicked => { root.studio-group = "all"; root.studio-group-changed("all"); } }
+                                        }
+
+                                        // Middle: token rows (or opacity sliders).
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 360px;
+                                            spacing: 4px;
+                                            alignment: start;
+                                            Text {
+                                                width: 100%; height: 24px;
+                                                text: root.studio-group-label;
+                                                color: Theme.on-surface;
+                                                font-family: "Poppins";
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: left;
+                                            }
+                                            if root.studio-group == "opacity" : VerticalLayout {
+                                                width: 100%;
+                                                spacing: 0px;
+                                                StudioSliderRow {
+                                                    label: @tr("Left panel opacity");
+                                                    value: root.navigation-rail-opacity;
+                                                    changed(v) => { root.navigation-rail-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("navigation-rail", v); }
+                                                }
+                                                StudioSliderRow {
+                                                    label: @tr("Bottom player bar opacity");
+                                                    value: root.mini-player-bar-opacity;
+                                                    changed(v) => { root.mini-player-bar-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("mini-player-bar", v); }
+                                                }
+                                                StudioSliderRow {
+                                                    label: @tr("Right panel opacity (full player)");
+                                                    value: root.now-playing-pane-opacity;
+                                                    changed(v) => { root.now-playing-pane-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("now-playing-pane", v); }
+                                                }
+                                                StudioSliderRow {
+                                                    label: @tr("Chips opacity");
+                                                    value: root.chips-opacity;
+                                                    changed(v) => { root.chips-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("chips", v); }
+                                                }
+                                                StudioSliderRow {
+                                                    label: @tr("Cards opacity");
+                                                    value: root.cards-opacity;
+                                                    changed(v) => { root.cards-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("cards", v); }
+                                                }
+                                                StudioSliderRow {
+                                                    label: @tr("Dialogs opacity");
+                                                    value: root.dialogs-opacity;
+                                                    changed(v) => { root.dialogs-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("dialogs", v); }
+                                                }
+                                                StudioSliderRow {
+                                                    label: @tr("Panels opacity");
+                                                    value: root.panels-opacity;
+                                                    changed(v) => { root.panels-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("panels", v); }
+                                                }
+                                            }
+                                            if root.studio-group != "opacity" : VerticalLayout {
+                                                width: 100%;
+                                                spacing: 0px;
+                                                for row in root.studio-token-rows : ThemeTokenRowView {
+                                                    token-id: row.id;
+                                                    token-label: row.label;
+                                                    token-hex: row.hex;
+                                                    token-swatch: row.swatch;
+                                                    token-overridden: row.overridden;
+                                                    token-core: row.core;
+                                                    hex-committed(id, hex) => { root.studio-token-committed(id, hex); }
+                                                    swatch-clicked(id, label) => { root.open-color-dialog(id, label); }
+                                                    eyedropper(id) => { root.studio-token-eyedropper(id); }
+                                                    restore(id) => { root.studio-token-restore(id); }
+                                                }
+                                            }
+                                            Rectangle { width: 100%; height: 6px; background: transparent; }
+                                            HorizontalLayout {
+                                                width: 100%; height: 38px;
+                                                spacing: 8px;
+                                                alignment: start;
+                                                cross-axis-alignment: center;
+                                                TextButton { label: @tr("Tune Group"); small: true; base-width: 100px; clicked => { root.studio-tune-theme(); } }
+                                                TextButton { label: @tr("Restore Group"); small: true; base-width: 108px; clicked => { root.studio-restore-group(root.studio-group); } }
+                                            }
+                                        }
+
+                                        // Right: live preview + Dynamic Dropper + recent colours.
+                                        VerticalLayout {
+                                            width: 344px;
+                                            spacing: 8px;
+                                            alignment: start;
+                                            HorizontalLayout {
+                                                width: 100%; height: 24px;
+                                                cross-axis-alignment: center;
+                                                Text { text: @tr("Live preview"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; horizontal-alignment: left; vertical-alignment: center; }
+                                                Text { text: root.studio-dropper-target-label; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; vertical-alignment: center; overflow: elide; }
+                                            }
+                                            ThemeStudioPreview {
+                                                pv-bg: root.studio-pv-bg;
+                                                pv-surface: root.studio-pv-surface;
+                                                pv-surface-low: root.studio-pv-surface-low;
+                                                pv-surface-high: root.studio-pv-surface-high;
+                                                pv-surface-highest: root.studio-pv-surface-highest;
+                                                pv-accent: root.studio-pv-accent;
+                                                pv-on-accent: root.studio-pv-on-accent;
+                                                pv-text: root.studio-pv-text;
+                                                pv-muted: root.studio-pv-muted;
+                                                pv-outline: root.studio-pv-outline;
+                                                pv-dark: root.studio-pv-dark;
+                                                rail-opacity: root.studio-pv-rail-opacity;
+                                                mini-opacity: root.studio-pv-mini-opacity;
+                                                pane-opacity: root.studio-pv-pane-opacity;
+                                                chips-opacity: root.studio-pv-chips-opacity;
+                                                cards-opacity: root.studio-pv-cards-opacity;
+                                                dialog-opacity: root.studio-pv-dialogs-opacity;
+                                                panel-opacity: root.studio-pv-panels-opacity;
+                                                wallpaper-enabled: root.background-image-enabled && root.background-image.width > 0 && root.background-image.height > 0;
+                                                wallpaper: root.background-image;
+                                                wallpaper-opacity: root.background-image-opacity;
+                                                wallpaper-aspect: root.background-image-aspect;
+                                                fit: root.background-fit;
+                                                photo-scale: root.background-scale;
+                                                offset-x: root.background-offset-x;
+                                                offset-y: root.background-offset-y;
+                                            }
+                                            Rectangle {
+                                                width: 100%; height: 42px;
+                                                border-radius: 12px;
+                                                background: drop-ta.has-hover ? Theme.primary-container : Theme.surface-container-high;
+                                                border-width: 1px;
+                                                border-color: Theme.primary;
+                                                HorizontalLayout {
+                                                    x: 12px; y: 0;
+                                                    width: parent.width - 24px; height: 100%;
+                                                    spacing: 8px;
+                                                    cross-axis-alignment: center;
+                                                    Icon { name: "eyedropper"; icon-size: 18px; tint: Theme.primary; }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        alignment: center;
+                                                        spacing: 0px;
+                                                        Text { text: @tr("Dynamic Dropper"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: left; }
+                                                        Text { text: @tr("Live magnifier - click to pick"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: left; }
+                                                    }
+                                                }
+                                                drop-ta := TouchArea {
+                                                    x: 0; y: 0; width: 100%; height: 100%;
+                                                    mouse-cursor: pointer;
+                                                    accessible-role: button;
+                                                    accessible-label: @tr("Dynamic Dropper");
+                                                    clicked => { root.studio-dropper-toolbar(); }
+                                                }
+                                            }
+                                            Text {
+                                                width: 100%;
+                                                text: @tr("Left click or Enter picks a colour, right click or Esc cancels. Arrow keys move 1 px (Shift: 10 px).");
+                                                color: Theme.on-surface-variant;
+                                                font-family: "Poppins";
+                                                font-size: 10px;
+                                                font-weight: 500;
+                                                wrap: word-wrap;
+                                                horizontal-alignment: left;
+                                            }
+                                            Text { width: 100%; text: @tr("Recent colors"); color: Theme.on-surface; font-family: "Poppins"; font-size: 11px; font-weight: 600; horizontal-alignment: left; }
+                                            if root.studio-recent.length == 0 : Text {
+                                                width: 100%;
+                                                text: @tr("No colors picked yet");
+                                                color: Theme.on-surface-variant;
+                                                font-family: "Poppins";
+                                                font-size: 11px;
+                                                font-weight: 500;
+                                                horizontal-alignment: left;
+                                            }
+                                            ScrollView {
+                                                width: 100%; height: 34px;
+                                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                                content-width: max(self.width, root.studio-recent.length * 32px);
+                                                content-height: 32px;
+                                                HorizontalLayout {
+                                                    x: 0; y: 0; height: 32px;
+                                                    spacing: 6px;
+                                                    alignment: start;
+                                                    for c in root.studio-recent : Rectangle {
+                                                        horizontal-stretch: 0;
+                                                        width: 26px; height: 26px;
+                                                        border-radius: 13px;
+                                                        background: c.swatch;
+                                                        border-width: 1px;
+                                                        border-color: Theme.outline;
+                                                        TouchArea {
+                                                            x: 0; y: 0; width: 100%; height: 100%;
+                                                            mouse-cursor: pointer;
+                                                            accessible-role: button;
+                                                            accessible-label: c.hex;
+                                                            clicked => { root.studio-recent-clicked(c.hex); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ---- Theme Studio: Wallpaper tab ----
+                            if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView {
+                                x: 0; y: 100px;
+                                width: 100%; height: parent.height - 100px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-width: self.width;
+                                content-height: wallpaper-col.preferred-height;
+                                wallpaper-col := VerticalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 8px;
                                     padding-bottom: 24px;
                                     spacing: 0px;
-
-                                    // --- Interface ---
-                                    SectionHeader { label: @tr("Interface"); }
-                                    SettingRow {
-                                        title: @tr("Language");
-                                        subtitle: root.app-language;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
-    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
-}
-                                    SettingRow {
-                                        title: @tr("Theme");
-                                        subtitle: root.theme-label;
-                                        clicked => { root.show-theme-dialog = true; }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Accent color (HEX)");
-                                        show-swatch: true;
-                                        swatch: Theme.primary;
-                                        swatch-text: root.theme-primary-hex;
-                                        clicked => { root.open-color-dialog("primary", @tr("Accent color")); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Background color (HEX)");
-                                        show-swatch: true;
-                                        swatch: Theme.background;
-                                        swatch-text: root.theme-background-hex;
-                                        clicked => { root.open-color-dialog("background", @tr("Background color")); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Surface color (HEX)");
-                                        show-swatch: true;
-                                        swatch: Theme.surface;
-                                        swatch-text: root.theme-surface-hex;
-                                        clicked => { root.open-color-dialog("surface", @tr("Surface color")); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Primary text color (HEX)");
-                                        show-swatch: true;
-                                        swatch: Theme.on-surface;
-                                        swatch-text: root.theme-text-hex;
-                                        clicked => { root.open-color-dialog("text", @tr("Primary text color")); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Secondary text color (HEX)");
-                                        show-swatch: true;
-                                        swatch: Theme.on-surface-variant;
-                                        swatch-text: root.theme-secondary-raw;
-                                        clicked => { root.open-color-dialog("secondary-text", @tr("Secondary text color")); }
+                                    Text {
+                                        width: 100%;
+                                        text: @tr("Choose a photo or animated GIF as the app wallpaper. Fit, mirror and tone controls apply to the whole app.");
+                                        color: Theme.on-surface-variant;
+                                        font-family: "Poppins";
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
                                     }
                                     SettingRow {
                                         title: @tr("Background image or animated GIF");
@@ -9881,12 +10994,12 @@ export component AppWindow inherits Window {
                                     }
                                     if root.background-image-enabled : Rectangle {
                                         background: transparent;
-                                        height: 116px;
+                                        height: 128px;
                                         // Preview thumbnail mirrors the full backdrop (theme background,
                                         // fit, size, offsets, opacity and readability scrim).
                                         Rectangle {
                                             x: 16px; y: 4px;
-                                            width: 192px; height: 108px;
+                                            width: 208px; height: 116px;
                                             border-radius: 8px;
                                             border-width: 1px;
                                             border-color: Theme.outline-variant;
@@ -9963,157 +11076,131 @@ export component AppWindow inherits Window {
                                         padding-right: 16px;
                                         padding-top: 4px;
                                         padding-bottom: 4px;
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 184px; text: @tr("Background brightness"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    value: (root.background-brightness - 0.25) / 1.5;
-                                                    changed(v) => {
-                                                        root.background-brightness = 0.25 + v * 1.5;
-                                                        root.background-setting-changed("brightness", v);
-                                                    }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background brightness"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                value: (root.background-brightness - 0.25) / 1.5;
+                                                changed(v) => {
+                                                    root.background-brightness = 0.25 + v * 1.5;
+                                                    root.background-setting-changed("brightness", v);
                                                 }
-                                                Text { width: 52px; text: "" + Math.round(root.background-brightness * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 184px; text: @tr("Background blur"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    value: root.background-blur / 40.0;
-                                                    active-color: Theme.primary;
-                                                    active-color2: Theme.accent-gradient-end;
-                                                    changed(v) => {
-                                                        root.background-blur = v * 40.0;
-                                                        root.background-setting-changed("blur", v);
-                                                    }
+                                            Text { width: 52px; text: "" + Math.round(root.background-brightness * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background blur"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                value: root.background-blur / 40.0;
+                                                active-color: Theme.primary;
+                                                active-color2: Theme.accent-gradient-end;
+                                                changed(v) => {
+                                                    root.background-blur = v * 40.0;
+                                                    root.background-setting-changed("blur", v);
                                                 }
-                                                Text { width: 52px; text: "" + Math.round(root.background-blur) + " px"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 184px; text: @tr("Background opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    value: (root.background-opacity - 0.1) / 0.9;
-                                                    active-color: Theme.primary;
-                                                    active-color2: Theme.accent-gradient-end;
-                                                    changed(v) => {
-                                                        root.background-opacity = 0.1 + v * 0.9;
-                                                        root.background-image-opacity = root.background-opacity;
-                                                        root.background-setting-changed("opacity", v);
-                                                    }
+                                            Text { width: 52px; text: "" + Math.round(root.background-blur) + " px"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                value: (root.background-opacity - 0.1) / 0.9;
+                                                active-color: Theme.primary;
+                                                active-color2: Theme.accent-gradient-end;
+                                                changed(v) => {
+                                                    root.background-opacity = 0.1 + v * 0.9;
+                                                    root.background-image-opacity = root.background-opacity;
+                                                    root.background-setting-changed("opacity", v);
                                                 }
-                                                Text { width: 52px; text: "" + Math.round(root.background-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 184px; text: @tr("Background size"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    value: (root.background-scale - 0.5) / 2.5;
-                                                    active-color: Theme.primary;
-                                                    active-color2: Theme.accent-gradient-end;
-                                                    changed(v) => {
-                                                        root.background-scale = 0.5 + v * 2.5;
-                                                        root.background-setting-changed("scale", v);
-                                                    }
+                                            Text { width: 52px; text: "" + Math.round(root.background-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background size"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                value: (root.background-scale - 0.5) / 2.5;
+                                                active-color: Theme.primary;
+                                                active-color2: Theme.accent-gradient-end;
+                                                changed(v) => {
+                                                    root.background-scale = 0.5 + v * 2.5;
+                                                    root.background-setting-changed("scale", v);
                                                 }
-                                                Text { width: 52px; text: "" + Math.round(root.background-scale * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 184px; text: @tr("Background X offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    value: (root.background-offset-x + 1.0) / 2.0;
-                                                    active-color: Theme.primary;
-                                                    active-color2: Theme.accent-gradient-end;
-                                                    changed(v) => {
-                                                        root.background-offset-x = -1.0 + v * 2.0;
-                                                        root.background-setting-changed("offset-x", v);
-                                                    }
+                                            Text { width: 52px; text: "" + Math.round(root.background-scale * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background X offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                value: (root.background-offset-x + 1.0) / 2.0;
+                                                active-color: Theme.primary;
+                                                active-color2: Theme.accent-gradient-end;
+                                                changed(v) => {
+                                                    root.background-offset-x = -1.0 + v * 2.0;
+                                                    root.background-setting-changed("offset-x", v);
                                                 }
-                                                Text { width: 52px; text: "" + Math.round(root.background-offset-x * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 184px; text: @tr("Background Y offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    value: (root.background-offset-y + 1.0) / 2.0;
-                                                    active-color: Theme.primary;
-                                                    active-color2: Theme.accent-gradient-end;
-                                                    changed(v) => {
-                                                        root.background-offset-y = -1.0 + v * 2.0;
-                                                        root.background-setting-changed("offset-y", v);
-                                                    }
+                                            Text { width: 52px; text: "" + Math.round(root.background-offset-x * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                            Text { width: 184px; text: @tr("Background Y offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                            SeekBar {
+                                                horizontal-stretch: 1;
+                                                value: (root.background-offset-y + 1.0) / 2.0;
+                                                active-color: Theme.primary;
+                                                active-color2: Theme.accent-gradient-end;
+                                                changed(v) => {
+                                                    root.background-offset-y = -1.0 + v * 2.0;
+                                                    root.background-setting-changed("offset-y", v);
                                                 }
-                                                Text { width: 52px; text: "" + Math.round(root.background-offset-y * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
+                                            Text { width: 52px; text: "" + Math.round(root.background-offset-y * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                        }
                                     }
-                                    // Translucent panel backgrounds: only the rail, bottom MiniPlayer
-                                    // bar and maximized right side pane backgrounds fade (30%..100%);
-                                    // their text/icons, blur and custom background stay intact.
-                                    VerticalLayout {
-                                        width: 100%;
-                                        spacing: 8px;
-                                        padding-left: 16px;
-                                        padding-right: 16px;
-                                        padding-top: 8px;
-                                        padding-bottom: 8px;
-                                            Text {
-                                                width: 100%;
-                                                text: @tr("Panel opacity");
-                                                color: Theme.on-surface;
-                                                font-family: "Poppins";
-                                                font-size: 13px;
-                                                font-weight: 600;
-                                                horizontal-alignment: left;
-                                            }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 260px; text: @tr("Left panel opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    label: @tr("Left panel opacity");
-                                                    value: (root.navigation-rail-opacity - 0.3) / 0.7;
-                                                    changed(v) => {
-                                                        root.navigation-rail-opacity = 0.3 + v * 0.7;
-                                                        root.panel-opacity-changed("navigation-rail", v);
-                                                    }
-                                                }
-                                                Text { width: 52px; text: "" + Math.round(root.navigation-rail-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                            }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 260px; text: @tr("Bottom player bar opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    label: @tr("Bottom player bar opacity");
-                                                    value: (root.mini-player-bar-opacity - 0.3) / 0.7;
-                                                    changed(v) => {
-                                                        root.mini-player-bar-opacity = 0.3 + v * 0.7;
-                                                        root.panel-opacity-changed("mini-player-bar", v);
-                                                    }
-                                                }
-                                                Text { width: 52px; text: "" + Math.round(root.mini-player-bar-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                            }
-                                            HorizontalLayout {
-                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                                Text { width: 260px; text: @tr("Right panel opacity (full player)"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                                SeekBar {
-                                                    horizontal-stretch: 1;
-                                                    label: @tr("Right panel opacity (full player)");
-                                                    value: (root.now-playing-pane-opacity - 0.3) / 0.7;
-                                                    changed(v) => {
-                                                        root.now-playing-pane-opacity = 0.3 + v * 0.7;
-                                                        root.panel-opacity-changed("now-playing-pane", v);
-                                                    }
-                                                }
-                                                Text { width: 52px; text: "" + Math.round(root.now-playing-pane-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                            }
+                                }
+                            }
+
+                            // ---- Settings main list ----
+                            if root.settings-page == "" : ScrollView {
+                                x: 0; y: 56px;
+                                width: 100%; height: parent.height - 56px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-width: self.width;
+                                content-height: settings-col.preferred-height;
+                                settings-col := VerticalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 4px;
+                                    padding-bottom: 24px;
+                                    spacing: 0px;
+
+                                    // --- Interface ---
+                                    SectionHeader { label: @tr("Interface"); }
+                                    SettingRow {
+                                        title: @tr("Language");
+                                        subtitle: root.app-language;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
+    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
+}
+                                    SettingRow {
+                                        title: @tr("Theme");
+                                        subtitle: root.studio-active-name;
+                                        glyph: "chevron-right";
+                                        clicked => {
+                                            root.open-theme-studio();
+                                        }
                                     }
                                     SettingRow {
                                         title: @tr("Blur player background");
@@ -10166,16 +11253,6 @@ export component AppWindow inherits Window {
     root.dlg-options = [{ label: @tr("Stereo"), value: "stereo" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
 }
                                     }
-                                    SettingRow {
-                                        title: @tr("Reset theme");
-                                        subtitle: @tr("Restore the default Graphite theme and Aira colors");
-                                        clicked => {
-    root.dlg-kind = "confirm"; root.dlg-section = "reset-theme"; root.dlg-title = @tr("Reset theme");
-    root.dlg-message = @tr("Restore the default Graphite theme and Aira colors"); root.dlg-confirm-label = @tr("Reset"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
-                                    }
-
                                     // --- Content ---
                                     SectionHeader { label: @tr("Content"); }
                                     SettingRow {
@@ -11870,7 +12947,7 @@ fullscreen => { root.enter-fullscreen(); }
             width: root.sheet-w;
             height: self.sheet-h;
             border-radius: 16px;
-            background: Theme.surface;
+            background: Theme.surface.with-alpha(clamp(Theme.panels-opacity, 0.0, 1.0));
             border-width: 1px;
             border-color: Theme.outline-variant;
             animate y { duration: 220ms; easing: ease-out; }
@@ -12065,7 +13142,7 @@ fullscreen => { root.enter-fullscreen(); }
             width: root.sheet-w;
             height: self.sheet-h;
             border-radius: 16px;
-            background: Theme.surface;
+            background: Theme.surface.with-alpha(clamp(Theme.panels-opacity, 0.0, 1.0));
             border-width: 1px;
             border-color: Theme.outline-variant;
             animate y { duration: 220ms; easing: ease-out; }
@@ -12811,131 +13888,6 @@ fullscreen => { root.enter-fullscreen(); }
             }
         }
     }
-    // ---- Theme preset selection dialog ----
-    if root.show-theme-dialog : Rectangle {
-        x: 0; y: 0;
-        width: parent.width; height: parent.height;
-        background: #00000099;
-
-        TouchArea {
-            x: 0; y: 0; width: parent.width; height: parent.height;
-            clicked => { root.show-theme-dialog = false; }
-        }
-
-        Rectangle {
-            x: (parent.width - 420px) / 2;
-            y: (parent.height - 500px) / 2;
-            width: 420px;
-            height: 500px;
-            border-radius: 24px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.outline-variant;
-            drop-shadow-blur: 28px;
-            drop-shadow-offset-y: 10px;
-            drop-shadow-color: #99000000;
-
-            TouchArea {
-                x: 0; y: 0; width: 100%; height: 100%;
-                clicked => { }
-            }
-
-            VerticalLayout {
-                x: 0; y: 0;
-                width: 100%; height: 100%;
-                padding: 20px;
-                spacing: 4px;
-
-                HorizontalLayout {
-                    width: 100%; height: 44px;
-                    alignment: stretch;
-                    cross-axis-alignment: center;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: @tr("Theme");
-                        color: Theme.on-surface;
-                        font-family: "Poppins";
-                        font-size: 20px;
-                        font-weight: 700;
-                    }
-                    IconButton { glyph: "close"; btn-size: 36px; glyph-size: 18px; fg: Theme.on-surface-variant; clicked => { root.show-theme-dialog = false; } }
-                }
-                ThemeOptionRow {
-                    label: @tr("Graphite");
-                    subtitle: @tr("Graphite · #0F0E27 · #FDC5E2");
-                    selected: root.theme-preset == "graphite";
-                    clicked => {
-                        root.theme-preset = "graphite";
-                        root.theme-preset-apply = "pick-" + root.theme-preset;
-                        root.theme-preset-changed("graphite");
-                        root.show-theme-dialog = false;
-                    }
-                }
-                ThemeOptionRow {
-                    label: @tr("Midnight");
-                    subtitle: @tr("Midnight · #0A1020 · #4C8DFF");
-                    selected: root.theme-preset == "midnight";
-                    clicked => {
-                        root.theme-preset = "midnight";
-                        root.theme-preset-apply = "pick-" + root.theme-preset;
-                        root.theme-preset-changed("midnight");
-                        root.show-theme-dialog = false;
-                    }
-                }
-                ThemeOptionRow {
-                    label: @tr("Nord");
-                    subtitle: @tr("Nord · #2E3440 · #88C0D0");
-                    selected: root.theme-preset == "nord";
-                    clicked => {
-                        root.theme-preset = "nord";
-                        root.theme-preset-apply = "pick-" + root.theme-preset;
-                        root.theme-preset-changed("nord");
-                        root.show-theme-dialog = false;
-                    }
-                }
-                ThemeOptionRow {
-                    label: @tr("Sepia");
-                    subtitle: @tr("Sepia · #F4ECD8 · #B5651D");
-                    selected: root.theme-preset == "sepia";
-                    clicked => {
-                        root.theme-preset = "sepia";
-                        root.theme-preset-apply = "pick-" + root.theme-preset;
-                        root.theme-preset-changed("sepia");
-                        root.show-theme-dialog = false;
-                    }
-                }
-                ThemeOptionRow {
-                    label: @tr("Paper");
-                    subtitle: @tr("Paper · #FAFAF7 · #2D6A4F");
-                    selected: root.theme-preset == "paper";
-                    clicked => {
-                        root.theme-preset = "paper";
-                        root.theme-preset-apply = "pick-" + root.theme-preset;
-                        root.theme-preset-changed("paper");
-                        root.show-theme-dialog = false;
-                    }
-                }
-                ThemeOptionRow {
-                    label: @tr("Custom");
-                    subtitle: @tr("Custom · saved palette");
-                    selected: root.theme-preset == "custom";
-                    clicked => {
-                        root.theme-preset = "custom";
-                        root.theme-preset-changed("custom");
-                        root.show-theme-dialog = false;
-                    }
-                }
-                Rectangle { vertical-stretch: 1; }
-                HorizontalLayout {
-                    width: 100%; height: 48px;
-                    alignment: end;
-                    spacing: 8px;
-                    TextButton { label: @tr("Cancel"); base-width: 100px; clicked => { root.show-theme-dialog = false; } }
-                }
-            }
-        }
-    }
-
     // ---- Add-to-playlist picker (bottom sheet style) ----
     Rectangle {
         visible: root.show-playlist-picker;
@@ -13626,7 +14578,7 @@ fullscreen => { root.enter-fullscreen(); }
             height: root.dlg-height;
             border-radius: 16px;
             animate y { duration: 190ms; easing: ease-out; }
-            background: Theme.surface;
+            background: Theme.surface.with-alpha(clamp(Theme.dialogs-opacity, 0.0, 1.0));
             border-width: 1px;
             border-color: Theme.outline-variant;
             drop-shadow-blur: 28px;
@@ -13741,7 +14693,15 @@ fullscreen => { root.enter-fullscreen(); }
                         vertical-alignment: center;
                         accepted => {
                             root.dlg-visible = false;
-                            root.setting-changed(root.dlg-section, root.dlg-input);
+                            if (root.dlg-section == "studio-save-preset") {
+                                root.studio-save-preset(root.dlg-input);
+                            } else if (root.dlg-section == "studio-duplicate-preset") {
+                                root.studio-duplicate-preset(root.dlg-input);
+                            } else if (root.dlg-section == "studio-rename-preset") {
+                                root.studio-rename-preset(root.dlg-input);
+                            } else {
+                                root.setting-changed(root.dlg-section, root.dlg-input);
+                            }
                         }
                     }
                     if root.dlg-input == "" : Text {
@@ -13911,6 +14871,8 @@ fullscreen => { root.enter-fullscreen(); }
                                 root.dlg-visible = false;
                                 if (root.dlg-section == "reset-theme") {
                                     root.reset-theme();
+                                } else if (root.dlg-section == "studio-delete-preset") {
+                                    root.studio-delete-preset();
                                 } else if (root.dlg-section == "account-logout-confirm") {
                                     root.setting-changed("youtube-logout", "yes");
                                 } else if (root.dlg-section == "youtube-login") {
@@ -13946,7 +14908,15 @@ fullscreen => { root.enter-fullscreen(); }
                                 } else if (root.dlg-kind == "select") {
                                     root.setting-changed(root.dlg-section, root.dlg-selected);
                                 } else if (root.dlg-kind == "text") {
-                                    root.setting-changed(root.dlg-section, root.dlg-input);
+                                    if (root.dlg-section == "studio-save-preset") {
+                                        root.studio-save-preset(root.dlg-input);
+                                    } else if (root.dlg-section == "studio-duplicate-preset") {
+                                        root.studio-duplicate-preset(root.dlg-input);
+                                    } else if (root.dlg-section == "studio-rename-preset") {
+                                        root.studio-rename-preset(root.dlg-input);
+                                    } else {
+                                        root.setting-changed(root.dlg-section, root.dlg-input);
+                                    }
                                 }
                             }
                         }

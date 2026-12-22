@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use aira_ui::{AppWindow, CardItem, CheckOption};
+use aira_ui::{AppWindow, CardItem, CheckOption, DialogOption};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{
     ComponentHandle, Image, LogicalPosition, LogicalSize, Model, ModelRc, Rgba8Pixel,
@@ -206,22 +206,46 @@ fn selection_controls_centered_detail_nav_sticky_and_background_animates() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(350));
 
     // ---------------------------------------------------------------- radio dot centering
-    ui.set_theme_preset("graphite".into());
-    ui.set_show_theme_dialog(true);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(220));
-    dump(&ui, "theme_dialog_radio.png");
+    // Theme presets moved to the dedicated Theme Studio page; ThemeOptionRow is still the
+    // shared option row rendered by the select dialog (language, playlist order, ...).
+    ui.set_dlg_kind("select".into());
+    ui.set_dlg_section("test-select".into());
+    ui.set_dlg_title("Theme".into());
+    ui.set_dlg_message("".into());
+    ui.set_dlg_selected("graphite".into());
+    ui.set_dlg_confirm_label("OK".into());
+    ui.set_dlg_dismiss_label("Cancel".into());
+    ui.set_dlg_options(ModelRc::new(VecModel::from(vec![
+        DialogOption {
+            label: "Graphite".into(),
+            value: "graphite".into(),
+        },
+        DialogOption {
+            label: "Midnight".into(),
+            value: "midnight".into(),
+        },
+    ])));
+    ui.set_dlg_visible(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(260));
+    dump(&ui, "select_dialog_radio.png");
     let (w, h, px) = snapshot(&ui);
     assert_eq!((w, h), (1280, 780));
-    // Theme dialog: 420x500 centered at (430,140); first ThemeOptionRow starts y=208.
-    // Radio ring is 20x20 at (464,226); the inner 16x16 area (excluding the 2 px border)
-    // contains only the 10x10 selected dot. Its centroid must equal the ring center (474,236).
+    // The selected ThemeOptionRow draws a 10x10 primary dot inside its 20x20 primary radio
+    // ring. Locate the ring + dot in the dialog's left option column and verify the primary
+    // pixels form a ~20x20 ring whose centroid is the exact centre of its bounding box
+    // (a centred dot inside a centred ring is symmetric both ways).
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut sx = 0.0f64;
     let mut sy = 0.0f64;
     let mut n = 0.0f64;
-    for y in 229..244u32 {
-        for x in 467..482u32 {
+    for y in 60..720u32 {
+        for x in 400..620u32 {
             let c = at(&px, w, x, y);
             if is_primary(c) {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
                 sx += x as f64;
                 sy += y as f64;
                 n += 1.0;
@@ -229,13 +253,20 @@ fn selection_controls_centered_detail_nav_sticky_and_background_animates() {
         }
     }
     assert!(n > 40.0, "selected radio dot pixels missing (n={n})");
+    let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+    assert!(
+        (19..=21).contains(&bw) && (19..=21).contains(&bh),
+        "selected radio ring must be 20x20, got {bw}x{bh}"
+    );
     let cx = sx / n;
     let cy = sy / n;
+    let box_cx = (min_x + max_x) as f64 / 2.0;
+    let box_cy = (min_y + max_y) as f64 / 2.0;
     assert!(
-        (cx - 474.0).abs() <= 0.8 && (cy - 236.0).abs() <= 0.8,
-        "radio dot is off-center: centroid=({cx:.2},{cy:.2}) expected (474,236)"
+        (cx - box_cx).abs() <= 0.8 && (cy - box_cy).abs() <= 0.8,
+        "radio dot is off-center: centroid=({cx:.2},{cy:.2}) bbox center=({box_cx:.2},{box_cy:.2})"
     );
-    ui.set_show_theme_dialog(false);
+    ui.set_dlg_visible(false);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
 
     // ------------------------------------------------------------- checkbox tick centering

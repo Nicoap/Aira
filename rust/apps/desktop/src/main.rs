@@ -42,10 +42,16 @@ use aira_core::network;
 use aira_core::ratings::{self, AccountProfileInfo};
 use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
 use aira_core::settings::{
-    AudioQuality, AutoBackupFrequency, LocalPlaylistFilter, LyricsProvider, ProxyType,
-    RepeatMode as SettingsRepeatMode, SettingsLoadStatus, UpdateChannel, VideoQuality,
+    AudioQuality, AutoBackupFrequency, CustomThemePreset, LocalPlaylistFilter, LyricsProvider,
+    ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus, ThemeOpacities, ThemeOverride,
+    UpdateChannel, VideoQuality,
 };
-use aira_core::theme::{find_theme_preset, Rgba, Theme, ThemeInput, WAVORA_THEME_PRESETS};
+use aira_core::theme::{
+    builtin_preset_input, export_theme_preset_json, find_theme_preset, import_theme_preset_json,
+    is_core_theme_token, is_overridable_theme_token, theme_contrast_warnings, theme_token_color,
+    theme_token_def, Rgba, Theme, ThemeInput, ThemeTokenGroup, THEME_TOKEN_GROUPS,
+    WAVORA_THEME_PRESETS,
+};
 use aira_core::{
     app_data_dir, create_backup_with_queue_and_downloads, download_to_file_cancellable,
     generate_genre_mix, generate_local_mix, is_cancel_error, restore_backup, AppSettings, Card,
@@ -56,7 +62,8 @@ use aira_ui::visualizer::{self, VisualFrame, VisualizerStyle};
 use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
     AccountItem, AppWindow, CardItem, CheckOption, GenreChip, HomeRowItem, IslandWindow,
-    LyricLineItem, LyricWordItem, RemixEffectItem, TrayPopupWindow,
+    LyricLineItem, LyricWordItem, RecentColor, RemixEffectItem, ThemePresetCard, ThemeTokenRow,
+    TrayPopupWindow,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -1060,7 +1067,11 @@ fn main() -> anyhow::Result<()> {
     // RefCell so layout-triggered metric callbacks can never collide with a state borrow.
     let wave_metrics: Rc<RefCell<HashMap<String, BarMetrics>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    let (studio_pick_tx, studio_pick_rx) = std::sync::mpsc::channel::<(String, String)>();
     let state = Rc::new(RefCell::new(AppState {
+        studio_pick_tx,
+        studio_pick_rx,
+        studio_pick_timer: None,
         wave_clock: WaveClock::new(Instant::now()),
         wave_metrics: wave_metrics.clone(),
         wave_last_metrics: HashMap::new(),
@@ -1472,6 +1483,62 @@ fn main() -> anyhow::Result<()> {
         live_audio_timer.stop();
     }
     state.borrow_mut().live_audio_timer = Some(live_audio_timer);
+    // Polls Dynamic Dropper results delivered by the picker worker thread through a Send
+    // channel and applies them to the colour dialog or Theme Studio draft on the UI thread.
+    let studio_pick_timer = slint::Timer::default();
+    {
+        let state_timer = Rc::downgrade(&state);
+        let ui_weak = ui.as_weak();
+        studio_pick_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(50),
+            move || {
+                let (Some(ui), Some(state)) = (ui_weak.upgrade(), state_timer.upgrade()) else {
+                    return;
+                };
+                let mut queued = Vec::new();
+                {
+                    let Ok(st) = state.try_borrow() else { return };
+                    while let Ok(item) = st.studio_pick_rx.try_recv() {
+                        queued.push(item);
+                    }
+                }
+                for (target, hex) in queued {
+                    let Ok(mut s) = state.try_borrow_mut() else { return };
+                    if target == "@dialog" {
+                        ui.set_dlg_color_eyedropper_busy(false);
+                        if hex.is_empty() || !ui.get_dlg_visible() || ui.get_dlg_kind() != "color" {
+                            continue;
+                        }
+                        if let Some(rgb) = aira_core::theme::parse_hex(&hex) {
+                            let canonical = rgb.hex();
+                            set_color_dialog_draft(&ui, rgb, &canonical);
+                            remember_recent_color(&mut s.settings, &canonical);
+                            let _ = s.settings.save(&s.store);
+                            sync_studio_to_ui(&ui, &s.settings);
+                        }
+                    } else {
+                        if hex.is_empty() || !apply_draft_token_color(&mut s.settings, &target, &hex)
+                        {
+                            continue;
+                        }
+                        remember_recent_color(&mut s.settings, &hex);
+                        let _ = s.settings.save(&s.store);
+                        sync_settings_to_ui(&ui, &s.settings);
+                        let lang = s.settings.content.language.clone();
+                        let label = theme_token_def(&target)
+                            .map(|d| localization::host_text(&lang, d.label_key))
+                            .unwrap_or_else(|| localization::host_text(&lang, "token.primary"));
+                        ui.set_studio_status(
+                            localization::host_format(&lang, "studio_picked", &[&hex, &label])
+                                .into(),
+                        );
+                    }
+                }
+            },
+        );
+    }
+    state.borrow_mut().studio_pick_timer = Some(studio_pick_timer);
     // Fast timer for the Dynamic Island visualizer (~30 fps). Reads the real WASAPI
     // process-loopback analysis of Aira's own audio, drops/blends envelope values and pushes
     // geometry props. Only runs while the island is open, playing and the style is reactive;
@@ -1620,14 +1687,39 @@ fn apply_dark_titlebar(ui: &AppWindow, settings: &AppSettings) {
 fn apply_dark_titlebar(_ui: &AppWindow, _settings: &AppSettings) {}
 
 fn theme_from_settings(settings: &AppSettings) -> Theme {
-    Theme::derive(&ThemeInput {
-        mode: settings.appearance.theme_mode,
-        primary: settings.appearance.primary_color.clone(),
-        background: settings.appearance.background_color.clone(),
-        surface: settings.appearance.surface_color.clone(),
-        text: settings.appearance.text_color.clone(),
-        secondary_text: settings.appearance.secondary_text_color.clone(),
-    })
+    derived_theme(
+        settings.appearance.theme_mode,
+        &settings.appearance.primary_color,
+        &settings.appearance.background_color,
+        &settings.appearance.surface_color,
+        &settings.appearance.text_color,
+        &settings.appearance.secondary_text_color,
+        &settings.appearance.theme_overrides,
+    )
+}
+
+/// Derive a semantic theme from the four key colours plus advanced token overrides.
+#[allow(clippy::too_many_arguments)]
+fn derived_theme(
+    mode: aira_core::settings::ThemeMode,
+    primary: &str,
+    background: &str,
+    surface: &str,
+    text: &str,
+    secondary_text: &str,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Theme {
+    Theme::derive_with_overrides(
+        &ThemeInput {
+            mode,
+            primary: primary.to_string(),
+            background: background.to_string(),
+            surface: surface.to_string(),
+            text: text.to_string(),
+            secondary_text: secondary_text.to_string(),
+        },
+        overrides,
+    )
 }
 
 fn slint_color(c: Rgba) -> slint::Color {
@@ -1782,6 +1874,454 @@ fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     apply_dark_titlebar(ui, settings);
 }
 
+// ---------------------------------------------------------------------------
+// Theme Studio helpers (host side)
+// ---------------------------------------------------------------------------
+
+fn studio_group_def(id: &str) -> Option<&'static ThemeTokenGroup> {
+    THEME_TOKEN_GROUPS.iter().find(|g| g.id == id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn theme_preset_card(
+    id: String,
+    name: String,
+    badge: String,
+    builtin: bool,
+    active: bool,
+    overridden: bool,
+    theme: &Theme,
+    preview_wallpaper: Image,
+    has_wallpaper: bool,
+) -> ThemePresetCard {
+    let c = &theme.colors;
+    ThemePresetCard {
+        id: id.into(),
+        name: name.into(),
+        badge: badge.into(),
+        builtin,
+        active,
+        overridden,
+        background: slint_color(c.background),
+        surface: slint_color(c.surface),
+        surface_low: slint_color(c.surface_container_low),
+        surface_high: slint_color(c.surface_container_high),
+        surface_highest: slint_color(c.surface_container_highest),
+        accent: slint_color(c.primary),
+        on_accent: slint_color(c.on_primary),
+        text: slint_color(c.on_surface),
+        muted: slint_color(c.on_surface_variant),
+        outline: slint_color(c.outline_variant),
+        preview_wallpaper,
+        has_wallpaper,
+        dark: theme.dark,
+    }
+}
+
+/// Rebuild every Theme Studio model/property from settings: gallery cards (built-in + custom),
+/// preview draft tokens, active editor rows for the selected group, recent dropper colours and
+/// the contrast validation banner. Never touches the runtime Theme.
+fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    let lang = settings.content.language.as_str();
+    let a = &settings.appearance;
+    let theme = theme_from_settings(settings);
+    let c = &theme.colors;
+    ui.set_studio_pv_bg(slint_color(c.background));
+    ui.set_studio_pv_surface(slint_color(c.surface));
+    ui.set_studio_pv_surface_low(slint_color(c.surface_container_low));
+    ui.set_studio_pv_surface_high(slint_color(c.surface_container_high));
+    ui.set_studio_pv_surface_highest(slint_color(c.surface_container_highest));
+    ui.set_studio_pv_accent(slint_color(c.primary));
+    ui.set_studio_pv_on_accent(slint_color(c.on_primary));
+    ui.set_studio_pv_text(slint_color(c.on_surface));
+    ui.set_studio_pv_muted(slint_color(c.on_surface_variant));
+    ui.set_studio_pv_outline(slint_color(c.outline_variant));
+    ui.set_studio_pv_dark(theme.dark);
+    ui.set_studio_pv_rail_opacity(a.navigation_rail_opacity);
+    ui.set_studio_pv_mini_opacity(a.mini_player_bar_opacity);
+    ui.set_studio_pv_pane_opacity(a.now_playing_pane_opacity);
+    ui.set_studio_pv_chips_opacity(a.chips_opacity);
+    ui.set_studio_pv_cards_opacity(a.cards_opacity);
+    ui.set_studio_pv_dialogs_opacity(a.dialogs_opacity);
+    ui.set_studio_pv_panels_opacity(a.panels_opacity);
+
+    let active = a.theme_active_preset.trim().to_string();
+    let (active_name, is_builtin, overridden) = if let Some(id) = active.strip_prefix("custom:") {
+        match a.find_custom_preset(id) {
+            Some(p) => (p.name.clone(), false, false),
+            None => ("Graphite".to_string(), true, false),
+        }
+    } else if let Some(base) = active.strip_prefix("builtin:") {
+        let name = WAVORA_THEME_PRESETS
+            .iter()
+            .find(|p| p.id == base)
+            .map(|p| p.label.to_string())
+            .unwrap_or_else(|| "Graphite".to_string());
+        (name, true, a.find_builtin_override(base).is_some())
+    } else {
+        ("Graphite".to_string(), true, false)
+    };
+    ui.set_studio_active_id(active.clone().into());
+    ui.set_studio_active_name(active_name.into());
+    ui.set_studio_active_builtin(is_builtin);
+    ui.set_studio_active_overridden(overridden);
+
+    let target = ui.get_studio_dropper_target().to_string();
+    let target_label = theme_token_def(&target)
+        .map(|d| localization::host_text(lang, d.label_key))
+        .unwrap_or_else(|| localization::host_text(lang, "token.primary"));
+    ui.set_studio_dropper_target_label(target_label.into());
+
+    // ---- Gallery cards ----
+    let wallpaper = ui.get_background_image();
+    let has_wallpaper_image = wallpaper.size().width > 0 && wallpaper.size().height > 0;
+    let mut cards: Vec<ThemePresetCard> = Vec::new();
+    for preset in WAVORA_THEME_PRESETS {
+        let (card_theme, card_overridden) = if let Some(ov) = a.find_builtin_override(preset.id) {
+            (
+                derived_theme(
+                    ov.theme_mode,
+                    &ov.primary_color,
+                    &ov.background_color,
+                    &ov.surface_color,
+                    &ov.text_color,
+                    &ov.secondary_text_color,
+                    &ov.overrides,
+                ),
+                true,
+            )
+        } else {
+            (
+                Theme::derive(&builtin_preset_input(preset.id).unwrap_or_default()),
+                false,
+            )
+        };
+        let id = format!("builtin:{}", preset.id);
+        let badge = if card_overridden {
+            localization::host_text(lang, "studio_badge_overridden")
+        } else {
+            localization::host_text(lang, "studio_badge_builtin")
+        };
+        cards.push(theme_preset_card(
+            id.clone(),
+            preset.label.to_string(),
+            badge,
+            true,
+            active == id,
+            card_overridden,
+            &card_theme,
+            Image::default(),
+            false,
+        ));
+    }
+    for preset in &a.theme_presets {
+        let card_theme = derived_theme(
+            preset.theme_mode,
+            &preset.primary_color,
+            &preset.background_color,
+            &preset.surface_color,
+            &preset.text_color,
+            &preset.secondary_text_color,
+            &preset.overrides,
+        );
+        let id = format!("custom:{}", preset.id);
+        let show_wallpaper = has_wallpaper_image
+            && !preset.wallpaper.is_empty()
+            && preset.wallpaper == a.background_image;
+        cards.push(theme_preset_card(
+            id.clone(),
+            preset.name.clone(),
+            localization::host_text(lang, "studio_badge_custom"),
+            false,
+            active == id,
+            false,
+            &card_theme,
+            if show_wallpaper {
+                wallpaper.clone()
+            } else {
+                Image::default()
+            },
+            show_wallpaper,
+        ));
+    }
+    ui.set_studio_presets(ModelRc::new(VecModel::from(cards)));
+
+    // ---- Editor token rows for the selected group ----
+    let group_id = ui.get_studio_group().to_string();
+    let (group_label, rows) = if group_id == "opacity" {
+        (
+            localization::host_text(lang, "group.opacity"),
+            Vec::<ThemeTokenRow>::new(),
+        )
+    } else {
+        let group = studio_group_def(&group_id)
+            .or_else(|| studio_group_def("common"))
+            .expect("common token group exists");
+        let label = localization::host_text(lang, group.label_key);
+        let mut rows = Vec::new();
+        for token in group.tokens {
+            let Some(color) = theme_token_color(&theme, token.id) else {
+                continue;
+            };
+            rows.push(ThemeTokenRow {
+                id: token.id.into(),
+                group: group.id.into(),
+                label: localization::host_text(lang, token.label_key).into(),
+                hex: color.hex().into(),
+                swatch: slint_color(color),
+                overridden: !token.core && a.theme_overrides.contains_key(token.id),
+                core: token.core,
+            });
+        }
+        (label, rows)
+    };
+    ui.set_studio_group_label(group_label.into());
+    ui.set_studio_token_rows(ModelRc::new(VecModel::from(rows)));
+
+    // ---- Recent Dynamic Dropper colours ----
+    let recent: Vec<RecentColor> = a
+        .theme_recent_colors
+        .iter()
+        .filter_map(|hex| {
+            aira_core::theme::parse_hex(hex).map(|color| RecentColor {
+                hex: hex.clone().into(),
+                swatch: slint_color(color),
+            })
+        })
+        .collect();
+    ui.set_studio_recent(ModelRc::new(VecModel::from(recent)));
+
+    // ---- Contrast validation warning ----
+    let warnings = theme_contrast_warnings(&theme);
+    if let Some(first) = warnings.first() {
+        let mut text = localization::host_format(
+            lang,
+            "theme_contrast_warning",
+            &[
+                &localization::host_text(lang, first.token_key),
+                &localization::host_text(lang, first.against_key),
+                &format!("{:.1}", first.ratio),
+                &format!("{:.1}", first.required),
+            ],
+        );
+        if warnings.len() > 1 {
+            text.push(' ');
+            text.push_str(&localization::host_format(
+                lang,
+                "theme_contrast_more",
+                &[&(warnings.len() - 1).to_string()],
+            ));
+        }
+        ui.set_studio_contrast(text.into());
+    } else {
+        ui.set_studio_contrast("".into());
+    }
+}
+
+/// Built-in preset id that the current draft is based on (used by Restore / Save Override).
+fn active_base_builtin_id(settings: &AppSettings) -> String {
+    let a = &settings.appearance;
+    if let Some(base) = a.theme_active_preset.strip_prefix("builtin:") {
+        if WAVORA_THEME_PRESETS.iter().any(|p| p.id == base) {
+            return base.to_string();
+        }
+    }
+    if let Some(id) = a.theme_active_preset.strip_prefix("custom:") {
+        if let Some(preset) = a.find_custom_preset(id) {
+            if WAVORA_THEME_PRESETS.iter().any(|p| p.id == preset.base_preset) {
+                return preset.base_preset.clone();
+            }
+        }
+    }
+    "graphite".to_string()
+}
+
+fn pack_custom_palette(a: &aira_core::settings::AppearanceSettings) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        a.background_color, a.surface_color, a.text_color, a.primary_color, a.secondary_text_color
+    )
+}
+
+/// Apply one token value to the Theme Studio draft (settings.appearance). Core tokens update
+/// the four key colours; advanced tokens go to the override map; anything unknown is rejected.
+fn apply_draft_token_color(settings: &mut AppSettings, token: &str, raw_hex: &str) -> bool {
+    let trimmed = raw_hex.trim();
+    if token == "secondary-text" {
+        let a = &mut settings.appearance;
+        if trimmed.eq_ignore_ascii_case("auto") {
+            a.secondary_text_color = "auto".to_string();
+        } else if let Some(color) = aira_core::theme::parse_hex(trimmed) {
+            a.secondary_text_color = color.hex();
+        } else {
+            return false;
+        }
+        a.custom_palette = pack_custom_palette(a);
+        return true;
+    }
+    let Some(color) = aira_core::theme::parse_hex(trimmed) else {
+        return false;
+    };
+    let hex = color.hex();
+    let a = &mut settings.appearance;
+    match token {
+        "background" | "surface" | "primary" | "text" => {
+            match token {
+                "background" => a.background_color = hex,
+                "surface" => a.surface_color = hex,
+                "primary" => a.primary_color = hex,
+                _ => a.text_color = hex,
+            }
+            a.custom_palette = pack_custom_palette(a);
+            true
+        }
+        other if is_overridable_theme_token(other) => {
+            a.theme_overrides.insert(other.to_string(), hex);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Restore one token to the base built-in preset default: removes its override or resets the
+/// core colour.
+fn restore_draft_token(settings: &mut AppSettings, token: &str) -> bool {
+    let base = active_base_builtin_id(settings);
+    let input = builtin_preset_input(&base).unwrap_or_default();
+    if is_core_theme_token(token) {
+        let a = &mut settings.appearance;
+        match token {
+            "background" => a.background_color = input.background,
+            "surface" => a.surface_color = input.surface,
+            "primary" => a.primary_color = input.primary,
+            "text" => {
+                a.text_color = input.text;
+                a.secondary_text_color = "auto".to_string();
+            }
+            _ => return false,
+        }
+        a.custom_palette = pack_custom_palette(a);
+        true
+    } else if is_overridable_theme_token(token) {
+        settings.appearance.theme_overrides.remove(token);
+        true
+    } else {
+        false
+    }
+}
+
+fn custom_preset_from_draft(settings: &AppSettings, id: String, name: String) -> CustomThemePreset {
+    let a = &settings.appearance;
+    let mut preset = CustomThemePreset {
+        id,
+        name: name.trim().chars().take(64).collect(),
+        base_preset: active_base_builtin_id(settings),
+        theme_mode: a.theme_mode,
+        background_color: a.background_color.clone(),
+        surface_color: a.surface_color.clone(),
+        text_color: a.text_color.clone(),
+        primary_color: a.primary_color.clone(),
+        secondary_text_color: a.secondary_text_color.clone(),
+        overrides: a.theme_overrides.clone(),
+        opacities: a.opacities(),
+        wallpaper: a.background_image.clone(),
+    };
+    preset.sanitize();
+    preset
+}
+
+fn next_custom_preset_id(settings: &AppSettings) -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut n = 0u32;
+    loop {
+        let candidate = if n == 0 {
+            format!("custom-{stamp}")
+        } else {
+            format!("custom-{stamp}-{n}")
+        };
+        if settings.appearance.find_custom_preset(&candidate).is_none() {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
+    let Some(preset) = WAVORA_THEME_PRESETS.iter().find(|p| p.id == base) else {
+        return;
+    };
+    let override_entry = settings.appearance.find_builtin_override(base).cloned();
+    let a = &mut settings.appearance;
+    if let Some(ov) = override_entry {
+        a.theme_mode = ov.theme_mode;
+        a.background_color = ov.background_color;
+        a.surface_color = ov.surface_color;
+        a.text_color = ov.text_color;
+        a.primary_color = ov.primary_color;
+        a.secondary_text_color = ov.secondary_text_color;
+        a.theme_overrides = ov.overrides;
+        a.set_opacities(ov.opacities);
+    } else {
+        let input = builtin_preset_input(preset.id).unwrap_or_default();
+        a.theme_mode = input.mode;
+        a.background_color = input.background;
+        a.surface_color = input.surface;
+        a.text_color = input.text;
+        a.primary_color = input.primary;
+        a.secondary_text_color = input.secondary_text;
+        a.theme_overrides.clear();
+        a.set_opacities(ThemeOpacities::default());
+    }
+    a.custom_palette = pack_custom_palette(a);
+    a.theme_active_preset = format!("builtin:{}", preset.id);
+}
+
+fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
+    let Some(preset) = settings.appearance.find_custom_preset(id).cloned() else {
+        return false;
+    };
+    let a = &mut settings.appearance;
+    a.theme_mode = preset.theme_mode;
+    a.background_color = preset.background_color;
+    a.surface_color = preset.surface_color;
+    a.text_color = preset.text_color;
+    a.primary_color = preset.primary_color;
+    a.secondary_text_color = preset.secondary_text_color;
+    a.theme_overrides = preset.overrides;
+    a.set_opacities(preset.opacities);
+    a.custom_palette = pack_custom_palette(a);
+    a.theme_active_preset = format!("custom:{id}");
+    true
+}
+
+/// Record a Dynamic Dropper / dialog colour into the recent list and persist the draft.
+fn remember_recent_color(settings: &mut AppSettings, hex: &str) {
+    let mut recent = settings.appearance.theme_recent_colors.clone();
+    if eyedropper::push_recent_color(&mut recent, hex) {
+        settings.appearance.theme_recent_colors = recent;
+    }
+}
+
+/// Launch the live Dynamic Dropper from the Theme Studio editor (toolbar button or a token's
+/// eyedropper button). The picked colour is applied immediately to the draft token, added to
+/// the recent colours and reflected in the editor rows + live preview.
+fn start_studio_picker(ui: &AppWindow, state: &Rc<RefCell<AppState>>, target: String) {
+    // The picker worker thread only sends the picked HEX through the Send channel; the
+    // 50 ms studio-pick timer applies it on the UI thread with access to AppState.
+    let tx = state.borrow().studio_pick_tx.clone();
+    let started = eyedropper::start_picker(move |picked| {
+        // Empty HEX = cancelled; the timer then clears the dialog busy state if needed.
+        let _ = tx.send((target.clone(), picked.unwrap_or_default()));
+    });
+    if !started {
+        let lang = state.borrow().settings.content.language.clone();
+        ui.set_studio_status(localization::host_text(&lang, "studio_dropper_busy").into());
+    }
+}
+
 /// Initial draft for the color picker dialog: returns the field text plus whether it is the
 /// special "auto" secondary-text value. Mirrors the inputs the old HEX-only dialog was opened
 /// with (resolved theme colours for primary/text/secondary, stored values for the other rows).
@@ -1789,6 +2329,9 @@ fn color_dialog_initial_state(settings: &AppSettings, section: &str) -> (String,
     let theme = theme_from_settings(settings);
     let c = &theme.colors;
     let mini = &settings.desktop.mini_player;
+    if let Some(color) = theme_token_color(&theme, section) {
+        return (color.hex(), false);
+    }
     match section {
         "primary" => (c.primary.hex(), false),
         "background" => (c.background.hex(), false),
@@ -2060,6 +2603,11 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_navigation_rail_opacity(appearance.navigation_rail_opacity);
     ui.set_mini_player_bar_opacity(appearance.mini_player_bar_opacity);
     ui.set_now_playing_pane_opacity(appearance.now_playing_pane_opacity);
+    ui.set_chips_opacity(appearance.chips_opacity);
+    ui.set_cards_opacity(appearance.cards_opacity);
+    ui.set_dialogs_opacity(appearance.dialogs_opacity);
+    ui.set_panels_opacity(appearance.panels_opacity);
+    sync_studio_to_ui(ui, settings);
     let eq = &settings.equalizer;
     ui.set_eq_enabled(eq.enabled);
     ui.set_eq_preset(if eq.preset_name.is_empty() {
@@ -4082,14 +4630,16 @@ fn install_callbacks(
                 let _ = s.settings.save(&s.store);
                 apply_theme_to_ui(&ui, &s.settings);
                 sync_settings_to_ui(&ui, &s.settings);
+                ui.set_studio_status("".into());
                 s.reload_background(&ui);
                 s.sync_island();
             }
         });
     }
     {
-        // Live granular panel opacity sliders: update the Slint property immediately so the
-        // panel background fades smoothly while dragging, and debounce settings persistence.
+        // Live element opacity sliders (Theme Studio > Opacity group): update the Slint
+        // property/preview immediately so backgrounds fade smoothly while dragging, and
+        // debounce settings persistence.
         let w = weak.clone();
         let st = state.clone();
         ui.on_panel_opacity_changed(move |panel, value| {
@@ -4101,15 +4651,43 @@ fn install_callbacks(
             }
             let a = &s.settings.appearance;
             match panel {
-                "navigation-rail" => ui.set_navigation_rail_opacity(a.navigation_rail_opacity),
-                "mini-player-bar" => ui.set_mini_player_bar_opacity(a.mini_player_bar_opacity),
-                "now-playing-pane" => ui.set_now_playing_pane_opacity(a.now_playing_pane_opacity),
+                "navigation-rail" => {
+                    ui.set_navigation_rail_opacity(a.navigation_rail_opacity);
+                    ui.set_studio_pv_rail_opacity(a.navigation_rail_opacity);
+                }
+                "mini-player-bar" => {
+                    ui.set_mini_player_bar_opacity(a.mini_player_bar_opacity);
+                    ui.set_studio_pv_mini_opacity(a.mini_player_bar_opacity);
+                }
+                "now-playing-pane" => {
+                    ui.set_now_playing_pane_opacity(a.now_playing_pane_opacity);
+                    ui.set_studio_pv_pane_opacity(a.now_playing_pane_opacity);
+                }
+                "chips" => {
+                    ui.set_chips_opacity(a.chips_opacity);
+                    ui.set_studio_pv_chips_opacity(a.chips_opacity);
+                }
+                "cards" => {
+                    ui.set_cards_opacity(a.cards_opacity);
+                    ui.set_studio_pv_cards_opacity(a.cards_opacity);
+                }
+                "dialogs" => {
+                    ui.set_dialogs_opacity(a.dialogs_opacity);
+                    ui.set_studio_pv_dialogs_opacity(a.dialogs_opacity);
+                }
+                "panels" => {
+                    ui.set_panels_opacity(a.panels_opacity);
+                    ui.set_studio_pv_panels_opacity(a.panels_opacity);
+                }
                 _ => return,
             }
             s.panel_opacity_save_at = Some(Instant::now() + Duration::from_millis(180));
         });
     }
     {
+        // Color dialog Done / token edits: core tokens update the four key colours, advanced
+        // tokens go to the override map. Studio edits are a draft (live preview only); the
+        // runtime theme applies on Tune Theme / Save Override / Save as Preset.
         let w = weak.clone();
         let st = state.clone();
         ui.on_theme_color_set(move |field, value| {
@@ -4117,66 +4695,28 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 let f = field.as_str();
                 let v = value.trim();
-                let mut changed = false;
-                match f {
-                    "primary" | "background" | "surface" | "text" => {
-                        if let Some(parsed) = aira_core::theme::parse_hex(v) {
-                            let hex = parsed.hex();
-                            match f {
-                                "primary" => s.settings.appearance.primary_color = hex,
-                                "background" => s.settings.appearance.background_color = hex,
-                                "surface" => s.settings.appearance.surface_color = hex,
-                                _ => s.settings.appearance.text_color = hex,
-                            }
-                            changed = true;
-                        }
-                    }
-                    "secondary-text" => {
-                        if v.eq_ignore_ascii_case("auto") {
-                            s.settings.appearance.secondary_text_color = "auto".to_string();
-                            changed = true;
-                        } else if let Some(parsed) = aira_core::theme::parse_hex(v) {
-                            s.settings.appearance.secondary_text_color = parsed.hex();
-                            changed = true;
-                        }
-                    }
-                    "mini-background" => {
-                        if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                if f == "mini-background" || f == "mini-accent" {
+                    if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                        if f == "mini-background" {
                             s.settings.desktop.mini_player.background_color = parsed.hex();
-                            changed = true;
-                        }
-                    }
-                    "mini-accent" => {
-                        if let Some(parsed) = aira_core::theme::parse_hex(v) {
+                        } else {
                             s.settings.desktop.mini_player.accent_color = parsed.hex();
-                            changed = true;
                         }
+                        let _ = s.settings.save(&s.store);
+                        apply_theme_to_ui(&ui, &s.settings);
+                        sync_settings_to_ui(&ui, &s.settings);
+                    } else {
+                        ui.set_status_text(s.tr("invalid_color_format").into());
                     }
-                    _ => {}
+                    return;
                 }
-                if changed {
-                    // Old rememberCustomTheme: every manual edit of one of the five main theme
-                    // colors repacks the current palette so selecting "Custom" restores it.
-                    if matches!(
-                        f,
-                        "primary" | "background" | "surface" | "text" | "secondary-text"
-                    ) {
-                        let a = &s.settings.appearance;
-                        s.settings.appearance.custom_palette = format!(
-                            "{}|{}|{}|{}|{}",
-                            a.background_color,
-                            a.surface_color,
-                            a.text_color,
-                            a.primary_color,
-                            a.secondary_text_color
-                        );
-                    }
-                    let _ = s.settings.save(&s.store);
-                    apply_theme_to_ui(&ui, &s.settings);
+                if apply_draft_token_color(&mut s.settings, f, v) {
                     sync_settings_to_ui(&ui, &s.settings);
-                    s.sync_island();
+                    ui.set_studio_status("".into());
                 } else {
-                    ui.set_status_text(s.tr("invalid_color_format").into());
+                    let message = s.tr("invalid_color_format");
+                    ui.set_status_text(message.clone().into());
+                    ui.set_studio_status(message.into());
                 }
             }
         });
@@ -4240,31 +4780,460 @@ fn install_callbacks(
     }
     {
         let w = weak.clone();
+        let st = state.clone();
         ui.on_color_dialog_eyedropper(move || {
             let Some(ui) = w.upgrade() else { return };
             if ui.get_dlg_color_eyedropper_busy() {
                 return;
             }
             ui.set_dlg_color_eyedropper_busy(true);
-            let weak_ui = ui.as_weak();
+            let tx = st.borrow().studio_pick_tx.clone();
             let started = eyedropper::start_picker(move |picked| {
-                let weak_ui = weak_ui.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak_ui.upgrade() {
-                        ui.set_dlg_color_eyedropper_busy(false);
-                        let Some(hex) = picked else { return };
-                        if !ui.get_dlg_visible() || ui.get_dlg_kind() != "color" {
-                            return;
-                        }
-                        if let Some(rgb) = aira_core::theme::parse_hex(&hex) {
-                            set_color_dialog_draft(&ui, rgb, &rgb.hex());
-                        }
-                    }
-                });
+                // "@dialog" is routed by the studio-pick timer into the colour dialog.
+                let _ = tx.send(("@dialog".to_string(), picked.unwrap_or_default()));
             });
             if !started {
                 ui.set_dlg_color_eyedropper_busy(false);
             }
+        });
+    }
+    // ---- Theme Studio callbacks ----
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_opened(move || {
+            if let Some(ui) = w.upgrade() {
+                let s = st.borrow();
+                sync_studio_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_group_changed(move |_group| {
+            if let Some(ui) = w.upgrade() {
+                let s = st.borrow();
+                sync_studio_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_preset_selected(move |id| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let id = id.as_str();
+            let loaded = if let Some(base) = id.strip_prefix("builtin:") {
+                if WAVORA_THEME_PRESETS.iter().any(|p| p.id == base) {
+                    load_builtin_preset_into_draft(&mut s.settings, base);
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(custom_id) = id.strip_prefix("custom:") {
+                load_custom_preset_into_draft(&mut s.settings, custom_id)
+            } else {
+                false
+            };
+            if !loaded {
+                return;
+            }
+            let lang = s.settings.content.language.clone();
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.sync_island();
+            ui.set_studio_status(localization::host_text(&lang, "studio_applied").into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_tune_theme(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let lang = s.settings.content.language.clone();
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.reload_background(&ui);
+            s.sync_island();
+            ui.set_studio_status(localization::host_text(&lang, "studio_applied").into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_save_override(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let base = active_base_builtin_id(&s.settings);
+            if !s.settings.appearance.theme_active_preset.starts_with("builtin:") {
+                return;
+            }
+            let a = &s.settings.appearance;
+            let entry = ThemeOverride {
+                base: base.clone(),
+                theme_mode: a.theme_mode,
+                background_color: a.background_color.clone(),
+                surface_color: a.surface_color.clone(),
+                text_color: a.text_color.clone(),
+                primary_color: a.primary_color.clone(),
+                secondary_text_color: a.secondary_text_color.clone(),
+                overrides: a.theme_overrides.clone(),
+                opacities: a.opacities(),
+            };
+            let overrides = &mut s.settings.appearance.theme_builtin_overrides;
+            if let Some(existing) = overrides.iter_mut().find(|o| o.base == base) {
+                *existing = entry;
+            } else {
+                overrides.push(entry);
+            }
+            s.settings.clamp_in_place();
+            let lang = s.settings.content.language.clone();
+            let name = WAVORA_THEME_PRESETS
+                .iter()
+                .find(|p| p.id == base)
+                .map(|p| p.label.to_string())
+                .unwrap_or_else(|| base.clone());
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.sync_island();
+            ui.set_studio_status(
+                localization::host_format(&lang, "studio_override_saved", &[&name]).into(),
+            );
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_save_preset(move |name| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let name = name.trim().to_string();
+            let active_custom = s
+                .settings
+                .appearance
+                .theme_active_preset
+                .strip_prefix("custom:")
+                .map(|id| id.to_string());
+            let lang = s.settings.content.language.clone();
+            let status_key;
+            if name.is_empty() {
+                // "Save as Preset" on the selected custom preset updates it in place.
+                let Some(id) = active_custom else { return };
+                let mut updated = custom_preset_from_draft(&s.settings, id.clone(), String::new());
+                if updated.name.is_empty() || updated.name == "Custom" {
+                    updated.name = s
+                        .settings
+                        .appearance
+                        .find_custom_preset(&id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "Custom".to_string());
+                }
+                updated.id = id.clone();
+                if let Some(existing) = s
+                    .settings
+                    .appearance
+                    .theme_presets
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                {
+                    *existing = updated;
+                }
+                status_key = "studio_preset_updated";
+            } else {
+                let id = next_custom_preset_id(&s.settings);
+                let preset = custom_preset_from_draft(&s.settings, id.clone(), name);
+                s.settings.appearance.theme_presets.push(preset);
+                s.settings.appearance.theme_active_preset = format!("custom:{id}");
+                status_key = "studio_preset_saved";
+            }
+            s.settings.clamp_in_place();
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.sync_island();
+            ui.set_studio_status(localization::host_text(&lang, status_key).into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_duplicate_preset(move |name| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let trimmed = name.trim();
+            let fallback = format!("{} Copy", ui.get_studio_active_name());
+            let id = next_custom_preset_id(&s.settings);
+            let preset = custom_preset_from_draft(
+                &s.settings,
+                id.clone(),
+                if trimmed.is_empty() { fallback } else { trimmed.to_string() },
+            );
+            s.settings.appearance.theme_presets.push(preset);
+            s.settings.appearance.theme_active_preset = format!("custom:{id}");
+            s.settings.clamp_in_place();
+            let lang = s.settings.content.language.clone();
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.sync_island();
+            ui.set_studio_status(localization::host_text(&lang, "studio_preset_saved").into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_rename_preset(move |name| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let trimmed: String = name.trim().chars().take(64).collect();
+            if trimmed.is_empty() {
+                let lang = s.settings.content.language.clone();
+                ui.set_studio_status(localization::host_text(&lang, "studio_name_required").into());
+                return;
+            }
+            let Some(id) = s
+                .settings
+                .appearance
+                .theme_active_preset
+                .strip_prefix("custom:")
+                .map(|v| v.to_string())
+            else {
+                return;
+            };
+            if let Some(preset) = s
+                .settings
+                .appearance
+                .theme_presets
+                .iter_mut()
+                .find(|p| p.id == id)
+            {
+                preset.name = trimmed;
+            }
+            let lang = s.settings.content.language.clone();
+            let _ = s.settings.save(&s.store);
+            sync_settings_to_ui(&ui, &s.settings);
+            ui.set_studio_status(localization::host_text(&lang, "studio_preset_renamed").into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_delete_preset(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let Some(id) = s
+                .settings
+                .appearance
+                .theme_active_preset
+                .strip_prefix("custom:")
+                .map(|v| v.to_string())
+            else {
+                return;
+            };
+            s.settings
+                .appearance
+                .theme_presets
+                .retain(|p| p.id != id);
+            load_builtin_preset_into_draft(&mut s.settings, "graphite");
+            let lang = s.settings.content.language.clone();
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.sync_island();
+            ui.set_studio_status(localization::host_text(&lang, "studio_preset_deleted").into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_export_preset(move || {
+            let Some(ui) = w.upgrade() else { return };
+            // Snapshot the draft, then release the state borrow before opening the modal file
+            // dialog (the dialog pumps window messages).
+            let (lang, active_name, json) = {
+                let s = st.borrow();
+                let lang = s.settings.content.language.clone();
+                let active_name = ui.get_studio_active_name().to_string();
+                let id = s
+                    .settings
+                    .appearance
+                    .theme_active_preset
+                    .strip_prefix("custom:")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "export".to_string());
+                let preset = custom_preset_from_draft(&s.settings, id, active_name.clone());
+                let json = match export_theme_preset_json(&preset) {
+                    Ok(json) => json,
+                    Err(err) => {
+                        ui.set_studio_status(err.into());
+                        return;
+                    }
+                };
+                (lang, active_name, json)
+            };
+            let default_name = format!(
+                "{}.json",
+                active_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect::<String>()
+            );
+            let title = localization::host_text(&lang, "studio_export_title");
+            let Some(path) = platform_win::pick_save_file(&default_name, "json", &title, &lang)
+            else {
+                return;
+            };
+            let result = std::fs::write(&path, json);
+            let status = match result {
+                Ok(()) => localization::host_format(&lang, "studio_exported", &[&path]),
+                Err(err) => format!("{err}"),
+            };
+            ui.set_studio_status(status.into());
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_import_preset(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let lang = st.borrow().settings.content.language.clone();
+            let title = localization::host_text(&lang, "studio_import_title");
+            let Some(path) = platform_win::pick_open_file("json", &title, &lang) else {
+                return;
+            };
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    ui.set_studio_status(format!("{err}").into());
+                    return;
+                }
+            };
+            let mut preset = match import_theme_preset_json(&raw) {
+                Ok(preset) => preset,
+                Err(err) => {
+                    let message =
+                        localization::host_format(&lang, "studio_import_failed", &[&err]);
+                    ui.set_studio_status(message.into());
+                    return;
+                }
+            };
+            let mut s = st.borrow_mut();
+            let id = next_custom_preset_id(&s.settings);
+            preset.id = id.clone();
+            preset.sanitize();
+            let name = preset.name.clone();
+            s.settings.appearance.theme_presets.push(preset);
+            if !load_custom_preset_into_draft(&mut s.settings, &id) {
+                return;
+            }
+            s.settings.clamp_in_place();
+            let _ = s.settings.save(&s.store);
+            apply_theme_to_ui(&ui, &s.settings);
+            sync_settings_to_ui(&ui, &s.settings);
+            s.sync_island();
+            ui.set_studio_status(
+                localization::host_format(&lang, "studio_imported", &[&name]).into(),
+            );
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_token_committed(move |token, hex| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            if apply_draft_token_color(&mut s.settings, token.as_str(), hex.as_str()) {
+                sync_settings_to_ui(&ui, &s.settings);
+                ui.set_studio_status("".into());
+            } else {
+                let lang = s.settings.content.language.clone();
+                ui.set_studio_status(localization::host_text(&lang, "invalid_hex").into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_token_eyedropper(move |token| {
+            let Some(ui) = w.upgrade() else { return };
+            let target = token.to_string();
+            ui.set_studio_dropper_target(target.clone().into());
+            {
+                let s = st.borrow();
+                let lang = s.settings.content.language.as_str();
+                let label = theme_token_def(&target)
+                    .map(|d| localization::host_text(lang, d.label_key))
+                    .unwrap_or_else(|| localization::host_text(lang, "token.primary"));
+                ui.set_studio_dropper_target_label(label.into());
+            }
+            start_studio_picker(&ui, &st, target);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_dropper_toolbar(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let target = ui.get_studio_dropper_target().to_string();
+            let target = if target.is_empty() { "primary".to_string() } else { target };
+            start_studio_picker(&ui, &st, target);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_recent_clicked(move |hex| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let target = ui.get_studio_dropper_target().to_string();
+            let target = if target.is_empty() { "primary".to_string() } else { target };
+            if apply_draft_token_color(&mut s.settings, &target, hex.as_str()) {
+                remember_recent_color(&mut s.settings, hex.as_str());
+                let _ = s.settings.save(&s.store);
+                sync_settings_to_ui(&ui, &s.settings);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_token_restore(move |token| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            if restore_draft_token(&mut s.settings, token.as_str()) {
+                sync_settings_to_ui(&ui, &s.settings);
+                let lang = s.settings.content.language.clone();
+                ui.set_studio_status(localization::host_text(&lang, "studio_token_restored").into());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_studio_restore_group(move |group| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let group = group.as_str();
+            if group == "opacity" {
+                s.settings.appearance.set_opacities(ThemeOpacities::default());
+            } else {
+                let defs: Vec<&'static str> = studio_group_def(group)
+                    .map(|g| g.tokens.iter().map(|t| t.id).collect())
+                    .unwrap_or_default();
+                for token in defs {
+                    restore_draft_token(&mut s.settings, token);
+                }
+            }
+            let _ = s.settings.save(&s.store);
+            sync_settings_to_ui(&ui, &s.settings);
+            let lang = s.settings.content.language.clone();
+            ui.set_studio_status(localization::host_text(&lang, "studio_group_restored").into());
         });
     }
     {
@@ -6035,6 +7004,11 @@ struct AppState {
     background_dirty_at: Option<Instant>,
     background_timer: Option<slint::Timer>,
     background_tx: Option<Sender<background::BackgroundRequest>>,
+    /// Dynamic Dropper / colour-dialog pick results (target id or "@dialog", HEX or empty
+    /// on cancel) sent by the picker worker thread and polled on the UI thread.
+    studio_pick_tx: std::sync::mpsc::Sender<(String, String)>,
+    studio_pick_rx: std::sync::mpsc::Receiver<(String, String)>,
+    studio_pick_timer: Option<slint::Timer>,
     background_seq: u64,
     background_pending_spec: Option<(String, f32, f32, bool, bool)>,
     background_error_reported: Option<String>,
@@ -18047,12 +19021,25 @@ mod tests {
         assert!(src.contains(
             "background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));"
         ));
+        // Element opacity sliders moved into the Theme Studio editor's Opacity group.
+        assert!(src.contains("component StudioSliderRow inherits Rectangle"));
         assert!(src.contains("label: @tr(\"Left panel opacity\");"));
-        assert!(src.contains("text: @tr(\"Left panel opacity\");"));
         assert!(src.contains("label: @tr(\"Bottom player bar opacity\");"));
-        assert!(src.contains("text: @tr(\"Bottom player bar opacity\");"));
         assert!(src.contains("label: @tr(\"Right panel opacity (full player)\");"));
-        assert!(src.contains("text: @tr(\"Right panel opacity (full player)\");"));
+        assert!(src.contains("label: @tr(\"Chips opacity\");"));
+        assert!(src.contains("label: @tr(\"Cards opacity\");"));
+        assert!(src.contains("label: @tr(\"Dialogs opacity\");"));
+        assert!(src.contains("label: @tr(\"Panels opacity\");"));
+        assert!(src.contains("in-out property <float> chips-opacity: 1.0;"));
+        assert!(src.contains("in-out property <float> cards-opacity: 1.0;"));
+        assert!(src.contains("in-out property <float> dialogs-opacity: 1.0;"));
+        assert!(src.contains("in-out property <float> panels-opacity: 1.0;"));
+        assert!(src.contains("Theme.chips-opacity = root.chips-opacity;"));
+        assert!(src.contains("Theme.cards-opacity = root.cards-opacity;"));
+        assert!(src.contains("Theme.dialogs-opacity = root.dialogs-opacity;"));
+        assert!(src.contains("Theme.panels-opacity = root.panels-opacity;"));
+        // Settings stays a simple entry: the Theme row opens the dedicated Theme Studio page.
+        assert!(src.contains("root.settings-page = \"theme\";"));
         // Persistent arrow-only collapse/expand control at the right edge with accessible names.
         assert!(src.contains("component PaneCollapsePill inherits Rectangle"));
         assert!(src.contains("glyph: root.side-collapsed ? \"chevron-left\" : \"chevron-right\";"));
@@ -18311,5 +19298,122 @@ mod tests {
         assert_eq!(format_listening_time(7_380, false), "2 h 3 min");
         assert_eq!(format_listening_time(3_600, false), "1 h");
         assert_eq!(format_listening_time(-5, false), "0 s");
+    }
+
+    #[test]
+    fn theme_studio_draft_helpers_save_apply_restore_and_export() {
+        let mut settings = AppSettings::default();
+        // Core key colour edit updates colours; advanced tokens go to the override map.
+        assert!(apply_draft_token_color(&mut settings, "primary", "#4c8dff"));
+        assert_eq!(settings.appearance.primary_color, "#4C8DFF");
+        assert!(settings.appearance.theme_overrides.is_empty());
+        assert!(apply_draft_token_color(
+            &mut settings,
+            "surface_container_high",
+            "#112233"
+        ));
+        assert_eq!(
+            settings
+                .appearance
+                .theme_overrides
+                .get("surface_container_high")
+                .map(String::as_str),
+            Some("#112233")
+        );
+        assert!(!apply_draft_token_color(
+            &mut settings,
+            "surface_container_high",
+            "garbage"
+        ));
+        assert!(!apply_draft_token_color(&mut settings, "not_a_token", "#112233"));
+        let theme = theme_from_settings(&settings);
+        assert_eq!(theme.colors.primary.hex(), "#4C8DFF");
+        assert_eq!(theme.colors.surface_container_high.hex(), "#112233");
+        settings.appearance.apply_panel_opacity_slider("chips", 0.5);
+
+        // "Save as Preset": draft snapshot carries colours, overrides and per-element opacity.
+        let preset = custom_preset_from_draft(&settings, "p1".into(), "  My Theme  ".into());
+        assert_eq!(preset.name, "My Theme");
+        assert_eq!(preset.primary_color, "#4C8DFF");
+        assert_eq!(
+            preset.overrides.get("surface_container_high").map(String::as_str),
+            Some("#112233")
+        );
+        assert!((preset.opacities.chips_opacity - 0.65).abs() < 1e-6);
+        // Export -> import round-trip through the versioned JSON format.
+        let json = export_theme_preset_json(&preset).unwrap();
+        let imported = import_theme_preset_json(&json).unwrap();
+        assert_eq!(imported.name, "My Theme");
+        assert_eq!(imported.primary_color, "#4C8DFF");
+        assert!((imported.opacities.chips_opacity - 0.65).abs() < 1e-6);
+        assert!(import_theme_preset_json(&json.replace("\"version\": 1", "\"version\": 2")).is_err());
+
+        // Apply builtin -> apply custom round-trip restores colours, overrides and opacities.
+        settings.appearance.theme_presets.push(preset.clone());
+        settings.appearance.theme_active_preset = "custom:p1".into();
+        load_builtin_preset_into_draft(&mut settings, "nord");
+        assert_eq!(settings.appearance.theme_active_preset, "builtin:nord");
+        assert_eq!(settings.appearance.primary_color, "#88C0D0");
+        assert!(settings.appearance.theme_overrides.is_empty());
+        assert!((settings.appearance.chips_opacity - 1.0).abs() < 1e-6);
+        assert!(load_custom_preset_into_draft(&mut settings, "p1"));
+        assert_eq!(settings.appearance.theme_active_preset, "custom:p1");
+        assert_eq!(settings.appearance.primary_color, "#4C8DFF");
+        assert!((settings.appearance.chips_opacity - 0.65).abs() < 1e-6);
+
+        // Per-token Restore: removes an override / resets a core colour to the base preset.
+        assert!(restore_draft_token(&mut settings, "surface_container_high"));
+        assert!(!settings
+            .appearance
+            .theme_overrides
+            .contains_key("surface_container_high"));
+        assert!(restore_draft_token(&mut settings, "primary"));
+        assert_eq!(settings.appearance.primary_color, "#FDC5E2");
+
+        // Save Override on a built-in preset: re-selecting that preset restores the draft.
+        load_builtin_preset_into_draft(&mut settings, "nord");
+        apply_draft_token_color(&mut settings, "background", "#101010");
+        apply_draft_token_color(&mut settings, "outline", "#AA0000");
+        settings.appearance.apply_panel_opacity_slider("cards", 0.0);
+        let entry = {
+            let a = &settings.appearance;
+            ThemeOverride {
+                base: "nord".into(),
+                theme_mode: a.theme_mode,
+                background_color: a.background_color.clone(),
+                surface_color: a.surface_color.clone(),
+                text_color: a.text_color.clone(),
+                primary_color: a.primary_color.clone(),
+                secondary_text_color: a.secondary_text_color.clone(),
+                overrides: a.theme_overrides.clone(),
+                opacities: a.opacities(),
+            }
+        };
+        settings.appearance.theme_builtin_overrides.push(entry);
+        load_builtin_preset_into_draft(&mut settings, "graphite");
+        assert_eq!(settings.appearance.background_color, "#0F0E27");
+        load_builtin_preset_into_draft(&mut settings, "nord");
+        assert_eq!(settings.appearance.background_color, "#101010");
+        assert_eq!(
+            settings.appearance.theme_overrides.get("outline").map(String::as_str),
+            Some("#AA0000")
+        );
+        assert!((settings.appearance.cards_opacity - 0.30).abs() < 1e-6);
+
+        // Recent colours: dedupe through the helper.
+        remember_recent_color(&mut settings, "#4c8dff");
+        remember_recent_color(&mut settings, "#4C8DFF");
+        assert_eq!(settings.appearance.theme_recent_colors, vec!["#4C8DFF".to_string()]);
+
+        // Opacity sliders for the four new elements map 0..1 -> 30%..100%.
+        settings.appearance.apply_panel_opacity_slider("dialogs", 0.5);
+        assert!((settings.appearance.dialogs_opacity - 0.65).abs() < 1e-6);
+        settings.appearance.apply_panel_opacity_slider("panels", 0.0);
+        assert!((settings.appearance.panels_opacity - 0.30).abs() < 1e-6);
+
+        // Contrast validation surfaces an override that makes text unreadable.
+        apply_draft_token_color(&mut settings, "on_background", "#262626");
+        let bad = theme_from_settings(&settings);
+        assert!(!theme_contrast_warnings(&bad).is_empty());
     }
 }
