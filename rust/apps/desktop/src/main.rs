@@ -900,6 +900,10 @@ fn main() -> anyhow::Result<()> {
     // Player-control motion engine (spring solver + single active-only frame clock).
     let motion_host = aira_ui::motion_host::MotionHost::new();
     motion_host.attach_app(&ui);
+    // Liquid volume vessel solver + active-only 16 ms clock (runs only while a popover is open
+    // and the liquid is not settled).
+    let liquid_host = aira_ui::liquid::LiquidHost::new();
+    liquid_host.attach_app(&ui);
     apply_theme_to_ui(&ui, &settings);
     sync_settings_to_ui(&ui, &settings);
     localization::apply_slint_language(&settings.content.language);
@@ -1365,7 +1369,7 @@ fn main() -> anyhow::Result<()> {
         }
         st.refresh_library(&ui);
         st.refresh_local_playlists(&ui);
-        st.refresh_queue();
+        st.refresh_queue(&ui);
         // Restored queues must start with a valid shuffle permutation so the first Next
         // after a restart already follows shuffle order (W2-11).
         if st.shuffle_on && !st.queue.is_empty() {
@@ -1733,6 +1737,15 @@ fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     let (g1, g2) = theme.accent_brush();
     ui.set_theme_accent_gradient_start(slint_color(g1));
     ui.set_theme_accent_gradient_end(slint_color(g2));
+    let volume = aira_core::theme::liquid_control_tokens(&theme);
+    ui.set_theme_volume_card(slint_color(volume.card));
+    ui.set_theme_volume_vessel(slint_color(volume.vessel));
+    ui.set_theme_volume_liquid_top(slint_color(volume.liquid_top));
+    ui.set_theme_volume_liquid_bottom(slint_color(volume.liquid_bottom));
+    ui.set_theme_volume_meniscus(slint_color(volume.meniscus));
+    ui.set_theme_volume_icon_accent(slint_color(volume.icon_accent));
+    ui.set_theme_volume_icon_on_open(slint_color(volume.icon_on_open));
+    ui.set_theme_volume_shadow(slint_color(volume.shadow));
     ui.set_theme_dark(theme.dark);
     let preset = find_theme_preset(
         &settings.appearance.background_color,
@@ -2788,7 +2801,7 @@ fn install_callbacks(
                         let cur = s.queue_index.unwrap_or(0);
                         s.rebuild_shuffle_order(cur);
                     }
-                    s.refresh_queue();
+                    s.refresh_queue(&ui);
                     s.persist_queue_state();
                 }
                 s.close_track_menu(&ui);
@@ -2886,7 +2899,7 @@ fn install_callbacks(
                         let cur = s.queue_index.unwrap_or(0);
                         s.rebuild_shuffle_order(cur);
                     }
-                    s.refresh_queue();
+                    s.refresh_queue(&ui);
                     s.persist_queue_state();
                 }
                 s.close_track_menu(&ui);
@@ -2919,7 +2932,7 @@ fn install_callbacks(
                             let cur = s.queue_index.unwrap_or(0);
                             s.rebuild_shuffle_order(cur);
                         }
-                        s.refresh_queue();
+                        s.refresh_queue(&ui);
                         s.persist_queue_state();
                     }
                 }
@@ -2958,7 +2971,7 @@ fn install_callbacks(
                         let cur = s.queue_index.unwrap_or(0);
                         s.rebuild_shuffle_order(cur);
                     }
-                    s.refresh_queue();
+                    s.refresh_queue(&ui);
                     s.persist_queue_state();
                 }
                 s.close_track_menu(&ui);
@@ -3275,7 +3288,7 @@ fn install_callbacks(
                     let cur = s.queue_index.unwrap_or(0);
                     s.rebuild_shuffle_order(cur);
                 }
-                s.refresh_queue();
+                s.refresh_queue(&ui);
                 s.persist_queue_state();
             }
         });
@@ -3284,7 +3297,7 @@ fn install_callbacks(
         let w = weak.clone();
         let st = state.clone();
         ui.on_queue_move(move |from, to| {
-            if let Some(_ui) = w.upgrade() {
+            if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let from = from.max(0) as usize;
                 let to = to.max(0) as usize;
@@ -3311,7 +3324,9 @@ fn install_callbacks(
                 // Reuse the already-built queue rows instead of rebuilding every CardItem and
                 // resetting the whole model on drop (the pointer drag already reordered visually).
                 if !s.queue_list.reorder(from, to) {
-                    s.refresh_queue();
+                    s.refresh_queue(&ui);
+                } else {
+                    s.sync_queue_position_ui(&ui);
                 }
                 s.persist_queue_state();
             }
@@ -3321,7 +3336,7 @@ fn install_callbacks(
         let w = weak.clone();
         let st = state.clone();
         ui.on_queue_dedupe(move || {
-            if let Some(_ui) = w.upgrade() {
+            if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 if s.queue.len() < 2 {
                     return;
@@ -3350,7 +3365,7 @@ fn install_callbacks(
                     let cur = s.queue_index.unwrap_or(0);
                     s.rebuild_shuffle_order(cur);
                 }
-                s.refresh_queue();
+                s.refresh_queue(&ui);
                 s.persist_queue_state();
             }
         });
@@ -4359,7 +4374,7 @@ fn install_callbacks(
                 ui.set_now_track_id("".into());
                 clear_now_metadata(&ui);
                 s.discord_key.clear();
-                s.refresh_queue();
+                s.refresh_queue(&ui);
                 s.persist_queue_state();
             }
         });
@@ -9693,7 +9708,7 @@ impl AppState {
                 self.rebuild_shuffle_order(cur);
             }
         }
-        self.refresh_queue();
+        self.refresh_queue(ui);
         self.persist_queue_state();
         ui.set_status_text(self.tr(if play_next { "will_play_next" } else { "added_to_queue" }).into());
     }
@@ -10852,9 +10867,22 @@ impl AppState {
         }
     }
 
-    fn refresh_queue(&mut self) {
+    /// Pushes the playing row index and a queue revision counter to the UI so the Queue tab can
+    /// auto-scroll to the current track on open, tab switch, track change and queue updates.
+    fn sync_queue_position_ui(&self, ui: &AppWindow) {
+        let idx = self
+            .queue_index
+            .map(|i| i as i32)
+            .filter(|&i| i >= 0 && (i as usize) < self.queue.len())
+            .unwrap_or(-1);
+        ui.set_queue_current_index(idx);
+        ui.set_queue_revision(ui.get_queue_revision().wrapping_add(1).max(1));
+    }
+
+    fn refresh_queue(&mut self, ui: &AppWindow) {
         let queue = self.queue.clone();
         self.set_track_list(ListRef::Queue, &queue, ROW_COVER_SIZE);
+        self.sync_queue_position_ui(ui);
     }
 
     fn request_now_images(&mut self, ui: &AppWindow) {
@@ -11766,7 +11794,7 @@ impl AppState {
                 }
                 self.refresh_all_rating_marks();
                 self.refresh_library(ui);
-                self.refresh_queue();
+                self.refresh_queue(ui);
                 if let Some(id) = self.current_track.as_ref().map(|t| t.id.clone()) {
                     ui.set_liked(self.store.is_liked(&id));
                     ui.set_disliked(self.store.is_disliked(&id));
@@ -11807,7 +11835,7 @@ impl AppState {
                             }
                             self.refresh_all_rating_marks();
                             self.refresh_library(ui);
-                            self.refresh_queue();
+                            self.refresh_queue(ui);
                             if self
                                 .current_track
                                 .as_ref()
@@ -12090,7 +12118,7 @@ impl AppState {
                                     self.rebuild_shuffle_order(cur);
                                 }
                             }
-                            self.refresh_queue();
+                            self.refresh_queue(ui);
                         }
                         let next_token = page
                             .continuation
@@ -13958,7 +13986,7 @@ impl AppState {
             self.request_lyrics(ui, track.clone());
         }
         self.request_now_images(ui);
-        self.refresh_queue();
+        self.refresh_queue(ui);
         self.persist_queue_state();
         let _ = self.maybe_load_queue_continuation(ui);
         let catalog = self.catalog.clone();
@@ -15065,7 +15093,7 @@ impl AppState {
                     ui.set_now_cover(Image::default());
                     ui.set_now_backdrop(Image::default());
                 }
-                self.refresh_queue();
+                self.refresh_queue(ui);
                 self.sync_island();
                 self.discord_key.clear();
                 self.discord_last_attempt = None;

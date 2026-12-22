@@ -1,5 +1,6 @@
 slint::include_modules!();
 
+pub mod liquid;
 pub mod motion;
 pub mod motion_host;
 pub mod visualizer;

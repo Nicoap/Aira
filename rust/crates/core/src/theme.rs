@@ -526,6 +526,92 @@ pub fn find_theme_preset(
     })
 }
 
+/// Derived semantic colours for the liquid-filled vertical volume vessel. Computed in Rust from
+/// the active [`Theme`] (including custom HEX palettes) so the vessel, liquid gradient,
+/// meniscus highlight and trigger icons keep readable contrast without hardcoded component hexes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiquidControlTokens {
+    pub card: Rgba,
+    pub vessel: Rgba,
+    pub liquid_top: Rgba,
+    pub liquid_bottom: Rgba,
+    pub meniscus: Rgba,
+    pub icon_accent: Rgba,
+    pub icon_on_open: Rgba,
+    pub shadow: Rgba,
+}
+
+/// Derive the liquid volume-control tokens from the active theme palette.
+///
+/// - `card` uses surface-container-high (or highest when indistinguishable from surface).
+/// - `vessel` blends the card with low-alpha on-surface (10%).
+/// - `liquid_top` picks primary or primary-container, whichever reads better against the vessel;
+///   if both are too close it lifts the chosen colour with `readable_accent` (>= 2.2:1).
+/// - `liquid_bottom` shifts toward primary-container (or primary when the container is the fill)
+///   without dropping below the same contrast floor, producing the vertical liquid gradient.
+/// - `meniscus` is the contrasting on-primary/on-primary-container content colour lifted to >= 3:1
+///   against the liquid surface.
+/// - `icon_accent` / `icon_on_open` are readable accent tints for the muted/open trigger states.
+pub fn liquid_control_tokens(theme: &Theme) -> LiquidControlTokens {
+    let c = &theme.colors;
+    let card = if contrast_ratio(c.surface_container_high, c.surface) >= 1.06 {
+        c.surface_container_high
+    } else {
+        c.surface_container_highest
+    };
+    let vessel = lerp_color(card, c.on_surface, 0.10);
+
+    let primary_vs_vessel = contrast_ratio(c.primary, vessel);
+    let container_vs_vessel = contrast_ratio(c.primary_container, vessel);
+    let (mut fill, _from_primary) =
+        if primary_vs_vessel >= 2.2 && primary_vs_vessel >= container_vs_vessel * 0.9 {
+            (c.primary, true)
+        } else if container_vs_vessel > primary_vs_vessel {
+            (c.primary_container, false)
+        } else {
+            (c.primary, true)
+        };
+    if contrast_ratio(fill, vessel) < 2.2 {
+        fill = readable_accent(fill, vessel);
+    }
+    let from_fill = content_color_for(fill);
+    let meniscus_candidates = [
+        readable_accent(c.on_primary, fill),
+        readable_accent(c.on_primary_container, fill),
+        readable_accent(from_fill, fill),
+    ];
+    let meniscus_base = meniscus_candidates
+        .into_iter()
+        .max_by(|a, b| {
+            contrast_ratio(*a, fill)
+                .partial_cmp(&contrast_ratio(*b, fill))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(from_fill);
+    let meniscus = meniscus_base.with_alpha((255.0_f32 * 0.90).round() as u8);
+    let mut liquid_bottom = if fill == c.primary_container {
+        lerp_color(fill, c.primary, 0.18)
+    } else {
+        lerp_color(fill, c.primary_container, 0.28)
+    };
+    if contrast_ratio(liquid_bottom, vessel) < 2.2 {
+        liquid_bottom = fill;
+    }
+    let icon_accent = readable_accent(c.primary, c.background);
+    let icon_on_open = readable_accent(c.primary, c.primary_container);
+    let shadow = c.shadow.with_alpha((255.0_f32 * 0.35).round() as u8);
+    LiquidControlTokens {
+        card,
+        vessel,
+        liquid_top: fill,
+        liquid_bottom,
+        meniscus,
+        icon_accent,
+        icon_on_open,
+        shadow,
+    }
+}
+
 pub const WAVORA_SPACE_XS: f32 = 4.0;
 pub const WAVORA_SPACE_SM: f32 = 8.0;
 pub const WAVORA_SPACE_MD: f32 = 12.0;
@@ -619,5 +705,89 @@ mod tests {
         assert_eq!(normalize_hex("#12345"), None);
         assert_eq!(normalize_hex("#GGGGGG"), None);
         assert_eq!(normalize_hex(""), None);
+    }
+
+    fn preset_theme(id: &str) -> Theme {
+        let preset = WAVORA_THEME_PRESETS
+            .iter()
+            .find(|p| p.id == id)
+            .expect("known preset");
+        Theme::derive(&ThemeInput {
+            mode: if preset.id == "paper" || preset.id == "sepia" {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            },
+            primary: preset.primary.into(),
+            background: preset.background.into(),
+            surface: preset.surface.into(),
+            text: preset.text.into(),
+            secondary_text: "auto".into(),
+        })
+    }
+
+    #[test]
+    fn liquid_tokens_keep_contrast_across_presets_and_custom_palettes() {
+        let mut themes = vec![
+            preset_theme("graphite"),
+            preset_theme("midnight"),
+            preset_theme("nord"),
+            preset_theme("sepia"),
+            preset_theme("paper"),
+        ];
+        for (mode, background, surface, text, primary) in [
+            (ThemeMode::Dark, "#10131A", "#161B24", "#E8EEF4", "#00E5A0"),
+            (ThemeMode::Dark, "#111111", "#1A1A1A", "#F5F5F5", "#232323"),
+            (ThemeMode::Light, "#FFFDF7", "#F7F3EA", "#202020", "#FEFEFE"),
+            (ThemeMode::Light, "#F0F4FF", "#E6ECFA", "#101828", "#3355FF"),
+            (ThemeMode::Dark, "#1A0F1F", "#24162B", "#F4E8F8", "#3A3040"),
+        ] {
+            themes.push(Theme::derive(&ThemeInput {
+                mode,
+                primary: primary.into(),
+                background: background.into(),
+                surface: surface.into(),
+                text: text.into(),
+                secondary_text: "auto".into(),
+            }));
+        }
+        for theme in &themes {
+            let c = &theme.colors;
+            let t = liquid_control_tokens(theme);
+            assert!(
+                contrast_ratio(t.vessel, t.card) >= 1.05,
+                "vessel must stay distinguishable from card: vessel={} card={}",
+                t.vessel.hex(),
+                t.card.hex()
+            );
+            assert!(
+                contrast_ratio(t.liquid_top, t.vessel) >= 2.2,
+                "liquid fill must stand out from vessel: fill={} vessel={} ratio={:.2}",
+                t.liquid_top.hex(),
+                t.vessel.hex(),
+                contrast_ratio(t.liquid_top, t.vessel)
+            );
+            assert!(
+                contrast_ratio(t.liquid_bottom, t.vessel) >= 2.2,
+                "liquid gradient bottom must stay readable: bottom={} vessel={}",
+                t.liquid_bottom.hex(),
+                t.vessel.hex()
+            );
+            assert!(
+                contrast_ratio(t.meniscus, t.liquid_top) >= 3.0,
+                "meniscus highlight must contrast with liquid surface: meniscus={} fill={}",
+                t.meniscus.hex(),
+                t.liquid_top.hex()
+            );
+            assert!(
+                contrast_ratio(t.icon_accent, c.background) >= 3.0,
+                "muted icon accent must read against background"
+            );
+            assert!(
+                contrast_ratio(t.icon_on_open, c.primary_container) >= 3.0,
+                "open icon accent must read against primary-container"
+            );
+            assert!(t.shadow.a <= 128, "shadow stays soft/low-alpha");
+        }
     }
 }

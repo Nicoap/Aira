@@ -118,6 +118,17 @@ export global Theme {
     in-out property <color> palette-muted: #B2B2B9;
     in-out property <color> accent-gradient-start: #FDC5E2;
     in-out property <color> accent-gradient-end: #FBCCE5;
+    // Liquid volume vessel semantic tokens. Host-derived from the active theme palette
+    // (aira_core::theme::liquid_control_tokens) on every preset/custom colour change; defaults
+    // match Graphite so headless component runs render coherently before the host attaches.
+    in-out property <color> volume-card: #1B1A23;
+    in-out property <color> volume-vessel: #33313A;
+    in-out property <color> volume-liquid-top: #FDC5E2;
+    in-out property <color> volume-liquid-bottom: #CA9EBA;
+    in-out property <color> volume-meniscus: #1B1B1FE6;
+    in-out property <color> volume-icon-accent: #FDC5E2;
+    in-out property <color> volume-icon-on-open: #FDC5E2;
+    in-out property <color> volume-shadow: #00000059;
     in-out property <bool> dark: true;
     // True while a custom photo/GIF background is active behind the UI. Pages use the translucent
     // background variant so the image shows through without hurting text contrast.
@@ -193,6 +204,22 @@ export global MotionInput {
     // Authoritative state sync from AppWindow root properties:
     // playing, repeat-mode, shuffle-on, liked, disliked, now-track-id.
     callback state-changed(bool, string, bool, bool, bool, string);
+}
+
+// ---------------------------------------------------------------------------
+// Liquid volume vessel bridge (host-driven, see rust/crates/ui/src/liquid.rs).
+// The host owns LiquidSim and publishes SVG path data only while a popover is open and the
+// fluid is not settled; idle frames leave these properties untouched and the 16 ms clock stopped.
+// ---------------------------------------------------------------------------
+export global Liquid {
+    in-out property <string> fill-path: "";
+    in-out property <string> meniscus-path: "";
+    in-out property <float> display-level: 0.0;
+    in-out property <bool> animating: false;
+    // Current target volume changed (0..1) from the app root.
+    callback target-changed(float);
+    // True while either volume popover surface is visible.
+    callback visibility-changed(bool);
 }
 
 // ---------------------------------------------------------------------------
@@ -3767,6 +3794,8 @@ component SidePane inherits Rectangle {
     in property <int> lyrics-active: -1;
     in property <int> lyrics-time-ms: 0;
     in property <[CardItem]> queue-items;
+    in property <int> current-index: -1;
+    in property <int> queue-revision: 0;
     in property <string> current-id: "";
     in property <bool> current-liked: false;
     in property <string> title: "";
@@ -3884,10 +3913,41 @@ component SidePane inherits Rectangle {
         }
     }
 
-    // If the host replaces the queue while a drag is in flight, cancel cleanly.
+    // Queue auto-scroll bookkeeping: host updates current-index/revision when the playing track
+    // or queue order changes; queue-scroll-to-current() bumps a tick that the live ScrollView
+    // consumes after layout to centre the current row.
+    property <int> queue-auto-scroll-tick: 0;
+    public function queue-scroll-to-current() {
+        root.queue-auto-scroll-tick = root.queue-auto-scroll-tick + 1;
+    }
+    // If the host replaces the queue while a drag is in flight, cancel cleanly; on any queue
+    // update (when not actively dragging) re-centre the current row.
     changed queue-items => {
         if (root.queue-drag-index >= root.queue-items.length || root.queue-items.length == 0) {
             root.queue-drag-reset();
+        }
+        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
+            root.queue-scroll-to-current();
+        }
+    }
+    changed current-index => {
+        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
+            root.queue-scroll-to-current();
+        }
+    }
+    changed queue-revision => {
+        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
+            root.queue-scroll-to-current();
+        }
+    }
+    changed active => {
+        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
+            root.queue-scroll-to-current();
+        }
+    }
+    changed tab => {
+        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
+            root.queue-scroll-to-current();
         }
     }
 
@@ -4073,9 +4133,11 @@ component SidePane inherits Rectangle {
                     content-height: max(root.queue-items.length * root.queue-row-h, self.height);
                     mouse-drag-pan-enabled: false;
 
-                    Rectangle {
+                    queue-content := Rectangle {
                         property <length> scroll-y-watch: queue-scroll.content-y;
                         property <length> vp-h-watch: queue-scroll.height;
+                        property <int> auto-tick: root.queue-auto-scroll-tick;
+                        property <bool> auto-pending: true;
                         x: 0; y: 0;
                         width: 100%;
                         height: root.queue-items.length * root.queue-row-h;
@@ -4086,6 +4148,33 @@ component SidePane inherits Rectangle {
                         }
                         changed scroll-y-watch => { root.queue-scroll-y = self.scroll-y-watch; }
                         changed vp-h-watch => { root.queue-viewport-h = self.vp-h-watch; }
+                        changed auto-tick => { queue-content.auto-pending = true; }
+
+                        // Queue auto-scroll to the playing row (centred when possible, clamped at
+                        // edges). Runs once per open/tab-switch/track/queue change after layout;
+                        // never fights an active drag and never runs on idle ticks.
+                        Timer {
+                            interval: 16ms;
+                            running: queue-content.auto-pending;
+                            triggered => {
+                                queue-content.auto-pending = false;
+                                let idx = root.current-index;
+                                if (root.queue-drag-index < 0 && idx >= 0 && idx < root.queue-items.length) {
+                                    let vp = queue-scroll.height;
+                                    if (vp <= 0px) {
+                                        queue-content.auto-pending = true;
+                                    } else {
+                                        let content-h = max(root.queue-items.length * root.queue-row-h, vp);
+                                        let max-scroll = max(0px, content-h - vp);
+                                        let row-top = idx * root.queue-row-h;
+                                        let centered = row-top + root.queue-row-h / 2 - vp / 2;
+                                        let target = -clamp(0px, centered, max-scroll);
+                                        queue-scroll.content-y = target;
+                                        root.queue-scroll-y = target;
+                                    }
+                                }
+                            }
+                        }
 
                         // Coalesce pointer samples to one ghost/auto-scroll update per frame.
                         Timer {
@@ -4529,89 +4618,49 @@ component BackgroundPhoto inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// Vertical volume popover (user screenshot reference): translucent pill track with a white
-// level fill + thumb and round dark buttons beneath (volume down / mute / volume up).
-// Reusable across panels; host wires callback set-volume to the real player.
+// Liquid volume vessel: a 72x196 Material You card (radius 24, surface token, soft theme shadow,
+// no border) holding one clipped 36x156 vertical capsule vessel. The liquid fill is a single
+// Path generated by aira_ui::liquid (bottom-up meniscus wave pinned to the walls, closed to the
+// bottom, clipped by the rounded vessel) plus an optional matching thin meniscus highlight line.
+// No knob/thumb, no collars, no stacked outlines and no button row. Right-click toggles mute.
 // ---------------------------------------------------------------------------
-component VolumeRoundButton inherits Rectangle {
-    in property <string> glyph: "volume";
-    in property <string> label: "";
-    in property <bool> active: false;
-    callback clicked();
-    width: 30px; height: 30px;
-    border-radius: 15px;
-    background: ta.pressed
-        ? Theme.primary.with-alpha(0.24)
-        : (ta.has-hover ? Theme.on-surface.with-alpha(0.16) : Theme.surface-container-high.with-alpha(0.92));
-    border-width: 1px;
-    border-color: ta.has-hover ? Theme.outline.with-alpha(0.55) : Theme.outline-variant.with-alpha(0.45);
-    animate background { duration: 120ms; easing: ease-out; }
-    accessible-role: button;
-    accessible-label: root.label;
-    Icon {
-        name: root.glyph;
-        icon-size: 16px;
-        tint: root.active ? Theme.primary : Theme.on-surface-variant;
-        x: (parent.width - 16px) / 2;
-        y: (parent.height - 16px) / 2;
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                root.clicked();
-            }
-        }
-    }
-}
-
-// Clean Material-style vertical volume control: a rounded translucent pill rail with an
-// accent fill and circular thumb, plus three round buttons beneath (down / mute / up).
-// Left-click or wheel on the trigger opens this popover; right-click anywhere on the pill
-// (or on the trigger) toggles mute.
 component VolumePopover inherits Rectangle {
     in property <float> volume: 0.5;
-    in property <color> rail-color: Theme.on-surface.with-alpha(0.12);
-    in property <color> fill-color: Theme.primary;
-    in property <color> thumb-color: Theme.on-surface;
     in property <string> volume-label: @tr("Volume");
-    in property <string> mute-label: @tr("Mute");
-    in property <string> unmute-label: @tr("Unmute");
-    in property <string> down-label: @tr("Volume down");
-    in property <string> up-label: @tr("Volume up");
     callback set-volume(float);
 
+    // Last audible level survives mute (0.0) so right-click unmute restores it.
     property <float> last-vol: 0.5;
     property <float> level: max(0.0, min(1.0, root.volume));
     changed volume => {
         if (root.volume > 0.001) { root.last-vol = root.volume; }
     }
+    init => {
+        if (root.volume > 0.001) { root.last-vol = root.volume; }
+    }
     public function toggle-mute() {
-        if (root.volume > 0.001) {
+        if (root.level > 0.001) {
             root.set-volume(0.0);
         } else {
             root.set-volume(root.last-vol > 0.001 ? root.last-vol : 0.5);
         }
     }
 
-    // Layout constants (logical px): pill 40x176 at (28, 8); buttons row 3x30 at y=196.
-    width: 96px;
-    height: 234px;
-    // Compact floating card so underlying player text never bleeds through the rail.
-    border-radius: 24px;
-    background: Theme.surface-container-high.with-alpha(0.97);
-    border-width: 1px;
-    border-color: Theme.outline-variant.with-alpha(0.55);
-    drop-shadow-blur: 18px;
-    drop-shadow-offset-y: 6px;
-    drop-shadow-color: #00000080;
-    init => {
-        if (root.volume > 0.001) { root.last-vol = root.volume; }
-    }
+    // Geometry (logical px): card 72x196; vessel capsule 36x156 at (18, 20), radius 18.
+    property <length> vessel-x: 18px;
+    property <length> vessel-y: 20px;
+    property <length> vessel-w: 36px;
+    property <length> vessel-h: 156px;
 
-    // Absorb clicks on the popover body so only outside clicks reach the dismiss scrim;
-    // right-click on the body also toggles mute.
+    width: 72px;
+    height: 196px;
+    border-radius: 24px;
+    background: Theme.volume-card;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.volume-shadow;
+
+    // Absorb clicks on the card body; right-click anywhere on the card toggles mute.
     TouchArea {
         x: 0; y: 0; width: 100%; height: 100%;
         pointer-event(ev) => {
@@ -4621,132 +4670,168 @@ component VolumePopover inherits Rectangle {
         }
     }
 
-    // Vertical pill: translucent rounded rail, accent fill growing from the bottom, round thumb.
+    // Clipped liquid vessel: rounded capsule, theme vessel surface, no border/outline.
     Rectangle {
-        x: 28px; y: 8px;
-        width: 40px; height: 176px;
-        background: transparent;
+        x: root.vessel-x; y: root.vessel-y;
+        width: root.vessel-w; height: root.vessel-h;
+        border-radius: 18px;
+        background: Theme.volume-vessel;
+        clip: true;
 
-        Rectangle {
+        // Single filled liquid path (32-40 samples across the width, bottom-up, wave pinned
+        // to the walls). Empty string at 0% => nothing drawn; full capsule at 100%.
+        if Liquid.fill-path != "" : Path {
             x: 0; y: 0;
             width: 100%; height: 100%;
-            border-radius: 20px;
-            background: root.rail-color;
-            border-width: 1px;
-            border-color: Theme.outline-variant.with-alpha(0.45);
-            clip: true;
-            Rectangle {
-                visible: root.level > 0.001;
-                x: 0;
-                y: parent.height * (1.0 - root.level);
-                width: 100%;
-                height: parent.height * root.level;
-                border-radius: 20px;
-                background: @linear-gradient(180deg, Theme.accent-gradient-end 0%, Theme.accent-gradient-start 100%);
-            }
+            viewbox-width: 36; viewbox-height: 156;
+            commands: Liquid.fill-path;
+            fill: @linear-gradient(180deg, Theme.volume-liquid-top 0%, Theme.volume-liquid-bottom 100%);
+            stroke-width: 0px;
         }
-        Rectangle {
-            x: (parent.width - 18px) / 2;
-            y: max(0px, min(parent.height - 18px, parent.height * (1.0 - root.level) - 9px));
-            width: 18px; height: 18px;
-            border-radius: 9px;
-            background: root.thumb-color;
-            border-width: 2px;
-            border-color: root.fill-color;
-            drop-shadow-blur: 5px;
-            drop-shadow-offset-y: 1px;
-            drop-shadow-color: #55000000;
-        }
-        slider-ta := TouchArea {
-            x: -8px; y: 0;
-            width: 56px; height: 176px;
-            mouse-cursor: pointer;
-            accessible-role: slider;
-            accessible-label: root.volume-label;
-            accessible-value: "" + Math.round(root.level * 100) + "%";
-            moved => {
-                if (self.pressed) {
-                    root.set-volume(max(0.0, min(1.0, 1.0 - self.mouse-y / self.height)));
-                }
-            }
-            clicked => {
-                root.set-volume(max(0.0, min(1.0, 1.0 - self.mouse-y / self.height)));
-            }
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                    root.toggle-mute();
-                }
-            }
-            scroll-event(ev) => {
-                if (ev.delta-y < 0px) {
-                    root.set-volume(min(1.0, root.volume + 0.05));
-                    return accept;
-                }
-                if (ev.delta-y > 0px) {
-                    root.set-volume(max(0.0, root.volume - 0.05));
-                    return accept;
-                }
-                return reject;
-            }
+        // Thin meniscus highlight following exactly the same wave line (not a capsule outline).
+        if Liquid.meniscus-path != "" : Path {
+            x: 0; y: 0;
+            width: 100%; height: 100%;
+            viewbox-width: 36; viewbox-height: 156;
+            commands: Liquid.meniscus-path;
+            fill: transparent;
+            stroke: Theme.volume-meniscus;
+            stroke-width: 1.2px;
         }
     }
 
-    // Round buttons beneath the pill: volume down, mute/unmute, volume up.
-    HorizontalLayout {
-        x: 0; y: 196px;
-        width: 96px; height: 30px;
-        spacing: 3px;
-        alignment: center;
-        cross-axis-alignment: center;
-        VolumeRoundButton {
-            glyph: "volume-low";
-            label: root.down-label;
-            clicked => { root.set-volume(max(0.0, root.volume - 0.05)); }
+    // Track interaction: vertical mapping 1:1 over the full 156 dp vessel height.
+    slider-ta := TouchArea {
+        x: root.vessel-x - 6px; y: root.vessel-y;
+        width: root.vessel-w + 12px; height: root.vessel-h;
+        mouse-cursor: pointer;
+        accessible-role: slider;
+        accessible-label: root.volume-label;
+        accessible-value: "" + Math.round(root.level * 100) + "%";
+        moved => {
+            if (self.pressed) {
+                root.set-volume(max(0.0, min(1.0, 1.0 - self.mouse-y / self.height)));
+            }
         }
-        VolumeRoundButton {
-            glyph: root.level > 0.001 ? "volume-off" : "volume";
-            label: root.level > 0.001 ? root.mute-label : root.unmute-label;
-            active: root.level <= 0.001;
-            clicked => { root.toggle-mute(); }
+        clicked => {
+            root.set-volume(max(0.0, min(1.0, 1.0 - self.mouse-y / self.height)));
         }
-        VolumeRoundButton {
-            glyph: "volume";
-            label: root.up-label;
-            clicked => { root.set-volume(min(1.0, root.volume + 0.05)); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.toggle-mute();
+            }
+        }
+        scroll-event(ev) => {
+            if (ev.delta-y < 0px) {
+                root.set-volume(min(1.0, root.level + 0.05));
+                return accept;
+            }
+            if (ev.delta-y > 0px) {
+                root.set-volume(max(0.0, root.level - 0.05));
+                return accept;
+            }
+            return reject;
         }
     }
 }
 
+// Volume button: short click toggles mute/unmute, press-and-hold (~280 ms) or hover (~200 ms)
+// opens the liquid popover, wheel adjusts ±5%, right-click toggles mute without opening. The
+// muted/unmuted glyphs crossfade/scale over 180 ms using readable theme-derived accent tokens.
 component VolumeTrigger inherits Rectangle {
     in property <float> volume: 0.5;
     in property <bool> open: false;
     in property <length> size: 38px;
     in property <string> label: @tr("Volume");
-    callback clicked();
+    callback open-requested();
     callback toggle-mute();
     callback adjust-volume(float);
+
+    property <bool> hold-fired: false;
+    property <bool> hover-armed: true;
+    property <bool> hovered: ta.has-hover;
+    property <float> muted-t: root.volume <= 0.001 ? 1.0 : 0.0;
+    animate muted-t { duration: 180ms; easing: ease-out; }
+
     width: root.size; height: root.size;
     border-radius: root.size / 2;
     background: root.open ? Theme.primary-container : (ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent);
-    border-width: root.open ? 1px : 0px;
-    border-color: Theme.primary.with-alpha(0.6);
     animate background { duration: 140ms; easing: ease-out; }
     accessible-role: button;
     accessible-label: root.label;
-    Icon {
-        name: root.volume <= 0.001 ? "volume-off" : "volume";
-        icon-size: 21px;
-        tint: root.volume <= 0.001 ? Theme.primary : (root.open ? Theme.primary : Theme.on-surface);
-        x: (parent.width - 21px) / 2;
-        y: (parent.height - 21px) / 2;
+
+    // Press-and-hold opens the popover after 280 ms; releasing afterwards must not toggle mute.
+    hold-timer := Timer {
+        interval: 280ms;
+        running: ta.pressed && root.hovered && !root.hold-fired;
+        triggered => {
+            root.hold-fired = true;
+            root.hover-armed = false;
+            root.open-requested();
+        }
     }
+    // Hover opens the popover after 200 ms unless the pointer is pressed (hold path owns that).
+    hover-timer := Timer {
+        interval: 200ms;
+        running: root.hovered && root.hover-armed && !root.open && !ta.pressed;
+        triggered => {
+            root.hover-armed = false;
+            root.open-requested();
+        }
+    }
+    changed hovered => {
+        if (!root.hovered) {
+            root.hold-fired = false;
+            root.hover-armed = true;
+        }
+    }
+
+    // Unmuted glyph shrinks/fades out as mute progress grows (neutral on-surface-variant).
+    Rectangle {
+        x: (root.width - 21px) / 2; y: (root.height - 21px) / 2;
+        width: 21px; height: 21px;
+        background: transparent;
+        opacity: 1.0 - root.muted-t;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-scale: 1.0 - 0.28 * root.muted-t;
+        Icon {
+            name: "volume"; icon-size: 21px;
+            tint: root.open ? Theme.volume-icon-on-open : Theme.on-surface-variant;
+        }
+    }
+    // Muted glyph fades/scales in over the same 180 ms with the readable accent token.
+    Rectangle {
+        x: (root.width - 21px) / 2; y: (root.height - 21px) / 2;
+        width: 21px; height: 21px;
+        background: transparent;
+        opacity: root.muted-t;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-scale: 0.72 + 0.28 * root.muted-t;
+        Icon {
+            name: "volume-off"; icon-size: 21px;
+            tint: root.open ? Theme.volume-icon-on-open : Theme.volume-icon-accent;
+        }
+    }
+
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-        pointer-event(ev) => {
-            // Right-click = mute/unmute without opening the volume popover.
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+        clicked => {
+            if (!root.hold-fired) {
+                root.hover-armed = false;
                 root.toggle-mute();
+            }
+            root.hold-fired = false;
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                if (ev.button == PointerEventButton.left) {
+                    root.hold-fired = false;
+                } else if (ev.button == PointerEventButton.right) {
+                    // Right-click = mute/unmute without opening the popover or triggering hold.
+                    root.hold-fired = true;
+                    root.hover-armed = false;
+                    root.toggle-mute();
+                }
             }
         }
         scroll-event(ev) => {
@@ -4825,6 +4910,8 @@ component NowPlayingPanel inherits Rectangle {
     in property <int> lyrics-active: -1;
     in property <int> lyrics-time-ms: 0;
     in property <[CardItem]> queue-items;
+    in property <int> queue-current-index: -1;
+    in property <int> queue-revision: 0;
     in property <string> current-id: "";
     in property <bool> current-liked: false;
     in-out property <bool> endless-queue: false;
@@ -5205,6 +5292,8 @@ component NowPlayingPanel inherits Rectangle {
                     lyrics-seek(ms) => { root.lyrics-seek(ms); }
                     fullscreen-lyrics => { root.fullscreen-lyrics(); }
                     queue-items: root.queue-items;
+                    current-index: root.queue-current-index;
+                    queue-revision: root.queue-revision;
                     current-id: root.current-id;
                     current-liked: root.current-liked;
                     endless <=> root.endless-queue;
@@ -5503,8 +5592,8 @@ component NowPlayingPanel inherits Rectangle {
 
                 Rectangle { height: 8px; }
 
-                // Compact volume button: opens the anchored vertical pill popover (replaces the
-                // old horizontal volume slider; wheel over the button also adjusts the level).
+                // Volume trigger: short click toggles mute, hold/hover opens the liquid vessel
+                // popover; wheel over the button adjusts the level.
                 HorizontalLayout {
                     width: 100%;
                     alignment: start;
@@ -5513,7 +5602,7 @@ component NowPlayingPanel inherits Rectangle {
                     VolumeTrigger {
                         volume: root.volume;
                         open: root.volume-popover-open;
-                        clicked => { root.volume-popover-open = !root.volume-popover-open; }
+                        open-requested => { root.volume-popover-open = true; }
                         toggle-mute => { root.toggle-mute(); }
                         adjust-volume(delta) => {
                             root.set-volume(max(0.0, min(1.0, root.volume + delta)));
@@ -5551,6 +5640,8 @@ component NowPlayingPanel inherits Rectangle {
                     lyrics-seek(ms) => { root.lyrics-seek(ms); }
                     fullscreen-lyrics => { root.fullscreen-lyrics(); }
                     queue-items: root.queue-items;
+                    current-index: root.queue-current-index;
+                    queue-revision: root.queue-revision;
                     current-id: root.current-id;
                     current-liked: root.current-liked;
                     endless <=> root.endless-queue;
@@ -5600,9 +5691,9 @@ component NowPlayingPanel inherits Rectangle {
         }
     }
 
-    // Maximized volume popover: anchored above the compact volume trigger in the left column
-    // (trigger center x = 40 + 19 = 59; popover width 100 -> x = 9). A full-panel scrim closes
-    // it on any outside click; the host key handler closes it on Esc.
+    // Maximized liquid volume popover: 72x196 card anchored above the 38 dp volume trigger in
+    // the left column (trigger x = 40..78, center 59 -> card x = 23; trigger top = H-70, 8 px gap
+    // -> card bottom = H-78, y = H-274). Full-panel scrim closes on outside click; Esc closes.
     if !root.compact && root.volume-popover-open : Rectangle {
         x: 0; y: 0;
         width: 100%; height: 100%;
@@ -5613,8 +5704,8 @@ component NowPlayingPanel inherits Rectangle {
             clicked => { root.volume-popover-open = false; }
         }
         VolumePopover {
-            x: 11px;
-            y: root.height - 312px;
+            x: 23px;
+            y: root.height - 274px;
             volume: root.volume;
             set-volume(v) => { root.set-volume(v); }
         }
@@ -5844,7 +5935,7 @@ component MiniPlayerBar inherits Rectangle {
     callback wave-metrics(string, length, length);
     callback toggle-mini-player();
     callback open-playback-controls();
-    callback toggle-volume-popover();
+    callback open-volume-popover();
     callback toggle-mute();
 
     in property <bool> playback-modified: false;
@@ -6063,7 +6154,7 @@ component MiniPlayerBar inherits Rectangle {
                 size: 36px;
                 volume: root.volume;
                 open: root.volume-open;
-                clicked => { root.toggle-volume-popover(); }
+                open-requested => { root.open-volume-popover(); }
                 toggle-mute => { root.toggle-mute(); }
                 adjust-volume(delta) => {
                     root.set-volume(max(0.0, min(1.0, root.volume + delta)));
@@ -6687,6 +6778,15 @@ export component AppWindow inherits Window {
     in-out property <color> theme-palette-muted: #B2B2B9;
     in-out property <color> theme-accent-gradient-start: #FDC5E2;
     in-out property <color> theme-accent-gradient-end: #FBCCE5;
+    // Host-derived liquid volume tokens (see aira_core::theme::liquid_control_tokens).
+    in-out property <color> theme-volume-card: #1B1A23;
+    in-out property <color> theme-volume-vessel: #33313A;
+    in-out property <color> theme-volume-liquid-top: #FDC5E2;
+    in-out property <color> theme-volume-liquid-bottom: #CA9EBA;
+    in-out property <color> theme-volume-meniscus: #1B1B1FE6;
+    in-out property <color> theme-volume-icon-accent: #FDC5E2;
+    in-out property <color> theme-volume-icon-on-open: #FDC5E2;
+    in-out property <color> theme-volume-shadow: #00000059;
     in-out property <bool> theme-dark: true;
     in-out property <string> theme-preset: "graphite";
     in-out property <string> theme-primary-hex: "#FDC5E2";
@@ -6836,6 +6936,23 @@ export component AppWindow inherits Window {
     changed liked => { MotionInput.state-changed(root.is-playing, root.repeat-mode, root.shuffle-on, root.liked, root.disliked, root.now-track-id); }
     changed disliked => { MotionInput.state-changed(root.is-playing, root.repeat-mode, root.shuffle-on, root.liked, root.disliked, root.now-track-id); }
     changed now-track-id => { MotionInput.state-changed(root.is-playing, root.repeat-mode, root.shuffle-on, root.liked, root.disliked, root.now-track-id); }
+    // Liquid volume vessel sync: target changes drive the fluid solver; the host clock runs
+    // only while either popover surface is open and the liquid is not settled.
+    changed volume => { Liquid.target-changed(root.volume); }
+    changed volume-popover-open => {
+        if (root.volume-popover-open) {
+            root.mini-volume-open = false;
+            root.show-speed-sheet = false;
+        }
+        Liquid.visibility-changed(root.volume-popover-open || root.mini-volume-open);
+    }
+    changed mini-volume-open => {
+        if (root.mini-volume-open) {
+            root.volume-popover-open = false;
+            root.show-speed-sheet = false;
+        }
+        Liquid.visibility-changed(root.volume-popover-open || root.mini-volume-open);
+    }
 
     in property <[CardItem]> quick-items;
     in property <string> quick-title: @tr("Listen again");
@@ -6857,6 +6974,10 @@ export component AppWindow inherits Window {
     in property <[CardItem]> saved-tracks;
     in property <[CardItem]> library-downloaded;
     in property <[CardItem]> queue-items;
+    // Host-computed index of the playing row in queue-items (-1 when none) and a revision
+    // counter bumped on every queue refresh/reorder so SidePane can auto-scroll to it.
+    in-out property <int> queue-current-index: -1;
+    in-out property <int> queue-revision: 0;
 
     // ---- Additional UI state (host-settable) ----
     in-out property <string> home-greeting: @tr("Good evening");
@@ -7295,6 +7416,14 @@ export component AppWindow inherits Window {
     changed theme-palette-muted => { Theme.palette-muted = root.theme-palette-muted; }
     changed theme-accent-gradient-start => { Theme.accent-gradient-start = root.theme-accent-gradient-start; }
     changed theme-accent-gradient-end => { Theme.accent-gradient-end = root.theme-accent-gradient-end; }
+    changed theme-volume-card => { Theme.volume-card = root.theme-volume-card; }
+    changed theme-volume-vessel => { Theme.volume-vessel = root.theme-volume-vessel; }
+    changed theme-volume-liquid-top => { Theme.volume-liquid-top = root.theme-volume-liquid-top; }
+    changed theme-volume-liquid-bottom => { Theme.volume-liquid-bottom = root.theme-volume-liquid-bottom; }
+    changed theme-volume-meniscus => { Theme.volume-meniscus = root.theme-volume-meniscus; }
+    changed theme-volume-icon-accent => { Theme.volume-icon-accent = root.theme-volume-icon-accent; }
+    changed theme-volume-icon-on-open => { Theme.volume-icon-on-open = root.theme-volume-icon-on-open; }
+    changed theme-volume-shadow => { Theme.volume-shadow = root.theme-volume-shadow; }
 
     // Opens the HSV/HEX colour picker for a theme section. The host resolves the initial draft
     // (stored colour or the resolved "auto" secondary text) through color-dialog-init.
@@ -7418,6 +7547,14 @@ export component AppWindow inherits Window {
         Theme.palette-muted = root.theme-palette-muted;
         Theme.accent-gradient-start = root.theme-accent-gradient-start;
         Theme.accent-gradient-end = root.theme-accent-gradient-end;
+        Theme.volume-card = root.theme-volume-card;
+        Theme.volume-vessel = root.theme-volume-vessel;
+        Theme.volume-liquid-top = root.theme-volume-liquid-top;
+        Theme.volume-liquid-bottom = root.theme-volume-liquid-bottom;
+        Theme.volume-meniscus = root.theme-volume-meniscus;
+        Theme.volume-icon-accent = root.theme-volume-icon-accent;
+        Theme.volume-icon-on-open = root.theme-volume-icon-on-open;
+        Theme.volume-shadow = root.theme-volume-shadow;
         Theme.dark = root.theme-dark;
     }
 
@@ -10976,6 +11113,8 @@ export component AppWindow inherits Window {
                             lyrics-time-ms: root.lyrics-time-ms;
                             lyrics-seek(ms) => { root.lyrics-seek(ms); }
                             queue-items: root.queue-items;
+                            queue-current-index: root.queue-current-index;
+                            queue-revision: root.queue-revision;
                             current-id: root.now-track-id;
                             current-liked: root.liked;
                             endless-queue <=> root.endless-queue;
@@ -11060,16 +11199,17 @@ export component AppWindow inherits Window {
                 root.show-speed-sheet = !root.show-speed-sheet;
                 if (root.show-speed-sheet) { root.mini-volume-open = false; }
             }
-            toggle-volume-popover => {
-                root.mini-volume-open = !root.mini-volume-open;
-                if (root.mini-volume-open) { root.show-speed-sheet = false; }
+            open-volume-popover => {
+                root.mini-volume-open = true;
+                root.volume-popover-open = false;
+                root.show-speed-sheet = false;
             }
         }
     }
 
-    // Bottom MiniPlayerBar vertical volume popover: anchored above the compact volume button
-    // (button center = window width - 72 px -> popover x = width - 122 px, bottom 10 px above
-    // the 84 px bar). Full-window scrim dismisses on outside click; Esc handled by keys-scope.
+    // Bottom MiniPlayerBar liquid volume popover: 72x196 card anchored above the 36 dp volume
+    // trigger (trigger center x = W-72, top = H-60 -> card x = W-108; 8 px gap -> card bottom =
+    // H-68, y = H-264). Full-window scrim dismisses on outside click; Esc handled by keys-scope.
     if root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen && root.mini-volume-open : Rectangle {
         x: 0; y: 0;
         width: 100%; height: 100%;
@@ -11080,8 +11220,8 @@ export component AppWindow inherits Window {
             clicked => { root.mini-volume-open = false; }
         }
         VolumePopover {
-            x: root.width - 120px;
-            y: root.height - 302px;
+            x: root.width - 108px;
+            y: root.height - 264px;
             volume: root.volume;
             set-volume(v) => { root.set-volume(v); }
         }
@@ -11185,6 +11325,8 @@ export component AppWindow inherits Window {
             lyrics-time-ms: root.lyrics-time-ms;
             lyrics-seek(ms) => { root.lyrics-seek(ms); }
             queue-items: root.queue-items;
+            queue-current-index: root.queue-current-index;
+            queue-revision: root.queue-revision;
             current-id: root.now-track-id;
             current-liked: root.liked;
             endless-queue <=> root.endless-queue;

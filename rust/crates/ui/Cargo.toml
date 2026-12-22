@@ -11,4 +11,5 @@ slint.workspace = true
 slint-build.workspace = true
 
 [dev-dependencies]
+aira-core = { path = "../core" }
 i-slint-backend-testing = { version = "1.19.1", features = ["renderer-skia"] }
