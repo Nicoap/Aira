@@ -399,9 +399,9 @@ pub const UNLIKE_KICK: f32 = -1.8;
 pub const DISLIKE_STIFFNESS: f32 = 420.0;
 pub const DISLIKE_DAMPING: f32 = 26.0;
 pub const DISLIKE_START_SCALE: f32 = 0.88;
-/// Like feedback: briefly tuck the dislike button away, hold, then let it return.
+/// Liked-state rule: tuck the dislike button away when the current track is liked and keep it
+/// hidden for as long as the like stays; bringing the like back restores the button.
 pub const DISLIKE_HIDE_OUT_SECS: f32 = 0.18;
-pub const DISLIKE_HIDE_HOLD_SECS: f32 = 0.16;
 pub const DISLIKE_HIDE_IN_SECS: f32 = 0.24;
 /// Micro-jiggle around the slash crossing: under-damped oscillator around 0.
 pub const JIGGLE_STIFFNESS: f32 = 1400.0;
@@ -508,7 +508,8 @@ pub struct MotionFrame {
     /// Micro-jiggle offset in px (damped oscillation around 0).
     pub dislike_jiggle: f32,
     pub dislike_color: f32,
-    /// Temporary like-feedback hide progress for the dislike button (`0` visible .. `1` tucked away).
+    /// Liked-state hide progress for the dislike button (`0` visible .. `1` hidden); stays `1`
+    /// for as long as the track is liked and animates back to `0` after unlike.
     pub dislike_hide: f32,
     pub repeat_accent: f32,
     pub repeat_scale: f32,
@@ -534,7 +535,7 @@ impl Default for MotionFrame {
             like_color: 0.0,
             like_burst: -1.0,
             dislike_scale: 1.0,
-            dislike_slash: 0.0,
+            dislike_slash: 1.0,
             dislike_jiggle: 0.0,
             dislike_color: 0.0,
             dislike_hide: 0.0,
@@ -570,13 +571,9 @@ pub struct MotionEngine {
     like_burst: Burst,
     like_peak_armed: bool,
     dislike_scale: Spring,
-    dislike_slash: Progress,
     dislike_jiggle: Spring,
     dislike_color: Progress,
-    dislike_crossed: bool,
-    /// 0 idle, 1 tucking out, 2 holding hidden, 3 returning.
-    dislike_hide_phase: u8,
-    dislike_hide_t: f32,
+    dislike_hide: Progress,
     repeat_accent: Progress,
     repeat_impulse: Spring,
     repeat_badge: Spring,
@@ -605,12 +602,9 @@ impl MotionEngine {
             like_burst: Burst::new(),
             like_peak_armed: false,
             dislike_scale: Spring::new(1.0, DISLIKE_STIFFNESS, DISLIKE_DAMPING),
-            dislike_slash: Progress::new(SLASH_DRAW_SECS, SLASH_RETRACT_SECS),
             dislike_jiggle: Spring::new(0.0, JIGGLE_STIFFNESS, JIGGLE_DAMPING),
             dislike_color: Progress::new(REACTION_COLOR_SECS, REACTION_COLOR_SECS),
-            dislike_crossed: false,
-            dislike_hide_phase: 0,
-            dislike_hide_t: 0.0,
+            dislike_hide: Progress::new(DISLIKE_HIDE_OUT_SECS, DISLIKE_HIDE_IN_SECS),
             repeat_accent: Progress::new(REPEAT_FADE_SECS, REPEAT_FADE_SECS),
             repeat_impulse: Spring::new(1.0, IMPULSE_STIFFNESS, IMPULSE_DAMPING),
             repeat_badge: Spring::new(0.0, BADGE_STIFFNESS, BADGE_DAMPING),
@@ -658,10 +652,9 @@ impl MotionEngine {
             || !self.like_pop.is_settled()
             || self.like_color.is_active()
             || !self.dislike_scale.is_settled()
-            || self.dislike_slash.is_active()
             || !self.dislike_jiggle.is_settled()
             || self.dislike_color.is_active()
-            || self.dislike_hide_phase != 0
+            || self.dislike_hide.is_active()
             || self.repeat_accent.is_active()
             || !self.repeat_impulse.is_settled()
             || !self.repeat_badge.is_settled()
@@ -677,12 +670,9 @@ impl MotionEngine {
         self.like_burst.cancel();
         self.like_peak_armed = false;
         self.dislike_scale.snap(1.0);
-        self.dislike_slash.snap(if s.disliked { 1.0 } else { 0.0 });
         self.dislike_jiggle.snap(0.0);
         self.dislike_color.snap(s.dislike_color_target());
-        self.dislike_crossed = false;
-        self.dislike_hide_phase = 0;
-        self.dislike_hide_t = 0.0;
+        self.dislike_hide.snap(if s.liked { 1.0 } else { 0.0 });
         self.repeat_accent.snap(s.repeat_accent_target());
         self.repeat_impulse.snap(1.0);
         self.repeat_badge.snap(s.repeat_badge_target());
@@ -713,14 +703,11 @@ impl MotionEngine {
             self.like_color.snap(next.like_color_target());
             self.dislike_scale.snap(1.0);
             self.dislike_jiggle.snap(0.0);
-            self.dislike_slash
-                .snap(if next.disliked { 1.0 } else { 0.0 });
             self.dislike_color.snap(next.dislike_color_target());
-            self.dislike_crossed = false;
-            self.dislike_hide_phase = 0;
-            self.dislike_hide_t = 0.0;
+            self.dislike_hide.snap(if next.liked { 1.0 } else { 0.0 });
         } else {
-            // Like / unlike.
+            // Like / unlike: a liked track hides the dislike button for as long as it stays
+            // liked; unliking brings it back smoothly.
             if next.liked != prev.liked {
                 if next.liked {
                     self.like_color.retarget(1.0);
@@ -728,37 +715,28 @@ impl MotionEngine {
                     self.like_pop.target = 1.0;
                     self.like_pop.velocity = LIKE_KICK;
                     self.like_peak_armed = true;
-                    // Tuck the dislike button away for the reaction beat, then bring it back.
-                    if !next.disliked {
-                        self.dislike_hide_phase = 1;
-                        self.dislike_hide_t = 0.0;
-                    }
+                    self.dislike_hide.retarget(1.0);
                 } else {
                     self.like_color.retarget(0.0);
                     self.like_burst.cancel();
                     self.like_peak_armed = false;
                     self.like_pop.impulse(UNLIKE_KICK);
-                    self.dislike_hide_phase = 0;
-                    self.dislike_hide_t = 0.0;
+                    self.dislike_hide.retarget(0.0);
                 }
             }
-            // Dislike / remove dislike.
+            // Dislike / remove dislike. The crossed-out heart stays visible in both states; the
+            // dislike colour/compression/jiggle feedback plays independently from the liked hide.
             if next.disliked != prev.disliked {
-                self.dislike_hide_phase = 0;
-                self.dislike_hide_t = 0.0;
                 if next.disliked {
                     self.dislike_scale.value = DISLIKE_START_SCALE;
                     self.dislike_scale.target = 1.0;
                     self.dislike_scale.velocity = 0.0;
-                    self.dislike_slash.retarget(1.0);
                     self.dislike_color.retarget(1.0);
                     self.dislike_jiggle.snap(0.0);
-                    self.dislike_crossed = false;
+                    self.dislike_jiggle.impulse(JIGGLE_KICK);
                 } else {
-                    self.dislike_slash.retarget(0.0);
                     self.dislike_color.retarget(0.0);
                     self.dislike_jiggle.snap(0.0);
-                    self.dislike_crossed = false;
                 }
             }
         }
@@ -848,36 +826,8 @@ impl MotionEngine {
         self.like_burst.step(dt);
         self.dislike_scale.step(dt);
         self.dislike_color.step(dt);
-        self.dislike_slash.step(dt);
-        if !self.dislike_crossed
-            && self.dislike_slash.target >= 0.5
-            && self.dislike_slash.value >= SLASH_CROSSING
-        {
-            self.dislike_crossed = true;
-            self.dislike_jiggle.impulse(JIGGLE_KICK);
-        }
-        if self.dislike_slash.value < SLASH_CROSSING {
-            self.dislike_crossed = false;
-        }
         self.dislike_jiggle.step(dt);
-        if self.dislike_hide_phase != 0 {
-            self.dislike_hide_t += dt;
-            match self.dislike_hide_phase {
-                1 if self.dislike_hide_t >= DISLIKE_HIDE_OUT_SECS => {
-                    self.dislike_hide_phase = 2;
-                    self.dislike_hide_t = 0.0;
-                }
-                2 if self.dislike_hide_t >= DISLIKE_HIDE_HOLD_SECS => {
-                    self.dislike_hide_phase = 3;
-                    self.dislike_hide_t = 0.0;
-                }
-                3 if self.dislike_hide_t >= DISLIKE_HIDE_IN_SECS => {
-                    self.dislike_hide_phase = 0;
-                    self.dislike_hide_t = 0.0;
-                }
-                _ => {}
-            }
-        }
+        self.dislike_hide.step(dt);
         self.repeat_accent.step(dt);
         self.repeat_impulse.step(dt);
         self.repeat_badge.step(dt);
@@ -927,14 +877,15 @@ impl MotionEngine {
             like_color: self.like_color.value.clamp(0.0, 1.0),
             like_burst: self.like_burst.output(),
             dislike_scale: self.dislike_scale.value,
-            dislike_slash: self.dislike_slash.value.clamp(0.0, 1.0),
+            // The dislike button always renders the crossed-out heart glyph; this scalar stays
+            // at 1.0 for hosts/tests that inspect the shared motion frame.
+            dislike_slash: 1.0,
             dislike_jiggle: self.dislike_jiggle.value,
             dislike_color: self.dislike_color.value.clamp(0.0, 1.0),
-            dislike_hide: match self.dislike_hide_phase {
-                1 => emphasized((self.dislike_hide_t / DISLIKE_HIDE_OUT_SECS).clamp(0.0, 1.0)),
-                2 => 1.0,
-                3 => 1.0 - standard((self.dislike_hide_t / DISLIKE_HIDE_IN_SECS).clamp(0.0, 1.0)),
-                _ => 0.0,
+            dislike_hide: if self.dislike_hide.target >= 0.5 {
+                emphasized(self.dislike_hide.value.clamp(0.0, 1.0))
+            } else {
+                1.0 - standard((1.0 - self.dislike_hide.value).clamp(0.0, 1.0))
             },
             repeat_accent: self.repeat_accent.value.clamp(0.0, 1.0),
             repeat_scale: self.repeat_impulse.value,
@@ -1567,18 +1518,23 @@ mod tests {
         );
         assert_eq!(f.like_color, 1.0);
         assert_eq!(f.like_burst, -1.0, "no particles on track switch");
+        assert_eq!(
+            f.dislike_hide, 1.0,
+            "a liked track adopts the hidden dislike button without animating"
+        );
         assert!(
             !e.is_active(),
             "track switch with no playing change must stay idle"
         );
 
-        // Track switch to a disliked track snaps the slash in without jiggle.
+        // Track switch to a disliked track restores the crossed-out dislike button at rest.
         let mut s2 = s.clone();
         s2.track_id = "track-3".into();
         s2.liked = false;
         s2.disliked = true;
         e.sync(s2);
         let f = e.frame();
+        assert_eq!(f.dislike_hide, 0.0);
         assert_eq!(f.dislike_slash, 1.0);
         assert_eq!(f.dislike_color, 1.0);
         assert_eq!(f.like_color, 0.0);
@@ -1588,9 +1544,18 @@ mod tests {
     // ---- Dislike ----
 
     #[test]
-    fn dislike_compresses_draws_slash_jiggles_at_crossing_and_settles() {
+    fn crossed_dislike_glyph_shows_at_rest_and_dislike_animates_color_scale_and_jiggle() {
         let mut e = MotionEngine::new();
         e.sync(state(false, RepeatMode::Off, false, false, false));
+        let rest = e.frame();
+        assert_eq!(
+            rest.dislike_slash, 1.0,
+            "normal state keeps the crossed-out heart glyph"
+        );
+        assert_eq!(rest.dislike_hide, 0.0);
+        assert_eq!(rest.dislike_color, 0.0);
+        assert!(!e.is_active());
+
         let mut s = e.state().clone();
         s.disliked = true;
         e.sync(s);
@@ -1599,37 +1564,29 @@ mod tests {
             (f0.dislike_scale - DISLIKE_START_SCALE).abs() < 1e-6,
             "compress to 0.88"
         );
-        assert_eq!(f0.dislike_slash, 0.0);
+        assert_eq!(
+            f0.dislike_slash, 1.0,
+            "crossed heart stays visible while disliked"
+        );
         assert_eq!(f0.dislike_jiggle, 0.0);
 
         let dt = 1.0 / 60.0;
-        let mut slash_cross_tick = None;
         let mut max_jiggle = 0.0_f32;
         let mut min_scale = f32::INFINITY;
-        let mut max_slash_seen = 0.0_f32;
         let mut ticks = 0;
         while e.is_active() && ticks < 180 {
             e.tick(dt);
             let f = e.frame();
+            assert_eq!(f.dislike_slash, 1.0);
             max_jiggle = max_jiggle.max(f.dislike_jiggle.abs());
             min_scale = min_scale.min(f.dislike_scale);
-            max_slash_seen = max_slash_seen.max(f.dislike_slash);
-            if slash_cross_tick.is_none() && f.dislike_slash >= SLASH_CROSSING {
-                slash_cross_tick = Some(ticks);
-            }
             ticks += 1;
         }
-        let cross = slash_cross_tick.expect("slash must cross 55%");
-        assert!(
-            cross >= 5 && cross <= 8,
-            "slash draws ~200ms, crossing at tick {cross}"
-        );
         assert!(
             max_jiggle > 0.15 && max_jiggle < 3.0,
             "micro-jiggle amplitude {max_jiggle}px"
         );
         assert!(min_scale >= 0.87, "compression floor {min_scale}");
-        assert!((max_slash_seen - 1.0).abs() < 1e-3, "slash fully drawn");
         let f = e.frame();
         assert_eq!(f.dislike_slash, 1.0);
         assert_eq!(f.dislike_color, 1.0);
@@ -1643,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_dislike_retracts_slash_in_about_150ms() {
+    fn removing_dislike_keeps_crossed_heart_and_fades_color_without_jiggle() {
         let mut e = MotionEngine::new();
         e.sync(state(false, RepeatMode::Off, false, false, true));
         assert_eq!(e.frame().dislike_slash, 1.0);
@@ -1651,26 +1608,24 @@ mod tests {
         s.disliked = false;
         e.sync(s);
         let dt = 1.0 / 60.0;
-        let mut retract_ticks = None;
         let mut jiggle = 0.0_f32;
-        for tick in 1..=60 {
+        let mut ticks = 0;
+        while e.is_active() && ticks < 120 {
             e.tick(dt);
             let f = e.frame();
+            assert_eq!(
+                f.dislike_slash, 1.0,
+                "crossed heart remains in normal state"
+            );
             jiggle = jiggle.max(f.dislike_jiggle.abs());
-            if f.dislike_slash == 0.0 && retract_ticks.is_none() {
-                retract_ticks = Some(tick);
-            }
+            ticks += 1;
         }
-        let rt = retract_ticks.expect("slash must retract");
-        assert!(
-            rt >= 8 && rt <= 10,
-            "retract should take ~150ms (9 ticks), took {rt}"
-        );
         assert_eq!(jiggle, 0.0, "no jiggle when removing dislike");
         let f = e.frame();
-        assert_eq!(f.dislike_slash, 0.0);
-        assert_eq!(f.dislike_color, 0.0);
-        assert_eq!(f.dislike_scale, 1.0);
+        assert_eq!(f.dislike_slash, 1.0);
+        assert!(f.dislike_hide.abs() < 1e-4);
+        assert!(f.dislike_color.abs() < 1e-4);
+        assert!((f.dislike_scale - 1.0).abs() < 1e-4);
         assert!(!e.is_active());
     }
 
@@ -2026,68 +1981,111 @@ mod tests {
     }
 
     #[test]
-    fn like_tucks_dislike_away_then_returns_it_and_dislike_stays_usable() {
+    fn liked_track_hides_dislike_until_unlike_then_returns_it() {
         let mut e = MotionEngine::new();
         let mut s = ControlState::default();
         s.track_id = "t1".into();
         e.sync(s.clone());
         assert_eq!(e.frame().dislike_hide, 0.0, "idle at rest");
-        // Like: dislike hides (0 -> 1), holds, then returns (1 -> 0) and the engine settles.
+        assert_eq!(e.frame().dislike_slash, 1.0, "normal state is crossed out");
+
+        // Like: dislike tucks away (0 -> 1) and must stay hidden while the track is liked.
         s.liked = true;
         e.sync(s.clone());
         assert!(e.is_active(), "like feedback keeps the clock running");
         let mut peak = 0.0f32;
-        let mut saw_hold = false;
-        let mut returned_after_hold = false;
-        let total_ticks = 80; // 80 * 16 ms = 1.28 s
-        for i in 0..total_ticks {
+        let mut hide_ticks = 0usize;
+        for _ in 0..120 {
+            // 120 * 16 ms = 1.92 s, far longer than the old temporary beat.
             e.tick(16.0 / 1000.0);
             let h = e.frame().dislike_hide;
             assert!((0.0..=1.0).contains(&h), "hide progress bounded: {h}");
             peak = peak.max(h);
-            if h >= 0.999 {
-                saw_hold = true;
-            }
-            if saw_hold && h <= 0.001 && i > 10 {
-                returned_after_hold = true;
+            hide_ticks += 1;
+            if hide_ticks > 24 {
+                assert!(
+                    h >= 0.999,
+                    "hidden dislike remains fully hidden while liked, got {h}"
+                );
             }
         }
         assert!(peak >= 0.999, "dislike must fully tuck away, peak {peak}");
-        assert!(saw_hold, "dislike holds hidden for a beat");
-        assert!(returned_after_hold, "dislike comes back after hiding");
-        assert_eq!(e.frame().dislike_hide, 0.0);
-        assert!(!e.is_active(), "motion settles back to idle");
+        assert!((e.frame().dislike_hide - 1.0).abs() < 1e-3);
+        assert!(
+            !e.is_active(),
+            "engine settles while the dislike button stays hidden"
+        );
+        assert_eq!(e.frame().dislike_slash, 1.0);
 
-        // Disliking a liked track cancels the tuck; the disliked state remains selectable.
+        // Unlike: the dislike button animates back in (1 -> 0) and stays usable.
         s.liked = false;
         e.sync(s.clone());
-        s.liked = true;
-        e.sync(s.clone());
-        e.tick(0.05);
-        assert!(e.frame().dislike_hide > 0.01);
+        assert!(e.is_active(), "unlike starts the restore animation");
+        let mut prev = e.frame().dislike_hide;
+        let mut returned = false;
+        for _ in 0..60 {
+            e.tick(16.0 / 1000.0);
+            let h = e.frame().dislike_hide;
+            assert!(h <= prev + 1e-4, "return is monotonic: {h} after {prev}");
+            prev = h;
+            if h <= 0.001 {
+                returned = true;
+                break;
+            }
+        }
+        assert!(returned, "dislike returns after unlike");
+        assert!(e.frame().dislike_hide.abs() < 1e-4);
+        assert_eq!(e.frame().dislike_slash, 1.0);
+        settle(&mut e, 2.0);
+        assert!(
+            !e.is_active(),
+            "motion settles back to idle after unlike feedback"
+        );
+
+        // Disliking an unliked track keeps the crossed heart visible and never hides it.
         s.liked = false;
         s.disliked = true;
         e.sync(s.clone());
-        assert_eq!(
-            e.frame().dislike_hide,
-            0.0,
-            "active dislike is never hidden"
-        );
+        assert_eq!(e.frame().dislike_hide, 0.0);
+        assert_eq!(e.frame().dislike_slash, 1.0);
         for _ in 0..80 {
             e.tick(16.0 / 1000.0);
         }
         assert_eq!(e.frame().dislike_hide, 0.0);
-        assert!((e.frame().dislike_slash - 1.0).abs() < 1e-3);
+        assert_eq!(e.frame().dislike_slash, 1.0);
+        assert!((e.frame().dislike_color - 1.0).abs() < 1e-3);
 
-        // Track changes and reduced motion never trigger the hide animation.
+        // Liking then immediately switching to disliked state brings the button back smoothly.
+        s.disliked = false;
+        s.liked = true;
+        e.sync(s.clone());
+        for _ in 0..16 {
+            e.tick(16.0 / 1000.0);
+        }
+        assert!(e.frame().dislike_hide > 0.5, "tuck is in flight");
+        s.liked = false;
+        s.disliked = true;
+        e.sync(s.clone());
+        settle(&mut e, 2.0);
+        assert_eq!(e.frame().dislike_hide, 0.0, "active dislike is visible");
+        assert_eq!(e.frame().dislike_slash, 1.0);
+
+        // Reduced motion snaps to hidden while liked and back to visible after unlike.
         let mut reduced = MotionEngine::new();
         reduced.set_reduced_motion(true);
         let mut r = ControlState::default();
         r.track_id = "a".into();
         reduced.sync(r.clone());
+        assert_eq!(reduced.frame().dislike_hide, 0.0);
         r.liked = true;
         reduced.sync(r.clone());
-        reduced.tick(0.05);
+        assert_eq!(
+            reduced.frame().dislike_hide,
+            1.0,
+            "reduced motion hides dislike instantly on a liked track"
+        );
+        r.liked = false;
+        reduced.sync(r.clone());
         assert_eq!(reduced.frame().dislike_hide, 0.0);
     }
 }

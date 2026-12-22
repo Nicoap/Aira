@@ -1027,6 +1027,32 @@ mod tests {
         assert_eq!(prune_auto_backups(&dir.join("missing"), 3).unwrap(), 0);
     }
 
+    #[test]
+    fn backup_restore_preserves_panel_opacity_settings() {
+        let dir = TestDir::new("panel-opacity");
+        let source = Store::open(&dir.join("source.db")).unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        settings.appearance.navigation_rail_opacity = 0.42;
+        settings.appearance.mini_player_bar_opacity = 0.58;
+        settings.appearance.now_playing_pane_opacity = 0.76;
+        settings.save(&source).unwrap();
+
+        let backup_path = dir.join("panel-opacity-backup.json");
+        create_backup(&source, &backup_path).unwrap();
+        drop(source);
+
+        let mut target = Store::open(&dir.join("target.db")).unwrap();
+        let restore = restore_backup(&mut target, &backup_path).unwrap();
+        assert!(restore.settings_restored);
+        let raw = target
+            .get_setting(crate::settings::SETTINGS_JSON_KEY)
+            .expect("restored settings_json");
+        let restored = crate::settings::AppSettings::from_json(&raw).unwrap();
+        assert!((restored.appearance.navigation_rail_opacity - 0.42).abs() < 1e-6);
+        assert!((restored.appearance.mini_player_bar_opacity - 0.58).abs() < 1e-6);
+        assert!((restored.appearance.now_playing_pane_opacity - 0.76).abs() < 1e-6);
+    }
+
     fn seed_store(store: &Store) {
         store
             .set_setting(

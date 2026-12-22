@@ -408,7 +408,21 @@ pub struct AppearanceSettings {
     pub background_mirror_x: bool,
     /// Mirror the background image top-to-bottom (default `false`).
     pub background_mirror_y: bool,
+    /// Left navigation rail background opacity (`0.30..=1.0`, default `1.0`).
+    /// Rust desktop extension: panel backgrounds stay readable at the minimum while letting the
+    /// theme background or custom photo/GIF show through.
+    pub navigation_rail_opacity: f32,
+    /// Bottom MiniPlayerBar background opacity (`0.30..=1.0`, default `1.0`).
+    pub mini_player_bar_opacity: f32,
+    /// Right Lyrics/Queue/Description side pane background opacity in maximized Now Playing
+    /// (`0.30..=1.0`, default `1.0`).
+    pub now_playing_pane_opacity: f32,
 }
+
+/// Lowest selectable opacity for the translucent application panels (30%).
+pub const PANEL_OPACITY_MIN: f32 = 0.30;
+/// Default opacity for every panel before the user tunes it (100%).
+pub const PANEL_OPACITY_DEFAULT: f32 = 1.0;
 
 impl Default for AppearanceSettings {
     fn default() -> Self {
@@ -434,6 +448,9 @@ impl Default for AppearanceSettings {
             background_offset_y: 0.0,
             background_mirror_x: false,
             background_mirror_y: false,
+            navigation_rail_opacity: PANEL_OPACITY_DEFAULT,
+            mini_player_bar_opacity: PANEL_OPACITY_DEFAULT,
+            now_playing_pane_opacity: PANEL_OPACITY_DEFAULT,
         }
     }
 }
@@ -466,6 +483,39 @@ impl AppearanceSettings {
             self.background_offset_y = 0.0;
         }
         self.background_offset_y = self.background_offset_y.clamp(-1.0, 1.0);
+        self.clamp_panel_opacities_in_place();
+    }
+
+    /// Heal and clamp the three translucent-panel opacity values (30%..100%).
+    pub fn clamp_panel_opacities_in_place(&mut self) {
+        for value in [
+            &mut self.navigation_rail_opacity,
+            &mut self.mini_player_bar_opacity,
+            &mut self.now_playing_pane_opacity,
+        ] {
+            if !value.is_finite() {
+                *value = PANEL_OPACITY_DEFAULT;
+            }
+            *value = value.clamp(PANEL_OPACITY_MIN, PANEL_OPACITY_DEFAULT);
+        }
+    }
+
+    /// Apply a normalized (`0.0..=1.0`) panel-opacity slider value. Returns `false` for an unknown
+    /// control or a non-finite value so the host can ignore malformed UI callbacks.
+    pub fn apply_panel_opacity_slider(&mut self, control: &str, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+        let v = normalized.clamp(0.0, 1.0);
+        let opacity = PANEL_OPACITY_MIN + v * (PANEL_OPACITY_DEFAULT - PANEL_OPACITY_MIN);
+        match control {
+            "navigation-rail" => self.navigation_rail_opacity = opacity,
+            "mini-player-bar" => self.mini_player_bar_opacity = opacity,
+            "now-playing-pane" => self.now_playing_pane_opacity = opacity,
+            _ => return false,
+        }
+        self.clamp_panel_opacities_in_place();
+        true
     }
 
     /// Apply a normalized (`0.0..=1.0`) custom background slider value. Returns `false` for an
@@ -1917,6 +1967,9 @@ impl AppSettings {
         self.appearance.background_offset_y = defaults.background_offset_y;
         self.appearance.background_mirror_x = defaults.background_mirror_x;
         self.appearance.background_mirror_y = defaults.background_mirror_y;
+        self.appearance.navigation_rail_opacity = defaults.navigation_rail_opacity;
+        self.appearance.mini_player_bar_opacity = defaults.mini_player_bar_opacity;
+        self.appearance.now_playing_pane_opacity = defaults.now_playing_pane_opacity;
         self.desktop.mini_player.theme_enabled = false;
         self.desktop.mini_player.background_color = "auto".to_string();
         self.desktop.mini_player.accent_color = "auto".to_string();
@@ -2801,6 +2854,74 @@ mod tests {
         assert!(!a.apply_background_slider("offset-x", f32::INFINITY));
         assert!(!a.apply_background_slider("unknown", 0.5));
         assert_eq!(a.background_scale, 3.0);
+    }
+
+    #[test]
+    fn panel_opacity_defaults_clamp_slide_roundtrip_reset_and_old_json() {
+        let d = AppearanceSettings::default();
+        assert_eq!(d.navigation_rail_opacity, 1.0);
+        assert_eq!(d.mini_player_bar_opacity, 1.0);
+        assert_eq!(d.now_playing_pane_opacity, 1.0);
+
+        // Settings JSON written before the panel opacity fields existed keeps 100% panels.
+        let old = r##"{"appearance":{"background_color":"#112233"}}"##;
+        let old_parsed = AppSettings::from_json(old).unwrap();
+        assert_eq!(old_parsed.appearance.navigation_rail_opacity, 1.0);
+        assert_eq!(old_parsed.appearance.mini_player_bar_opacity, 1.0);
+        assert_eq!(old_parsed.appearance.now_playing_pane_opacity, 1.0);
+
+        // Slider mapping: normalized 0 -> 30%, 1 -> 100%, 0.5 -> 65%.
+        let mut a = AppearanceSettings::default();
+        assert!(a.apply_panel_opacity_slider("navigation-rail", 0.0));
+        assert_eq!(a.navigation_rail_opacity, PANEL_OPACITY_MIN);
+        assert!(a.apply_panel_opacity_slider("mini-player-bar", 1.0));
+        assert_eq!(a.mini_player_bar_opacity, 1.0);
+        assert!(a.apply_panel_opacity_slider("now-playing-pane", 0.5));
+        assert!((a.now_playing_pane_opacity - 0.65).abs() < 1e-6);
+        // Out-of-range values clamp; non-finite and unknown controls are rejected.
+        assert!(a.apply_panel_opacity_slider("navigation-rail", 7.0));
+        assert_eq!(a.navigation_rail_opacity, 1.0);
+        assert!(a.apply_panel_opacity_slider("mini-player-bar", -3.0));
+        assert_eq!(a.mini_player_bar_opacity, PANEL_OPACITY_MIN);
+        assert!(!a.apply_panel_opacity_slider("mini-player-bar", f32::NAN));
+        assert!(!a.apply_panel_opacity_slider("now-playing-pane", f32::INFINITY));
+        assert!(!a.apply_panel_opacity_slider("unknown", 0.5));
+
+        // Hand-edited JSON values heal to the supported 30%..100% range.
+        let mut s = AppSettings::default();
+        s.appearance.navigation_rail_opacity = 0.02;
+        s.appearance.mini_player_bar_opacity = 9.0;
+        s.appearance.now_playing_pane_opacity = f32::NAN;
+        let json = s.to_json().unwrap();
+        let parsed = AppSettings::from_json(&json).unwrap();
+        assert_eq!(parsed.appearance.navigation_rail_opacity, PANEL_OPACITY_MIN);
+        assert_eq!(parsed.appearance.mini_player_bar_opacity, 1.0);
+        assert_eq!(parsed.appearance.now_playing_pane_opacity, 1.0);
+
+        // Tuned values survive a JSON roundtrip and theme reset restores 100%.
+        let mut tuned = AppSettings::default();
+        tuned.appearance.navigation_rail_opacity = 0.42;
+        tuned.appearance.mini_player_bar_opacity = 0.58;
+        tuned.appearance.now_playing_pane_opacity = 0.76;
+        let round = AppSettings::from_json(&tuned.to_json().unwrap()).unwrap();
+        assert!((round.appearance.navigation_rail_opacity - 0.42).abs() < 1e-6);
+        assert!((round.appearance.mini_player_bar_opacity - 0.58).abs() < 1e-6);
+        assert!((round.appearance.now_playing_pane_opacity - 0.76).abs() < 1e-6);
+        let mut reset = round.clone();
+        reset.reset_theme_to_defaults();
+        assert_eq!(reset.appearance.navigation_rail_opacity, 1.0);
+        assert_eq!(reset.appearance.mini_player_bar_opacity, 1.0);
+        assert_eq!(reset.appearance.now_playing_pane_opacity, 1.0);
+
+        // Persisted store roundtrip keeps the tuned panel opacities.
+        let (store, dir) = temp_store();
+        tuned.save(&store).expect("save");
+        let loaded = AppSettings::load_checked(&store).unwrap().unwrap();
+        assert!((loaded.appearance.navigation_rail_opacity - 0.42).abs() < 1e-6);
+        assert!((loaded.appearance.mini_player_bar_opacity - 0.58).abs() < 1e-6);
+        assert!((loaded.appearance.now_playing_pane_opacity - 0.76).abs() < 1e-6);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

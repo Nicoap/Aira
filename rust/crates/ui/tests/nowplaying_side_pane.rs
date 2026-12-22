@@ -125,6 +125,31 @@ fn has_label(ui: &AppWindow, labels: &[&str]) -> bool {
         .any(|wanted| actual.iter().any(|l| l == wanted))
 }
 
+/// Centre of the visible labeled pill (not the compact 38 px header icon): both controls carry
+/// the same accessible action label, and the pill is the wide one that sits on the pane itself.
+fn wide_button_center(ui: &AppWindow, labels: &[&str]) -> Option<(f32, f32)> {
+    let handles = ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Button)
+        .find_all();
+    for h in handles {
+        let Some(label) = h.accessible_label() else {
+            continue;
+        };
+        if !labels.iter().any(|wanted| *wanted == label.as_str()) {
+            continue;
+        }
+        let size = h.size();
+        if size.width > 70.0 {
+            let pos = h.absolute_position();
+            return Some((
+                pos.x as f32 + size.width as f32 / 2.0,
+                pos.y as f32 + size.height as f32 / 2.0,
+            ));
+        }
+    }
+    None
+}
+
 #[test]
 fn nowplaying_side_pane_collapse_expand_and_keyboard() {
     PLATFORM.call_once(|| {
@@ -217,12 +242,22 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
         !has_label(&ui, &expand_label),
         "expand label is not shown while the pane is open"
     );
-
-    // Collapse via the header chevron (x=85, y=32 at 1300x818).
-    click(&ui, 85.0, 32.0);
+    // The maximized right pane itself exposes a visible labeled pill (not only the header icon).
+    let (pill_x, pill_y) = wide_button_center(&ui, &collapse_label)
+        .expect("right SidePane header shows a wide labeled Hide panel pill");
+    assert!(
+        pill_x > expected_right_x && pill_x < right.1 as f32,
+        "Hide panel pill sits on the right pane header: x={pill_x}"
+    );
+    assert!(
+        pill_y > 64.0 && pill_y < 140.0,
+        "Hide panel pill sits in the pane header row: y={pill_y}"
+    );
+    // Collapse via the visible pill on the right pane.
+    click(&ui, pill_x, pill_y);
     assert!(
         ui.get_np_side_collapsed(),
-        "toggle collapses the right pane"
+        "the visible pane pill collapses the right pane"
     );
     settle();
     let shot = snapshot(&ui);
@@ -264,22 +299,49 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
         "collapsed header exposes an accessible expand button: {:?}",
         button_labels(&ui)
     );
+    assert!(
+        !button_labels(&ui).iter().any(|l| l == "Hide panel"
+            || l == "Скрыть панель"
+            || l == "Collapse side panel"
+            || l == "Свернуть боковую панель"
+            || l == "Collapse side panel"),
+        "the pane pill is removed from the accessibility tree while collapsed: {:?}",
+        button_labels(&ui)
+    );
     assert_eq!(ui.get_np_tab(), "queue", "selected tab survives collapse");
 
-    // Expand again with the keyboard: the toggle button kept focus, Space activates it
-    // without leaking into the global play-pause shortcut.
-    ui.window().dispatch_event(WindowEvent::KeyPressed {
-        text: Key::Space.into(),
-    });
+    // The collapsed player shows a visible highlighted Show panel pill at the right edge.
+    let (show_x, show_y) = wide_button_center(&ui, &expand_label)
+        .expect("collapsed player shows a wide labeled Show panel pill");
+    assert!(
+        show_x > W - 260.0 && show_x < W - 30.0,
+        "Show panel pill stays visible at the right edge: x={show_x}"
+    );
+    assert!(
+        show_y > 64.0 && show_y < 150.0,
+        "Show panel pill sits below the max player header: y={show_y}"
+    );
+    let shot = snapshot(&ui);
+    let mut bright_pill_px = 0u32;
+    for y in (show_y as u32).saturating_sub(14)..(show_y as u32 + 14).min(shot.h) {
+        for x in (show_x as u32).saturating_sub(70)..(show_x as u32 + 70).min(shot.w) {
+            let p = shot.px[(y * shot.w + x) as usize];
+            // The pill is primary-tinted over the dark player body: its border/text/accent wash
+            // is clearly brighter than the body pixel underneath.
+            if p.r as u32 + p.g as u32 + p.b as u32 > 180 {
+                bright_pill_px += 1;
+            }
+        }
+    }
+    assert!(
+        bright_pill_px > 40,
+        "Show panel pill paints visible highlighted content over the player body: {bright_pill_px} px"
+    );
+    click(&ui, show_x, show_y);
     settle();
     assert!(
         !ui.get_np_side_collapsed(),
-        "Space on the focused panel toggle expands the side pane"
-    );
-    assert!(
-        !shortcuts.borrow().iter().any(|s| s == "play-pause"),
-        "Space on the toggle must not trigger the global play-pause shortcut: {:?}",
-        shortcuts.borrow()
+        "the visible Show panel pill expands the side pane"
     );
     let shot = snapshot(&ui);
     let right_again = bounds(&shot, SURFACE, 560, shot.w, 64, shot.h - 32)
@@ -299,6 +361,27 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
         ui.get_np_tab(),
         "queue",
         "selected tab preserved after expand"
+    );
+
+    // Header icon still works and keeps keyboard focus: Space activates it without leaking into
+    // the global play-pause shortcut.
+    click(&ui, 85.0, 32.0);
+    assert!(
+        ui.get_np_side_collapsed(),
+        "header chevron button also collapses the right pane"
+    );
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Space.into(),
+    });
+    settle();
+    assert!(
+        !ui.get_np_side_collapsed(),
+        "Space on the focused panel toggle expands the side pane"
+    );
+    assert!(
+        !shortcuts.borrow().iter().any(|s| s == "play-pause"),
+        "Space on the toggle must not trigger the global play-pause shortcut: {:?}",
+        shortcuts.borrow()
     );
 
     // Leaving maximized mode resets the collapse state and keeps compact layout untouched.

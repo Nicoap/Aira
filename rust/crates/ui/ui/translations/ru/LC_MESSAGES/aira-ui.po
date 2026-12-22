@@ -2052,3 +2052,21 @@ msgstr "Сведения о треке"
 
 msgid "Unknown artist"
 msgstr "Неизвестный исполнитель"
+
+msgid "Hide panel"
+msgstr "Скрыть панель"
+
+msgid "Show panel"
+msgstr "Показать панель"
+
+msgid "Panel opacity"
+msgstr "Прозрачность панелей"
+
+msgid "Left panel opacity"
+msgstr "Прозрачность левой панели"
+
+msgid "Bottom player bar opacity"
+msgstr "Прозрачность нижней панели плеера"
+
+msgid "Right panel opacity (full player)"
+msgstr "Прозрачность правой панели в полном плеере"

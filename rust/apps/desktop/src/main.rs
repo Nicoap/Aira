@@ -1112,6 +1112,7 @@ fn main() -> anyhow::Result<()> {
         live_audio_gate: playback_effects::LiveAudioApplyGate::default(),
         live_audio_timer: None,
         eq_save_at: None,
+        panel_opacity_save_at: None,
         island_wave_timer: None,
         island_wave_cache: None,
         island_visualizer: VisualFrame::default(),
@@ -2034,6 +2035,9 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_background_offset_y(appearance.background_offset_y);
     ui.set_background_mirror_x(appearance.background_mirror_x);
     ui.set_background_mirror_y(appearance.background_mirror_y);
+    ui.set_navigation_rail_opacity(appearance.navigation_rail_opacity);
+    ui.set_mini_player_bar_opacity(appearance.mini_player_bar_opacity);
+    ui.set_now_playing_pane_opacity(appearance.now_playing_pane_opacity);
     let eq = &settings.equalizer;
     ui.set_eq_enabled(eq.enabled);
     ui.set_eq_preset(if eq.preset_name.is_empty() {
@@ -4060,6 +4064,28 @@ fn install_callbacks(
         });
     }
     {
+        // Live granular panel opacity sliders: update the Slint property immediately so the
+        // panel background fades smoothly while dragging, and debounce settings persistence.
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_panel_opacity_changed(move |panel, value| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let panel = panel.as_str();
+            if !s.settings.appearance.apply_panel_opacity_slider(panel, value) {
+                return;
+            }
+            let a = &s.settings.appearance;
+            match panel {
+                "navigation-rail" => ui.set_navigation_rail_opacity(a.navigation_rail_opacity),
+                "mini-player-bar" => ui.set_mini_player_bar_opacity(a.mini_player_bar_opacity),
+                "now-playing-pane" => ui.set_now_playing_pane_opacity(a.now_playing_pane_opacity),
+                _ => return,
+            }
+            s.panel_opacity_save_at = Some(Instant::now() + Duration::from_millis(180));
+        });
+    }
+    {
         let w = weak.clone();
         let st = state.clone();
         ui.on_theme_color_set(move |field, value| {
@@ -5980,6 +6006,8 @@ struct AppState {
     live_audio_gate: playback_effects::LiveAudioApplyGate,
     live_audio_timer: Option<slint::Timer>,
     eq_save_at: Option<Instant>,
+    /// Debounced persistence for the Settings panel-opacity slider drags.
+    panel_opacity_save_at: Option<Instant>,
     fade_stage: playback_effects::FadeStage,
     fade_in_started: Option<Instant>,
     last_filter_signature: String,
@@ -7251,6 +7279,12 @@ impl AppState {
         }
     }
 
+    fn flush_panel_opacity_save(&mut self) {
+        if self.panel_opacity_save_at.take().is_some() {
+            let _ = self.settings.save(&self.store);
+        }
+    }
+
     fn tick_background(&mut self, ui: &AppWindow) {
         let now = Instant::now();
         if let Some(at) = self.background_save_at {
@@ -7468,6 +7502,7 @@ impl AppState {
         self.persist_queue_state();
         self.save_window_state_now(ui);
         self.flush_background_save();
+        self.flush_panel_opacity_save();
         if self.tray.is_none() {
             let _ = slint::quit_event_loop();
         }
@@ -7478,6 +7513,7 @@ impl AppState {
         self.persist_queue_state();
         self.save_window_state_now(ui);
         self.flush_background_save();
+        self.flush_panel_opacity_save();
         self.last_tray_hide = Some(Instant::now());
         set_main_window_native_visible(ui, false);
         let _ = ui.hide();
@@ -12776,6 +12812,13 @@ impl AppState {
             self.last_ui_now_visible = now_visible;
             self.sync_active_page_covers();
         }
+        // Debounced persistence for Settings panel-opacity slider drags.
+        if let Some(at) = self.panel_opacity_save_at {
+            if Instant::now() >= at {
+                self.panel_opacity_save_at = None;
+                let _ = self.settings.save(&self.store);
+            }
+        }
         // debounced background brightness/blur reprocessing requested by settings sliders
         if let Some(at) = self.background_dirty_at {
             if Instant::now() >= at {
@@ -17685,6 +17728,46 @@ mod tests {
         assert!(!main.contains(&synthetic_phase), "synthetic island phase must be gone");
         let legacy_silhouette = format!("island_silhouette_{}", "path(");
         assert!(!main.contains(&legacy_silhouette), "synthetic silhouette call must be gone");
+    }
+
+    #[test]
+    fn panel_opacity_and_pane_collapse_controls_are_wired() {
+        let src = include_str!("../../../crates/ui/ui/app.slint");
+        // Granular panel opacity: persisted root properties, live slider callback and semantic
+        // Theme colour alpha on the three panel backgrounds only.
+        assert!(src.contains("in-out property <float> navigation-rail-opacity: 1.0;"));
+        assert!(src.contains("in-out property <float> mini-player-bar-opacity: 1.0;"));
+        assert!(src.contains("in-out property <float> now-playing-pane-opacity: 1.0;"));
+        assert!(src.contains("callback panel-opacity-changed(string, float);"));
+        assert!(src.contains(
+            "background: Theme.surface.with-alpha(clamp(root.navigation-rail-opacity, 0.0, 1.0));"
+        ));
+        assert!(src.contains(
+            "background: root.bar-bg.with-alpha(clamp(root.bar-opacity, 0.0, 1.0));"
+        ));
+        assert!(src.contains(
+            "background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));"
+        ));
+        assert!(src.contains("label: @tr(\"Left panel opacity\");"));
+        assert!(src.contains("text: @tr(\"Left panel opacity\");"));
+        assert!(src.contains("label: @tr(\"Bottom player bar opacity\");"));
+        assert!(src.contains("text: @tr(\"Bottom player bar opacity\");"));
+        assert!(src.contains("label: @tr(\"Right panel opacity (full player)\");"));
+        assert!(src.contains("text: @tr(\"Right panel opacity (full player)\");"));
+        // Clear discoverable collapse/expand pill on the pane itself with localized labels.
+        assert!(src.contains("component PaneCollapsePill inherits Rectangle"));
+        assert!(src.contains("text-label: @tr(\"Hide panel\");"));
+        assert!(src.contains("accessible-name: @tr(\"Collapse side panel\");"));
+        assert!(src.contains("text-label: @tr(\"Show panel\");"));
+        assert!(src.contains("accessible-name: @tr(\"Expand side panel\");"));
+        assert!(src.contains("show-collapse-control: root.panel-active && !root.pane-collapsed;"));
+        let main = include_str!("main.rs");
+        assert!(main.contains("ui.on_panel_opacity_changed(move |panel, value| {"));
+        assert!(main.contains("apply_panel_opacity_slider(panel, value)"));
+        assert!(main.contains("ui.set_navigation_rail_opacity(appearance.navigation_rail_opacity);"));
+        assert!(main.contains("ui.set_mini_player_bar_opacity(appearance.mini_player_bar_opacity);"));
+        assert!(main.contains("ui.set_now_playing_pane_opacity(appearance.now_playing_pane_opacity);"));
+        assert!(main.contains("flush_panel_opacity_save"));
     }
 
     #[test]

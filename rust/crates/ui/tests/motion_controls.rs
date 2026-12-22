@@ -629,6 +629,14 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
     let like_x = w - 186;
     let like_y = 780 - 42;
     let dislike_x = w - 148;
+    // Normal (unliked) state shows the crossed-out heart: the neutral slash passes through the
+    // empty centre of the outline heart, so the centre is much brighter than the bar surface.
+    let rest_centre = rest.at(dislike_x, like_y);
+    assert!(
+        rest_centre.r as u32 + rest_centre.g as u32 + rest_centre.b as u32 > 200,
+        "normal dislike button must render the crossed-out heart slash at its centre: {:?}",
+        (rest_centre.r, rest_centre.g, rest_centre.b)
+    );
 
     click(ui, like_x as f32, like_y as f32);
     assert!(ui.get_liked(), "like callback toggled the state");
@@ -712,10 +720,10 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
     );
     assert_eq!(m.get_like_burst(), -1.0, "particles finished");
     assert!((m.get_like_color() - 1.0).abs() < 1e-4);
-    assert_eq!(
-        m.get_dislike_hide(),
-        0.0,
-        "dislike button returned after the beat"
+    assert!(
+        m.get_dislike_hide() >= 0.999,
+        "dislike button must STAY hidden while the track is liked, got {}",
+        m.get_dislike_hide()
     );
     assert!(
         diff_pixels(
@@ -725,15 +733,37 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
             like_y - 19,
             dislike_x + 18,
             like_y + 19
-        ) <= 8,
-        "dislike button must return to its original resting look after the like animation"
+        ) > 25,
+        "dislike button stays tucked away for as long as the track is liked"
     );
-    assert!(!h.host.is_animating());
-    save_evidence("08-like-settled", &settled, 0, 696, 1280, 84);
+    assert!(
+        !h.host.is_animating(),
+        "clock settles while the dislike button remains hidden"
+    );
+    save_evidence("08-like-settled-dislike-hidden", &settled, 0, 696, 1280, 84);
 
-    // Unlike: gentle shrink, colour fades back to outline, no particles at any frame.
+    // The reserved hidden slot is not an invisible click target: clicking it changes nothing.
+    click(ui, dislike_x as f32, like_y as f32);
+    advance(64);
+    assert!(
+        ui.get_liked(),
+        "track is still liked after clicking the hidden slot"
+    );
+    assert!(
+        !ui.get_disliked(),
+        "hidden dislike button must not toggle dislike"
+    );
+    assert!(ui.global::<Motion>().get_dislike_hide() >= 0.999);
+
+    // Unlike: gentle shrink, no particles; the dislike button animates back in smoothly.
     click(ui, like_x as f32, like_y as f32);
     assert!(!ui.get_liked());
+    advance(64);
+    let hide_mid = ui.global::<Motion>().get_dislike_hide();
+    assert!(
+        hide_mid > 0.05 && hide_mid < 0.999,
+        "dislike button animates back in after unlike, mid hide progress {hide_mid}"
+    );
     let mut saw_burst = false;
     let mut max_scale = 0.0_f32;
     for _ in 0..50 {
@@ -754,6 +784,11 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
         m.get_like_color().abs() < 1e-4,
         "accent fill faded back to outline"
     );
+    assert_eq!(
+        m.get_dislike_hide(),
+        0.0,
+        "dislike button returns to visible after unlike"
+    );
     assert!(!h.host.is_animating());
     // The heart region returns from filled accent to the neutral outline (the button keeps its
     // hover state layer because the pointer is still over it, so compare against the liked frame).
@@ -769,17 +804,45 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
         ) > 5,
         "unlike must visibly return the heart to the neutral outline"
     );
+    assert!(
+        diff_pixels(
+            &settled,
+            &after_unlike,
+            dislike_x - 17,
+            like_y - 19,
+            dislike_x + 18,
+            like_y + 19
+        ) > 25,
+        "dislike button visibly returns after unlike"
+    );
+    assert!(
+        diff_pixels(
+            &rest,
+            &after_unlike,
+            dislike_x - 17,
+            like_y - 19,
+            dislike_x + 18,
+            like_y + 19
+        ) <= 8,
+        "dislike button returns to its original crossed-heart resting look"
+    );
 
-    // Dislike: compress, slash draws, micro-jiggle, muted error tone, no particles.
+    // Dislike: compress, micro-jiggle, muted error tint, no particles. The crossed-out heart
+    // glyph remains visible in both normal and disliked states.
     click(ui, dislike_x as f32, like_y as f32);
     assert!(ui.get_disliked());
     advance(64);
     let slash_mid = shot(ui);
     let m = ui.global::<Motion>();
-    let slash = m.get_dislike_slash();
+    assert_eq!(
+        m.get_dislike_slash(),
+        1.0,
+        "crossed-out heart stays fully drawn while disliking"
+    );
+    let tint = m.get_dislike_color();
     assert!(
-        slash > 0.1 && slash < 1.0,
-        "slash draws progressively, got {slash}"
+        tint > 0.05 && tint < 1.0,
+        "dislike error tint fades in progressively, got {tint}"
     );
     assert!(
         diff_pixels(
@@ -791,13 +854,10 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
             like_y + 26
         ) > 15
     );
-    save_evidence("09-dislike-slash-mid", &slash_mid, 0, 696, 1280, 84);
+    save_evidence("09-dislike-tint-mid", &slash_mid, 0, 696, 1280, 84);
     advance(900);
     let m = ui.global::<Motion>();
-    assert!(
-        (m.get_dislike_slash() - 1.0).abs() < 1e-3,
-        "slash fully drawn"
-    );
+    assert_eq!(m.get_dislike_slash(), 1.0, "crossed-out heart fully drawn");
     assert!(
         (m.get_dislike_color() - 1.0).abs() < 1e-4,
         "muted error tint active"
@@ -824,21 +884,33 @@ fn like_pops_bursts_theme_coloured_particles_and_unlike_is_gentle() {
         err
     );
 
-    // Remove dislike: slash retracts, heart returns to neutral, no jiggle.
+    // Remove dislike: colour fades back to neutral, crossed heart remains, no jiggle.
     click(ui, dislike_x as f32, like_y as f32);
     assert!(!ui.get_disliked());
     advance(96);
     let m = ui.global::<Motion>();
+    assert_eq!(
+        m.get_dislike_slash(),
+        1.0,
+        "crossed-out heart remains in the normal state"
+    );
     assert!(
-        m.get_dislike_slash() < 0.6 && m.get_dislike_slash() > 0.0,
-        "slash retracts, got {}",
-        m.get_dislike_slash()
+        m.get_dislike_color() < 0.8 && m.get_dislike_color() > 0.0,
+        "error tint fades out, got {}",
+        m.get_dislike_color()
     );
     advance(700);
     let m = ui.global::<Motion>();
-    assert_eq!(m.get_dislike_slash(), 0.0);
+    assert_eq!(m.get_dislike_slash(), 1.0);
     assert_eq!(m.get_dislike_color(), 0.0);
     assert!(!h.host.is_animating());
+    let normalized = shot(ui);
+    let centre = normalized.at(dislike_x, like_y);
+    assert!(
+        centre.r as u32 + centre.g as u32 + centre.b as u32 > 200,
+        "crossed-out heart slash remains visible in normal state: {:?}",
+        (centre.r, centre.g, centre.b)
+    );
 }
 
 fn repeat_cycles_with_badge_pop_and_shuffle_scatters_without_breaking_callbacks() {

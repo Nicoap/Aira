@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aira_ui::motion::{ControlState, RepeatMode};
 use aira_ui::motion_host::MotionHost;
-use aira_ui::{island_bottom_edge_path, island_silhouette_path, IslandWindow};
+use aira_ui::{island_bottom_edge_path, island_silhouette_path, IslandWindow, Motion};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalPosition};
 
@@ -257,11 +257,25 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         like_diff > 20,
         "like/dislike buttons were not rendered in the transport row right slot (diff={like_diff})"
     );
-    island.set_liked(false);
-    host.sync_state(state(false));
-    for _ in 0..25 {
+    // The shared motion engine keeps the dislike button hidden while the track stays liked.
+    for _ in 0..80 {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
     }
+    assert!(
+        island.global::<Motion>().get_dislike_hide() >= 0.999,
+        "island dislike button stays hidden while liked, got {}",
+        island.global::<Motion>().get_dislike_hide()
+    );
+    island.set_liked(false);
+    host.sync_state(state(false));
+    for _ in 0..40 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    }
+    assert_eq!(
+        island.global::<Motion>().get_dislike_hide(),
+        0.0,
+        "island dislike button returns after unlike"
+    );
     // Volume now sits in the transport row's left slot x 23..105, y 122..152; changing volume
     // updates the slider fill there (and the left-side volume icon/slider pixels).
     let vol_pixels = bright_pixels(w, &expanded_playing, 23, 122, 105, 152, 90);

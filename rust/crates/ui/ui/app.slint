@@ -151,12 +151,14 @@ export global Motion {
     in-out property <float> like-color: 0.0;
     in-out property <float> like-burst: -1.0;
 
-    // Dislike heart: compression scale, diagonal slash progress, jiggle px, error tint fade.
+    // Dislike heart: compression scale, slash state (always 1.0 = crossed-out glyph), jiggle px,
+    // error tint fade.
     in-out property <float> dislike-scale: 1.0;
-    in-out property <float> dislike-slash: 0.0;
+    in-out property <float> dislike-slash: 1.0;
     in-out property <float> dislike-jiggle: 0.0;
     in-out property <float> dislike-color: 0.0;
-    // Like feedback: temporary hide progress for the dislike button (0 visible .. 1 tucked away).
+    // Liked-track rule: hide progress for the dislike button (0 visible .. 1 hidden). It stays
+    // hidden while the track is liked and animates back in after unlike.
     in-out property <float> dislike-hide: 0.0;
 
     // Repeat: accent fade, toggle impulse scale, "1" badge pop spring.
@@ -405,6 +407,21 @@ component Icon inherits Rectangle {
     if root.name == "chevron-left" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 15 6 L 9 12 L 15 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    // Double chevrons: collapse (toward right) / expand (toward left) a side panel.
+    if root.name == "chevrons-right" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 6 L 11 12 L 5 18 M 12 6 L 18 12 L 12 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "chevrons-left" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 19 6 L 13 12 L 19 18 M 12 6 L 6 12 L 12 18";
         fill: transparent;
         stroke: root.tint;
         stroke-width: 2px;
@@ -870,8 +887,10 @@ component MotionLikeButton inherits Rectangle {
     }
 }
 
-// Dislike (broken heart): compress 0.88 -> 1.0, diagonal slash draws as growing vector
-// geometry, micro-jiggle around the crossing, muted error tint. No confetti.
+// Dislike (broken heart): always shows the crossed-out heart outline at rest (normal and
+// disliked states). Tapping dislikes: compress 0.88 -> 1.0, micro-jiggle and muted error tint.
+// On a liked track the whole button smoothly tucks away and stays hidden until the like is
+// removed. No confetti.
 component MotionDislikeButton inherits Rectangle {
     in property <length> base-size: 40px;
     in property <length> glyph-size: 22px;
@@ -935,8 +954,8 @@ component MotionDislikeButton inherits Rectangle {
             background: root.accent.with-alpha(0.12 * Motion.ripple-alpha);
         }
 
-        // Heart + slash group: scaled by the compression spring, tucked away during like
-        // feedback (scale + tilt + fade) and micro-jiggled in px.
+        // Heart + slash group: scaled by the compression spring, tucked away while the track is
+        // liked (scale + tilt + fade) and micro-jiggled in px.
         heart-group := Rectangle {
             width: root.glyph-size; height: root.glyph-size;
             x: (parent.width - root.glyph-size) / 2 + Motion.dislike-jiggle * 1px;
@@ -955,8 +974,9 @@ component MotionDislikeButton inherits Rectangle {
                 filled: false;
             }
 
-            // Partial vector geometry: a diagonal bar growing from the top-left start point
-            // (4.5, 4.5) to (19.5, 19.5) in the 24 viewBox. Length = 15*sqrt(2)/24 * glyph.
+            // Full diagonal bar: the normal/unliked AND disliked states both show a crossed-out
+            // heart (old heart-dislike glyph). The slash tints from the neutral foreground to the
+            // dislike accent together with the heart outline while the dislike transition plays.
             property <length> slash-len: root.glyph-size * 0.8839;
             property <length> slash-thick: max(1.5px, root.glyph-size * 0.0792);
             Rectangle {
@@ -966,18 +986,20 @@ component MotionDislikeButton inherits Rectangle {
                 background: transparent;
                 transform-origin: { x: self.width / 2, y: self.height / 2 };
                 transform-rotation: 45deg;
-                if Motion.dislike-slash > 0.001 : Rectangle {
+                Rectangle {
                     x: 0; y: (parent.height - heart-group.slash-thick) / 2;
-                    width: heart-group.slash-len * clamp(Motion.dislike-slash, 0.0, 1.0);
+                    width: heart-group.slash-len;
                     height: heart-group.slash-thick;
                     border-radius: heart-group.slash-thick / 2;
-                    background: root.accent;
+                    background: root.fg.mix(root.accent, clamp(Motion.dislike-color, 0.0, 1.0));
                 }
             }
         }
     }
 
     ta := TouchArea {
+        // Fully hidden while liked: no invisible click target remains in the reserved slot.
+        visible: root.hide-t < 0.999;
         enabled: root.enabled && root.hide-t < 0.5;
         clicked => { root.clicked(); }
         pointer-event(ev) => {
@@ -1353,10 +1375,23 @@ component SeekBar inherits Rectangle {
     in property <length> thumb-size: 10px;
     in property <bool> hover-thumb: false;
     in property <length> track-height: 4px;
+    // Optional accessible name for labelled settings sliders (empty for legacy sliders).
+    in property <string> label: "";
     callback changed(float);
 
     height: 20px;
     background: transparent;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-value-minimum: 0.0;
+    accessible-value-maximum: 1.0;
+    accessible-value-step: 0.01;
+    accessible-action-set-value(v) => {
+        if (v.is-float()) {
+            root.changed(max(0.0, min(1.0, v.to-float())));
+        }
+    }
 
     Rectangle {
         x: 0;
@@ -3673,6 +3708,68 @@ component LyricsList inherits Rectangle {
     }
 }
 
+// Visible labeled pill for collapsing/expanding the maximized Now Playing right side pane.
+// Displays a double chevron plus localized text so the control is discoverable on the pane
+// itself (not only as an unlabeled header icon), exposes an accessible button name, and
+// supports keyboard focus with Space/Return activation.
+component PaneCollapsePill inherits Rectangle {
+    in property <string> text-label: "";
+    in property <string> accessible-name: "";
+    in property <string> glyph: "chevrons-right";
+    in property <bool> emphasized: false;
+    callback clicked();
+    property <length> press-grow: (ta.pressed && Motion.enabled) ? 2px : 0px;
+    height: 32px + root.press-grow;
+    width: pill-row.preferred-width + 28px + root.press-grow;
+    border-radius: root.height / 2;
+    background: root.emphasized
+        ? (ta.pressed ? Theme.primary.with-alpha(0.30) : (ta.has-hover ? Theme.primary.with-alpha(0.22) : Theme.primary.with-alpha(0.16)))
+        : (ta.pressed ? Theme.on-surface.with-alpha(0.14) : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high.with-alpha(0.92)));
+    border-width: 1px;
+    border-color: root.emphasized ? Theme.primary.with-alpha(0.65) : Theme.outline-variant;
+    animate width { duration: 240ms; easing: spring(0.5); }
+    animate height { duration: 240ms; easing: spring(0.5); }
+    animate background { duration: 140ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+    drop-shadow-blur: 10px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: #40000000;
+    pill-row := HorizontalLayout {
+        x: 12px; y: 0;
+        width: parent.width - 24px; height: 100%;
+        spacing: 6px;
+        alignment: center; cross-axis-alignment: center;
+        Icon {
+            name: root.glyph;
+            icon-size: 16px;
+            tint: root.emphasized ? Theme.primary : Theme.on-surface;
+        }
+        Text {
+            text: root.text-label;
+            color: root.emphasized ? Theme.primary : Theme.on-surface;
+            font-family: "Poppins";
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    key-scope := FocusScope {
+        x: 0; y: 0; width: 100%; height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { key-scope.focus(); root.clicked(); }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Right-hand SidePane: Lyrics / Queue / Description tabs.
 // ---------------------------------------------------------------------------
@@ -3680,6 +3777,8 @@ component SidePane inherits Rectangle {
     in property <bool> active: true;
     in property <string> tab: "queue";
     in property <string> lyrics-text: "";
+    // Maximized Now Playing only: show the labeled collapse-the-pane pill in the tab header.
+    in property <bool> show-collapse-control: false;
     in property <bool> lyrics-loading: false;
     in property <string> lyrics-meta: "";
     in property <[LyricLineItem]> lyrics-lines;
@@ -3718,6 +3817,7 @@ component SidePane inherits Rectangle {
     callback endless-changed(bool);
     callback lyrics-seek(int);
     callback fullscreen-lyrics();
+    callback collapse();
 
     // Pointer drag-to-reorder state for the queue (compact + maximized share this component).
     property <int> queue-drag-index: -1;
@@ -3819,12 +3919,20 @@ component SidePane inherits Rectangle {
             height: 64px;
             width: 100%;
             padding-left: 24px;
+            padding-right: root.show-collapse-control ? 16px : 0px;
             padding-top: 16px;
             spacing: 24px;
             alignment: start;
             PaneTab { label: @tr("Lyrics"); selected: root.tab == "lyrics"; clicked => { root.select-tab("lyrics"); } }
             PaneTab { label: @tr("Queue"); selected: root.tab == "queue"; clicked => { root.select-tab("queue"); } }
             PaneTab { label: @tr("Description"); selected: root.tab == "description"; clicked => { root.select-tab("description"); } }
+            if root.show-collapse-control : Rectangle { horizontal-stretch: 1; background: transparent; }
+            if root.show-collapse-control : PaneCollapsePill {
+                text-label: @tr("Hide panel");
+                accessible-name: @tr("Collapse side panel");
+                glyph: "chevrons-right";
+                clicked => { root.collapse(); }
+            }
         }
         Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
 
@@ -4732,6 +4840,8 @@ component NowPlayingPanel inherits Rectangle {
     in-out property <bool> volume-popover-open: false;
     // Maximized right SidePane (Lyrics / Queue / Description) collapse state (two-way with host).
     in-out property <bool> side-collapsed: false;
+    // Background opacity of the maximized right SidePane (30%..100%, default 100%).
+    in property <float> pane-opacity: 1.0;
     in property <string> lyrics-text: "";
     in property <bool> lyrics-loading: false;
     in property <string> lyrics-meta: "";
@@ -4868,7 +4978,7 @@ component NowPlayingPanel inherits Rectangle {
                 clicked => { root.collapse(); }
             }
             if !root.compact : IconButton {
-                glyph: root.side-collapsed ? "chevron-left" : "chevron-right";
+                glyph: root.side-collapsed ? "chevrons-left" : "chevrons-right";
                 btn-size: 38px;
                 glyph-size: 22px;
                 fg: root.side-collapsed ? Theme.primary : Theme.on-surface;
@@ -5451,14 +5561,18 @@ component NowPlayingPanel inherits Rectangle {
                 width: root.max-right-w;
                 height: parent.height - 32px;
                 border-radius: 12px;
-                background: Theme.surface;
+                // Panel background only: child tabs/queue rows/text stay fully opaque and readable.
+                background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));
                 clip: true;
                 opacity: root.pane-collapsed ? 0.0 : 1.0;
                 animate x { duration: 220ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
                 animate opacity { duration: 180ms; easing: ease-out; }
+                animate background { duration: 120ms; easing: ease-out; }
                 SidePane {
                     width: 100%; height: 100%;
                     active: root.panel-active && !root.pane-collapsed;
+                    show-collapse-control: root.panel-active && !root.pane-collapsed;
+                    collapse => { root.side-collapsed = true; }
                     tab: root.active-tab;
                     lyrics-text: root.lyrics-text;
                     lyrics-loading: root.lyrics-loading;
@@ -5503,6 +5617,18 @@ component NowPlayingPanel inherits Rectangle {
                     }
                     play-queue(idx) => { root.play-queue(idx); }
                 }
+            }
+
+            // Collapsed state: a visible labeled pill attached to the right edge of the player
+            // body restores the right pane (tab selection is preserved while collapsed).
+            if root.pane-collapsed : PaneCollapsePill {
+                x: parent.width - 40px - self.width;
+                y: 16px;
+                text-label: @tr("Show panel");
+                accessible-name: @tr("Expand side panel");
+                glyph: "chevrons-left";
+                emphasized: true;
+                clicked => { root.side-collapsed = false; }
             }
         }
     }
@@ -5730,6 +5856,8 @@ component MiniPlayerBar inherits Rectangle {
     in property <string> subtitle: "";
     in property <image> cover;
     in property <color> bar-bg: Theme.surface;
+    // Background-only opacity (30%..100%); artwork, text, wave progress and controls stay opaque.
+    in property <float> bar-opacity: 1.0;
     in property <color> accent: Theme.primary;
 
     callback open-now-playing();
@@ -5764,7 +5892,8 @@ component MiniPlayerBar inherits Rectangle {
 
     width: 100%;
     height: 84px;
-    background: root.bar-bg;
+    background: root.bar-bg.with-alpha(clamp(root.bar-opacity, 0.0, 1.0));
+    animate background { duration: 120ms; easing: ease-out; }
 
     Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.outline-variant; }
     mini-bar-ta := TouchArea {
@@ -6617,6 +6746,12 @@ export component AppWindow inherits Window {
     // before upload; BackgroundPhoto layout/preview then shows the mirrored frame unchanged).
     in-out property <bool> background-mirror-x: false;
     in-out property <bool> background-mirror-y: false;
+    // Granular panel background opacities (0.30..=1.0, default 1.0). Only the panel backgrounds
+    // are translucent; text, icons and controls stay opaque. Persisted by the host in
+    // AppSettings.appearance.
+    in-out property <float> navigation-rail-opacity: 1.0;
+    in-out property <float> mini-player-bar-opacity: 1.0;
+    in-out property <float> now-playing-pane-opacity: 1.0;
     in-out property <float> background-image-aspect: 1.7777778;
     // A custom background is only layered over the maximized/Zen base when a decoded image/frame
     // is actually present (enabled-without-image keeps the plain opaque theme/black backdrop).
@@ -7128,6 +7263,8 @@ export component AppWindow inherits Window {
     callback color-dialog-eyedropper();
     // Live background slider preview: ("brightness" | "blur" | "opacity" | "scale" | "offset-x" | "offset-y", normalized 0..1).
     callback background-setting-changed(string, float);
+    // Live panel opacity preview: ("navigation-rail" | "mini-player-bar" | "now-playing-pane", normalized 0..1).
+    callback panel-opacity-changed(string, float);
     callback speed-step(float);
     callback pitch-step(int);
     callback reset-speed-pitch();
@@ -7522,7 +7659,9 @@ export component AppWindow inherits Window {
                 visible: !root.app-fullscreen;
                 width: 80px;
                 height: 100%;
-                background: Theme.surface;
+                // Background only: labels/icons and their active pills remain opaque.
+                background: Theme.surface.with-alpha(clamp(root.navigation-rail-opacity, 0.0, 1.0));
+                animate background { duration: 120ms; easing: ease-out; }
 
                 VerticalLayout {
                     x: 0; y: 0;
@@ -9812,6 +9951,70 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
+                                    // Translucent panel backgrounds: only the rail, bottom MiniPlayer
+                                    // bar and maximized right side pane backgrounds fade (30%..100%);
+                                    // their text/icons, blur and custom background stay intact.
+                                    Rectangle {
+                                        background: transparent;
+                                        height: panel-opacity-sliders.preferred-height + 16px;
+                                        panel-opacity-sliders := VerticalLayout {
+                                            spacing: 8px;
+                                            width: 100%;
+                                            padding-left: 16px;
+                                            padding-right: 16px;
+                                            Text {
+                                                width: 100%;
+                                                text: @tr("Panel opacity");
+                                                color: Theme.on-surface;
+                                                font-family: "Poppins";
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-alignment: left;
+                                            }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                                Text { width: 260px; text: @tr("Left panel opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                                SeekBar {
+                                                    horizontal-stretch: 1;
+                                                    label: @tr("Left panel opacity");
+                                                    value: (root.navigation-rail-opacity - 0.3) / 0.7;
+                                                    changed(v) => {
+                                                        root.navigation-rail-opacity = 0.3 + v * 0.7;
+                                                        root.panel-opacity-changed("navigation-rail", v);
+                                                    }
+                                                }
+                                                Text { width: 52px; text: "" + Math.round(root.navigation-rail-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                                Text { width: 260px; text: @tr("Bottom player bar opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                                SeekBar {
+                                                    horizontal-stretch: 1;
+                                                    label: @tr("Bottom player bar opacity");
+                                                    value: (root.mini-player-bar-opacity - 0.3) / 0.7;
+                                                    changed(v) => {
+                                                        root.mini-player-bar-opacity = 0.3 + v * 0.7;
+                                                        root.panel-opacity-changed("mini-player-bar", v);
+                                                    }
+                                                }
+                                                Text { width: 52px; text: "" + Math.round(root.mini-player-bar-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            }
+                                            HorizontalLayout {
+                                                width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                                                Text { width: 260px; text: @tr("Right panel opacity (full player)"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                                SeekBar {
+                                                    horizontal-stretch: 1;
+                                                    label: @tr("Right panel opacity (full player)");
+                                                    value: (root.now-playing-pane-opacity - 0.3) / 0.7;
+                                                    changed(v) => {
+                                                        root.now-playing-pane-opacity = 0.3 + v * 0.7;
+                                                        root.panel-opacity-changed("now-playing-pane", v);
+                                                    }
+                                                }
+                                                Text { width: 52px; text: "" + Math.round(root.now-playing-pane-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            }
+                                        }
+                                    }
                                     SettingRow {
                                         title: @tr("Blur player background");
                                         subtitle: @tr("Show a blurred cover backdrop behind Now Playing");
@@ -10834,6 +11037,7 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 84px;
             bar-bg: root.mini-player-background;
+            bar-opacity: root.mini-player-bar-opacity;
             accent: root.mini-player-accent;
             is-playing: root.is-playing;
             loading: root.is-loading;
@@ -10989,6 +11193,7 @@ export component AppWindow inherits Window {
             description-tab <=> root.np-description-tab;
             volume-popover-open <=> root.volume-popover-open;
             side-collapsed <=> root.np-side-collapsed;
+            pane-opacity: root.now-playing-pane-opacity;
             lyrics-text: root.lyrics-text;
             lyrics-loading: root.lyrics-loading;
             lyrics-meta: root.lyrics-meta;
