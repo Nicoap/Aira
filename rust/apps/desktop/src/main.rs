@@ -49,6 +49,7 @@ use aira_core::{
     CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
+use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
     island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
     GenreChip, HomeRowItem, IslandWindow,
@@ -958,7 +959,20 @@ fn main() -> anyhow::Result<()> {
     let _ = std::thread::Builder::new()
         .name("aira-background".into())
         .spawn(move || background::run_worker(bg_request_rx, bg_response_tx));
+    // Bar geometry reported by the Slint WaveSeekBar instances; kept outside AppState's
+    // RefCell so layout-triggered metric callbacks can never collide with a state borrow.
+    let wave_metrics: Rc<RefCell<HashMap<String, BarMetrics>>> =
+        Rc::new(RefCell::new(HashMap::new()));
     let state = Rc::new(RefCell::new(AppState {
+        wave_clock: WaveClock::new(Instant::now()),
+        wave_metrics: wave_metrics.clone(),
+        wave_last_metrics: HashMap::new(),
+        wave_paths: HashMap::new(),
+        wave_animating: false,
+        wave_last_frac: 0.0,
+        wave_ui: None,
+        wave_scrub_seek_at: None,
+        wave_island_sec: u64::MAX,
         last_window_observed: None,
         window_dirty_since: None,
         last_saved_floating: Some(restored_floating),
@@ -1291,6 +1305,9 @@ fn main() -> anyhow::Result<()> {
                         st.handle_background_response(&ui, response);
                     }
                     st.poll_player(&ui);
+                    // Wave bars: feed/refresh the playback clock and wake or sleep the shared
+                    // 60 Hz ticker (`wave-tick` on AppWindow) based on what it actually needs.
+                    st.update_wave(&ui);
                     st.tick_integrations(&ui);
                 }
             },
@@ -1984,6 +2001,57 @@ fn install_callbacks(
     _event_tx: &Sender<UiEvent>,
 ) {
     let weak = ui.as_weak();
+    state.borrow_mut().wave_ui = Some(weak.clone());
+
+    // ---- Material You wave progress bars: shared scrub callbacks, geometry + 60 Hz tick ----
+    {
+        // Layout-reported bar sizes (logical px); stored outside AppState to stay re-entrancy
+        // safe while the state is mutably borrowed during layout/property changes.
+        let metrics = state.borrow().wave_metrics.clone();
+        ui.on_wave_metrics(move |id, width, height| {
+            metrics
+                .borrow_mut()
+                .insert(id.as_str().to_string(), BarMetrics::new(width, height));
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_seek_start(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().wave_begin_scrub(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_seek_preview(move |value| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().wave_preview_scrub(&ui, value);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_seek_end(move |value| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().wave_end_scrub(&ui, value);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_wave_tick(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let now = Instant::now();
+            let keep = s.tick_wave(&ui);
+            s.set_wave_animating(&ui, keep, now);
+        });
+    }
 
     {
         let w = weak.clone();
@@ -3609,6 +3677,7 @@ fn install_callbacks(
                     let text = format_duration(target as u32);
                     s.last_position_text = text.clone();
                     ui.set_position_text(text.into());
+                    s.wave_clock.seek(target, Instant::now());
                 }
             }
         });
@@ -4085,6 +4154,7 @@ fn install_callbacks(
                     s.position_frac = frac;
                     ui.set_position(frac);
                     ui.set_position_text(format_duration(target as u32).into());
+                    s.wave_clock.seek(target, Instant::now());
                     s.lyrics_time_ms = ms as u64;
                     ui.set_lyrics_time_ms(ms);
                     let active = AppState::active_lyric_line(&s.lyrics_lines, ms as u64);
@@ -5607,7 +5677,22 @@ struct AppState {
     pending_seek_secs: Option<f64>,
     last_tray_toggle: Instant,
     last_tray_hide: Option<Instant>,
+    // ---- Material You wave progress bars (playback seek bars only; see aira_ui::wave) ----
+    wave_clock: WaveClock,
+    wave_metrics: Rc<RefCell<HashMap<String, BarMetrics>>>,
+    wave_last_metrics: HashMap<String, BarMetrics>,
+    /// Last path pushed to each bar ("np", "mini", "zen", "fs", "island") to skip redundant
+    /// Slint property writes (and path tessellation) when nothing changed.
+    wave_paths: HashMap<String, String>,
+    /// True while the single shared 60 Hz `wave-tick` timer is enabled.
+    wave_animating: bool,
+    wave_last_frac: f32,
+    wave_ui: Option<slint::Weak<AppWindow>>,
+    wave_scrub_seek_at: Option<Instant>,
+    wave_island_sec: u64,
 }
+
+const WAVE_SCRUB_SEEK_INTERVAL_MS: u64 = 140;
 
 
 /// Dynamic Island rest and expanded logical sizes (Kotlin IslandCompactSize / IslandExpandedSize).
@@ -5794,6 +5879,7 @@ fn setup_island(
                     let text = format_duration(target as u32);
                     s.last_position_text = text.clone();
                     ui.set_position_text(text.into());
+                    s.wave_clock.seek(target, Instant::now());
                 }
             }
         });
@@ -5818,6 +5904,42 @@ fn setup_island(
             let _ = s.store.set_setting("volume", &format!("{v:.4}"));
             s.settings.playback.player_volume = v;
             let _ = s.settings.save(&s.store);
+        });
+    }
+    // Dynamic Island wave seek bar shares the main window's clock + 60 Hz ticker.
+    {
+        let metrics = state.borrow().wave_metrics.clone();
+        island.on_wave_metrics(move |id, width, height| {
+            metrics
+                .borrow_mut()
+                .insert(id.as_str().to_string(), BarMetrics::new(width, height));
+        });
+    }
+    {
+        let st = state.clone();
+        island.on_seek_start(move || {
+            let main_ui = st.borrow().wave_ui.as_ref().and_then(|w| w.upgrade());
+            if let Some(main_ui) = main_ui {
+                st.borrow_mut().wave_begin_scrub(&main_ui);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        island.on_seek_preview(move |value| {
+            let main_ui = st.borrow().wave_ui.as_ref().and_then(|w| w.upgrade());
+            if let Some(main_ui) = main_ui {
+                st.borrow_mut().wave_preview_scrub(&main_ui, value);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        island.on_seek_end(move |value| {
+            let main_ui = st.borrow().wave_ui.as_ref().and_then(|w| w.upgrade());
+            if let Some(main_ui) = main_ui {
+                st.borrow_mut().wave_end_scrub(&main_ui, value);
+            }
         });
     }
     state.borrow_mut().island = Some(Rc::new(island));
@@ -6114,6 +6236,222 @@ impl AppState {
             self.island_wave_phase = (self.island_wave_phase + 0.374).rem_euclid(std::f32::consts::TAU);
             self.push_island_wave(&island, playing, has_track);
         }
+    }
+
+    // ---- Material You wave progress bars (all playback seek bars share one clock + ticker) ----
+
+    /// Main-window bars are shown when the window is visible and not minimized; the island
+    /// seek row only exists while the expanded island is open.
+    fn wave_surfaces_visible(&self, ui: &AppWindow) -> (bool, bool) {
+        let main_visible = main_window_native_visible(ui) && !ui.window().is_minimized();
+        let island_visible = self.island_open && self.island_expanded;
+        (main_visible, island_visible)
+    }
+
+    /// Gate the single shared 60 Hz Slint timer (`wave-ticker` -> `wave-tick`). When starting
+    /// from idle, reset the tick anchor so the phase/fade never jump across the sleep gap.
+    fn set_wave_animating(&mut self, ui: &AppWindow, animating: bool, now: Instant) {
+        if animating == self.wave_animating {
+            return;
+        }
+        self.wave_animating = animating;
+        if animating {
+            self.wave_clock.resume(now);
+        }
+        ui.set_wave_animating(animating);
+    }
+
+    /// Render + store the played-wave path for `id` if it changed since the last push.
+    fn wave_path_changed(
+        &mut self,
+        id: &str,
+        metrics: &HashMap<String, BarMetrics>,
+        now: Instant,
+    ) -> Option<String> {
+        let m = *metrics.get(id)?;
+        let path = self.wave_clock.render_path(m, now);
+        if self.wave_paths.get(id) == Some(&path) {
+            return None;
+        }
+        self.wave_paths.insert(id.to_string(), path.clone());
+        Some(path)
+    }
+
+    /// Compute the current wave frame and push only changed props to the visible bars, plus
+    /// the interpolated position/time so thumbs and played lengths move at 60 Hz.
+    fn push_wave_paths(
+        &mut self,
+        ui: &AppWindow,
+        now: Instant,
+        main_visible: bool,
+        island_visible: bool,
+    ) {
+        let metrics = self.wave_metrics.borrow().clone();
+        let display = self.wave_clock.display(now);
+        if main_visible {
+            if let Some(p) = self.wave_path_changed("np", &metrics, now) {
+                ui.set_wave_path_np(p.into());
+            }
+            if let Some(p) = self.wave_path_changed("mini", &metrics, now) {
+                ui.set_wave_path_mini(p.into());
+            }
+            if let Some(p) = self.wave_path_changed("zen", &metrics, now) {
+                ui.set_wave_path_zen(p.into());
+            }
+            if let Some(p) = self.wave_path_changed("fs", &metrics, now) {
+                ui.set_wave_path_fs(p.into());
+            }
+        }
+        if island_visible {
+            if let Some(p) = self.wave_path_changed("island", &metrics, now) {
+                if let Some(island) = &self.island {
+                    island.set_wave_path(p.into());
+                }
+            }
+        }
+        if (main_visible || island_visible) && display.duration_secs > 0.5 {
+            if (display.fraction - self.position_frac).abs() >= 0.0003 {
+                self.position_frac = display.fraction;
+                if main_visible {
+                    ui.set_position(display.fraction);
+                }
+            }
+            if main_visible {
+                let pos_text = format_duration(display.time_secs.max(0.0) as u32);
+                if pos_text != self.last_position_text {
+                    self.last_position_text = pos_text.clone();
+                    ui.set_position_text(pos_text.into());
+                }
+            }
+            if island_visible {
+                if let Some(island) = &self.island {
+                    island.set_position(self.position_frac);
+                    let sec = display.time_secs.max(0.0) as u64;
+                    if sec != self.wave_island_sec {
+                        self.wave_island_sec = sec;
+                        island.set_position_text(format_duration_short(sec as u32).into());
+                    }
+                }
+            }
+        }
+        self.wave_last_metrics = metrics;
+        self.wave_last_frac = display.fraction;
+    }
+
+    /// One shared 60 Hz tick (driven by the AppWindow `wave-ticker` timer): advance phase +
+    /// amplitude fade, push changed paths/positions. Returns whether the ticker must stay on.
+    fn tick_wave(&mut self, ui: &AppWindow) -> bool {
+        let now = Instant::now();
+        let (main_visible, island_visible) = self.wave_surfaces_visible(ui);
+        if !main_visible && !island_visible {
+            return false;
+        }
+        self.wave_clock.tick(now);
+        self.push_wave_paths(ui, now, main_visible, island_visible);
+        self.wave_clock.needs_tick(true)
+    }
+
+    /// Called on the 100 ms player/integration poll: wake the shared ticker when the clock has
+    /// work (playing, fading, scrubbing) and put it to sleep once paused/flat, or push a static
+    /// frame when only the position/resize changed while idle.
+    fn update_wave(&mut self, ui: &AppWindow) {
+        let now = Instant::now();
+        let (main_visible, island_visible) = self.wave_surfaces_visible(ui);
+        let visible = main_visible || island_visible;
+        let need = self.wave_clock.needs_tick(visible);
+        if visible && !need {
+            let metrics_dirty = *self.wave_metrics.borrow() != self.wave_last_metrics;
+            let frac = self.wave_clock.displayed_fraction(now);
+            if metrics_dirty || (frac - self.wave_last_frac).abs() > 0.0003 {
+                self.wave_clock.tick(now);
+                self.push_wave_paths(ui, now, main_visible, island_visible);
+            }
+        }
+        self.set_wave_animating(ui, need, now);
+    }
+
+    /// Pointer pressed on a wave bar: freeze phase, anchor the clock at the displayed
+    /// position and make sure the shared ticker is running for the amplitude reduction.
+    fn wave_begin_scrub(&mut self, ui: &AppWindow) {
+        let now = Instant::now();
+        if !self.wave_clock.scrubbing() {
+            self.wave_clock.begin_scrub(now);
+            self.wave_scrub_seek_at = None;
+            self.seek_hold_until = now + Duration::from_millis(1400);
+        }
+        self.wave_clock.tick(now);
+        self.tick_wave(ui);
+        self.set_wave_animating(ui, true, now);
+    }
+
+    /// Pointer moved while scrubbing: preview position in the UI every move, issue the mpv
+    /// seek at most every `WAVE_SCRUB_SEEK_INTERVAL_MS` (first move seeks immediately).
+    fn wave_preview_scrub(&mut self, ui: &AppWindow, value: f32) {
+        let now = Instant::now();
+        let v = value.clamp(0.0, 1.0);
+        if !self.wave_clock.scrubbing() {
+            self.wave_begin_scrub(ui);
+        }
+        self.wave_clock.scrub_preview(v);
+        self.position_frac = v;
+        ui.set_position(v);
+        let dur = self.duration;
+        if dur > 0.5 {
+            let target = v as f64 * dur;
+            let text = format_duration(target as u32);
+            if text != self.last_position_text {
+                self.last_position_text = text.clone();
+                ui.set_position_text(text.into());
+            }
+            let due = match self.wave_scrub_seek_at {
+                Some(at) => {
+                    now.duration_since(at) >= Duration::from_millis(WAVE_SCRUB_SEEK_INTERVAL_MS)
+                }
+                None => true,
+            };
+            if due {
+                if let Some(player) = &self.player {
+                    let _ = player.seek_absolute(target);
+                    self.wave_scrub_seek_at = Some(now);
+                    self.wave_clock.seek(target, now);
+                }
+            }
+        }
+        self.wave_clock.tick(now);
+        self.tick_wave(ui);
+        self.set_wave_animating(ui, true, now);
+    }
+
+    /// Pointer released: commit the final seek immediately (no throttle), resume smooth
+    /// interpolation from the released position and let the amplitude recover.
+    fn wave_end_scrub(&mut self, ui: &AppWindow, value: f32) {
+        let now = Instant::now();
+        let v = value.clamp(0.0, 1.0);
+        if !self.wave_clock.scrubbing() {
+            self.wave_begin_scrub(ui);
+        }
+        self.wave_clock.scrub_preview(v);
+        let dur = self.duration;
+        if dur > 0.5 {
+            let target = v as f64 * dur;
+            if let Some(player) = &self.player {
+                let _ = player.seek_absolute(target);
+            }
+            self.seek_hold_until = now + Duration::from_millis(1200);
+            self.position_frac = v;
+            self.current_time = target;
+            ui.set_position(v);
+            let text = format_duration(target as u32);
+            self.last_position_text = text.clone();
+            ui.set_position_text(text.into());
+            self.wave_clock.end_scrub(target, now);
+        } else {
+            let _origin = self.wave_clock.cancel_scrub(now);
+        }
+        self.wave_scrub_seek_at = None;
+        self.wave_clock.tick(now);
+        let keep = self.tick_wave(ui);
+        self.set_wave_animating(ui, keep || self.wave_clock.needs_tick(true), now);
     }
 
     /// Request the background be decoded/processed on the dedicated worker thread. The
@@ -11781,6 +12119,19 @@ impl AppState {
             // must still be toggled instead of being recreated.
             if !ps.eof && (!ps.idle || ps.paused) {
                 let _ = player.toggle_pause();
+                // Let the wave bars start their pause fade / resume immediately instead of
+                // waiting for the next 100 ms poll (the poll still feeds the authoritative time).
+                let now = Instant::now();
+                let after = player.state();
+                let playing_now = !after.paused && !after.idle && !after.eof;
+                self.wave_clock.sync(
+                    self.current_time,
+                    playing_now,
+                    playback_effects::effective_speed(&self.settings.playback),
+                    self.duration,
+                    now,
+                );
+                self.update_wave(ui);
                 return;
             }
             self.player = None;
@@ -11894,6 +12245,7 @@ impl AppState {
         let text = format_duration(target as u32);
         self.last_position_text = text.clone();
         ui.set_position_text(text.into());
+        self.wave_clock.seek(target, Instant::now());
     }
 
     fn handle_forwarded_payload(&mut self, ui: &AppWindow, payload: &str) {
@@ -12227,6 +12579,18 @@ impl AppState {
         self.position_frac = start_frac;
         self.current_time = start_time;
         self.duration = dur_secs as f64;
+        // Restart the wave clock for the new track: phase resets, amplitude envelope grows
+        // from zero as soon as mpv reports playback; resume-in-track stays anchored at its
+        // start offset while loading.
+        let wave_now = Instant::now();
+        self.wave_clock.reset_for_track(wave_now, dur_secs as f64);
+        self.wave_clock.sync(
+            start_time,
+            false,
+            playback_effects::effective_speed(&self.settings.playback),
+            dur_secs as f64,
+            wave_now,
+        );
         if resume_pos.is_some() {
             self.seek_hold_until = Instant::now() + Duration::from_millis(1400);
         }
@@ -13440,6 +13804,16 @@ impl AppState {
                 self.last_is_playing = false;
                 ui.set_is_playing(false);
             }
+            // Keep the wave clock in sync with a stopped/absent player so bars fade flat.
+            if self.wave_clock.playing() {
+                self.wave_clock.sync(
+                    self.current_time,
+                    false,
+                    playback_effects::effective_speed(&self.settings.playback),
+                    self.duration,
+                    Instant::now(),
+                );
+            }
             return;
         };
         let ps = player.state();
@@ -13477,6 +13851,16 @@ impl AppState {
             }
         }
         self.current_time = time;
+        // Wave progress clock: mpv time is authoritative; between these 100 ms polls the clock
+        // interpolates using the effective playback rate (manual speed + active remix presets).
+        let wave_now = Instant::now();
+        self.wave_clock.sync(
+            time,
+            playing,
+            playback_effects::effective_speed(&self.settings.playback),
+            self.duration,
+            wave_now,
+        );
         if self.lyrics_synced && !self.lyrics_lines.is_empty() {
             let ms = (time.max(0.0) * 1000.0) as u64;
             if ms != self.lyrics_time_ms {
@@ -13531,13 +13915,21 @@ impl AppState {
             0.0
         };
         if Instant::now() >= self.seek_hold_until {
-            if (frac - self.position_frac).abs() >= 0.0005 {
-                self.position_frac = frac;
-                ui.set_position(frac);
+            // While scrubbing, or while the 60 Hz wave tick is driving smooth interpolated
+            // playback, the poll must not fight the preview / animation.
+            let wave_owns_position = self.wave_animating && playing;
+            if !self.wave_clock.scrubbing() && !wave_owns_position {
+                if (frac - self.position_frac).abs() >= 0.0005 {
+                    self.position_frac = frac;
+                    ui.set_position(frac);
+                }
             }
         }
         let pos_text = format_duration(time as u32);
-        if pos_text != self.last_position_text {
+        if pos_text != self.last_position_text
+            && !self.wave_clock.scrubbing()
+            && !(self.wave_animating && playing)
+        {
             self.last_position_text = pos_text.clone();
             ui.set_position_text(pos_text.into());
         }
@@ -13568,6 +13960,7 @@ impl AppState {
                         self.current_time = target;
                         self.position_frac = (target / dur).clamp(0.0, 1.0) as f32;
                         ui.set_position(self.position_frac);
+                        self.wave_clock.seek(target, Instant::now());
                     }
                     SkipAction::NextTrack => {
                         self.step_track(ui, 1);

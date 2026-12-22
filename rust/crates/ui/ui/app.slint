@@ -1340,6 +1340,148 @@ component SeekBar inherits Rectangle {
     }
 }
 
+// Material You streaming-player wave progress bar (playback position only; non-playback
+// sliders such as volume / EQ / background keep the plain SeekBar above).
+// The played section is a sinusoidal wave whose path is generated in Rust
+// (`aira_ui::wave`) and pushed through `wave-path` in logical px local to this element; the
+// unplayed section is the flat rounded track and the thumb is a round pill. The geometry
+// constants below mirror `WaveStyle::for_bar` so path, track and thumb agree.
+component WaveSeekBar inherits Rectangle {
+    in property <float> value: 0.0;
+    // Empty path => paused/no host frame yet: the flat played segment is drawn natively
+    // from `value` so the bar still looks complete (and stays correct on resize).
+    in property <string> wave-path: "";
+    in property <color> active-color: Theme.primary;
+    in property <color> track-color: Theme.outline-variant;
+    in property <color> thumb-color: Theme.primary;
+    in property <string> bar-id: "";
+    callback seek-start();
+    callback seek-preview(float);
+    callback seek-end(float);
+    callback metrics(string, length, length);
+
+    height: 24px;
+    background: transparent;
+    accessible-role: slider;
+    accessible-value: root.clamped;
+    accessible-value-minimum: 0.0;
+    accessible-value-maximum: 1.0;
+    accessible-value-step: 0.01;
+    accessible-action-set-value(v) => {
+        if (v.is-float()) { root.jump-to(v.to-float()); }
+    }
+
+    property <float> clamped: max(0.0, min(1.0, root.value));
+    property <length> wave-stroke: max(2.6px, min(root.height * 0.145, 3.5px));
+    property <length> wave-thumb: max(8px, min(root.height * 0.5, 12px));
+    property <length> wave-pad: root.wave-thumb / 2 + 3px;
+    property <length> track-w: max(0px, root.width - 2 * root.wave-pad);
+    property <length> thumb-cx: root.wave-pad + root.track-w * root.clamped;
+    property <length> played-w: max(0px, root.thumb-cx - (root.wave-thumb / 2 + 2px) - root.wave-pad);
+    property <length> thumb-grow: ta.dragging ? 2.5px : (ta.has-hover ? 1.5px : 0px);
+    animate thumb-grow { duration: 120ms; easing: ease-out; }
+    property <length> thumb-d: root.wave-thumb + root.thumb-grow;
+
+    public function jump-to(target: float) {
+        let next = max(0.0, min(1.0, target));
+        root.seek-start();
+        root.seek-preview(next);
+        root.seek-end(next);
+    }
+
+    pure function value-at-x(x: length) -> float {
+        return max(0.0, min(1.0, (x - root.wave-pad) / max(1px, root.track-w)));
+    }
+
+    // Unplayed flat track (round caps).
+    Rectangle {
+        x: root.wave-pad;
+        y: (parent.height - root.wave-stroke) / 2;
+        width: root.track-w;
+        height: root.wave-stroke;
+        border-radius: root.wave-stroke / 2;
+        background: root.track-color;
+    }
+    // Flat played fallback when the host has not pushed a wave path yet.
+    if root.wave-path == "" : Rectangle {
+        x: root.wave-pad;
+        y: (parent.height - root.wave-stroke) / 2;
+        width: root.played-w;
+        height: root.wave-stroke;
+        border-radius: root.wave-stroke / 2;
+        background: root.active-color;
+    }
+    // Played wave stroke (flat line at zero amplitude). The viewbox matches the element's
+    // logical pixel size and is filled onto the same box, so path coordinates are 1:1 logical
+    // px and Slint never rescales the path to its own bounding box.
+    if root.wave-path != "" : Path {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0;
+        viewbox-width: max(1px, root.width) / 1px;
+        viewbox-height: max(1px, root.height) / 1px;
+        fit: ImageFit.fill;
+        commands: root.wave-path;
+        fill: transparent;
+        stroke: root.active-color;
+        stroke-width: root.wave-stroke;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    // Round Material You thumb (grows slightly on hover / drag, soft gap to the wave).
+    Rectangle {
+        x: root.thumb-cx - root.thumb-d / 2;
+        y: (parent.height - root.thumb-d) / 2;
+        width: root.thumb-d;
+        height: root.thumb-d;
+        border-radius: root.thumb-d / 2;
+        background: root.thumb-color;
+    }
+    focus-scope := FocusScope {
+        x: 0; y: 0; width: 100%; height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.RightArrow) { root.jump-to(root.clamped + 0.01); return accept; }
+            if (event.text == Key.LeftArrow) { root.jump-to(root.clamped - 0.01); return accept; }
+            if (event.text == Key.Home) { root.jump-to(0.0); return accept; }
+            if (event.text == Key.End) { root.jump-to(1.0); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        property <bool> dragging: false;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                if (event.button == PointerEventButton.left) {
+                    self.dragging = true;
+                    focus-scope.focus();
+                    root.seek-start();
+                    root.seek-preview(root.value-at-x(self.mouse-x));
+                }
+            } else if (event.kind == PointerEventKind.up) {
+                if (self.dragging) {
+                    self.dragging = false;
+                    root.seek-end(root.value-at-x(self.mouse-x));
+                }
+            } else if (event.kind == PointerEventKind.cancel) {
+                if (self.dragging) {
+                    self.dragging = false;
+                    root.seek-end(root.clamped);
+                }
+            }
+        }
+        moved => {
+            if (self.dragging) {
+                root.seek-preview(root.value-at-x(self.mouse-x));
+            }
+        }
+    }
+    init => { root.metrics(root.bar-id, root.width, root.height); }
+    changed width => { root.metrics(root.bar-id, root.width, root.height); }
+    changed height => { root.metrics(root.bar-id, root.width, root.height); }
+}
+
 // Single-line text that stays clipped at rest and scrolls (40 dp/s) only while hovered and
 // overflowing, mirroring Kotlin's hoverMarquee() on titles/artists/cards/queue rows/island.
 component MarqueeText inherits Rectangle {
@@ -4002,6 +4144,8 @@ component NowPlayingPanel inherits Rectangle {
     in property <string> position-text: "0:00";
     in property <string> duration-text: "0:00";
     in property <string> title: @tr("Select a track");
+    // Host-generated played-wave path for the Material You progress bar (logical px).
+    in property <string> wave-path: "";
     in property <string> subtitle: "";
     in property <string> context: @tr("Queue");
     in property <string> description: "";
@@ -4081,6 +4225,10 @@ component NowPlayingPanel inherits Rectangle {
     callback toggle-like();
     callback toggle-dislike();
     callback toggle-shuffle();
+    callback seek-start();
+    callback seek-preview(float);
+    callback seek-end(float);
+    callback wave-metrics(string, length, length);
     callback cycle-repeat();
     callback open-lyrics();
     callback fullscreen-lyrics();
@@ -4621,17 +4769,19 @@ component NowPlayingPanel inherits Rectangle {
 
                 Rectangle { height: 20px; }
 
-                SeekBar {
+                WaveSeekBar {
                     width: 100%;
-                    height: 20px;
+                    height: 24px;
+                    bar-id: "np";
                     value: root.position;
+                    wave-path: root.wave-path;
                     active-color: Theme.primary;
-                    active-color2: Theme.primary;
                     track-color: Theme.outline-variant;
-                    thumb-color: Theme.on-surface;
-                    thumb-size: 12px;
-                    hover-thumb: true;
-                    changed(v) => { root.seek(v); }
+                    thumb-color: Theme.primary;
+                    seek-start => { root.seek-start(); }
+                    seek-preview(v) => { root.seek-preview(v); }
+                    seek-end(v) => { root.seek-end(v); }
+                    metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                 }
                 HorizontalLayout {
                     width: 100%;
@@ -5000,6 +5150,8 @@ component MiniPlayerBar inherits Rectangle {
     in property <string> position-text: "0:00";
     in property <string> duration-text: "0:00";
     in property <string> title: "";
+    // Host-generated played-wave path for the Material You progress bar (logical px).
+    in property <string> wave-path: "";
     in property <string> subtitle: "";
     in property <image> cover;
     in property <color> bar-bg: Theme.surface;
@@ -5016,6 +5168,10 @@ component MiniPlayerBar inherits Rectangle {
     callback toggle-dislike();
     callback toggle-shuffle();
     callback cycle-repeat();
+    callback seek-start();
+    callback seek-preview(float);
+    callback seek-end(float);
+    callback wave-metrics(string, length, length);
     callback toggle-mini-player();
     callback open-playback-controls();
     callback toggle-volume-popover();
@@ -5178,16 +5334,19 @@ component MiniPlayerBar inherits Rectangle {
                         horizontal-alignment: right;
                         vertical-alignment: center;
                     }
-                    SeekBar {
+                    WaveSeekBar {
                         horizontal-stretch: 1;
                         height: 24px;
+                        bar-id: "mini";
                         value: root.position;
+                        wave-path: root.wave-path;
                         active-color: root.accent;
-                        active-color2: Theme.accent-gradient-end;
-                        track-color: Theme.on-surface.with-alpha(0.32);
+                        track-color: Theme.outline-variant;
                         thumb-color: root.accent;
-                        thumb-size: 8px;
-                        changed(v) => { root.seek(v); }
+                        seek-start => { root.seek-start(); }
+                        seek-preview(v) => { root.seek-preview(v); }
+                        seek-end(v) => { root.seek-end(v); }
+                        metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                     }
                     Text {
                         width: 44px;
@@ -5965,6 +6124,13 @@ export component AppWindow inherits Window {
     // synced lyric line drawn over video as a caption.
     in-out property <image> video-frame;
     in-out property <string> video-caption: "";
+    // Material You wave progress bars: host-generated played-wave SVG paths per bar
+    // (logical px local to each WaveSeekBar) and the gate for the single shared 60 Hz ticker.
+    in property <string> wave-path-np: "";
+    in property <string> wave-path-mini: "";
+    in property <string> wave-path-zen: "";
+    in property <string> wave-path-fs: "";
+    in property <bool> wave-animating: false;
     property <bool> video-active: root.video-mode && root.now-title != "" && root.now-track-id != "";
     in-out property <bool> listenbrainz-enabled: false;
     in-out property <bool> lastfm-enabled: false;
@@ -6110,6 +6276,12 @@ export component AppWindow inherits Window {
     callback toggle-like();
     callback toggle-dislike();
     callback close-track-menu();
+    // Material You wave progress bar interaction + shared 60 Hz ticker (playback bars only).
+    callback seek-start();
+    callback seek-preview(float);
+    callback seek-end(float);
+    callback wave-metrics(string, length, length);
+    callback wave-tick();
     callback track-menu-like();
     callback track-menu-dislike();
     callback track-menu-play-next();
@@ -6407,6 +6579,15 @@ export component AppWindow inherits Window {
         triggered => {
             root.placeholder-idx = Math.mod(root.placeholder-idx + 1, 6);
         }
+    }
+
+    // Single shared 60 Hz ticker for every Material You wave progress bar in this window
+    // (and, driven from the same host tick, the Dynamic Island seek bar). The host only
+    // enables it while a bar is actually playing, fading, or being scrubbed.
+    wave-ticker := Timer {
+        interval: 16ms;
+        running: root.wave-animating;
+        triggered => { root.wave-tick(); }
     }
 
     // =======================================================================
@@ -9781,6 +9962,7 @@ export component AppWindow inherits Window {
             volume: root.volume;
             position-text: root.position-text;
             duration-text: root.duration-text;
+            wave-path: root.wave-path-mini;
             title: root.now-title;
             subtitle: root.now-subtitle;
             cover: root.now-cover;
@@ -9790,6 +9972,10 @@ export component AppWindow inherits Window {
             prev-track => { root.prev-track(); }
             next-track => { root.next-track(); }
             seek(v) => { root.seek(v); }
+            seek-start => { root.seek-start(); }
+            seek-preview(v) => { root.seek-preview(v); }
+            seek-end(v) => { root.seek-end(v); }
+            wave-metrics(id, w, h) => { root.wave-metrics(id, w, h); }
             set-volume(v) => { root.set-volume(v); }
             toggle-like => { root.toggle-like(); }
             toggle-dislike => { root.toggle-dislike(); }
@@ -9905,6 +10091,7 @@ export component AppWindow inherits Window {
             cover: root.now-cover;
             backdrop: root.now-backdrop;
             blur-background: root.blur-player-background;
+            wave-path: root.wave-path-np;
             custom-background: root.custom-bg-photo-ready;
             background-photo: root.background-image;
             background-photo-aspect: root.background-image-aspect;
@@ -9945,6 +10132,10 @@ fullscreen => { root.enter-fullscreen(); }
             toggle-play => { root.toggle-play(); }
             prev-track => { root.prev-track(); }
             next-track => { root.next-track(); }
+            seek-start => { root.seek-start(); }
+            seek-preview(v) => { root.seek-preview(v); }
+            seek-end(v) => { root.seek-end(v); }
+            wave-metrics(id, w, h) => { root.wave-metrics(id, w, h); }
             seek(v) => { root.seek(v); }
             set-volume(v) => { root.set-volume(v); }
             toggle-like => { root.toggle-like(); }
@@ -10207,15 +10398,18 @@ fullscreen => { root.enter-fullscreen(); }
                 spacing: 6px;
                 Rectangle {
                     width: 100%; height: 64px; background: transparent;
-                    SeekBar {
-                        x: 0; y: 0; width: 100%;
+                    WaveSeekBar {
+                        x: 0; y: 20px; width: 100%; height: 24px;
+                        bar-id: "zen";
                         value: root.position;
-                        active-color: #ffffff;
-                        active-color2: #ffffff;
-                        track-color: #ffffff40;
-                        thumb-color: #ffffff;
-                        thumb-size: 12px;
-                        changed(v) => { root.seek(v); }
+                        wave-path: root.wave-path-zen;
+                        active-color: Theme.primary;
+                        track-color: Theme.outline-variant;
+                        thumb-color: Theme.primary;
+                        seek-start => { root.seek-start(); }
+                        seek-preview(v) => { root.seek-preview(v); }
+                        seek-end(v) => { root.seek-end(v); }
+                        metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                     }
                 }
                 HorizontalLayout {
@@ -10369,17 +10563,19 @@ fullscreen => { root.enter-fullscreen(); }
                 alignment: start;
                 padding-left: 40px; padding-right: 40px;
                 spacing: 4px;
-                SeekBar {
+                WaveSeekBar {
                     width: 100%;
                     height: 22px;
+                    bar-id: "fs";
                     value: root.position;
-                    active-color: #ffffff;
-                    active-color2: #ffffff;
-                    track-color: #ffffff38;
-                    thumb-color: #ffffff;
-                    thumb-size: 10px;
-                    hover-thumb: true;
-                    changed(v) => { root.seek(v); }
+                    wave-path: root.wave-path-fs;
+                    active-color: Theme.primary;
+                    track-color: Theme.outline-variant;
+                    thumb-color: Theme.primary;
+                    seek-start => { root.seek-start(); }
+                    seek-preview(v) => { root.seek-preview(v); }
+                    seek-end(v) => { root.seek-end(v); }
+                    metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                 }
                 HorizontalLayout {
                     width: 100%;
@@ -12539,6 +12735,8 @@ export component IslandWindow inherits Window {
     in property <string> duration-text: "0:00";
     in property <string> track-title: "Aira";
     in property <string> track-subtitle: "";
+    // Host-generated played-wave path for the expanded seek row (logical px).
+    in property <string> wave-path: "";
     in property <image> cover;
     // Closed silhouette paths whose bottom edge is the live waveform (compact 264x44,
     // expanded 424x186 including the 8 px downward-wave margin).
@@ -12558,6 +12756,10 @@ export component IslandWindow inherits Window {
     callback toggle-like();
     callback toggle-dislike();
     callback seek(float);
+    callback seek-start();
+    callback seek-preview(float);
+    callback seek-end(float);
+    callback wave-metrics(string, length, length);
     callback set-volume(float);
 
     // Kotlin: animateFloatAsState(tween(320, FastOutSlowInEasing)) driving width, height,
@@ -12855,18 +13057,19 @@ export component IslandWindow inherits Window {
                         horizontal-alignment: left;
                         vertical-alignment: center;
                     }
-                    SeekBar {
+                    WaveSeekBar {
                         horizontal-stretch: 1;
                         height: 18px;
+                        bar-id: "island";
                         value: root.position;
+                        wave-path: root.wave-path;
                         active-color: root.accent-color;
-                        active-color2: root.accent-color;
-                        track-color: root.text-color.with-alpha(0.18);
+                        track-color: root.text-color.with-alpha(0.22);
                         thumb-color: root.accent-color;
-                        thumb-size: 8px;
-                        hover-thumb: true;
-                        track-height: 3px;
-                        changed(v) => { root.seek(v); }
+                        seek-start => { root.seek-start(); }
+                        seek-preview(v) => { root.seek-preview(v); }
+                        seek-end(v) => { root.seek-end(v); }
+                        metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                     }
                     Text {
                         width: 28px;
