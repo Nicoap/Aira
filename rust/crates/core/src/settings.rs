@@ -568,6 +568,11 @@ pub struct PlaybackSettings {
     pub playback_speed: f32,
     /// old `pitch` (Int semitones, default `0`; old VLC path ignored it, Android used 2^(pitch/12)).
     pub pitch_semitones: i32,
+    /// Enabled remix/effect preset IDs (e.g. `"slowed"`, `"reverb"`, `"8d-audio"`), combinable.
+    /// Requested extension: the old backend had no remix presets. Empty = off. Unknown IDs are
+    /// ignored by the host DSP and stripped by `clamp_in_place`. `#[serde(default)]` keeps older
+    /// settings JSON (missing this field) loading with an empty list.
+    pub remix_effects: Vec<String>,
     /// old `normalize_volume` (default `false`; legacy JVM path was a no-op, Android used LoudnessEnhancer).
     pub normalize_volume: bool,
     /// old `skip_silent` (default `false`; legacy JVM path read it but never applied it).
@@ -629,6 +634,7 @@ impl Default for PlaybackSettings {
             player_volume: 1.0,
             playback_speed: 1.0,
             pitch_semitones: 0,
+            remix_effects: Vec::new(),
             normalize_volume: false,
             skip_silent: false,
             crossfade_enabled: false,
@@ -652,6 +658,27 @@ impl Default for PlaybackSettings {
             keep_service_alive: false,
         }
     }
+}
+
+/// Maximum number of persisted remix effect IDs (guards malformed/hand-edited JSON).
+pub const MAX_REMIX_EFFECTS: usize = 32;
+
+/// Trim, drop empties/oversized values, dedupe (first occurrence wins) and cap remix effect IDs.
+pub fn normalize_remix_effect_ids(ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed.len() > 48 {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+        if out.len() >= MAX_REMIX_EFFECTS {
+            break;
+        }
+    }
+    out
 }
 
 impl PlaybackSettings {
@@ -1786,6 +1813,7 @@ impl AppSettings {
             self.playback.playback_speed = 1.0;
         }
         self.playback.media_preload_count = self.playback.media_preload_count.min(5);
+        self.playback.remix_effects = normalize_remix_effect_ids(&self.playback.remix_effects);
         self.equalizer.clamp_in_place();
         self.appearance.clamp_background_in_place();
 
@@ -1987,6 +2015,7 @@ mod tests {
         assert_eq!(s.playback.player_volume, 1.0);
         assert_eq!(s.playback.playback_speed, 1.0);
         assert_eq!(s.playback.pitch_semitones, 0);
+        assert!(s.playback.remix_effects.is_empty());
         assert!(!s.playback.normalize_volume);
         assert!(!s.playback.skip_silent);
         assert!(!s.playback.crossfade_enabled);
@@ -2242,6 +2271,53 @@ mod tests {
         let old_audio =
             AppSettings::from_json(r#"{"playback":{"audio_quality":"Medium - 129kps"}}"#).unwrap();
         assert_eq!(old_audio.playback.audio_quality, AudioQuality::Medium);
+    }
+
+    #[test]
+    fn remix_effects_are_backward_compatible_persisted_and_normalized() {
+        // Older settings JSON (pre-remix-fx) without `remix_effects` loads with an empty list.
+        let legacy =
+            AppSettings::from_json(r#"{"playback":{"playback_speed":0.9,"pitch_semitones":-2}}"#)
+                .expect("legacy JSON loads");
+        assert!(legacy.playback.remix_effects.is_empty());
+        assert_eq!(legacy.playback.playback_speed, 0.9);
+        assert_eq!(legacy.playback.pitch_semitones, -2);
+
+        // Enabled effects round-trip through JSON so combinations survive a restart.
+        let mut s = AppSettings::default();
+        s.playback.remix_effects = vec![
+            "slowed".to_string(),
+            "reverb".to_string(),
+            "8d-audio".to_string(),
+        ];
+        let parsed = AppSettings::from_json(&s.to_json().expect("save")).expect("parse");
+        assert_eq!(
+            parsed.playback.remix_effects,
+            vec![
+                "slowed".to_string(),
+                "reverb".to_string(),
+                "8d-audio".to_string()
+            ]
+        );
+
+        // clamp_in_place trims, drops empties/oversized IDs, dedupes and caps the list.
+        s.playback.remix_effects = vec![
+            " slowed ".to_string(),
+            "reverb".to_string(),
+            "".to_string(),
+            "slowed".to_string(),
+            "x".repeat(60),
+            "  ".to_string(),
+        ];
+        let healed = AppSettings::from_json(&s.to_json().expect("save")).expect("parse");
+        assert_eq!(
+            healed.playback.remix_effects,
+            vec!["slowed".to_string(), "reverb".to_string()]
+        );
+        let many: Vec<String> = (0..60).map(|i| format!("fx-{i}")).collect();
+        let capped = normalize_remix_effect_ids(&many);
+        assert_eq!(capped.len(), MAX_REMIX_EFFECTS);
+        assert_eq!(capped[0], "fx-0");
     }
 
     #[test]
