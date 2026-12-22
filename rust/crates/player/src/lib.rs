@@ -571,6 +571,16 @@ impl MpvPlayer {
         })
     }
 
+    /// Return the frame's pixel buffer for reuse on the next render call. Without this every
+    /// video frame allocates and frees a full-resolution RGBA buffer (several MB at 720p).
+    pub fn recycle_video_frame(&mut self, frame: VideoFrame) {
+        if let Some(render) = self.render.as_mut() {
+            if frame.rgba.capacity() > render.rgba.capacity() {
+                render.rgba = frame.rgba;
+            }
+        }
+    }
+
     pub fn state(&self) -> PlaybackState {
         PlaybackState {
             time: self.get_double("time-pos").unwrap_or(0.0),

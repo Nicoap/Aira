@@ -64,12 +64,16 @@ use slint::{
 };
 
 const COVER_SIZE: u32 = 180;
-const ROW_COVER_SIZE: u32 = 96;
+/// Track rows display 44 px artwork (66 px at 150% scaling); 72 px keeps them crisp while
+/// cutting decoded cover memory and decode work by ~43% versus the old 96 px buffers.
+const ROW_COVER_SIZE: u32 = 72;
 const NOW_COVER_SIZE: u32 = 360;
 const DETAIL_COVER_SIZE: u32 = 320;
 const BACKDROP_SIZE: u32 = 64;
 /// Decoded artwork kept in memory before LRU eviction starts (old hard clear was at >400).
 const IMAGE_CACHE_MAX_ENTRIES: usize = 400;
+/// Default decoded-artwork byte budget when the legacy unlimited setting (-1) is active.
+const DEFAULT_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Cover fetch worker threads; old single/dual worker serialized large home/search bursts.
 const IMAGE_WORKER_THREADS: usize = 6;
 /// Transient image fetch attempts per URL (covers network resets and flaky thumbnail CDNs).
@@ -704,6 +708,38 @@ fn sync_background_to_ui(
     ui.set_background_image_enabled(active);
 }
 
+/// True unless this is a throwaway cargo/test build. Test binaries must never overwrite the
+/// installed app's protocol handler or autostart registry entry. `AIRA_NO_SHELL_REGISTER=1`
+/// forces it off explicitly; custom cargo target dirs (`aira-target-*`, debug, deps) are also
+/// skipped while the normal `rust/target/release/aira-desktop.exe` build keeps working.
+fn shell_integration_allowed_for(env_flag: Option<&str>, exe_path: Option<&str>) -> bool {
+    if let Some(v) = env_flag {
+        if matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ) {
+            return false;
+        }
+    }
+    if let Some(exe) = exe_path {
+        let path = exe.replace('/', "\\").to_ascii_lowercase();
+        let normal_release = path.ends_with("\\rust\\target\\release\\aira-desktop.exe");
+        let test_target = path.contains("\\target\\debug\\")
+            || path.contains("\\target\\release\\deps\\")
+            || path.contains("\\aira-target-");
+        if test_target && !normal_release {
+            return false;
+        }
+    }
+    true
+}
+
+fn shell_integration_allowed() -> bool {
+    let env_flag = std::env::var("AIRA_NO_SHELL_REGISTER").ok();
+    let exe = std::env::current_exe().ok();
+    shell_integration_allowed_for(env_flag.as_deref(), exe.as_ref().and_then(|p| p.to_str()))
+}
+
 fn main() -> anyhow::Result<()> {
     let dir = app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -824,11 +860,13 @@ fn main() -> anyhow::Result<()> {
             let _ = settings.save(&store);
         }
     }
-    let _ = platform_win::register_aira_protocol();
-    let _ = platform_win::sync_autostart(
-        settings.desktop.launch_at_startup,
-        settings.desktop.silent_startup,
-    );
+    if shell_integration_allowed() {
+        let _ = platform_win::register_aira_protocol();
+        let _ = platform_win::sync_autostart(
+            settings.desktop.launch_at_startup,
+            settings.desktop.silent_startup,
+        );
+    }
 
     let client_builder = network::client_builder(&settings.network).unwrap_or_else(|e| {
         eprintln!("[network] proxy configuration ignored: {e:#}");
@@ -1023,6 +1061,7 @@ fn main() -> anyhow::Result<()> {
         wave_paths: HashMap::new(),
         wave_animating: false,
         wave_last_frac: 0.0,
+        wave_last_pos_sec: u64::MAX,
         wave_ui: None,
         wave_scrub_seek_at: None,
         wave_island_sec: u64::MAX,
@@ -1073,6 +1112,11 @@ fn main() -> anyhow::Result<()> {
         island_visualizer: VisualFrame::default(),
         island_visualizer_last_tick: None,
         island_audio_capture: None,
+        island_morph_until: None,
+        video_timer: None,
+        last_ui_page: String::new(),
+        last_ui_library_tab: "your".into(),
+        last_ui_now_visible: false,
         lyrics_cache_bytes,
         cache_ui_dirty: false,
         recorded_queue_albums: HashSet::new(),
@@ -1418,15 +1462,16 @@ fn main() -> anyhow::Result<()> {
         st.island_wave_timer = Some(island_wave_timer);
     }
 
-    // Pull decoded video frames into Slint at ~60 Hz polling (mpv signals new frames at video
-    // fps, capped by the render API; Kotlin's VlcVideoFrameSurface also caps near 30 fps).
+    // Pull decoded video frames into Slint at ~30 Hz only while inline video is actually active.
+    // The timer is stopped in idle/audio-only playback so it cannot wake the UI thread at 60 Hz.
+    // mpv signals new frames at video fps; Kotlin's VlcVideoFrameSurface also caps near 30 fps.
     let video_timer = slint::Timer::default();
     {
         let state_timer = state.clone();
         let ui_weak = ui.as_weak();
         video_timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(16),
+            Duration::from_millis(33),
             move || {
                 if let Some(ui) = ui_weak.upgrade() {
                     let mut st = state_timer.borrow_mut();
@@ -1434,7 +1479,9 @@ fn main() -> anyhow::Result<()> {
                 }
             },
         );
+        video_timer.stop();
     }
+    state.borrow_mut().video_timer = Some(video_timer);
 
     if !startup_silent {
         ui.show()?;
@@ -5101,6 +5148,72 @@ impl ImageCache {
     }
 }
 
+/// Effective decoded-artwork byte budget. The legacy `-1` setting means "unlimited"; cap it
+/// with a sane default so browsing large libraries cannot grow decoded cover memory without bound.
+fn image_cache_byte_limit(max_song_cache_size_mb: i64) -> usize {
+    if max_song_cache_size_mb > 0 {
+        (max_song_cache_size_mb as usize).saturating_mul(1024 * 1024)
+    } else {
+        DEFAULT_IMAGE_CACHE_BYTES
+    }
+}
+
+/// Only lists rendered by the current page/tab/overlay keep decoded artwork. Everything else
+/// drops its cover buffers (entries/text stay loaded) and re-requests covers when shown again.
+fn list_is_active_for(
+    which: ListRef,
+    page: &str,
+    library_tab: &str,
+    now_visible: bool,
+) -> bool {
+    let in_library = page == "library";
+    match which {
+        ListRef::Quick | ListRef::Row(_) | ListRef::OverlayRow(_) => page == "home",
+        ListRef::AccountMixes => in_library && library_tab == "mixes",
+        ListRef::Search
+        | ListRef::SearchVideos
+        | ListRef::SearchSuggestions
+        | ListRef::SearchAlbums
+        | ListRef::SearchArtists
+        | ListRef::SearchPlaylists => page == "search",
+        ListRef::Liked => in_library && library_tab == "liked",
+        ListRef::Disliked => in_library && library_tab == "disliked",
+        ListRef::Recent => in_library && (library_tab == "your" || library_tab == "recent"),
+        ListRef::FollowedArtists => in_library && library_tab == "followed",
+        ListRef::SavedAlbums => {
+            in_library && matches!(library_tab, "your" | "favorite" | "albums")
+        }
+        ListRef::SavedPlaylists => in_library && library_tab == "favorite",
+        ListRef::SavedTracks => in_library && library_tab == "favorite",
+        ListRef::DownloadedTracks => in_library && library_tab == "downloaded",
+        ListRef::Queue => now_visible,
+        // Small list also rendered by the add-to-playlist picker on any page.
+        ListRef::LocalPlaylists => true,
+        ListRef::LocalMix => page == "local-mix",
+        ListRef::RecentlyAdded => page == "recently-added",
+        ListRef::MoreAlbums => page == "more-albums",
+        ListRef::DetailTracks | ListRef::DetailCards(_) => page == "detail",
+        ListRef::StatsArtists | ListRef::StatsAlbums => page == "statistics",
+        ListRef::StatsTracks => page == "statistics" || (in_library && library_tab == "most"),
+    }
+}
+
+fn sync_card_list_covers(
+    list: &mut CardList,
+    active: bool,
+    cache: &mut ImageCache,
+    requested: &mut HashSet<String>,
+    queue: &Arc<ImageQueue>,
+) {
+    if active {
+        list.hydrate_covers(cache, requested, queue);
+    } else {
+        for key in list.release_covers() {
+            requested.remove(&key);
+        }
+    }
+}
+
 struct ImageJob {
     key: String,
     url: String,
@@ -5423,6 +5536,8 @@ struct CardList {
     entries: Vec<Card>,
     keys: Vec<Option<String>>,
     covers: Vec<Image>,
+    /// Decoded artwork edge used when this list requests/hydrates covers.
+    cover_size: u32,
     /// Map from artwork cache key to row indices so a decoded cover updates only the
     /// matching rows instead of scanning every list (and every queue row) linearly.
     key_index: HashMap<String, Vec<usize>>,
@@ -5435,11 +5550,18 @@ impl CardList {
             entries: Vec::new(),
             keys: Vec::new(),
             covers: Vec::new(),
+            cover_size: 0,
             key_index: HashMap::new(),
         }
     }
 
-    fn set_cards(&mut self, cards: Vec<Card>, mut items: Vec<CardItem>, keys: Vec<Option<String>>) {
+    fn set_cards(
+        &mut self,
+        cards: Vec<Card>,
+        mut items: Vec<CardItem>,
+        keys: Vec<Option<String>>,
+        cover_size: u32,
+    ) {
         // Preserve already decoded covers by cache key across list refreshes. A cover that
         // was LRU-evicted (or is still loading) otherwise reset to `Image::default()` and
         // visibly disappeared until the fetch worker delivered it again.
@@ -5471,6 +5593,7 @@ impl CardList {
         self.covers = covers;
         self.entries = cards;
         self.keys = keys;
+        self.cover_size = cover_size;
         self.key_index.clear();
         for (i, key) in self.keys.iter().enumerate() {
             if let Some(key) = key {
@@ -5478,6 +5601,90 @@ impl CardList {
             }
         }
         self.model.set_vec(items);
+    }
+
+    /// Drop every decoded cover held by this list and return the cache keys it released.
+    /// Used for pages/tabs that are not currently visible so inactive models do not retain
+    /// tens of megabytes of decoded artwork indefinitely.
+    fn release_covers(&mut self) -> Vec<String> {
+        let mut released = Vec::new();
+        for i in 0..self.entries.len() {
+            if let Some(key) = self.keys.get(i).and_then(|k| k.clone()) {
+                released.push(key);
+            }
+            if let Some(cover) = self.covers.get_mut(i) {
+                *cover = Image::default();
+            }
+            if let Some(slot) = self.keys.get_mut(i) {
+                *slot = None;
+            }
+            if let Some(mut item) = self.model.row_data(i) {
+                if item.cover.size().width > 0 {
+                    item.cover = Image::default();
+                    self.model.set_row_data(i, item);
+                }
+            }
+        }
+        self.key_index.clear();
+        released
+    }
+
+    /// Re-request artwork for a list that became visible again. Cached covers are applied
+    /// immediately; missing ones are queued once and filled by `apply_image` on delivery.
+    fn hydrate_covers(
+        &mut self,
+        cache: &mut ImageCache,
+        requested: &mut HashSet<String>,
+        queue: &Arc<ImageQueue>,
+    ) -> bool {
+        if self.cover_size == 0 || self.entries.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut keys_added = false;
+        for i in 0..self.entries.len() {
+            if self.keys.get(i).and_then(|k| k.as_ref()).is_some() {
+                continue;
+            }
+            let Some(thumb) = self.entries[i].thumbnail.as_deref() else {
+                continue;
+            };
+            let (image, key) = AppState::cover_for(
+                cache,
+                requested,
+                queue,
+                Some(thumb),
+                self.cover_size,
+                false,
+            );
+            if let Some(key) = key {
+                if self.keys.len() <= i {
+                    self.keys.resize(i + 1, None);
+                }
+                self.keys[i] = Some(key);
+                keys_added = true;
+            }
+            if image.size().width > 0 {
+                if self.covers.len() <= i {
+                    self.covers.resize(i + 1, Image::default());
+                }
+                self.covers[i] = image.clone();
+                if let Some(mut item) = self.model.row_data(i) {
+                    item.cover = image;
+                    self.model.set_row_data(i, item);
+                    changed = true;
+                }
+            }
+        }
+        if keys_added {
+            self.key_index.clear();
+            for (i, key) in self.keys.iter().enumerate() {
+                if let Some(key) = key {
+                    self.key_index.entry(key.clone()).or_default().push(i);
+                }
+            }
+        }
+        changed
     }
 
     fn apply_image(&mut self, key: &str, image: &Image) -> bool {
@@ -5728,6 +5935,13 @@ struct AppState {
     background_error_reported: Option<String>,
     island_wave_timer: Option<slint::Timer>,
     island_wave_cache: Option<IslandWaveCacheKey>,
+    island_wave_cache: Option<(u32, bool, bool, bool, bool)>,
+    island_morph_until: Option<Instant>,
+    video_timer: Option<slint::Timer>,
+    /// Last active page/library tab/now-visible seen from Slint; drives per-page artwork retention.
+    last_ui_page: String,
+    last_ui_library_tab: String,
+    last_ui_now_visible: bool,
     lyrics_cache_bytes: u64,
     cache_ui_dirty: bool,
     recorded_queue_albums: HashSet<String>,
@@ -5937,12 +6151,59 @@ struct AppState {
     /// True while the single shared 60 Hz `wave-tick` timer is enabled.
     wave_animating: bool,
     wave_last_frac: f32,
+    wave_last_pos_sec: u64,
     wave_ui: Option<slint::Weak<AppWindow>>,
     wave_scrub_seek_at: Option<Instant>,
     wave_island_sec: u64,
 }
 
 const WAVE_SCRUB_SEEK_INTERVAL_MS: u64 = 140;
+
+/// Which wave seek bars are actually rendered right now. The host uses this to avoid building
+/// and pushing path strings for hidden panels (only the mini bar is visible on Home while
+/// playing; the maximized/Zen/fullscreen panels exist in the tree but are hidden).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WaveSurfaces {
+    mini: bool,
+    np: bool,
+    zen: bool,
+    fs: bool,
+    island: bool,
+}
+
+impl WaveSurfaces {
+    fn any_main(self) -> bool {
+        self.mini || self.np || self.zen || self.fs
+    }
+
+    fn any(self) -> bool {
+        self.any_main() || self.island
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wave_surfaces_for(
+    main_visible: bool,
+    has_track: bool,
+    app_fullscreen: bool,
+    now_visible: bool,
+    now_maximized: bool,
+    show_fullscreen_lyrics: bool,
+    zen_controls_visible: bool,
+    island_open: bool,
+    island_expanded: bool,
+) -> WaveSurfaces {
+    // Fullscreen lyrics is an opaque overlay above the whole shell (including the mini bar and
+    // maximized panel), so only its own wave bar needs updates while it is shown.
+    let lyrics_overlay = show_fullscreen_lyrics;
+    WaveSurfaces {
+        mini: main_visible && has_track && !app_fullscreen && !lyrics_overlay,
+        np: main_visible && now_visible && now_maximized && !app_fullscreen && !lyrics_overlay,
+        zen: main_visible && app_fullscreen && !show_fullscreen_lyrics && zen_controls_visible,
+        fs: main_visible && show_fullscreen_lyrics,
+        island: island_open && island_expanded,
+    }
+}
 
 
 /// Dynamic Island rest and expanded logical sizes (Kotlin IslandCompactSize / IslandExpandedSize).
@@ -6084,6 +6345,8 @@ fn setup_island(
         island.on_expand_changed(move |expanded| {
             let mut s = st.borrow_mut();
             s.island_expanded = expanded;
+            s.island_morph_until = Some(Instant::now() + Duration::from_millis(400));
+            s.island_wave_cache = None;
             if expanded {
                 // Old MiniPlayerWindow grows the OS window immediately when opening, then shrinks
                 // only after IslandAnimationMs + 80ms; keep the expanded window alive while the
@@ -6333,6 +6596,24 @@ fn main_window_native_visible(ui: &AppWindow) -> bool {
     ui.window().is_visible()
 }
 
+/// True while the main window currently owns the OS foreground (non-Windows always true).
+fn main_window_is_foreground(ui: &AppWindow) -> bool {
+    main_window_hwnd(ui)
+        .map(platform_win::is_foreground_window)
+        .unwrap_or(true)
+}
+
+/// Gate for animated custom backgrounds: animate only while the window is visible, not
+/// minimised and focused, so a full-window GIF repaint never burns CPU in the background.
+fn background_animation_should_run(
+    animated: bool,
+    visible: bool,
+    minimized: bool,
+    foreground: bool,
+) -> bool {
+    animated && visible && !minimized && foreground
+}
+
 impl AppState {
     /// Main window is a normal top-level window, never topmost (Island/tray popup are separate).
     fn ensure_main_window_normal(&self, ui: &AppWindow) {
@@ -6351,6 +6632,15 @@ impl AppState {
             && self.player_video_embedded
             && self.player.is_some()
             && self.current_track.is_some();
+        if let Some(timer) = &self.video_timer {
+            if active {
+                if !timer.running() {
+                    timer.restart();
+                }
+            } else if timer.running() {
+                timer.stop();
+            }
+        }
         // Kotlin keeps the video slot active for the whole video-track playback (black until the
         // first frame, last frame while paused/buffering). `player_video_mode` is cleared on stop/
         // error/track change, so no per-tick mpv property polling is needed here.
@@ -6373,6 +6663,7 @@ impl AppState {
             if let Some(frame) = player.next_video_frame() {
                 ui.set_video_frame(video_surface::frame_to_image(&frame));
                 self.video_frame_live = true;
+                player.recycle_video_frame(frame);
             }
         }
         // Synced lyrics double as video captions, like Kotlin's MediaPlayerViewWithSubtitle.
@@ -6546,12 +6837,22 @@ impl AppState {
 
     // ---- Material You wave progress bars (all playback seek bars share one clock + ticker) ----
 
-    /// Main-window bars are shown when the window is visible and not minimized; the island
-    /// seek row only exists while the expanded island is open.
-    fn wave_surfaces_visible(&self, ui: &AppWindow) -> (bool, bool) {
+    /// Main-window bars are only pushed when the specific Slint element that renders them is
+    /// actually visible: pushing hidden panel paths every tick forced Slint to re-tessellate
+    /// paths and update bindings for the compact/maximized/Zen/fullscreen panels on every frame.
+    fn wave_surfaces_visible(&self, ui: &AppWindow) -> WaveSurfaces {
         let main_visible = main_window_native_visible(ui) && !ui.window().is_minimized();
-        let island_visible = self.island_open && self.island_expanded;
-        (main_visible, island_visible)
+        wave_surfaces_for(
+            main_visible,
+            self.current_track.is_some(),
+            ui.get_app_fullscreen(),
+            ui.get_now_visible(),
+            ui.get_now_maximized(),
+            ui.get_show_fullscreen_lyrics(),
+            ui.get_zen_controls_visible(),
+            self.island_open,
+            self.island_expanded,
+        )
     }
 
     /// Gate the single shared 60 Hz Slint timer (`wave-ticker` -> `wave-tick`). When starting
@@ -6569,67 +6870,86 @@ impl AppState {
 
     /// Render + store the played-wave path for `id` if it changed since the last push.
     fn wave_path_changed(
-        &mut self,
+        clock: &WaveClock,
+        wave_paths: &mut HashMap<String, String>,
         id: &str,
         metrics: &HashMap<String, BarMetrics>,
         now: Instant,
     ) -> Option<String> {
         let m = *metrics.get(id)?;
-        let path = self.wave_clock.render_path(m, now);
-        if self.wave_paths.get(id) == Some(&path) {
+        let path = clock.render_path(m, now);
+        if wave_paths.get(id) == Some(&path) {
             return None;
         }
-        self.wave_paths.insert(id.to_string(), path.clone());
+        wave_paths.insert(id.to_string(), path.clone());
         Some(path)
     }
 
     /// Compute the current wave frame and push only changed props to the visible bars, plus
     /// the interpolated position/time so thumbs and played lengths move at 60 Hz.
-    fn push_wave_paths(
-        &mut self,
-        ui: &AppWindow,
-        now: Instant,
-        main_visible: bool,
-        island_visible: bool,
-    ) {
-        let metrics = self.wave_metrics.borrow().clone();
+    fn push_wave_paths(&mut self, ui: &AppWindow, now: Instant, surf: WaveSurfaces) {
         let display = self.wave_clock.display(now);
-        if main_visible {
-            if let Some(p) = self.wave_path_changed("np", &metrics, now) {
-                ui.set_wave_path_np(p.into());
-            }
-            if let Some(p) = self.wave_path_changed("mini", &metrics, now) {
-                ui.set_wave_path_mini(p.into());
-            }
-            if let Some(p) = self.wave_path_changed("zen", &metrics, now) {
-                ui.set_wave_path_zen(p.into());
-            }
-            if let Some(p) = self.wave_path_changed("fs", &metrics, now) {
-                ui.set_wave_path_fs(p.into());
-            }
-        }
-        if island_visible {
-            if let Some(p) = self.wave_path_changed("island", &metrics, now) {
-                if let Some(island) = &self.island {
-                    island.set_wave_path(p.into());
+        let metrics_dirty;
+        {
+            let metrics = self.wave_metrics.borrow();
+            let clock = &self.wave_clock;
+            let paths = &mut self.wave_paths;
+            if surf.mini {
+                if let Some(p) =
+                    Self::wave_path_changed(clock, paths, "mini", &metrics, now)
+                {
+                    ui.set_wave_path_mini(p.into());
                 }
             }
+            if surf.np {
+                if let Some(p) = Self::wave_path_changed(clock, paths, "np", &metrics, now) {
+                    ui.set_wave_path_np(p.into());
+                }
+            }
+            if surf.zen {
+                if let Some(p) = Self::wave_path_changed(clock, paths, "zen", &metrics, now) {
+                    ui.set_wave_path_zen(p.into());
+                }
+            }
+            if surf.fs {
+                if let Some(p) = Self::wave_path_changed(clock, paths, "fs", &metrics, now) {
+                    ui.set_wave_path_fs(p.into());
+                }
+            }
+            if surf.island {
+                if let Some(p) =
+                    Self::wave_path_changed(clock, paths, "island", &metrics, now)
+                {
+                    if let Some(island) = &self.island {
+                        island.set_wave_path(p.into());
+                    }
+                }
+            }
+            metrics_dirty = *metrics != self.wave_last_metrics;
         }
-        if (main_visible || island_visible) && display.duration_secs > 0.5 {
-            if (display.fraction - self.position_frac).abs() >= 0.0003 {
+        if metrics_dirty {
+            self.wave_last_metrics = self.wave_metrics.borrow().clone();
+        }
+        if (surf.any_main() || surf.island) && display.duration_secs > 0.5 {
+            let frac_changed = (display.fraction - self.position_frac).abs() >= 0.0003;
+            if frac_changed {
                 self.position_frac = display.fraction;
-                if main_visible {
+                if surf.any_main() {
                     ui.set_position(display.fraction);
                 }
             }
-            if main_visible {
-                let pos_text = format_duration(display.time_secs.max(0.0) as u32);
-                if pos_text != self.last_position_text {
-                    self.last_position_text = pos_text.clone();
-                    ui.set_position_text(pos_text.into());
+            if surf.any_main() {
+                let sec = display.time_secs.max(0.0) as u64;
+                if sec != self.wave_last_pos_sec {
+                    self.wave_last_pos_sec = sec;
+                    let pos_text = format_duration(sec as u32);
+                    if pos_text != self.last_position_text {
+                        self.last_position_text = pos_text.clone();
+                        ui.set_position_text(pos_text.into());
+                    }
                 }
             }
-            if island_visible {
+            if surf.island {
                 if let Some(island) = &self.island {
                     island.set_position(self.position_frac);
                     let sec = display.time_secs.max(0.0) as u64;
@@ -6640,7 +6960,6 @@ impl AppState {
                 }
             }
         }
-        self.wave_last_metrics = metrics;
         self.wave_last_frac = display.fraction;
     }
 
@@ -6648,12 +6967,12 @@ impl AppState {
     /// amplitude fade, push changed paths/positions. Returns whether the ticker must stay on.
     fn tick_wave(&mut self, ui: &AppWindow) -> bool {
         let now = Instant::now();
-        let (main_visible, island_visible) = self.wave_surfaces_visible(ui);
-        if !main_visible && !island_visible {
+        let surf = self.wave_surfaces_visible(ui);
+        if !surf.any() {
             return false;
         }
         self.wave_clock.tick(now);
-        self.push_wave_paths(ui, now, main_visible, island_visible);
+        self.push_wave_paths(ui, now, surf);
         self.wave_clock.needs_tick(true)
     }
 
@@ -6662,15 +6981,15 @@ impl AppState {
     /// frame when only the position/resize changed while idle.
     fn update_wave(&mut self, ui: &AppWindow) {
         let now = Instant::now();
-        let (main_visible, island_visible) = self.wave_surfaces_visible(ui);
-        let visible = main_visible || island_visible;
+        let surf = self.wave_surfaces_visible(ui);
+        let visible = surf.any();
         let need = self.wave_clock.needs_tick(visible);
         if visible && !need {
             let metrics_dirty = *self.wave_metrics.borrow() != self.wave_last_metrics;
             let frac = self.wave_clock.displayed_fraction(now);
             if metrics_dirty || (frac - self.wave_last_frac).abs() > 0.0003 {
                 self.wave_clock.tick(now);
-                self.push_wave_paths(ui, now, main_visible, island_visible);
+                self.push_wave_paths(ui, now, surf);
             }
         }
         self.set_wave_animating(ui, need, now);
@@ -6842,11 +7161,12 @@ impl AppState {
     }
 
     fn sync_background_timer(&mut self, ui: &AppWindow) {
-        let should_run = if self.background.should_animate() {
-            main_window_native_visible(ui) && !ui.window().is_minimized()
-        } else {
-            false
-        };
+        let should_run = background_animation_should_run(
+            self.background.should_animate(),
+            main_window_native_visible(ui),
+            ui.window().is_minimized(),
+            main_window_is_foreground(ui),
+        );
         if let Some(timer) = &self.background_timer {
             if should_run {
                 if !timer.running() {
@@ -6908,8 +7228,14 @@ impl AppState {
                 return;
             }
         }
-        // Pause GIF animation while the main window is hidden to tray or minimised.
-        if !main_window_native_visible(ui) || ui.window().is_minimized() {
+        // Pause GIF animation while the main window is hidden, minimised, or not the foreground
+        // window (covered by another app): full-window repaints stop until the user returns.
+        if !background_animation_should_run(
+            true,
+            main_window_native_visible(ui),
+            ui.window().is_minimized(),
+            main_window_is_foreground(ui),
+        ) {
             return;
         }
         if let background::TickResult::Frame(image) = self.background.tick(Instant::now()) {
@@ -7409,17 +7735,21 @@ impl AppState {
             }
             "launch-at-startup" => {
                 self.settings.desktop.launch_at_startup = bool_val;
-                let _ = platform_win::sync_autostart(
-                    self.settings.desktop.launch_at_startup,
-                    self.settings.desktop.silent_startup,
-                );
+                if shell_integration_allowed() {
+                    let _ = platform_win::sync_autostart(
+                        self.settings.desktop.launch_at_startup,
+                        self.settings.desktop.silent_startup,
+                    );
+                }
             }
             "silent-startup" => {
                 self.settings.desktop.silent_startup = bool_val;
-                let _ = platform_win::sync_autostart(
-                    self.settings.desktop.launch_at_startup,
-                    self.settings.desktop.silent_startup,
-                );
+                if shell_integration_allowed() {
+                    let _ = platform_win::sync_autostart(
+                        self.settings.desktop.launch_at_startup,
+                        self.settings.desktop.silent_startup,
+                    );
+                }
             }
             "preload-count" => {
                 if let Ok(v) = value.parse::<u8>() {
@@ -9643,18 +9973,23 @@ impl AppState {
         cards: &[Card],
         size: u32,
         ratings: &HashMap<String, LikeStatus>,
+        fetch_covers: bool,
     ) -> (Vec<CardItem>, Vec<Option<String>>) {
         let mut items = Vec::with_capacity(cards.len());
         let mut keys = Vec::with_capacity(cards.len());
         for card in cards {
-            let (cover, key) = Self::cover_for(
-                &mut self.image_cache,
-                &mut self.requested_images,
-                &self.image_tx,
-                card.thumbnail.as_deref(),
-                size,
-                false,
-            );
+            let (cover, key) = if fetch_covers {
+                Self::cover_for(
+                    &mut self.image_cache,
+                    &mut self.requested_images,
+                    &self.image_tx,
+                    card.thumbnail.as_deref(),
+                    size,
+                    false,
+                )
+            } else {
+                (Image::default(), None)
+            };
             keys.push(key);
             let (liked, disliked) = if card.kind == CardKind::Track {
                 rating_flags_from_map(ratings, &card.id)
@@ -9687,7 +10022,16 @@ impl AppState {
         size: u32,
         ratings: &HashMap<String, LikeStatus>,
     ) {
-        let (items, keys) = self.build_cards(cards, size, ratings);
+        // Only the currently visible page/tab/overlay requests and retains decoded artwork.
+        // Hidden library tabs, queue rows and search/detail lists keep lightweight entries and
+        // re-request covers when their surface becomes visible.
+        let fetch_covers = list_is_active_for(
+            which,
+            &self.current_page,
+            &self.last_ui_library_tab,
+            self.last_ui_now_visible,
+        );
+        let (items, keys) = self.build_cards(cards, size, ratings, fetch_covers);
         let target = match which {
             ListRef::Quick => &mut self.quick,
             ListRef::Row(i) if i < MAX_HOME_ROWS => &mut self.rows[i],
@@ -9719,7 +10063,7 @@ impl AppState {
             ListRef::StatsTracks => &mut self.stats_tracks,
             _ => return,
         };
-        target.set_cards(cards.to_vec(), items, keys);
+        target.set_cards(cards.to_vec(), items, keys, size);
     }
 
     fn set_track_list(&mut self, which: ListRef, tracks: &[Track], size: u32) {
@@ -12187,12 +12531,7 @@ impl AppState {
                     }
                 }
                 self.image_cache.insert(key.clone(), image.clone(), bytes);
-                let limit_bytes = if self.settings.storage.max_song_cache_size_mb > 0 {
-                    (self.settings.storage.max_song_cache_size_mb as usize)
-                        .saturating_mul(1024 * 1024)
-                } else {
-                    usize::MAX
-                };
+                let limit_bytes = image_cache_byte_limit(self.settings.storage.max_song_cache_size_mb);
                 // LRU-trim instead of dropping all decoded artwork at the 400-entry mark.
                 self.evict_image_cache_lru(limit_bytes);
                 // Cache labels are refreshed once per UI tick instead of querying SQLite
@@ -12318,7 +12657,74 @@ impl AppState {
         });
     }
 
+    /// Keep decoded artwork only for the currently visible page/library tab/Now Playing overlay.
+    fn sync_active_page_covers(&mut self) {
+        let page = self.last_ui_page.clone();
+        let tab = self.last_ui_library_tab.clone();
+        let now_visible = self.last_ui_now_visible;
+        let cache = &mut self.image_cache;
+        let requested = &mut self.requested_images;
+        let queue = &self.image_tx;
+        macro_rules! sync_one {
+            ($which:expr, $list:expr) => {
+                sync_card_list_covers(
+                    &mut $list,
+                    list_is_active_for($which, &page, &tab, now_visible),
+                    cache,
+                    requested,
+                    queue,
+                )
+            };
+        }
+        sync_one!(ListRef::Quick, self.quick);
+        for i in 0..MAX_HOME_ROWS {
+            sync_one!(ListRef::Row(i), self.rows[i]);
+            sync_one!(ListRef::OverlayRow(i), self.home_overlay_rows[i]);
+        }
+        sync_one!(ListRef::AccountMixes, self.account_mixes);
+        sync_one!(ListRef::Search, self.search);
+        sync_one!(ListRef::SearchVideos, self.search_videos);
+        sync_one!(ListRef::SearchSuggestions, self.search_suggestions);
+        sync_one!(ListRef::SearchAlbums, self.search_albums);
+        sync_one!(ListRef::SearchArtists, self.search_artists);
+        sync_one!(ListRef::SearchPlaylists, self.search_playlists);
+        sync_one!(ListRef::Liked, self.liked);
+        sync_one!(ListRef::Disliked, self.disliked);
+        sync_one!(ListRef::Recent, self.recent);
+        sync_one!(ListRef::FollowedArtists, self.followed_artists);
+        sync_one!(ListRef::SavedAlbums, self.saved_albums);
+        sync_one!(ListRef::SavedPlaylists, self.saved_playlists);
+        sync_one!(ListRef::SavedTracks, self.saved_tracks);
+        sync_one!(ListRef::DownloadedTracks, self.downloaded_tracks);
+        sync_one!(ListRef::Queue, self.queue_list);
+        sync_one!(ListRef::LocalPlaylists, self.local_playlists);
+        sync_one!(ListRef::LocalMix, self.local_mix);
+        sync_one!(ListRef::RecentlyAdded, self.recently_added);
+        sync_one!(ListRef::MoreAlbums, self.more_albums);
+        sync_one!(ListRef::DetailTracks, self.detail_tracks);
+        for i in 0..3 {
+            sync_one!(ListRef::DetailCards(i), self.detail_cards[i]);
+        }
+        sync_one!(ListRef::StatsArtists, self.stats_artists);
+        sync_one!(ListRef::StatsAlbums, self.stats_albums);
+        sync_one!(ListRef::StatsTracks, self.stats_tracks);
+    }
+
     fn tick_integrations(&mut self, ui: &AppWindow) {
+        // Release/rehydrate decoded artwork when the visible page, library tab or Now Playing
+        // overlay changes so inactive models do not pin covers for the whole session.
+        let active_page = ui.get_active_page();
+        let library_tab = ui.get_library_tab();
+        let now_visible = ui.get_now_visible();
+        if active_page != self.last_ui_page
+            || library_tab != self.last_ui_library_tab
+            || now_visible != self.last_ui_now_visible
+        {
+            self.last_ui_page = active_page.to_string();
+            self.last_ui_library_tab = library_tab.to_string();
+            self.last_ui_now_visible = now_visible;
+            self.sync_active_page_covers();
+        }
         // debounced background brightness/blur reprocessing requested by settings sliders
         if let Some(at) = self.background_dirty_at {
             if Instant::now() >= at {
@@ -13167,6 +13573,9 @@ impl AppState {
         // start offset while loading.
         let wave_now = Instant::now();
         self.wave_clock.reset_for_track(wave_now, dur_secs as f64);
+        self.wave_last_pos_sec = u64::MAX;
+        self.wave_island_sec = u64::MAX;
+        self.wave_last_frac = -1.0;
         self.wave_clock.sync(
             start_time,
             false,
@@ -14109,11 +14518,13 @@ impl AppState {
                     self.profile_seq = self.profile_seq.wrapping_add(1);
                 }
                 apply_dark_titlebar(ui, &self.settings);
-                let _ = platform_win::sync_autostart(
-                    self.settings.desktop.launch_at_startup,
-                    self.settings.desktop.silent_startup,
-                );
-                let _ = platform_win::register_aira_protocol();
+                if shell_integration_allowed() {
+                    let _ = platform_win::sync_autostart(
+                        self.settings.desktop.launch_at_startup,
+                        self.settings.desktop.silent_startup,
+                    );
+                    let _ = platform_win::register_aira_protocol();
+                }
                 if let Err(e) = self.rebuild_catalog() {
                     ui.set_status_text(format!("{}: {e}", self.tr("error_catalog_after_restore")).into());
                 }
@@ -15426,7 +15837,7 @@ mod tests {
             Some("cover-1".to_string()),
             Some("cover-2".to_string()),
         ];
-        list.set_cards(cards, items, keys);
+        list.set_cards(cards, items, keys, 96);
         assert!(list.reorder(0, 2));
         assert_eq!(
             list.entries.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
@@ -15725,7 +16136,7 @@ mod tests {
             Some("96:false:https://example/dup.jpg".to_string()),
             Some("96:false:https://example/dup.jpg".to_string()),
         ];
-        list.set_cards(vec![card, card2], vec![item, item2], keys);
+        list.set_cards(vec![card, card2], vec![item, item2], keys, 96);
         let buffer = SharedPixelBuffer::<Rgba8Pixel>::new(3, 2);
         let image = Image::from_rgba8(buffer);
         assert!(list.apply_image("96:false:https://example/dup.jpg", &image));
@@ -16324,6 +16735,141 @@ mod tests {
         let removed = cache.remove("b");
         assert!(removed.is_some());
         assert_eq!(cache.bytes(), 64);
+    }
+
+    #[test]
+    fn image_cache_byte_limit_uses_default_for_unlimited_setting() {
+        assert_eq!(image_cache_byte_limit(-1), DEFAULT_IMAGE_CACHE_BYTES);
+        assert_eq!(image_cache_byte_limit(0), DEFAULT_IMAGE_CACHE_BYTES);
+        assert_eq!(image_cache_byte_limit(12), 12 * 1024 * 1024);
+    }
+
+    #[test]
+    fn shell_registration_is_skipped_for_test_builds_and_env_guard() {
+        assert!(!shell_integration_allowed_for(Some("1"), None));
+        assert!(!shell_integration_allowed_for(Some("true"), None));
+        assert!(shell_integration_allowed_for(None, None));
+        assert!(shell_integration_allowed_for(
+            None,
+            Some(r"H:\Git-Repos\Wavora-fork\rust\target\release\aira-desktop.exe")
+        ));
+        assert!(!shell_integration_allowed_for(
+            None,
+            Some(r"G:\aira-target-perf3\release\aira-desktop.exe")
+        ));
+        assert!(!shell_integration_allowed_for(
+            None,
+            Some(r"C:\repo\rust\target\debug\aira-desktop.exe")
+        ));
+        assert!(shell_integration_allowed_for(
+            None,
+            Some(r"C:\Program Files\Aira\aira-desktop.exe")
+        ));
+    }
+
+    #[test]
+    fn animated_background_timer_runs_only_when_visible_and_foreground() {
+        assert!(background_animation_should_run(true, true, false, true));
+        assert!(!background_animation_should_run(false, true, false, true));
+        assert!(!background_animation_should_run(true, false, false, true));
+        assert!(!background_animation_should_run(true, true, true, true));
+        assert!(!background_animation_should_run(true, true, false, false));
+    }
+
+    #[test]
+    fn wave_surfaces_include_only_actually_visible_bars() {
+        let home = wave_surfaces_for(true, true, false, false, false, false, true, false, false);
+        assert_eq!(
+            home,
+            WaveSurfaces {
+                mini: true,
+                ..WaveSurfaces::default()
+            }
+        );
+        let now = wave_surfaces_for(true, true, false, true, true, false, true, false, false);
+        assert!(now.mini && now.np && !now.zen && !now.fs && !now.island);
+        let zen = wave_surfaces_for(true, true, true, false, false, false, true, false, false);
+        assert!(zen.zen && !zen.mini && !zen.np && !zen.fs);
+        let zen_hidden = wave_surfaces_for(true, true, true, false, false, false, false, false, false);
+        assert!(!zen_hidden.any());
+        let fs = wave_surfaces_for(true, true, false, false, false, true, true, false, false);
+        assert!(fs.fs && !fs.mini && !fs.zen);
+        let island = wave_surfaces_for(false, true, false, false, false, false, true, true, true);
+        assert!(island.island && !island.any_main() && island.any());
+        let island_compact = wave_surfaces_for(false, true, false, false, false, false, true, true, false);
+        assert!(!island_compact.any());
+    }
+
+    #[test]
+    fn list_activity_tracks_page_library_tab_and_now_playing_overlay() {
+        assert!(list_is_active_for(ListRef::Quick, "home", "your", false));
+        assert!(list_is_active_for(ListRef::Row(3), "home", "your", false));
+        assert!(!list_is_active_for(ListRef::Liked, "home", "liked", false));
+        assert!(list_is_active_for(ListRef::Liked, "library", "liked", false));
+        assert!(!list_is_active_for(ListRef::Liked, "library", "your", false));
+        assert!(list_is_active_for(ListRef::Recent, "library", "your", false));
+        assert!(list_is_active_for(ListRef::SavedTracks, "library", "favorite", false));
+        assert!(list_is_active_for(ListRef::StatsTracks, "library", "most", false));
+        assert!(list_is_active_for(ListRef::Queue, "home", "your", true));
+        assert!(!list_is_active_for(ListRef::Queue, "home", "your", false));
+        assert!(list_is_active_for(ListRef::DetailTracks, "detail", "your", false));
+        assert!(list_is_active_for(ListRef::LocalPlaylists, "home", "your", false));
+    }
+
+    #[test]
+    fn card_list_release_drops_covers_and_hydrate_restores_them() {
+        let queue = Arc::new(ImageQueue::default());
+        let mut cache = ImageCache::new();
+        let mut requested = HashSet::new();
+        let url = "https://example/hydrate.jpg";
+        let key = format!("{ROW_COVER_SIZE}:false:{url}");
+        let image = test_image(4);
+        cache.insert(key.clone(), image.clone(), 64);
+        let card = Card {
+            key: "track:t1".into(),
+            kind: CardKind::Track,
+            id: "t1".into(),
+            title: "Title".into(),
+            subtitle: "Artist".into(),
+            thumbnail: Some(url.into()),
+            round: false,
+            track: None,
+            playlist_id: None,
+        };
+        let make_item = || CardItem {
+            id: "track:t1".into(),
+            title: "Title".into(),
+            subtitle: "Artist".into(),
+            artists: "Artist".into(),
+            cover: Image::default(),
+            is_round: false,
+            liked: false,
+            disliked: false,
+        };
+        let mut list = CardList::new();
+        list.set_cards(
+            vec![card],
+            vec![make_item()],
+            vec![Some(key.clone())],
+            ROW_COVER_SIZE,
+        );
+        assert!(list.apply_image(&key, &image));
+        assert_eq!(list.model.row_data(0).unwrap().cover.size().width, 4);
+        let released = list.release_covers();
+        assert_eq!(released, vec![key.clone()]);
+        assert_eq!(list.model.row_data(0).unwrap().cover.size().width, 0);
+        assert!(list.keys.iter().all(Option::is_none));
+        assert!(list.hydrate_covers(&mut cache, &mut requested, &queue));
+        assert_eq!(list.model.row_data(0).unwrap().cover.size().width, 4);
+        assert_eq!(queue.pending_len(), 0);
+        let _ = list.release_covers();
+        cache.clear();
+        let _ = list.hydrate_covers(&mut cache, &mut requested, &queue);
+        assert_eq!(queue.pending_len(), 1);
+        // Already requested/in-flight: hydrating again does not enqueue a duplicate.
+        let _ = list.hydrate_covers(&mut cache, &mut requested, &queue);
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(queue.pop().key, key);
     }
 
     #[test]

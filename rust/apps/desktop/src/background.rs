@@ -20,9 +20,13 @@ use image::{AnimationDecoder, DynamicImage, RgbaImage};
 /// Maximum stored edge for a static photo (larger images are downscaled before upload).
 pub const MAX_STATIC_EDGE: u32 = 1920;
 /// Animated GIFs are capped harder: frames are stored uncompressed in RAM.
-pub const MAX_ANIMATED_EDGE: u32 = 480;
+pub const MAX_ANIMATED_EDGE: u32 = 360;
 /// Hard cap on decoded GIF frames. Excess frames are ignored rather than exhausting memory.
 pub const MAX_GIF_FRAMES: usize = 120;
+/// Minimum display time per kept GIF frame. Very fast GIFs are subsampled by folding skipped
+/// frame delays into the previous frame so loop duration stays identical while full-window
+/// repaints and decoded-frame memory are reduced.
+pub const ANIMATED_MIN_FRAME_MS: u32 = 70;
 /// Hard cap on raw decoded GIF bytes (~64 MB; processed frames roughly double that).
 pub const MAX_ANIMATED_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Largest accepted source file (bytes). Aira backgrounds are photos, not video.
@@ -91,9 +95,17 @@ pub struct BackgroundResponse {
     pub result: Result<ProcessedBackground, String>,
 }
 
-/// Dedicated worker loop: caches the last decoded raw file so brightness/blur slider
-/// changes re-process the cached frames instead of blocking the UI thread on file IO,
-/// GIF decoding and box blur. Only one request is processed at a time.
+/// Static photos keep their decoded raw frame cached in the worker so brightness/blur slider
+/// changes stay instant. Animated GIFs can hold tens of megabytes of raw RGBA frames, so they
+/// are re-decoded from the (small) compressed file only when parameters actually change.
+fn retains_raw_cache(raw: &RawBackground) -> bool {
+    !raw.animated
+}
+
+/// Dedicated worker loop: caches the last decoded static file so brightness/blur slider
+/// changes re-process the cached frame instead of blocking the UI thread on file IO and box
+/// blur. Animated GIFs are processed without retaining a second raw copy of every frame.
+/// Only one request is processed at a time.
 pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse>) {
     let mut cached_path = String::new();
     let mut raw: Option<RawBackground> = None;
@@ -115,25 +127,31 @@ pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse
                 }
             }
         }
-        let Some(frames_raw) = raw.as_ref() else {
-            continue;
+        let (frames, aspect, animated, keep_raw) = {
+            let Some(frames_raw) = raw.as_ref() else {
+                continue;
+            };
+            let frames = process_background_buffers(frames_raw, params.0, params.1);
+            if frames.is_empty() {
+                let _ = tx.send(BackgroundResponse {
+                    seq: req.seq,
+                    path: req.path,
+                    params,
+                    result: Err("background produced no frames".to_string()),
+                });
+                continue;
+            }
+            let aspect = frames_raw
+                .frames
+                .first()
+                .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+            let animated = frames_raw.animated && frames.len() > 1;
+            (frames, aspect, animated, retains_raw_cache(frames_raw))
         };
-        let frames = process_background_buffers(frames_raw, params.0, params.1);
-        if frames.is_empty() {
-            let _ = tx.send(BackgroundResponse {
-                seq: req.seq,
-                path: req.path,
-                params,
-                result: Err("background produced no frames".to_string()),
-            });
-            continue;
+        if !keep_raw {
+            raw = None;
         }
-        let aspect = frames_raw
-            .frames
-            .first()
-            .map(|frame| frame.width as f32 / frame.height.max(1) as f32)
-            .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
-        let animated = frames_raw.animated && frames.len() > 1;
         let _ = tx.send(BackgroundResponse {
             seq: req.seq,
             path: req.path,
@@ -451,8 +469,7 @@ fn decode_still(bytes: &[u8]) -> Result<RawBackground, String> {
 fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
     let decoder =
         GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("invalid GIF: {e}"))?;
-    let mut frames = Vec::new();
-    let mut animated = false;
+    let mut frames: Vec<RawFrame> = Vec::new();
     let mut total_raw_bytes = 0usize;
     for (idx, frame) in decoder.into_frames().enumerate() {
         if idx >= MAX_GIF_FRAMES || total_raw_bytes >= MAX_ANIMATED_RAW_BYTES {
@@ -463,6 +480,12 @@ fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
         let mut delay_ms = if denom > 0 { numer / denom } else { 100 };
         if delay_ms < 20 {
             delay_ms = 100; // Browsers treat 0-10ms GIF delays as ~100ms.
+        }
+        if let Some(last) = frames.last_mut() {
+            if last.delay_ms < ANIMATED_MIN_FRAME_MS {
+                last.delay_ms = last.delay_ms.saturating_add(delay_ms);
+                continue;
+            }
         }
         let buffer: RgbaImage = frame.into_buffer();
         let (width, height) = buffer.dimensions();
@@ -488,13 +511,11 @@ fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
             rgba,
             delay_ms,
         });
-        if idx > 0 {
-            animated = true;
-        }
     }
     if frames.is_empty() {
         return Err("GIF has no frames".to_string());
     }
+    let animated = frames.len() > 1;
     Ok(RawBackground { frames, animated })
 }
 
@@ -833,7 +854,8 @@ mod tests {
         assert_eq!(processed.frames.len(), 2);
         assert!((processed.aspect.unwrap() - 1.0).abs() < 0.001);
 
-        // Same path with different params reuses the cached raw frames in the worker.
+        // Animated backgrounds re-decode on a rare brightness/blur change instead of retaining
+        // a second raw copy; static photos keep the cached raw frame.
         req_tx
             .send(BackgroundRequest {
                 seq: 2,
@@ -1059,10 +1081,54 @@ mod tests {
             }
         }
         let raw = decode_background_bytes(&gif_bytes).unwrap();
-        assert_eq!(raw.frames.len(), MAX_GIF_FRAMES);
+        assert!(raw.frames.len() <= MAX_GIF_FRAMES);
         let total: usize = raw.frames.iter().map(|f| f.rgba.len()).sum();
         assert!(total <= MAX_ANIMATED_RAW_BYTES);
-        assert_eq!(raw.frames[0].delay_ms, 40);
+        // Fast 40 ms frames are folded into ~70 ms display slots, preserving loop duration.
+        assert!(raw.frames.len() < MAX_GIF_FRAMES);
+        let total_delay: u32 = raw.frames.iter().map(|f| f.delay_ms).sum();
+        assert_eq!(total_delay, MAX_GIF_FRAMES as u32 * 40);
+        assert_eq!(raw.frames[0].delay_ms, 80);
+    }
+
+    #[test]
+    fn worker_retains_raw_cache_for_static_photos_only() {
+        let still = decode_background_bytes(&sample_png()).unwrap();
+        assert!(retains_raw_cache(&still));
+        let gif = decode_background_bytes(&sample_gif()).unwrap();
+        assert!(!retains_raw_cache(&gif));
+    }
+
+    #[test]
+    fn fast_gif_frames_preserve_loop_duration_when_subsampled() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut gif_bytes);
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut cursor);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            for i in 0..6 {
+                let frame = image::RgbaImage::from_pixel(4, 4, image::Rgba([i * 40, 0, 0, 255]));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        frame,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(60, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let raw = decode_background_bytes(&gif_bytes).unwrap();
+        assert!(raw.animated);
+        assert!(raw.frames.len() < 6);
+        let total_delay: u32 = raw.frames.iter().map(|f| f.delay_ms).sum();
+        assert_eq!(total_delay, 6 * 60);
+        assert!(raw
+            .frames
+            .iter()
+            .all(|f| f.delay_ms >= ANIMATED_MIN_FRAME_MS));
     }
 
     #[test]
