@@ -919,6 +919,12 @@ msgstr "Полночь"
 msgid "Midnight · #0A1020 · #4C8DFF"
 msgstr "Полночь · #0A1020 · #4C8DFF"
 
+msgid "Mirror horizontally"
+msgstr "Отразить по горизонтали"
+
+msgid "Mirror vertically"
+msgstr "Отразить по вертикали"
+
 msgid "Mini player accent color"
 msgstr "Акцентный цвет мини-плеера"
 

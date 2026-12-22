@@ -404,6 +404,10 @@ pub struct AppearanceSettings {
     /// Background image vertical offset (-1.0..=1.0, default 0.0). `+1` aligns the image's
     /// top edge with the viewport's top edge; `-1` aligns the bottom edges.
     pub background_offset_y: f32,
+    /// Mirror the background image left-to-right (default `false`).
+    pub background_mirror_x: bool,
+    /// Mirror the background image top-to-bottom (default `false`).
+    pub background_mirror_y: bool,
 }
 
 impl Default for AppearanceSettings {
@@ -428,6 +432,8 @@ impl Default for AppearanceSettings {
             background_scale: 1.0,
             background_offset_x: 0.0,
             background_offset_y: 0.0,
+            background_mirror_x: false,
+            background_mirror_y: false,
         }
     }
 }
@@ -1909,6 +1915,8 @@ impl AppSettings {
         self.appearance.background_scale = defaults.background_scale;
         self.appearance.background_offset_x = defaults.background_offset_x;
         self.appearance.background_offset_y = defaults.background_offset_y;
+        self.appearance.background_mirror_x = defaults.background_mirror_x;
+        self.appearance.background_mirror_y = defaults.background_mirror_y;
         self.desktop.mini_player.theme_enabled = false;
         self.desktop.mini_player.background_color = "auto".to_string();
         self.desktop.mini_player.accent_color = "auto".to_string();
@@ -2671,6 +2679,8 @@ mod tests {
         assert_eq!(d.background_scale, 1.0);
         assert_eq!(d.background_offset_x, 0.0);
         assert_eq!(d.background_offset_y, 0.0);
+        assert!(!d.background_mirror_x);
+        assert!(!d.background_mirror_y);
 
         let mut s = AppSettings::default();
         s.appearance.background_image = "C:/pics/wall.gif".into();
@@ -2696,11 +2706,15 @@ mod tests {
         tuned.appearance.background_offset_x = 0.4;
         tuned.appearance.background_offset_y = -0.6;
         tuned.appearance.background_fit = BackgroundFit::Contain;
+        tuned.appearance.background_mirror_x = true;
+        tuned.appearance.background_mirror_y = true;
         let tuned_json = tuned.to_json().unwrap();
         let tuned_parsed = AppSettings::from_json(&tuned_json).unwrap();
         assert_eq!(tuned_parsed.appearance.background_scale, 1.75);
         assert_eq!(tuned_parsed.appearance.background_offset_x, 0.4);
         assert_eq!(tuned_parsed.appearance.background_offset_y, -0.6);
+        assert!(tuned_parsed.appearance.background_mirror_x);
+        assert!(tuned_parsed.appearance.background_mirror_y);
         assert_eq!(
             tuned_parsed.appearance.background_fit,
             BackgroundFit::Contain
@@ -2728,6 +2742,8 @@ mod tests {
         assert_eq!(old_parsed.appearance.background_scale, 1.0);
         assert_eq!(old_parsed.appearance.background_offset_x, 0.0);
         assert_eq!(old_parsed.appearance.background_offset_y, 0.0);
+        assert!(!old_parsed.appearance.background_mirror_x);
+        assert!(!old_parsed.appearance.background_mirror_y);
 
         // Reset theme clears the custom background as well.
         let mut reset = parsed.clone();
@@ -2735,6 +2751,8 @@ mod tests {
         reset.appearance.background_offset_x = 0.5;
         reset.appearance.background_offset_y = -0.5;
         reset.appearance.background_fit = BackgroundFit::Tile;
+        reset.appearance.background_mirror_x = true;
+        reset.appearance.background_mirror_y = true;
         reset.reset_theme_to_defaults();
         assert_eq!(reset.appearance.background_image, "");
         assert_eq!(reset.appearance.background_opacity, 0.85);
@@ -2742,6 +2760,8 @@ mod tests {
         assert_eq!(reset.appearance.background_scale, 1.0);
         assert_eq!(reset.appearance.background_offset_x, 0.0);
         assert_eq!(reset.appearance.background_offset_y, 0.0);
+        assert!(!reset.appearance.background_mirror_x);
+        assert!(!reset.appearance.background_mirror_y);
     }
 
     #[test]

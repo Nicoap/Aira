@@ -1,0 +1,241 @@
+//! Headless checks for the custom background mirror toggles in Settings (background section).
+//!
+//! Uses Slint's testing backend with the Skia software rasterizer:
+//! `cargo test -p aira-ui --offline --test background_mirror`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use aira_ui::AppWindow;
+use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, Image, LogicalPosition, LogicalSize, Rgba8Pixel, SharedPixelBuffer};
+
+fn advance(ms: u64) {
+    let steps = (ms / 16).max(1);
+    for _ in 0..steps {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis((ms / steps).max(1)));
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+}
+
+fn click(ui: &AppWindow, x: f32, y: f32) {
+    let pos = LogicalPosition::new(x, y);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pos });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button: PointerEventButton::Left,
+    });
+    advance(16);
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: pos,
+        button: PointerEventButton::Left,
+    });
+    advance(32);
+}
+
+/// Find the settings label text (English source or bundled Russian catalog, depending on the
+/// test host locale).
+fn find_label(ui: &AppWindow, labels: &[&str]) -> Option<i_slint_backend_testing::ElementHandle> {
+    let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
+    ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Text)
+        .match_predicate(move |h| {
+            h.accessible_label()
+                .map(|l| labels.iter().any(|want| l.as_str() == want))
+                .unwrap_or(false)
+        })
+        .find_first()
+}
+
+/// Click the row switch (the row TouchArea spans the full row, so clicking the label center
+/// toggles it).
+fn toggle_row(ui: &AppWindow, labels: &[&str]) -> (f32, f32) {
+    let handle = find_label(ui, labels)
+        .unwrap_or_else(|| panic!("settings row label {:?} not found", labels.first()));
+    let pos = handle.absolute_position();
+    let size = handle.size();
+    let center = (pos.x + size.width / 2.0, pos.y + size.height / 2.0);
+    click(ui, center.0, center.1);
+    center
+}
+
+/// 16x16 checker of left half red (255,0,0) and right half blue (0,0,255).
+fn halves_image(swap: bool) -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(16, 16);
+    for (i, px) in buffer.make_mut_slice().iter_mut().enumerate() {
+        let x = i % 16;
+        let left = x < 8;
+        let red_side = if swap { !left } else { left };
+        *px = if red_side {
+            Rgba8Pixel {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            }
+        } else {
+            Rgba8Pixel {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 255,
+            }
+        };
+    }
+    Image::from_rgba8(buffer)
+}
+
+#[test]
+fn settings_background_mirror_switches_emit_and_update_preview() {
+    let backend = i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: true,
+            renderer_name: Some("skia".into()),
+        },
+    );
+    slint::platform::set_platform(Box::new(backend)).expect("install testing platform");
+
+    let ui = AppWindow::new().expect("create AppWindow");
+    ui.window().set_size(LogicalSize::new(1280.0, 1200.0));
+    ui.set_active_page("settings".into());
+    ui.set_settings_page("".into());
+    ui.set_background_image_enabled(true);
+    ui.set_background_image_path("C:/pics/wall.png".into());
+    ui.set_background_image_aspect(1.0);
+    ui.set_background_fit("cover".into());
+    ui.set_background_mirror_x(false);
+    ui.set_background_mirror_y(false);
+    ui.set_background_image(halves_image(false));
+    ui.show().expect("show window");
+    advance(300);
+
+    let changes = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    {
+        let changes = changes.clone();
+        ui.on_setting_changed(move |section, value| {
+            changes
+                .borrow_mut()
+                .push((section.to_string(), value.to_string()));
+        });
+    }
+
+    // Both switches start off and are independent. Locate the rows first (English source or RU).
+    const MIRROR_X: &[&str] = &["Mirror horizontally", "Отразить по горизонтали"];
+    const MIRROR_Y: &[&str] = &["Mirror vertically", "Отразить по вертикали"];
+    assert!(!ui.get_background_mirror_x());
+    assert!(!ui.get_background_mirror_y());
+    let mirror_x_handle = find_label(&ui, MIRROR_X).expect("Mirror horizontally label must exist");
+    let row_center_y = mirror_x_handle.absolute_position().y + mirror_x_handle.size().height / 2.0;
+
+    // The preview thumbnail sits above the fit selector (82 px) and the mirror row (44 px);
+    // the settings content area starts after the 80 px rail + 16 px column padding. Derive the
+    // preview window from the row position so the check follows the real layout.
+    let row_top = row_center_y - 22.0;
+    let preview_bottom = (row_top - 82.0 - 4.0).max(0.0) as u32;
+    let preview_top = preview_bottom.saturating_sub(112);
+    let preview_x0 = 80u32 + 16 + 16 + 8;
+    let preview_x1 = 80u32 + 16 + 16 + 184;
+
+    // Preview shows the left-red / right-blue photo before mirroring (the full-window backdrop
+    // also renders the same image behind the settings page, so only scan the preview box).
+    let shot = ui.window().take_snapshot().expect("snapshot");
+    let (red_mean, blue_mean, red_n, blue_n) =
+        scan_preview(&shot, preview_x0, preview_x1, preview_top, preview_bottom);
+    assert!(
+        red_n > 50 && blue_n > 50,
+        "background preview should render the red/blue sample photo (red={red_n}, blue={blue_n})"
+    );
+    assert!(
+        red_mean < blue_mean,
+        "unmirrored preview should show red left of blue (red mean x={red_mean}, blue mean x={blue_mean})"
+    );
+
+    // Horizontal switch toggles on, reports setting-changed, and leaves vertical untouched.
+    toggle_row(&ui, MIRROR_X);
+    assert!(
+        ui.get_background_mirror_x(),
+        "clicking Mirror horizontally should turn the bound switch on"
+    );
+    assert!(!ui.get_background_mirror_y());
+    assert!(
+        changes
+            .borrow()
+            .iter()
+            .any(|(s, v)| s == "background-mirror-x" && v == "true"),
+        "Mirror horizontally should emit setting-changed(background-mirror-x,true), got {:?}",
+        changes.borrow()
+    );
+
+    // Vertical switch independently toggles on.
+    toggle_row(&ui, MIRROR_Y);
+    assert!(ui.get_background_mirror_x());
+    assert!(ui.get_background_mirror_y());
+    assert!(
+        changes
+            .borrow()
+            .iter()
+            .any(|(s, v)| s == "background-mirror-y" && v == "true"),
+        "Mirror vertically should emit setting-changed(background-mirror-y,true), got {:?}",
+        changes.borrow()
+    );
+
+    // Turning horizontal back off keeps vertical on.
+    toggle_row(&ui, MIRROR_X);
+    assert!(!ui.get_background_mirror_x());
+    assert!(ui.get_background_mirror_y());
+    assert!(changes
+        .borrow()
+        .iter()
+        .any(|(s, v)| s == "background-mirror-x" && v == "false"));
+
+    // Host pushes the mirrored frame buffer into the same property the preview consumes; preview
+    // then shows blue left of red (live update without touching other controls).
+    ui.set_background_image(halves_image(true));
+    advance(260);
+    let shot2 = ui.window().take_snapshot().expect("snapshot mirrored");
+    let (red_mean2, blue_mean2, red_n2, blue_n2) =
+        scan_preview(&shot2, preview_x0, preview_x1, preview_top, preview_bottom);
+    assert!(
+        red_n2 > 50 && blue_n2 > 50 && blue_mean2 < red_mean2,
+        "mirrored preview frame should show blue left of red (red={red_n2} blue={blue_n2} red mean x={red_mean2}, blue mean x={blue_mean2})"
+    );
+
+    // The mirror rows are only shown while a custom background is present.
+    ui.set_background_image_enabled(false);
+    advance(120);
+    assert!(
+        find_label(&ui, MIRROR_X).is_none(),
+        "mirror switches hide together with the rest of the background section"
+    );
+}
+
+fn scan_preview(
+    shot: &SharedPixelBuffer<Rgba8Pixel>,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+) -> (f32, f32, usize, usize) {
+    let w = shot.width();
+    let h = shot.height();
+    let (mut rs, mut bs) = (0f32, 0f32);
+    let (mut rn, mut bn) = (0usize, 0usize);
+    for y in y0.min(h)..y1.min(h) {
+        for x in x0.min(w)..x1.min(w) {
+            let px = &shot.as_slice()[(y * w + x) as usize];
+            if px.r as i32 > 100 && px.r as i32 > px.b as i32 + 40 && px.g < 80 {
+                rs += x as f32;
+                rn += 1;
+            }
+            if px.b as i32 > 100 && px.b as i32 > px.r as i32 + 40 && px.g < 80 {
+                bs += x as f32;
+                bn += 1;
+            }
+        }
+    }
+    (rs / rn.max(1) as f32, bs / bn.max(1) as f32, rn, bn)
+}

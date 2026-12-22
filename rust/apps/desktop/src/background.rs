@@ -78,6 +78,8 @@ pub struct BackgroundRequest {
     pub path: String,
     pub brightness: f32,
     pub blur: f32,
+    pub mirror_x: bool,
+    pub mirror_y: bool,
 }
 
 /// Decoded and processed frames produced off the UI thread.
@@ -92,6 +94,7 @@ pub struct BackgroundResponse {
     pub seq: u64,
     pub path: String,
     pub params: (f32, f32),
+    pub mirror: (bool, bool),
     pub result: Result<ProcessedBackground, String>,
 }
 
@@ -111,6 +114,7 @@ pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse
     let mut raw: Option<RawBackground> = None;
     while let Ok(req) = rx.recv() {
         let params = (req.brightness.clamp(0.25, 1.75), req.blur.clamp(0.0, 40.0));
+        let mirror = (req.mirror_x, req.mirror_y);
         if req.path != cached_path || raw.is_none() {
             cached_path = req.path.clone();
             raw = None;
@@ -121,6 +125,7 @@ pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse
                         seq: req.seq,
                         path: req.path,
                         params,
+                        mirror,
                         result: Err(error),
                     });
                     continue;
@@ -131,12 +136,14 @@ pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse
             let Some(frames_raw) = raw.as_ref() else {
                 continue;
             };
-            let frames = process_background_buffers(frames_raw, params.0, params.1);
+            let frames =
+                process_background_buffers(frames_raw, params.0, params.1, mirror.0, mirror.1);
             if frames.is_empty() {
                 let _ = tx.send(BackgroundResponse {
                     seq: req.seq,
                     path: req.path,
                     params,
+                    mirror,
                     result: Err("background produced no frames".to_string()),
                 });
                 continue;
@@ -156,6 +163,7 @@ pub fn run_worker(rx: Receiver<BackgroundRequest>, tx: Sender<BackgroundResponse
             seq: req.seq,
             path: req.path,
             params,
+            mirror,
             result: Ok(ProcessedBackground {
                 frames,
                 aspect,
@@ -171,6 +179,7 @@ pub struct BackgroundState {
     raw: Option<RawBackground>,
     aspect: Option<f32>,
     params: (f32, f32),
+    mirror: (bool, bool),
     frames: Vec<BackgroundFrame>,
     current: usize,
     frame_started: Instant,
@@ -185,6 +194,7 @@ impl Default for BackgroundState {
             raw: None,
             aspect: None,
             params: (f32::NAN, f32::NAN),
+            mirror: (false, false),
             frames: Vec::new(),
             current: 0,
             frame_started: Instant::now(),
@@ -227,6 +237,7 @@ impl BackgroundState {
         &mut self,
         path: String,
         params: (f32, f32),
+        mirror: (bool, bool),
         frames: Vec<BackgroundFrame>,
         aspect: Option<f32>,
         animated: bool,
@@ -234,6 +245,7 @@ impl BackgroundState {
         self.path = path;
         self.raw = None;
         self.params = params;
+        self.mirror = mirror;
         self.frames = frames;
         self.current = 0;
         self.frame_started = Instant::now();
@@ -251,6 +263,7 @@ impl BackgroundState {
         self.current = 0;
         self.is_animated = false;
         self.params = (f32::NAN, f32::NAN);
+        self.mirror = (false, false);
         self.error = Some(error);
     }
 
@@ -263,6 +276,7 @@ impl BackgroundState {
         self.current = 0;
         self.is_animated = false;
         self.params = (f32::NAN, f32::NAN);
+        self.mirror = (false, false);
         self.error = None;
         self.frame_started = Instant::now();
     }
@@ -290,6 +304,7 @@ impl BackgroundState {
             settings.background_brightness.clamp(0.25, 1.75),
             settings.background_blur.clamp(0.0, 40.0),
         );
+        let mirror = (settings.background_mirror_x, settings.background_mirror_y);
         let path_changed = path != self.path;
         if path_changed {
             self.path = path.clone();
@@ -300,6 +315,7 @@ impl BackgroundState {
             self.is_animated = false;
             self.error = None;
             self.params = (f32::NAN, f32::NAN);
+            self.mirror = (false, false);
         }
         if path.is_empty() {
             return path_changed;
@@ -336,13 +352,15 @@ impl BackgroundState {
         }
         if (params.0 - self.params.0).abs() < 0.0001
             && (params.1 - self.params.1).abs() < 0.0001
+            && mirror == self.mirror
             && !self.frames.is_empty()
         {
             return false;
         }
         self.params = params;
+        self.mirror = mirror;
         let raw = self.raw.as_ref().expect("checked above");
-        self.frames = process_background(raw, params.0, params.1);
+        self.frames = process_background(raw, params.0, params.1, mirror.0, mirror.1);
         self.current = 0;
         self.frame_started = Instant::now();
         !self.frames.is_empty()
@@ -530,12 +548,14 @@ fn fit_within(img: DynamicImage, max_edge: u32) -> DynamicImage {
     img.resize_exact(nw, nh, FilterType::Triangle)
 }
 
-/// Process all raw frames with the current brightness/blur parameters into plain RGBA
+/// Process all raw frames with the current brightness/blur/mirror parameters into plain RGBA
 /// buffers (no `slint::Image`), suitable for handing from the worker to the UI thread.
 pub fn process_background_buffers(
     raw: &RawBackground,
     brightness: f32,
     blur: f32,
+    mirror_x: bool,
+    mirror_y: bool,
 ) -> Vec<ProcessedFrame> {
     let blur = blur.clamp(0.0, 40.0);
     let brightness = brightness.clamp(0.25, 1.75);
@@ -568,6 +588,15 @@ pub fn process_background_buffers(
                 apply_brightness(&mut rgba, brightness);
             }
             ensure_opaque(&mut rgba);
+            // Mirroring is a cheap in-place pixel flip on the worker thread; the Slint layout
+            // (aspect, fit, scale, offsets, tile grid) stays untouched and the Settings preview
+            // reuses the same flipped frame buffer.
+            if mirror_x {
+                flip_rgba_horizontal(&mut rgba, w as usize, h as usize);
+            }
+            if mirror_y {
+                flip_rgba_vertical(&mut rgba, w as usize, h as usize);
+            }
             let buffer =
                 slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
             ProcessedFrame {
@@ -578,16 +607,51 @@ pub fn process_background_buffers(
         .collect()
 }
 
-/// Insert all raw frames with the current brightness/blur parameters as Slint images.
+/// Insert all raw frames with the current brightness/blur/mirror parameters as Slint images.
 #[allow(dead_code)]
-pub fn process_background(raw: &RawBackground, brightness: f32, blur: f32) -> Vec<BackgroundFrame> {
-    process_background_buffers(raw, brightness, blur)
+pub fn process_background(
+    raw: &RawBackground,
+    brightness: f32,
+    blur: f32,
+    mirror_x: bool,
+    mirror_y: bool,
+) -> Vec<BackgroundFrame> {
+    process_background_buffers(raw, brightness, blur, mirror_x, mirror_y)
         .into_iter()
         .map(|frame| BackgroundFrame {
             image: slint::Image::from_rgba8(frame.buffer),
             delay: frame.delay,
         })
         .collect()
+}
+
+/// Flip RGBA pixels left-to-right in place (rows stay in place).
+pub fn flip_rgba_horizontal(rgba: &mut [u8], width: usize, height: usize) {
+    if width < 2 || rgba.len() < width * height * 4 {
+        return;
+    }
+    for y in 0..height {
+        let row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width / 2 {
+            let a = x * 4;
+            let b = (width - 1 - x) * 4;
+            for c in 0..4 {
+                row.swap(a + c, b + c);
+            }
+        }
+    }
+}
+
+/// Flip RGBA pixels top-to-bottom in place (columns stay in place).
+pub fn flip_rgba_vertical(rgba: &mut [u8], width: usize, height: usize) {
+    if height < 2 || rgba.len() < width * height * 4 {
+        return;
+    }
+    let stride = width * 4;
+    for y in 0..height / 2 {
+        let (upper, lower) = rgba.split_at_mut((height - 1 - y) * stride);
+        upper[y * stride..(y + 1) * stride].swap_with_slice(&mut lower[..stride]);
+    }
 }
 
 fn downsample_2x(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
@@ -797,7 +861,7 @@ mod tests {
         assert!(!raw.animated);
         assert_eq!(raw.frames.len(), 1);
         assert_eq!((raw.frames[0].width, raw.frames[0].height), (4, 2));
-        let frames = process_background(&raw, 0.5, 0.0);
+        let frames = process_background(&raw, 0.5, 0.0, false, false);
         assert_eq!(frames.len(), 1);
         // Verify processing via the pure brightness helper path already covered; the slint image
         // cannot be read back portably, so just check metadata/size sanity here.
@@ -843,6 +907,8 @@ mod tests {
                 path: path.to_string_lossy().into_owned(),
                 brightness: 1.0,
                 blur: 0.0,
+                mirror_x: false,
+                mirror_y: false,
             })
             .unwrap();
         let response = res_rx
@@ -862,6 +928,8 @@ mod tests {
                 path: path.to_string_lossy().into_owned(),
                 brightness: 0.75,
                 blur: 2.0,
+                mirror_x: true,
+                mirror_y: false,
             })
             .unwrap();
         let response = res_rx
@@ -869,6 +937,7 @@ mod tests {
             .expect("worker reprocess response");
         assert_eq!(response.seq, 2);
         assert_eq!(response.params, (0.75, 2.0));
+        assert_eq!(response.mirror, (true, false));
         assert!(response.result.is_ok());
 
         // Missing path reports an error instead of panicking the worker.
@@ -878,6 +947,8 @@ mod tests {
                 path: dir.join("missing.png").to_string_lossy().into_owned(),
                 brightness: 1.0,
                 blur: 0.0,
+                mirror_x: false,
+                mirror_y: false,
             })
             .unwrap();
         let response = res_rx
@@ -898,13 +969,14 @@ mod tests {
         let path = dir.join("anim.gif");
         std::fs::write(&path, sample_gif()).unwrap();
         let raw = load_raw_background(&path).unwrap();
-        let frames = process_background(&raw, 1.0, 0.0);
+        let frames = process_background(&raw, 1.0, 0.0, false, false);
         let mut state = BackgroundState::default();
         assert!(!state.is_active());
         assert!(!state.should_animate());
         state.install_loaded(
             path.to_string_lossy().into_owned(),
             (1.0, 0.0),
+            (false, false),
             frames,
             Some(1.0),
             true,
@@ -966,8 +1038,115 @@ mod tests {
         assert!(raw.animated);
         assert_eq!(raw.frames.len(), 2);
         assert!(raw.frames.iter().all(|f| f.delay_ms == 80));
-        let frames = process_background(&raw, 1.0, 5.0);
+        let frames = process_background(&raw, 1.0, 5.0, false, false);
         assert_eq!(frames.len(), 2);
+    }
+
+    #[test]
+    fn mirror_flips_pixels_horizontally_vertically_and_combines() {
+        // 3x2 image with pixel color encoding (x, y): r = 10 + x, g = 20 + y, b = 30, a = 255.
+        let make = |w: u32, h: u32| {
+            let mut px = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    px.extend_from_slice(&[(10 + x) as u8, (20 + y) as u8, 30, 255]);
+                }
+            }
+            px
+        };
+        let px_at = |rgba: &[u8], w: usize, x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
+        };
+        let original = make(3, 2);
+        let mut h = original.clone();
+        flip_rgba_horizontal(&mut h, 3, 2);
+        assert_eq!(px_at(&h, 3, 0, 0), (12, 20, 30, 255));
+        assert_eq!(px_at(&h, 3, 2, 0), (10, 20, 30, 255));
+        assert_eq!(px_at(&h, 3, 0, 1), (12, 21, 30, 255));
+        assert_eq!(px_at(&h, 3, 1, 0), (11, 20, 30, 255));
+        // Symmetric for 3 columns: flipping twice restores the source.
+        flip_rgba_horizontal(&mut h, 3, 2);
+        assert_eq!(h, original);
+
+        let mut v = original.clone();
+        flip_rgba_vertical(&mut v, 3, 2);
+        assert_eq!(px_at(&v, 3, 0, 0), (10, 21, 30, 255));
+        assert_eq!(px_at(&v, 3, 0, 1), (10, 20, 30, 255));
+        flip_rgba_vertical(&mut v, 3, 2);
+        assert_eq!(v, original);
+
+        let mut both = original.clone();
+        flip_rgba_horizontal(&mut both, 3, 2);
+        flip_rgba_vertical(&mut both, 3, 2);
+        assert_eq!(px_at(&both, 3, 0, 0), (12, 21, 30, 255));
+        assert_eq!(px_at(&both, 3, 2, 1), (10, 20, 30, 255));
+        // Degenerate dimensions are no-ops rather than out-of-bounds reads.
+        let mut tiny = vec![1, 2, 3, 4];
+        flip_rgba_horizontal(&mut tiny, 1, 1);
+        flip_rgba_vertical(&mut tiny, 1, 1);
+        assert_eq!(tiny, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn processed_buffers_honour_mirror_flags() {
+        let raw = RawBackground {
+            frames: vec![RawFrame {
+                width: 2,
+                height: 1,
+                // Left pixel red, right pixel blue.
+                rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+                delay_ms: 0,
+            }],
+            animated: false,
+        };
+        let normal = process_background_buffers(&raw, 1.0, 0.0, false, false);
+        let buf = normal[0].buffer.as_slice();
+        assert_eq!((buf[0].r, buf[0].b), (255, 0));
+        assert_eq!((buf[1].r, buf[1].b), (0, 255));
+
+        let flipped = process_background_buffers(&raw, 1.0, 0.0, true, false);
+        let buf = flipped[0].buffer.as_slice();
+        assert_eq!((buf[0].r, buf[0].b), (0, 255));
+        assert_eq!((buf[1].r, buf[1].b), (255, 0));
+
+        let flipped_v = process_background_buffers(&raw, 1.0, 0.0, false, true);
+        let buf = flipped_v[0].buffer.as_slice();
+        // One row: vertical mirror is a no-op for a 2x1 image, aspect unchanged.
+        assert_eq!((buf[0].r, buf[0].b), (255, 0));
+    }
+
+    #[test]
+    fn background_state_reprocesses_when_mirror_toggles_change() {
+        let dir = std::env::temp_dir().join(format!("aira-bg-mirror-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("photo.png");
+        std::fs::write(&path, sample_png()).unwrap();
+        let mut settings = AppearanceSettings::default();
+        settings.background_image = path.to_string_lossy().into_owned();
+        let mut state = BackgroundState::default();
+        assert!(state.apply(&settings));
+        // Unchanged mirror flags do not reprocess or prompt a UI push.
+        assert!(!state.apply(&settings));
+        settings.background_mirror_x = true;
+        assert!(state.apply(&settings));
+        assert!(!state.apply(&settings));
+        settings.background_mirror_y = true;
+        assert!(state.apply(&settings));
+        assert!(!state.apply(&settings));
+        // Both axes together with brightness/blur still produce a valid frame.
+        settings.background_brightness = 1.25;
+        settings.background_blur = 4.0;
+        assert!(state.apply(&settings));
+        assert!(state.is_active());
+        assert!((state.aspect_ratio().unwrap() - 2.0).abs() < 0.001);
+        // Clearing resets the loaded mirror state; re-picking with the saved flags loads again.
+        settings.background_image.clear();
+        assert!(state.apply(&settings));
+        assert!(!state.is_active());
+        settings.background_image = path.to_string_lossy().into_owned();
+        assert!(state.apply(&settings));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

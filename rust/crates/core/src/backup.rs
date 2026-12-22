@@ -1113,6 +1113,57 @@ mod tests {
     }
 
     #[test]
+    fn backup_roundtrip_preserves_background_mirror_settings() {
+        let dir = TestDir::new("backup-bg-mirror");
+        let source = Store::open(&dir.join("source.db")).unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        settings.appearance.background_image = "C:/pics/wall.png".into();
+        settings.appearance.background_fit = crate::settings::BackgroundFit::Tile;
+        settings.appearance.background_scale = 1.6;
+        settings.appearance.background_mirror_x = true;
+        settings.appearance.background_mirror_y = true;
+        settings.save(&source).unwrap();
+
+        let backup_path = dir.join("backup.json");
+        create_backup(&source, &backup_path).unwrap();
+
+        let mut target = Store::open(&dir.join("target.db")).unwrap();
+        target
+            .set_setting(
+                crate::settings::SETTINGS_JSON_KEY,
+                r#"{"appearance":{"background_image":"C:/old.png"}}"#,
+            )
+            .unwrap();
+        let restore = restore_backup(&mut target, &backup_path).unwrap();
+        assert!(restore.settings_restored);
+        let restored = crate::settings::AppSettings::load(&target);
+        assert_eq!(restored.appearance.background_image, "C:/pics/wall.png");
+        assert_eq!(
+            restored.appearance.background_fit,
+            crate::settings::BackgroundFit::Tile
+        );
+        assert_eq!(restored.appearance.background_scale, 1.6);
+        assert!(restored.appearance.background_mirror_x);
+        assert!(restored.appearance.background_mirror_y);
+
+        // An older backup without the mirror fields restores with both toggles off.
+        target
+            .set_setting(
+                crate::settings::SETTINGS_JSON_KEY,
+                r#"{"appearance":{"background_image":"C:/pics/legacy.png"}}"#,
+            )
+            .unwrap();
+        let legacy_backup = dir.join("backup-legacy.json");
+        create_backup(&target, &legacy_backup).unwrap();
+        let mut legacy_target = Store::open(&dir.join("legacy-target.db")).unwrap();
+        restore_backup(&mut legacy_target, &legacy_backup).unwrap();
+        let legacy = crate::settings::AppSettings::load(&legacy_target);
+        assert_eq!(legacy.appearance.background_image, "C:/pics/legacy.png");
+        assert!(!legacy.appearance.background_mirror_x);
+        assert!(!legacy.appearance.background_mirror_y);
+    }
+
+    #[test]
     fn roundtrip_restores_all_accessible_data_and_overwrites_existing() {
         let dir = TestDir::new("roundtrip");
         let source = Store::open(&dir.join("source.db")).unwrap();

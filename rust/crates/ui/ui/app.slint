@@ -6611,6 +6611,10 @@ export component AppWindow inherits Window {
     in-out property <float> background-scale: 1.0;
     in-out property <float> background-offset-x: 0.0;
     in-out property <float> background-offset-y: 0.0;
+    // Persisted custom background mirror toggles (host flips the processed photo/GIF pixels
+    // before upload; BackgroundPhoto layout/preview then shows the mirrored frame unchanged).
+    in-out property <bool> background-mirror-x: false;
+    in-out property <bool> background-mirror-y: false;
     in-out property <float> background-image-aspect: 1.7777778;
     // A custom background is only layered over the maximized/Zen base when a decoded image/frame
     // is actually present (enabled-without-image keeps the plain opaque theme/black backdrop).
@@ -9689,6 +9693,18 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+                                    if root.background-image-enabled : SettingRow {
+                                        title: @tr("Mirror horizontally");
+                                        show-switch: true;
+                                        checked <=> root.background-mirror-x;
+                                        toggled(v) => { root.setting-changed("background-mirror-x", v ? "true" : "false"); }
+                                    }
+                                    if root.background-image-enabled : SettingRow {
+                                        title: @tr("Mirror vertically");
+                                        show-switch: true;
+                                        checked <=> root.background-mirror-y;
+                                        toggled(v) => { root.setting-changed("background-mirror-y", v ? "true" : "false"); }
                                     }
                                     if root.background-image-enabled : SettingRow {
                                         title: @tr("Remove background image");

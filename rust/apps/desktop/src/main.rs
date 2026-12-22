@@ -698,6 +698,8 @@ fn sync_background_to_ui(
     ui.set_background_scale(a.background_scale);
     ui.set_background_offset_x(a.background_offset_x);
     ui.set_background_offset_y(a.background_offset_y);
+    ui.set_background_mirror_x(a.background_mirror_x);
+    ui.set_background_mirror_y(a.background_mirror_y);
     ui.set_background_image_aspect(background.aspect_ratio().unwrap_or(16.0 / 9.0));
     let active = background.is_active();
     if let Some(image) = background.current_image() {
@@ -2008,6 +2010,8 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_background_scale(appearance.background_scale);
     ui.set_background_offset_x(appearance.background_offset_x);
     ui.set_background_offset_y(appearance.background_offset_y);
+    ui.set_background_mirror_x(appearance.background_mirror_x);
+    ui.set_background_mirror_y(appearance.background_mirror_y);
     let eq = &settings.equalizer;
     ui.set_eq_enabled(eq.enabled);
     ui.set_eq_preset(if eq.preset_name.is_empty() {
@@ -5931,7 +5935,7 @@ struct AppState {
     background_timer: Option<slint::Timer>,
     background_tx: Option<Sender<background::BackgroundRequest>>,
     background_seq: u64,
-    background_pending_spec: Option<(String, f32, f32)>,
+    background_pending_spec: Option<(String, f32, f32, bool, bool)>,
     background_error_reported: Option<String>,
     island_wave_timer: Option<slint::Timer>,
     island_wave_cache: Option<IslandWaveCacheKey>,
@@ -7094,7 +7098,9 @@ impl AppState {
         }
         let brightness = self.settings.appearance.background_brightness.clamp(0.25, 1.75);
         let blur = self.settings.appearance.background_blur.clamp(0.0, 40.0);
-        let spec = (path.clone(), brightness, blur);
+        let mirror_x = self.settings.appearance.background_mirror_x;
+        let mirror_y = self.settings.appearance.background_mirror_y;
+        let spec = (path.clone(), brightness, blur, mirror_x, mirror_y);
         sync_background_to_ui(ui, &self.settings, &self.background);
         if self.background_pending_spec.as_ref() == Some(&spec) {
             return;
@@ -7108,6 +7114,8 @@ impl AppState {
                 path,
                 brightness,
                 blur,
+                mirror_x,
+                mirror_y,
             });
         }
     }
@@ -7134,9 +7142,11 @@ impl AppState {
                         delay: frame.delay,
                     })
                     .collect();
+                let mirror = response.mirror;
                 self.background.install_loaded(
                     response.path,
                     response.params,
+                    mirror,
                     frames,
                     processed.aspect,
                     processed.animated,
@@ -7792,6 +7802,19 @@ impl AppState {
                 self.settings.appearance.background_fit =
                     aira_core::settings::BackgroundFit::from_str_lossy(value);
                 ui.set_background_fit(self.settings.appearance.background_fit.as_str().into());
+            }
+            "background-mirror-x" | "background-mirror-y" => {
+                let enabled = value.trim().eq_ignore_ascii_case("true");
+                if section == "background-mirror-x" {
+                    self.settings.appearance.background_mirror_x = enabled;
+                    ui.set_background_mirror_x(enabled);
+                } else {
+                    self.settings.appearance.background_mirror_y = enabled;
+                    ui.set_background_mirror_y(enabled);
+                }
+                // Mirroring flips processed pixels on the background worker; the raw static
+                // photo stays cached there so toggling applies live without re-reading disk.
+                self.reload_background(ui);
             }
             "background-pick" => {
                 let lang = self.settings.content.language.clone();
