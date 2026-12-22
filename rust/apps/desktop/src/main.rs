@@ -2324,6 +2324,8 @@ fn start_studio_picker(ui: &AppWindow, state: &Rc<RefCell<AppState>>, target: St
         let lang = state.borrow().settings.content.language.clone();
         ui.set_studio_status(localization::host_text(&lang, "studio_dropper_busy").into());
     }
+}
+
 /// Push the persisted Dynamic Island visualizer master + five frequency-band sensitivity
 /// multipliers and selected frequency band into the Settings controls.
 fn sync_island_sensitivity_to_ui(
