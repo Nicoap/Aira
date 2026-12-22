@@ -12764,14 +12764,14 @@ export component IslandWindow inherits Window {
                             alignment: start;
                             cross-axis-alignment: center;
                             MotionLikeButton {
-                                base-size: 30px; glyph-size: 20px;
+                                base-size: 30px; glyph-size: 23px;
                                 fg: root.text-color; accent: root.accent-color;
                                 slot: 5;
                                 enabled: !root.loading;
                                 clicked => { root.toggle-like(); }
                             }
                             MotionDislikeButton {
-                                base-size: 30px; glyph-size: 17px;
+                                base-size: 30px; glyph-size: 22px;
                                 fg: root.text-color; accent: Theme.error;
                                 slot: 5;
                                 enabled: !root.loading;
