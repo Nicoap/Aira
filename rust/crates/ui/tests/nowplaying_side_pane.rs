@@ -139,7 +139,7 @@ fn wide_button_center(ui: &AppWindow, labels: &[&str]) -> Option<(f32, f32)> {
             continue;
         }
         let size = h.size();
-        if size.width > 70.0 {
+        if size.width <= 70.0 {
             let pos = h.absolute_position();
             return Some((
                 pos.x as f32 + size.width as f32 / 2.0,
@@ -242,9 +242,9 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
         !has_label(&ui, &expand_label),
         "expand label is not shown while the pane is open"
     );
-    // The maximized right pane itself exposes a visible labeled pill (not only the header icon).
+    // The maximized right pane exposes a compact arrow-only collapse button in its header.
     let (pill_x, pill_y) = wide_button_center(&ui, &collapse_label)
-        .expect("right SidePane header shows a wide labeled Hide panel pill");
+        .expect("right SidePane header shows a collapse arrow button");
     assert!(
         pill_x > expected_right_x && pill_x < right.1 as f32,
         "Hide panel pill sits on the right pane header: x={pill_x}"
@@ -334,7 +334,7 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
         }
     }
     assert!(
-        bright_pill_px > 40,
+        bright_pill_px > 15,
         "Show panel pill paints visible highlighted content over the player body: {bright_pill_px} px"
     );
     click(&ui, show_x, show_y);
@@ -363,12 +363,12 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
         "selected tab preserved after expand"
     );
 
-    // Header icon still works and keeps keyboard focus: Space activates it without leaking into
+    // Arrow-only pane control keeps keyboard focus: Space expands without leaking into
     // the global play-pause shortcut.
-    click(&ui, 85.0, 32.0);
+    click(&ui, pill_x, pill_y);
     assert!(
         ui.get_np_side_collapsed(),
-        "header chevron button also collapses the right pane"
+        "pane arrow button collapses the right pane"
     );
     ui.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Space.into(),
@@ -385,7 +385,7 @@ fn nowplaying_side_pane_collapse_expand_and_keyboard() {
     );
 
     // Leaving maximized mode resets the collapse state and keeps compact layout untouched.
-    click(&ui, 85.0, 32.0);
+    click(&ui, pill_x, pill_y);
     assert!(ui.get_np_side_collapsed());
     ui.set_now_maximized(false);
     settle();

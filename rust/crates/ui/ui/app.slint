@@ -3713,46 +3713,28 @@ component LyricsList inherits Rectangle {
 // itself (not only as an unlabeled header icon), exposes an accessible button name, and
 // supports keyboard focus with Space/Return activation.
 component PaneCollapsePill inherits Rectangle {
-    in property <string> text-label: "";
     in property <string> accessible-name: "";
-    in property <string> glyph: "chevrons-right";
+    in property <string> glyph: "chevron-right";
     in property <bool> emphasized: false;
     callback clicked();
     property <length> press-grow: (ta.pressed && Motion.enabled) ? 2px : 0px;
     height: 32px + root.press-grow;
-    width: pill-row.preferred-width + 28px + root.press-grow;
+    width: 32px + root.press-grow;
     border-radius: root.height / 2;
-    background: root.emphasized
-        ? (ta.pressed ? Theme.primary.with-alpha(0.30) : (ta.has-hover ? Theme.primary.with-alpha(0.22) : Theme.primary.with-alpha(0.16)))
-        : (ta.pressed ? Theme.on-surface.with-alpha(0.14) : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high.with-alpha(0.92)));
-    border-width: 1px;
-    border-color: root.emphasized ? Theme.primary.with-alpha(0.65) : Theme.outline-variant;
+    background: ta.pressed
+        ? Theme.on-surface.with-alpha(0.16)
+        : (ta.has-hover ? Theme.surface-container-high.with-alpha(0.78) : transparent);
     animate width { duration: 240ms; easing: spring(0.5); }
     animate height { duration: 240ms; easing: spring(0.5); }
     animate background { duration: 140ms; easing: ease-out; }
     accessible-role: button;
     accessible-label: root.accessible-name;
-    drop-shadow-blur: 10px;
-    drop-shadow-offset-y: 2px;
-    drop-shadow-color: #40000000;
-    pill-row := HorizontalLayout {
-        x: 12px; y: 0;
-        width: parent.width - 24px; height: 100%;
-        spacing: 6px;
-        alignment: center; cross-axis-alignment: center;
-        Icon {
-            name: root.glyph;
-            icon-size: 16px;
-            tint: root.emphasized ? Theme.primary : Theme.on-surface;
-        }
-        Text {
-            text: root.text-label;
-            color: root.emphasized ? Theme.primary : Theme.on-surface;
-            font-family: "Poppins";
-            font-size: 12px;
-            font-weight: 600;
-            vertical-alignment: center;
-        }
+    Icon {
+        name: root.glyph;
+        icon-size: 22px;
+        tint: root.emphasized ? Theme.primary : Theme.on-surface-variant;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
     }
     key-scope := FocusScope {
         x: 0; y: 0; width: 100%; height: 100%;
@@ -3927,12 +3909,6 @@ component SidePane inherits Rectangle {
             PaneTab { label: @tr("Queue"); selected: root.tab == "queue"; clicked => { root.select-tab("queue"); } }
             PaneTab { label: @tr("Description"); selected: root.tab == "description"; clicked => { root.select-tab("description"); } }
             if root.show-collapse-control : Rectangle { horizontal-stretch: 1; background: transparent; }
-            if root.show-collapse-control : PaneCollapsePill {
-                text-label: @tr("Hide panel");
-                accessible-name: @tr("Collapse side panel");
-                glyph: "chevrons-right";
-                clicked => { root.collapse(); }
-            }
         }
         Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
 
@@ -4977,14 +4953,6 @@ component NowPlayingPanel inherits Rectangle {
                 label: root.compact ? @tr("Close") : @tr("Exit fullscreen");
                 clicked => { root.collapse(); }
             }
-            if !root.compact : IconButton {
-                glyph: root.side-collapsed ? "chevrons-left" : "chevrons-right";
-                btn-size: 38px;
-                glyph-size: 22px;
-                fg: root.side-collapsed ? Theme.primary : Theme.on-surface;
-                label: root.side-collapsed ? @tr("Expand side panel") : @tr("Collapse side panel");
-                clicked => { root.side-collapsed = !root.side-collapsed; }
-            }
             VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
@@ -5619,16 +5587,15 @@ component NowPlayingPanel inherits Rectangle {
                 }
             }
 
-            // Collapsed state: a visible labeled pill attached to the right edge of the player
-            // body restores the right pane (tab selection is preserved while collapsed).
-            if root.pane-collapsed : PaneCollapsePill {
+            // Single arrow-only control on the far right of the maximized player: collapses the
+            // side pane and stays mounted to restore it (keyboard focus survives the toggle).
+            if !root.compact && root.panel-active : PaneCollapsePill {
                 x: parent.width - 40px - self.width;
                 y: 16px;
-                text-label: @tr("Show panel");
-                accessible-name: @tr("Expand side panel");
-                glyph: "chevrons-left";
-                emphasized: true;
-                clicked => { root.side-collapsed = false; }
+                accessible-name: root.side-collapsed ? @tr("Expand side panel") : @tr("Collapse side panel");
+                glyph: root.side-collapsed ? "chevron-left" : "chevron-right";
+                emphasized: root.side-collapsed;
+                clicked => { root.side-collapsed = !root.side-collapsed; }
             }
         }
     }
