@@ -9834,6 +9834,14 @@ export component AppWindow inherits Window {
                                     // --- Interface ---
                                     SectionHeader { label: @tr("Interface"); }
                                     SettingRow {
+                                        title: @tr("Language");
+                                        subtitle: root.app-language;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
+    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
+}
+                                    SettingRow {
                                         title: @tr("Theme");
                                         subtitle: root.theme-label;
                                         clicked => { root.show-theme-dialog = true; }
@@ -10194,14 +10202,6 @@ export component AppWindow inherits Window {
     root.show-account-dialog = true;
 }
                                     }
-                                    SettingRow {
-                                        title: @tr("Language");
-                                        subtitle: root.app-language;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
-    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
-}
                                     }
                                     SettingRow {
                                         title: @tr("Content country");
