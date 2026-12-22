@@ -2006,4 +2006,3 @@ msgstr "Пространство и тембр"
 
 msgid "Reset EQ"
 msgstr "Сброс EQ"
-
