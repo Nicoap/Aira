@@ -855,8 +855,12 @@ mod tests {
         let frame = VisualFrame {
             level: 0.7,
             bass: 0.4,
+            breath: 0.3,
+            transient: 0.5,
+            balance: -0.25,
             bands: [0.2; SPECTRUM_BANDS],
             wave: [0.1; WAVE_POINTS],
+            ..VisualFrame::default()
         };
         shared.publish(frame);
         assert_eq!(shared.latest(), frame);

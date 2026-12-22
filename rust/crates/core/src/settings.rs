@@ -1504,9 +1504,10 @@ pub struct MiniPlayerSettings {
     pub background_color: String,
     /// old `mini_player_accent_color` (default `auto`).
     pub accent_color: String,
-    /// Dynamic Island audio visualizer style: `wave` (default, lower silhouette edge follows
-    /// real Aira audio), `bars` (spectrum bars), `pulse` (accent halo around the vinyl) or
-    /// `off` (static island edge). Unknown values fall back to `wave`.
+    /// Dynamic Island bottom-edge visualizer style: `stereo` (default), `mountain`, `mirror`,
+    /// `wave` or `breathe`. All five deform only the island's lower silhouette edge using real
+    /// Aira audio. Legacy `bars` / `pulse` / `off` values migrate to `wave`; unknown values
+    /// fall back to `stereo` (see `aira_ui::visualizer::VisualizerStyle::from_code`).
     pub island_visualizer_style: String,
 }
 
@@ -1518,7 +1519,7 @@ impl Default for MiniPlayerSettings {
             theme_enabled: false,
             background_color: "auto".to_string(),
             accent_color: "auto".to_string(),
-            island_visualizer_style: "wave".to_string(),
+            island_visualizer_style: "stereo".to_string(),
         }
     }
 }
@@ -2197,7 +2198,7 @@ mod tests {
         assert!(!s.desktop.window.maximized);
         assert!(!s.desktop.mini_player.open);
         assert!(s.desktop.mini_player.island_expand_on_hover);
-        assert_eq!(s.desktop.mini_player.island_visualizer_style, "wave");
+        assert_eq!(s.desktop.mini_player.island_visualizer_style, "stereo");
         assert!(!s.desktop.mini_player.theme_enabled);
         assert_eq!(s.desktop.mini_player.background_color, "auto");
         assert_eq!(s.desktop.mini_player.accent_color, "auto");
@@ -2643,15 +2644,18 @@ mod tests {
     }
 
     #[test]
-    fn island_visualizer_style_defaults_to_wave_and_persists_round_trip() {
+    fn island_visualizer_style_defaults_to_stereo_and_persists_round_trip() {
         let settings = AppSettings::default();
-        assert_eq!(settings.desktop.mini_player.island_visualizer_style, "wave");
-        // Older settings JSON without the field keeps the default wave.
+        assert_eq!(
+            settings.desktop.mini_player.island_visualizer_style,
+            "stereo"
+        );
+        // Older settings JSON without the field keeps the default stereo.
         let legacy: AppSettings =
             serde_json::from_str(r#"{"desktop":{"mini_player":{"island_expand_on_hover":false}}}"#)
                 .expect("legacy settings parse");
-        assert_eq!(legacy.desktop.mini_player.island_visualizer_style, "wave");
-        for style in ["bars", "pulse", "off", "wave"] {
+        assert_eq!(legacy.desktop.mini_player.island_visualizer_style, "stereo");
+        for style in ["stereo", "mountain", "mirror", "wave", "breathe"] {
             let mut s = AppSettings::default();
             s.desktop.mini_player.island_visualizer_style = style.to_string();
             let json = serde_json::to_string(&s).expect("serialize");
@@ -2687,7 +2691,7 @@ mod tests {
         assert_eq!(saved.account.cookie, "SAPISID=secret");
         assert_eq!(saved.desktop.mini_player.background_color, "#102030");
         assert!(!saved.desktop.mini_player.island_expand_on_hover);
-        assert_eq!(saved.desktop.mini_player.island_visualizer_style, "wave");
+        assert_eq!(saved.desktop.mini_player.island_visualizer_style, "stereo");
         assert_eq!(saved.scrobbling.last_fm.username, "listener");
         assert_eq!(saved.scrobbling.last_fm.session_key, "");
         let status = match &result.status {

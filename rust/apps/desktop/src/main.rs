@@ -51,9 +51,7 @@ use aira_core::{
     CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
-use aira_ui::visualizer::{
-    self, VisualFrame, VisualizerStyle, SPECTRUM_BANDS, WAVE_POINTS,
-};
+use aira_ui::visualizer::{self, VisualFrame, VisualizerStyle};
 use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
     AccountItem, AppWindow, CardItem, CheckOption, GenreChip, HomeRowItem, IslandWindow,
@@ -6277,37 +6275,23 @@ const ISLAND_SHRINK_GRACE_MS: u64 = 80;
 const ISLAND_SHRINK_DELAY_MS: u64 = ISLAND_ANIMATION_MS + ISLAND_SHRINK_GRACE_MS;
 
 /// Cache key for the island visualizer path props so repeated `sync_island` calls (100 ms
-/// tick) and idle frames do not recompute/re-tessellate identical geometry. Quantized to raw
-/// f32 bits of the blended frame; `island_visualizer` is pruned to exact zero when idle.
-#[derive(Clone, PartialEq, Eq)]
+/// tick) and idle frames do not recompute/re-tessellate identical geometry. `VisualFrame` is
+/// a plain value type and `island_visualizer` is pruned to exact zero when idle.
+#[derive(Clone, PartialEq)]
 struct IslandWaveCacheKey {
     style: VisualizerStyle,
     playing: bool,
     has_track: bool,
-    level_bits: u32,
-    bass_bits: u32,
-    bands_bits: [u32; SPECTRUM_BANDS],
-    wave_bits: [u32; WAVE_POINTS],
+    frame: VisualFrame,
 }
 
 impl IslandWaveCacheKey {
     fn new(style: VisualizerStyle, playing: bool, has_track: bool, frame: &VisualFrame) -> Self {
-        let mut bands_bits = [0u32; SPECTRUM_BANDS];
-        for (dst, v) in bands_bits.iter_mut().zip(frame.bands.iter()) {
-            *dst = v.to_bits();
-        }
-        let mut wave_bits = [0u32; WAVE_POINTS];
-        for (dst, v) in wave_bits.iter_mut().zip(frame.wave.iter()) {
-            *dst = v.to_bits();
-        }
         Self {
             style,
             playing,
             has_track,
-            level_bits: frame.level.to_bits(),
-            bass_bits: frame.bass.to_bits(),
-            bands_bits,
-            wave_bits,
+            frame: *frame,
         }
     }
 }
@@ -6815,15 +6799,15 @@ impl AppState {
         );
     }
 
-    /// Selected island visualizer style from persisted settings (unknown -> Wave).
+    /// Selected island visualizer style from persisted settings (legacy Bars/Pulse/Off
+    /// settings migrate to Wave, unknown/empty values fall back to the default Stereo).
     fn island_visualizer_style(&self) -> VisualizerStyle {
         VisualizerStyle::from_code(&self.settings.desktop.mini_player.island_visualizer_style)
     }
 
-    /// Push the selected visualizer's geometry/levels to the island. Wave: real-audio
-    /// silhouette + accent edge; Bars: flat silhouette + spectrum bars; Pulse: flat silhouette
-    /// + halo levels around the vinyl; Off: static flat edge. All modes go flat/empty when
-    /// paused, silent or without a track.
+    /// Push the selected visualizer's geometry to the island: every style (Stereo, Mountain,
+    /// Mirror, Wave, Breathe) deforms only the lower silhouette edge (with the accent contour
+    /// following the same points). Paused, silent or trackless frames go exact flat.
     fn push_island_wave(&mut self, island: &IslandWindow, playing: bool, has_track: bool) {
         let style = self.island_visualizer_style();
         let active = if playing {
@@ -6847,10 +6831,6 @@ impl AppState {
         island.set_silhouette_path_expanded(props.silhouette_expanded.into());
         island.set_edge_path_compact(props.edge_compact.into());
         island.set_edge_path_expanded(props.edge_expanded.into());
-        island.set_bars_path_compact(props.bars_compact.into());
-        island.set_bars_path_expanded(props.bars_expanded.into());
-        island.set_pulse_level(props.pulse_level);
-        island.set_pulse_bass(props.pulse_bass);
     }
 
     fn ensure_island_capture(&mut self) {
@@ -17702,28 +17682,45 @@ mod tests {
     fn island_visualizer_is_real_audio_and_style_selectable() {
         let src = include_str!("../../../crates/ui/ui/app.slint");
         let main = include_str!("main.rs");
-        // Persisted style selector in Settings -> Theme -> Mini player.
-        assert!(src.contains("in-out property <string> island-visualizer-style: \"wave\";"));
+        // Persisted style selector in Settings -> Theme -> Mini player: exactly the five
+        // bottom-edge methods, default Stereo (first menu entry).
+        assert!(src.contains("in-out property <string> island-visualizer-style: \"stereo\";"));
         assert!(src.contains("title: @tr(\"Island visualizer\");"));
         assert!(src.contains("root.dlg-section = \"island-visualizer-style\";"));
         assert!(src.contains(
-            "root.dlg-options = [{ label: @tr(\"Wave\"), value: \"wave\" }, { label: @tr(\"Spectrum bars\"), value: \"bars\" }, { label: @tr(\"Pulse halo\"), value: \"pulse\" }, { label: @tr(\"Off\"), value: \"off\" }];"
+            "root.dlg-options = [{ label: @tr(\"Stereo\"), value: \"stereo\" }, { label: @tr(\"Mountain\"), value: \"mountain\" }, { label: @tr(\"Mirror\"), value: \"mirror\" }, { label: @tr(\"Wave\"), value: \"wave\" }, { label: @tr(\"Breathe\"), value: \"breathe\" }];"
         ));
-        // Bars overlay and Pulse halo props are rendered by the island window.
-        assert!(src.contains("in property <string> bars-path-compact: \"\";"));
-        assert!(src.contains("in property <string> bars-path-expanded: \"\";"));
-        assert!(src.contains("in property <float> pulse-level: 0.0;"));
-        assert!(src.contains("in property <float> pulse-bass: 0.0;"));
-        assert!(src.contains("commands: root.bars-path-compact;"));
-        assert!(src.contains("commands: root.bars-path-expanded;"));
-        assert!(src.contains("pulse: root.pulse-level;"));
-        assert!(src.contains("pulse-bass: root.pulse-bass;"));
+        // Removed methods: no separate bars overlay, no pulse halo around the vinyl, no Off.
+        for removed in [
+            "bars-path-compact",
+            "bars-path-expanded",
+            "pulse-level",
+            "pulse-bass",
+            "Spectrum bars",
+            "Pulse halo",
+            "dlg-options = [{ label: @tr(\"Off\")",
+        ] {
+            assert!(!src.contains(removed), "removed visualizer UI still present: {removed}");
+        }
+        // Only the silhouette + accent edge props feed the island window.
+        assert!(src.contains("in property <string> silhouette-path-compact: \"\";"));
+        assert!(src.contains("in property <string> silhouette-path-expanded: \"\";"));
+        assert!(src.contains("commands: root.silhouette-path-compact;"));
+        assert!(src.contains("commands: root.silhouette-path-expanded;"));
+        assert!(src.contains("in property <string> edge-path-compact: \"\";"));
+        assert!(src.contains("in property <string> edge-path-expanded: \"\";"));
+        assert!(src.contains("commands: root.edge-path-compact;"));
+        assert!(src.contains("commands: root.edge-path-expanded;"));
         // Host wiring: real WASAPI process-loopback capture + style dispatch, no synthetic phase.
         assert!(main.contains("audio_visualizer::AudioCapture::start()"));
         assert!(main.contains("visualizer::island_visual_props("));
         assert!(main.contains("\"island-visualizer-style\" =>"));
         assert!(main.contains("self.island_visualizer.blend(&raw, dt)"));
         assert!(main.contains("if self.island_open && playing && style.is_reactive()") || main.contains("let should_run = self.island_open && playing && style.is_reactive();"));
+        let legacy_bars_setter = format!("set_{}_path", "bars");
+        let legacy_pulse_setter = format!("set_{}_", "pulse");
+        assert!(!main.contains(&legacy_bars_setter));
+        assert!(!main.contains(&legacy_pulse_setter));
         let synthetic_phase = format!("island_wave_{}", "phase");
         assert!(!main.contains(&synthetic_phase), "synthetic island phase must be gone");
         let legacy_silhouette = format!("island_silhouette_{}", "path(");

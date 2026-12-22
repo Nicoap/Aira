@@ -1989,30 +1989,39 @@ msgstr "Тише"
 msgid "Volume up"
 msgstr "Громче"
 
-# Dynamic Island visualizer styles
+# Dynamic Island visualizer styles (bottom-edge methods)
 msgid "Island visualizer"
 msgstr "Визуализатор острова"
+
+msgid "Stereo"
+msgstr "Стерео"
+
+msgid "Mountain"
+msgstr "Горы"
+
+msgid "Mirror"
+msgstr "Зеркало"
 
 msgid "Wave"
 msgstr "Волна"
 
-msgid "Spectrum bars"
-msgstr "Спектр (столбики)"
+msgid "Breathe"
+msgstr "Дыхание"
 
-msgid "Pulse halo"
-msgstr "Пульс вокруг винила"
+msgid "Stereo: left and right channels shape the bottom edge"
+msgstr "Стерео: левый и правый каналы формируют нижний край"
 
-msgid "Wave: bottom edge follows Aira's real audio"
-msgstr "Волна: нижний край повторяет реальный звук Aira"
+msgid "Mountain: bass, mids and highs rise as peaks on the bottom edge"
+msgstr "Горы: басы, середины и верха поднимаются пиками на нижнем крае"
 
-msgid "Spectrum bars: live EQ hanging from the bottom edge"
-msgstr "Спектр: живые столбики эквалайзера у нижнего края"
+msgid "Mirror: the waveform reflects symmetrically across the bottom edge"
+msgstr "Зеркало: волна симметрично отражается по нижнему краю"
 
-msgid "Pulse halo: rings around the vinyl swell with the beat"
-msgstr "Пульс: кольца вокруг винила пульсируют в такт басу"
+msgid "Wave: the bottom edge flows with loudness, bass and spectrum"
+msgstr "Волна: нижний край плавно течёт по громкости, басу и спектру"
 
-msgid "Off: static island edge"
-msgstr "Выкл.: статичный край острова"
+msgid "Breathe: the bottom edge swells and relaxes with bass and energy"
+msgstr "Дыхание: нижний край плавно вздувается и расслабляется по басу и энергии"
 
 msgid "Hue"
 msgstr "Оттенок"
