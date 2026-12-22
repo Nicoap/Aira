@@ -624,6 +624,7 @@ fn finish_card(
             title: title.clone(),
             artists: subtitle.clone(),
             album,
+            album_id: None,
             duration_secs,
             thumbnail: thumbnail.clone(),
         })
