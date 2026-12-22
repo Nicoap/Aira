@@ -172,6 +172,33 @@ msgstr "Активно: {} мин"
 msgid "Add to playlist"
 msgstr "Добавить в плейлист"
 
+msgid "Add to a playlist"
+msgstr "Добавить в плейлист"
+
+msgid "Delete this song from playlist"
+msgstr "Удалить этот трек из плейлиста"
+
+msgid "Downloading"
+msgstr "Загрузка"
+
+msgid "Liked"
+msgstr "Нравится"
+
+msgid "Move to top of queue"
+msgstr "В начало очереди"
+
+msgid "Move to bottom of queue"
+msgstr "В конец очереди"
+
+msgid "Remove duplicates from queue"
+msgstr "Убрать повторы из очереди"
+
+msgid "No album"
+msgstr "Нет альбома"
+
+msgid "Share"
+msgstr "Поделиться"
+
 msgid "Add to queue"
 msgstr "Добавить в очередь"
 

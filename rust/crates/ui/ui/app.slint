@@ -476,6 +476,42 @@ component Icon inherits Rectangle {
         stroke: root.tint;
         stroke-width: 2px;
     }
+    // Old Kotlin NowPlayingBottomSheet Material action icons.
+    if root.name == "share" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 17 3 A 2.5 2.5 0 1 0 17 8 A 2.5 2.5 0 1 0 17 3 Z M 6 9.5 A 2.5 2.5 0 1 0 6 14.5 A 2.5 2.5 0 1 0 6 9.5 Z M 17 16 A 2.5 2.5 0 1 0 17 21 A 2.5 2.5 0 1 0 17 16 Z M 8.2 11 L 14.8 7.2 M 8.2 13 L 14.8 16.8";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "trash" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 7 L 19 7 M 9 7 L 9 4.5 L 15 4.5 L 15 7 M 7 7 L 8 20 L 16 20 L 17 7 M 10.5 10 L 10.5 17 M 13.5 10 L 13.5 17";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "album" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 12 8 A 4 4 0 1 0 12 16 A 4 4 0 1 0 12 8 Z M 11.2 12 A 0.8 0.8 0 1 0 12.8 12 A 0.8 0.8 0 1 0 11.2 12 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "double-up" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 12 L 12 6 L 18 12 M 6 18 L 12 12 L 18 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "double-down" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 6 L 12 12 L 18 6 M 6 12 L 12 18 L 18 12";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
 }
 
 // Real Aira app mark (old circle_app_icon.png asset).
@@ -631,6 +667,7 @@ component MarqueeText inherits Rectangle {
     in property <bool> use-external-hover: false;
     in property <bool> external-hover: false;
 
+    out property <length> content-width: main-text.preferred-width;
     property <length> shift: 0px;
     property <bool> overflowing: main-text.preferred-width > self.width + 0.5px;
     property <length> gap: max(8px, self.width / 3);
@@ -2806,6 +2843,7 @@ component NowPlayingPanel inherits Rectangle {
     in property <string> author: "";
     in property <string> author-subs: "";
     in property <string> album: "";
+    in property <string> album-id: "";
     in property <string> upload-date: "";
     in property <string> view-count: "";
     in property <string> like-count: "";
@@ -2855,6 +2893,7 @@ component NowPlayingPanel inherits Rectangle {
     callback queue-move(int, int);
     callback queue-context(int);
     callback open-artist(string);
+    callback open-album(string);
     callback fullscreen();
     callback queue-dedupe();
     callback endless-changed(bool);
@@ -3104,6 +3143,26 @@ component NowPlayingPanel inherits Rectangle {
                             clicked => { root.open-artist(root.subtitle); }
                         }
                     }
+                    if root.album != "" : Rectangle {
+                        width: 100%; height: 20px; background: transparent;
+                        Text {
+                            width: 100%; height: 100%;
+                            text: "· " + root.album;
+                            color: np-compact-album-ta.has-hover && root.album-id != "" ? Theme.primary : Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 13px;
+                            font-weight: 500;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                        np-compact-album-ta := TouchArea {
+                            width: 100%; height: 100%;
+                            visible: root.album-id != "";
+                            clicked => { root.open-album(root.album-id); }
+                        }
+                    }
                 }
                 IconButton {
                     glyph: root.liked ? "heart" : "heart-o";
@@ -3269,22 +3328,81 @@ component NowPlayingPanel inherits Rectangle {
                             font-size: 26px;
                             font-weight: 600;
                         }
-                        Rectangle {
-                            width: 100%; height: 28px; background: transparent;
-                            MarqueeText {
-                                x: 0; y: 0;
-                                width: 100%; height: 100%;
-                                text: root.subtitle == "" ? " " : root.subtitle;
-                                text-color: np-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
+                        // Old PlayerBlock FlowRow: artist link(s) + " · " + album link.
+                        // Long artist/album names scroll on hover (MarqueeText) while keeping the
+                        // Kotlin width caps so the maximized 0.85/1.15 split cannot be squeezed.
+                        HorizontalLayout {
+                            width: 100%; height: 28px; spacing: 0px;
+                            alignment: start; cross-axis-alignment: center;
+                            Rectangle {
+                                width: min(np-artist-text.content-width, max(0px, root.max-left-w * 0.5));
+                                height: 100%; background: transparent;
+                                clip: true;
+                                np-artist-text := MarqueeText {
+                                    width: 100%; height: 100%;
+                                    text: root.subtitle == "" ? " " : root.subtitle;
+                                    text-color: np-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
+                                    font-size: 18px;
+                                    font-weight: 500;
+                                    use-external-hover: true;
+                                    external-hover: np-artist-ta.has-hover;
+                                }
+                                np-artist-ta := TouchArea {
+                                    width: 100%; height: 100%;
+                                    visible: root.subtitle != "" && root.current-id != "";
+                                    clicked => { root.open-artist(root.subtitle); }
+                                }
+                            }
+                            if root.album != "" : Text {
+                                text: "  ·  ";
+                                color: Theme.on-surface-variant;
+                                font-family: "Poppins";
                                 font-size: 18px;
                                 font-weight: 500;
-                                use-external-hover: true;
-                                external-hover: np-artist-ta.has-hover;
+                                vertical-alignment: center;
                             }
-                            np-artist-ta := TouchArea {
-                                width: 100%; height: 100%;
-                                visible: root.subtitle != "" && root.current-id != "";
-                                clicked => { root.open-artist(root.subtitle); }
+                            if root.album != "" : Rectangle {
+                                width: min(np-album-text.content-width, max(0px, root.max-left-w * 0.38));
+                                height: 100%; background: transparent;
+                                clip: true;
+                                np-album-text := MarqueeText {
+                                    width: 100%; height: 100%;
+                                    text: root.album;
+                                    text-color: np-album-ta.has-hover && root.album-id != "" ? Theme.primary : Theme.on-surface-variant;
+                                    font-size: 18px;
+                                    font-weight: 500;
+                                    use-external-hover: true;
+                                    external-hover: np-album-ta.has-hover;
+                                }
+                                np-album-ta := TouchArea {
+                                    width: 100%; height: 100%;
+                                    visible: root.album-id != "";
+                                    clicked => { root.open-album(root.album-id); }
+                                }
+                            }
+                        }
+                            }
+                            if root.album != "" : Rectangle {
+                                width: min(np-album-text.preferred-width, max(0px, root.max-left-w * 0.38));
+                                height: 100%; background: transparent;
+                                clip: true;
+                                np-album-text := Text {
+                                    width: 100%; height: 100%;
+                                    text: root.album;
+                                    color: np-album-ta.has-hover && root.album-id != "" ? Theme.primary : Theme.on-surface-variant;
+                                    font-family: "Poppins";
+                                    font-size: 18px;
+                                    font-weight: 500;
+                                    horizontal-alignment: left;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                }
+                                np-album-ta := TouchArea {
+                                    width: 100%; height: 100%;
+                                    visible: root.album-id != "";
+                                    clicked => { root.open-album(root.album-id); }
+                                }
                             }
                         }
                     }
@@ -3940,6 +4058,55 @@ component PopupMenuItem inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// Old Kotlin NowPlayingBottomSheet ActionButton: 48 dp Material icon (24 dp, 12 dp inner
+// padding) preceded by 20 dp horizontal padding, then 10 dp gap and the label.
+component SheetActionButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> glyph: "";
+    in property <bool> enabled: true;
+    in property <bool> accent: false;
+    callback clicked();
+
+    height: 48px;
+    background: (ta.has-hover && root.enabled) ? Theme.on-surface.with-alpha(0.06) : transparent;
+    opacity: root.enabled ? 1.0 : 0.42;
+
+    HorizontalLayout {
+        x: 0; y: 0; width: 100%; height: 100%;
+        padding-left: 20px; padding-right: 20px;
+        spacing: 10px;
+        alignment: start;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 48px; height: 48px;
+            background: transparent;
+            Icon {
+                name: root.glyph;
+                icon-size: 24px;
+                tint: root.accent ? Theme.primary : (root.enabled ? Theme.on-surface : Theme.on-surface-variant);
+                x: (parent.width - 24px) / 2;
+                y: (parent.height - 24px) / 2;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: !root.enabled ? Theme.on-surface-variant : (root.accent ? Theme.primary : Theme.on-surface);
+            font-family: "Poppins";
+            font-size: 14px;
+            font-weight: 500;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
 // Old SleepTimerBottomSheet preset pill: weight-1 outlined button, 12 dp radius.
 component SleepPresetButton inherits Rectangle {
     in property <string> label: "";
@@ -4248,6 +4415,7 @@ export component AppWindow inherits Window {
     // Now Playing > Description tab / Song info metadata (old AboutTab: songInfoData).
     in-out property <string> now-artist: "";
     in-out property <string> now-album: "";
+    in-out property <string> now-album-id: "";
     in-out property <string> now-author: "";
     in-out property <string> now-author-subs: "";
     in-out property <string> now-upload-date: "";
@@ -4476,6 +4644,12 @@ export component AppWindow inherits Window {
     in-out property <bool> track-menu-local: false;
     in-out property <bool> track-menu-can-up: false;
     in-out property <bool> track-menu-can-down: false;
+    // Old NowPlayingBottomSheet header/actions state.
+    in-out property <image> track-menu-cover;
+    in-out property <string> track-menu-album: "";
+    in-out property <string> track-menu-album-id: "";
+    in-out property <string> track-menu-download-state: "none";
+    in-out property <bool> track-menu-from-queue: false;
     in-out property <bool> dlg-visible: false;
     in-out property <string> dlg-kind: "select";
     in-out property <string> dlg-title: "";
@@ -4557,6 +4731,13 @@ export component AppWindow inherits Window {
     callback track-menu-remove-playlist();
     callback track-menu-move-up();
     callback track-menu-move-down();
+    callback track-menu-add-playlist();
+    callback track-menu-queue-start();
+    callback track-menu-queue-end();
+    callback track-menu-queue-dedupe();
+    callback track-menu-artists();
+    callback track-menu-open-album();
+    callback track-menu-share();
     callback sleep-timer-set(string);
     callback open-fullscreen-lyrics();
     callback close-fullscreen-lyrics();
@@ -4564,6 +4745,7 @@ export component AppWindow inherits Window {
     callback row-more(string, int);
     callback row-context(string, int);
     callback open-artist(string);
+    callback open-album(string);
     callback enter-fullscreen();
     callback exit-fullscreen();
     callback seek-backward-5();
@@ -8161,6 +8343,7 @@ export component AppWindow inherits Window {
                             author: root.now-author;
                             author-subs: root.now-author-subs;
                             album: root.now-album;
+                            album-id: root.now-album-id;
                             upload-date: root.now-upload-date;
                             view-count: root.now-view-count;
                             like-count: root.now-like-count;
@@ -8188,6 +8371,7 @@ export component AppWindow inherits Window {
                             queue-move(from, to) => { root.queue-move(from, to); }
                             queue-context(idx) => { root.row-context("queue", idx); }
                             open-artist(name) => { root.open-artist(name); }
+                            open-album(id) => { root.open-album(id); }
                             fullscreen => { root.enter-fullscreen(); }
                             queue-dedupe => { root.queue-dedupe(); }
                             endless-changed(v) => { root.setting-changed("endless-queue", v ? "true" : "false"); }
@@ -8239,6 +8423,7 @@ export component AppWindow inherits Window {
                         author: root.now-author;
                         author-subs: root.now-author-subs;
                         album: root.now-album;
+                        album-id: root.now-album-id;
                         upload-date: root.now-upload-date;
                         view-count: root.now-view-count;
                         like-count: root.now-like-count;
@@ -8275,6 +8460,7 @@ export component AppWindow inherits Window {
                         queue-move(from, to) => { root.queue-move(from, to); }
 queue-context(idx) => { root.row-context("queue", idx); }
 open-artist(name) => { root.open-artist(name); }
+open-album(id) => { root.open-album(id); }
 fullscreen => { root.enter-fullscreen(); }
                         queue-dedupe => { root.queue-dedupe(); }
                         endless-changed(v) => { root.setting-changed("endless-queue", v ? "true" : "false"); }
@@ -8402,6 +8588,7 @@ fullscreen => { root.enter-fullscreen(); }
             author: root.now-author;
             author-subs: root.now-author-subs;
             album: root.now-album;
+            album-id: root.now-album-id;
             upload-date: root.now-upload-date;
             view-count: root.now-view-count;
             like-count: root.now-like-count;
@@ -8438,6 +8625,7 @@ fullscreen => { root.enter-fullscreen(); }
             queue-move(from, to) => { root.queue-move(from, to); }
 queue-context(idx) => { root.row-context("queue", idx); }
 open-artist(name) => { root.open-artist(name); }
+open-album(id) => { root.open-album(id); }
 fullscreen => { root.enter-fullscreen(); }
             queue-dedupe => { root.queue-dedupe(); }
             endless-changed(v) => { root.setting-changed("endless-queue", v ? "true" : "false"); }
@@ -8922,40 +9110,199 @@ fullscreen => { root.enter-fullscreen(); }
     // Global overlays
     // =======================================================================
 
-    // ---- Track row context / more menu ----
+    // ---- Track row context sheet (old Kotlin NowPlayingBottomSheet) ----
+    // Right-click / "more" on any track row, queue row or card opens the original
+    // bottom sheet: drag handle, 60 dp cover + title/artist header, 1 dp divider and
+    // the full action list (delete, like, dislike, download, add to playlist, play
+    // next, add to queue, queue move/remove/dedupe, artists, album, radio, share).
     Rectangle {
         visible: root.show-track-menu;
         opacity: root.show-track-menu ? 1.0 : 0.0;
         x: 0; y: 0; width: 100%; height: 100%;
-        background: #77000000;
+        background: #80000000;
         animate opacity { duration: 150ms; easing: ease-out; }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.close-track-menu(); } }
         Rectangle {
-            x: parent.width - 348px;
-            y: 72px;
-            width: 332px;
-            height: track-menu-col.preferred-height + 24px;
-            border-radius: 12px;
-            background: Theme.surface-container-high;
+            property <length> sheet-h: min(parent.height - 24px, max(200px, track-menu-col.preferred-height + 24px));
+            x: 0;
+            y: parent.height - self.sheet-h + (root.show-track-menu ? 12px : self.sheet-h + 24px);
+            width: 100%;
+            height: self.sheet-h + 12px;
+            border-radius: 16px;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.outline-variant;
-            touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
-            track-menu-col := VerticalLayout {
-                x: 8px; y: 8px; width: parent.width - 16px;
-                spacing: 2px;
-                Text { text: root.track-menu-title; color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 700; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
-                Text { text: root.track-menu-subtitle; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left; overflow: elide; wrap: no-wrap; }
-                Rectangle { height: 6px; background: transparent; }
-                PopupMenuItem { label: root.track-menu-liked ? @tr("Unlike") : @tr("Like"); glyph: "heart-o"; clicked => { root.track-menu-like(); } }
-                PopupMenuItem { label: root.track-menu-disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "heart-dislike"; clicked => { root.track-menu-dislike(); } }
-                PopupMenuItem { label: @tr("Play next"); glyph: "play"; clicked => { root.track-menu-play-next(); } }
-                PopupMenuItem { label: @tr("Add to queue"); glyph: "playlist-add"; clicked => { root.track-menu-add-queue(); } }
-                PopupMenuItem { label: @tr("Start radio"); glyph: "sensors"; clicked => { root.track-menu-radio(); } }
-                PopupMenuItem { label: @tr("Download track"); glyph: "download"; clicked => { root.track-menu-download(); } }
-                if root.track-menu-in-queue : PopupMenuItem { label: @tr("Remove from queue"); glyph: "close"; clicked => { root.track-menu-remove-queue(); } }
-                if root.track-menu-local && root.track-menu-can-up : PopupMenuItem { label: @tr("Move up"); glyph: "chevron-down"; clicked => { root.track-menu-move-up(); } }
-                if root.track-menu-local && root.track-menu-can-down : PopupMenuItem { label: @tr("Move down"); glyph: "chevron-down"; clicked => { root.track-menu-move-down(); } }
-                if root.track-menu-local : PopupMenuItem { label: @tr("Remove from playlist"); glyph: "close"; clicked => { root.track-menu-remove-playlist(); } }
+            animate y { duration: 220ms; easing: ease-out; }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { } }
+            ScrollView {
+                x: 0; y: 0; width: 100%; height: 100%;
+                content-width: self.width;
+                content-height: track-menu-col.preferred-height;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                track-menu-col := VerticalLayout {
+                    width: 100%;
+                    padding-top: 8px; padding-bottom: 12px;
+                    spacing: 0px;
+                    // 60x4 dp drag handle (old ModalBottomSheet drag handle).
+                    HorizontalLayout {
+                        width: 100%; height: 16px;
+                        alignment: center; cross-axis-alignment: center;
+                        Rectangle { width: 60px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                    }
+                    // Header: 65 dp row, 10 dp padding, 60 dp rounded cover, 20 dp gap.
+                    HorizontalLayout {
+                        width: 100%; height: 65px;
+                        padding-left: 10px; padding-right: 10px;
+                        spacing: 20px;
+                        alignment: start; cross-axis-alignment: center;
+                        Rectangle {
+                            width: 60px; height: 60px;
+                            border-radius: 10px;
+                            clip: true;
+                            background: Theme.surface-container-high;
+                            Icon {
+                                name: "note"; icon-size: 24px;
+                                tint: Theme.primary.with-alpha(0.4);
+                                x: (parent.width - 24px) / 2;
+                                y: (parent.height - 24px) / 2;
+                            }
+                            Image {
+                                source: root.track-menu-cover;
+                                width: 100%; height: 100%;
+                                image-fit: ImageFit.cover;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 2px;
+                            alignment: center; cross-axis-alignment: start;
+                            Text {
+                                width: 100%;
+                                text: root.track-menu-title;
+                                color: Theme.on-surface;
+                                font-family: "Poppins";
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: left;
+                                overflow: elide;
+                                wrap: no-wrap;
+                            }
+                            Text {
+                                width: 100%;
+                                text: root.track-menu-subtitle;
+                                color: Theme.on-surface-variant;
+                                font-family: "Poppins";
+                                font-size: 12px;
+                                font-weight: 500;
+                                horizontal-alignment: left;
+                                overflow: elide;
+                                wrap: no-wrap;
+                            }
+                        }
+                    }
+                    // HorizontalDivider: 1 dp, 20 dp horizontal inset.
+                    Rectangle {
+                        width: 100%; height: 13px;
+                        background: transparent;
+                        Rectangle {
+                            x: 20px; y: 6px;
+                            width: parent.width - 40px; height: 1px;
+                            background: Theme.outline-variant;
+                        }
+                    }
+                    if root.track-menu-local : SheetActionButton {
+                        label: @tr("Delete this song from playlist");
+                        glyph: "trash";
+                        clicked => { root.track-menu-remove-playlist(); }
+                    }
+                    SheetActionButton {
+                        label: root.track-menu-liked ? @tr("Liked") : @tr("Like");
+                        glyph: root.track-menu-liked ? "heart" : "heart-o";
+                        accent: root.track-menu-liked;
+                        clicked => { root.track-menu-like(); }
+                    }
+                    SheetActionButton {
+                        label: root.track-menu-disliked ? @tr("Remove dislike") : @tr("Dislike");
+                        glyph: "heart-dislike";
+                        accent: root.track-menu-disliked;
+                        clicked => { root.track-menu-dislike(); }
+                    }
+                    SheetActionButton {
+                        label: root.track-menu-download-state == "downloaded" ? @tr("Downloaded")
+                            : (root.track-menu-download-state == "downloading" ? @tr("Downloading") : @tr("Download"));
+                        glyph: "download";
+                        clicked => { root.track-menu-download(); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Add to a playlist");
+                        glyph: "playlist-add";
+                        clicked => { root.track-menu-add-playlist(); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Play next");
+                        glyph: "play";
+                        clicked => { root.track-menu-play-next(); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Add to queue");
+                        glyph: "queue";
+                        clicked => { root.track-menu-add-queue(); }
+                    }
+                    if root.track-menu-from-queue : SheetActionButton {
+                        label: @tr("Move to top of queue");
+                        glyph: "double-up";
+                        clicked => { root.track-menu-queue-start(); }
+                    }
+                    if root.track-menu-from-queue : SheetActionButton {
+                        label: @tr("Move to bottom of queue");
+                        glyph: "double-down";
+                        clicked => { root.track-menu-queue-end(); }
+                    }
+                    if root.track-menu-from-queue || root.track-menu-in-queue : SheetActionButton {
+                        label: @tr("Remove from queue");
+                        glyph: "trash";
+                        clicked => { root.track-menu-remove-queue(); }
+                    }
+                    if root.track-menu-from-queue : SheetActionButton {
+                        label: @tr("Remove duplicates from queue");
+                        glyph: "queue";
+                        clicked => { root.track-menu-queue-dedupe(); }
+                    }
+                    if root.track-menu-local && root.track-menu-can-up : SheetActionButton {
+                        label: @tr("Move up");
+                        glyph: "double-up";
+                        clicked => { root.track-menu-move-up(); }
+                    }
+                    if root.track-menu-local && root.track-menu-can-down : SheetActionButton {
+                        label: @tr("Move down");
+                        glyph: "double-down";
+                        clicked => { root.track-menu-move-down(); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Artists");
+                        glyph: "person";
+                        enabled: root.track-menu-subtitle != "";
+                        clicked => { root.track-menu-artists(); }
+                    }
+                    SheetActionButton {
+                        label: root.track-menu-album == "" ? @tr("No album") : root.track-menu-album;
+                        glyph: "album";
+                        enabled: root.track-menu-album != "";
+                        clicked => { root.track-menu-open-album(); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Start radio");
+                        glyph: "sensors";
+                        clicked => { root.track-menu-radio(); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Share");
+                        glyph: "share";
+                        clicked => { root.track-menu-share(); }
+                    }
+                }
             }
         }
     }
@@ -11218,6 +11565,13 @@ export component TrayPopupWindow inherits Window {
     in-out property <bool> next-enabled: true;
     in-out property <bool> mini-player-open: false;
     in-out property <bool> liked: false;
+    // Active/current track shown at the very top of the popup with its cover.
+    in-out property <bool> has-track: false;
+    in-out property <image> now-cover;
+    in-out property <string> now-title: "";
+    in-out property <string> now-artist: "";
+    in-out property <string> lbl-now-playing: "Now playing";
+    in-out property <string> lbl-paused: "Paused";
     in-out property <string> lbl-open-app: "Open Aira";
     in-out property <string> lbl-play: "Play";
     in-out property <string> lbl-pause: "Pause";
@@ -11232,8 +11586,9 @@ export component TrayPopupWindow inherits Window {
     in-out property <string> lbl-quit: "Quit";
 
     // 12px padding + 8 rows*34 (272) + 3 dividers*9 (27) = 311; "Open Aira" row + divider
-    // adds 43px while the main window is hidden.
-    property <length> menu-height: 311px + (root.window-visible ? 0px : 43px);
+    // adds 43px while the main window is hidden; the active-track header adds 58px + 9px divider.
+    // Keep in sync with `tray_popup_logical_height` in rust/apps/desktop/src/platform_win.rs.
+    property <length> menu-height: 311px + (root.window-visible ? 0px : 43px) + (root.has-track ? 67px : 0px);
 
     callback chosen(string);
 
@@ -11255,6 +11610,65 @@ export component TrayPopupWindow inherits Window {
         width: parent.width - 12px;
         height: parent.height - 12px;
         spacing: 0px;
+
+        // Active/current track header (cover thumbnail, title, artist + playback status).
+        if root.has-track : HorizontalLayout {
+            height: 58px;
+            width: 100%;
+            padding-left: 4px; padding-right: 4px;
+            spacing: 10px;
+            alignment: start;
+            cross-axis-alignment: center;
+            Rectangle {
+                width: 44px; height: 44px;
+                border-radius: 8px;
+                clip: true;
+                background: Theme.surface-container-high;
+                Icon {
+                    name: "note"; icon-size: 18px;
+                    tint: Theme.primary.with-alpha(0.45);
+                    x: (parent.width - 18px) / 2;
+                    y: (parent.height - 18px) / 2;
+                }
+                Image {
+                    source: root.now-cover;
+                    width: 100%; height: 100%;
+                    image-fit: ImageFit.cover;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center; cross-axis-alignment: start;
+                spacing: 2px;
+                Text {
+                    width: 100%;
+                    text: root.now-title;
+                    color: Theme.on-surface;
+                    font-family: "Poppins";
+                    font-size: 13px;
+                    font-weight: 700;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    wrap: no-wrap;
+                }
+                Text {
+                    width: 100%;
+                    text: (root.now-artist == "" ? "" : root.now-artist + " · ")
+                        + (root.is-playing ? root.lbl-now-playing : root.lbl-paused);
+                    color: Theme.on-surface-variant;
+                    font-family: "Poppins";
+                    font-size: 11px;
+                    font-weight: 500;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    wrap: no-wrap;
+                }
+            }
+        }
+        if root.has-track : TrayPopupDivider { }
 
         if !root.window-visible : TrayPopupItem {
             label: root.lbl-open-app;

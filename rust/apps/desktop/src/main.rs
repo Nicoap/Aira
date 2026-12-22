@@ -838,13 +838,20 @@ fn main() -> anyhow::Result<()> {
         _ => None,
     };
 
-    let saved_queue: Option<PlaybackQueueState> = if settings.playback.save_recent_song_and_queue {
+    let mut saved_queue: Option<PlaybackQueueState> = if settings.playback.save_recent_song_and_queue {
         store
             .get_setting("saved_playback_queue_json")
             .and_then(|raw| serde_json::from_str(&raw).ok())
     } else {
         None
     };
+    // Persisted queue rows from older builds carry no `album_id`; fill album name/id
+    // from the local track->album map so album navigation works right after restore.
+    if let Some(saved) = saved_queue.as_mut() {
+        for track in &mut saved.queue {
+            store.hydrate_track_album(track);
+        }
+    }
     let restored_track = saved_queue
         .as_ref()
         .and_then(|q| q.index.and_then(|i| q.queue.get(i).cloned()));
@@ -1050,6 +1057,8 @@ fn main() -> anyhow::Result<()> {
         last_auto_backup_attempt: None,
         track_menu_target: None,
         track_menu_origin: None,
+        track_menu_cover_key: None,
+        playlist_picker_track: None,
     }));
 
     install_models(&ui, &state.borrow());
@@ -2219,8 +2228,9 @@ fn install_callbacks(
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     let (liked, disliked) = track_rating_flags(&s.store, &track.id);
                     s.row_apply_liked(&list, idx, &track.id, liked, disliked);
+                    ui.set_track_menu_liked(liked);
+                    ui.set_track_menu_disliked(disliked);
                 }
-                s.close_track_menu(&ui);
             }
         });
     }
@@ -2235,8 +2245,9 @@ fn install_callbacks(
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     let (liked, disliked) = track_rating_flags(&s.store, &track.id);
                     s.row_apply_liked(&list, idx, &track.id, liked, disliked);
+                    ui.set_track_menu_liked(liked);
+                    ui.set_track_menu_disliked(disliked);
                 }
-                s.close_track_menu(&ui);
             }
         });
     }
@@ -2247,7 +2258,6 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let Some(track) = s.track_menu_target.clone() else { return; };
-                s.close_track_menu(&ui);
                 s.insert_track_after_current(&ui, track, true);
             }
         });
@@ -2259,8 +2269,10 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let Some(track) = s.track_menu_target.clone() else { return; };
-                s.close_track_menu(&ui);
-                s.insert_track_after_current(&ui, track, false);
+                s.insert_track_after_current(&ui, track.clone(), false);
+                if s.queue.iter().any(|t| t.id == track.id) {
+                    ui.set_track_menu_in_queue(true);
+                }
             }
         });
     }
@@ -2291,8 +2303,8 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let Some(track) = s.track_menu_target.clone() else { return; };
-                s.close_track_menu(&ui);
-                s.download_track(&ui, track);
+                s.download_track(&ui, track.clone());
+                s.sync_track_menu_download(&ui, &track.id);
             }
         });
     }
@@ -2365,6 +2377,183 @@ fn install_callbacks(
                 if let Some((list, idx)) = s.track_menu_origin.clone() {
                     if list == "detail" && s.move_local_playlist_track(&ui, idx, 1) {
                         ui.set_status_text(localization::host_text(&s.settings.content.language, "track_order_updated").into());
+                    }
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_add_playlist(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                s.close_track_menu(&ui);
+                s.playlist_picker_track = Some(track);
+                s.refresh_local_playlists(&ui);
+                ui.set_show_playlist_picker(true);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_queue_start(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                if let Some(from) = s.queue.iter().position(|t| t.id == track.id) {
+                    let moved = s.queue.remove(from);
+                    s.queue.insert(0, moved);
+                    if let Some(cur) = s.queue_index {
+                        s.queue_index = Some(if cur == from {
+                            0
+                        } else if from < cur {
+                            cur - 1
+                        } else {
+                            cur + 1
+                        });
+                    }
+                    if s.shuffle_on {
+                        let cur = s.queue_index.unwrap_or(0);
+                        s.rebuild_shuffle_order(cur);
+                    }
+                    s.refresh_queue();
+                    s.persist_queue_state();
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_queue_end(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                if let Some(from) = s.queue.iter().position(|t| t.id == track.id) {
+                    let len = s.queue.len();
+                    let to = len.saturating_sub(1);
+                    if from != to && len > 1 {
+                        let moved = s.queue.remove(from);
+                        s.queue.push(moved);
+                        if let Some(cur) = s.queue_index {
+                            s.queue_index = Some(if cur == from {
+                                to
+                            } else if from < cur {
+                                cur - 1
+                            } else {
+                                cur
+                            });
+                        }
+                        if s.shuffle_on {
+                            let cur = s.queue_index.unwrap_or(0);
+                            s.rebuild_shuffle_order(cur);
+                        }
+                        s.refresh_queue();
+                        s.persist_queue_state();
+                    }
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_queue_dedupe(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if s.queue.len() >= 2 {
+                    let current_id = s
+                        .queue_index
+                        .and_then(|i| s.queue.get(i))
+                        .map(|t| t.id.clone());
+                    let mut seen = HashSet::new();
+                    let mut deduped = Vec::with_capacity(s.queue.len());
+                    for track in s.queue.drain(..) {
+                        if seen.insert(track.id.clone()) {
+                            deduped.push(track);
+                        }
+                    }
+                    let new_index = current_id.and_then(|id| deduped.iter().position(|t| t.id == id));
+                    s.queue = deduped;
+                    if new_index.is_some() {
+                        s.queue_index = new_index;
+                    } else if s.queue.is_empty() {
+                        s.queue_index = None;
+                    } else if let Some(cur) = s.queue_index {
+                        s.queue_index = Some(cur.min(s.queue.len() - 1));
+                    }
+                    if s.shuffle_on {
+                        let cur = s.queue_index.unwrap_or(0);
+                        s.rebuild_shuffle_order(cur);
+                    }
+                    s.refresh_queue();
+                    s.persist_queue_state();
+                }
+                s.close_track_menu(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_artists(move || {
+            if let Some(ui) = w.upgrade() {
+                let name = {
+                    let mut s = st.borrow_mut();
+                    let name = s
+                        .track_menu_target
+                        .as_ref()
+                        .map(|t| t.artists.clone())
+                        .unwrap_or_default();
+                    s.close_track_menu(&ui);
+                    name
+                };
+                if !name.trim().is_empty() {
+                    ui.invoke_open_artist(name.into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_open_album(move || {
+            if let Some(ui) = w.upgrade() {
+                let album_id = {
+                    let mut s = st.borrow_mut();
+                    let id = s
+                        .track_menu_target
+                        .as_ref()
+                        .and_then(|t| t.album_id.clone())
+                        .unwrap_or_default();
+                    s.close_track_menu(&ui);
+                    id
+                };
+                if !album_id.trim().is_empty() {
+                    ui.invoke_open_album(album_id.into());
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_track_menu_share(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let Some(track) = s.track_menu_target.clone() else { return; };
+                let url = format!("https://music.youtube.com/watch?v={}", track.id);
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(url)) {
+                    Ok(()) => ui.set_status_text(s.tr("link_copied").into()),
+                    Err(e) => {
+                        eprintln!("[share] clipboard: {e}");
+                        ui.set_status_text(s.tr("error_open_link").into());
                     }
                 }
                 s.close_track_menu(&ui);
@@ -2495,6 +2684,19 @@ fn install_callbacks(
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(UiEvent::OpenArtist { seq, result });
             });
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_album(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let id = id.trim().to_string();
+                if id.is_empty() {
+                    return;
+                }
+                st.borrow_mut().open_detail(&ui, CardKind::Album, id);
+            }
         });
     }
     {
@@ -2914,6 +3116,7 @@ fn install_callbacks(
         ui.on_open_playlist_picker(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                s.playlist_picker_track = None;
                 s.refresh_local_playlists(&ui);
                 ui.set_show_playlist_picker(true);
             }
@@ -2934,7 +3137,10 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let card = s.local_playlists.entries.get(idx.max(0) as usize).cloned();
-                let track = s.current_track.clone();
+                let track = s
+                    .playlist_picker_track
+                    .take()
+                    .or_else(|| s.current_track.clone());
                 if let (Some(card), Some(track)) = (card, track) {
                     if let Ok(id) = card.id.parse::<i64>() {
                         if s.store.add_track_to_playlist(id, &track).is_ok() {
@@ -4084,6 +4290,11 @@ enum UiEvent {
         result: Result<FetchedAccountProfile, String>,
     },
     OpenArtist { seq: u64, result: Result<Option<String>, String> },
+    TrackAlbumResolved {
+        track_id: String,
+        album: Option<String>,
+        album_id: Option<String>,
+    },
     RemoteLibrary {
         started_at: i64,
         liked: Result<RemoteCollection<Track>, String>,
@@ -5043,6 +5254,10 @@ struct AppState {
     last_auto_backup_attempt: Option<Instant>,
     track_menu_target: Option<Track>,
     track_menu_origin: Option<(String, usize)>,
+    track_menu_cover_key: Option<String>,
+    /// Track selected for the "Add to a playlist" picker when opened from a row's
+    /// context sheet (`None` means the Now Playing current track).
+    playlist_picker_track: Option<Track>,
     last_window_observed: Option<platform_win::WindowState>,
     window_dirty_since: Option<Instant>,
     last_saved_floating: Option<platform_win::WindowState>,
@@ -5681,13 +5896,17 @@ impl AppState {
         popup.set_lbl_open_mini(labels.open_mini_player.clone().into());
         popup.set_lbl_close_mini(labels.close_mini_player.clone().into());
         popup.set_lbl_quit(labels.quit.clone().into());
-        let logical_height = if visible { 311.0 } else { 354.0 };
+        popup.set_lbl_now_playing(labels.now_playing.clone().into());
+        popup.set_lbl_paused(labels.paused.clone().into());
+        self.sync_tray_popup_now_playing(ui);
+        let logical_height =
+            platform_win::tray_popup_logical_height(visible, self.current_track.is_some());
         let _ = popup.show();
         popup
             .window()
-            .set_size(slint::LogicalSize::new(248.0, logical_height));
+            .set_size(slint::LogicalSize::new(platform_win::TRAY_POPUP_LOGICAL_WIDTH, logical_height));
         let scale = popup.window().scale_factor().max(1.0);
-        let pw = (248.0 * scale).round() as i32;
+        let pw = (platform_win::TRAY_POPUP_LOGICAL_WIDTH * scale).round() as i32;
         let ph = (logical_height * scale).round() as i32;
         let (x, y) = platform_win::tray_popup_position_at_cursor(cursor, (pw, ph));
         popup
@@ -5700,6 +5919,47 @@ impl AppState {
         self.tray_popup_opened_at = Instant::now();
     }
 
+    /// Keep the tray popup's active-track header (cover, title, artist, playback status, like
+    /// state) in sync with Now Playing whenever the popup is open or about to be shown.
+    fn sync_tray_popup_now_playing(&self, ui: &AppWindow) {
+        let Some(popup) = self.tray_popup.clone() else {
+            return;
+        };
+        let has_track = self.current_track.is_some();
+        popup.set_has_track(has_track);
+        popup.set_is_playing(self.last_is_playing);
+        popup.set_liked(
+            self.current_track
+                .as_ref()
+                .map(|t| self.store.is_liked(&t.id))
+                .unwrap_or(false),
+        );
+        let title = self
+            .current_track
+            .as_ref()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let artist = self
+            .current_track
+            .as_ref()
+            .map(|t| {
+                let value = t.artists.trim();
+                if value.is_empty() {
+                    localization::host_text(&self.settings.content.language, "unknown_artist")
+                } else {
+                    value.to_string()
+                }
+            })
+            .unwrap_or_default();
+        popup.set_now_title(title.into());
+        popup.set_now_artist(artist.into());
+        popup.set_now_cover(if has_track {
+            ui.get_now_cover()
+        } else {
+            Image::default()
+        });
+    }
+
     fn hide_tray_popup(&mut self) {
         if let Some(popup) = self.tray_popup.clone() {
             let _ = popup.hide();
@@ -5708,10 +5968,12 @@ impl AppState {
         self.tray_popup_armed = false;
     }
 
-    fn tick_tray_popup(&mut self) {
+    fn tick_tray_popup(&mut self, ui: &AppWindow) {
         if !self.tray_popup_open {
             return;
         }
+        // Track/cover/playback changes can land while the popup stays open.
+        self.sync_tray_popup_now_playing(ui);
         // A tray callback can arrive while the right mouse button is still held
         // (or the shell may deliver the context callback twice for one click).
         // Wait until every mouse button is released once before arming the
@@ -7128,6 +7390,122 @@ impl AppState {
         });
     }
 
+    /// Apply album name/id resolved from YouTube Music watch-next to every loaded copy of
+    /// the track (Now Playing, queue, lists, context-menu target) and remember it locally.
+    fn apply_song_info_album(&mut self, ui: &AppWindow, track_id: &str, info: &SongInfo) {
+        let album = info
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let album_id = info
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if album.is_none() && album_id.is_none() {
+            return;
+        }
+        let fill = |track: &mut Track, album: &Option<String>, album_id: &Option<String>| -> bool {
+            if track.id != track_id {
+                return false;
+            }
+            let mut changed = false;
+            if track.album.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(a) = album {
+                    track.album = Some(a.clone());
+                    changed = true;
+                }
+            }
+            if track.album_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(id) = album_id {
+                    track.album_id = Some(id.clone());
+                    changed = true;
+                }
+            }
+            changed
+        };
+        let mut changed_any = false;
+        for track in &mut self.queue {
+            changed_any |= fill(track, &album, &album_id);
+        }
+        if let Some(track) = self.track_menu_target.as_mut() {
+            changed_any |= fill(track, &album, &album_id);
+        }
+        if let Some(track) = self.current_track.as_mut() {
+            changed_any |= fill(track, &album, &album_id);
+        }
+        self.for_each_card_list_mut(|cl| {
+            for card in &mut cl.entries {
+                if let Some(track) = card.track.as_mut() {
+                    if fill(track, &album, &album_id) {
+                        changed_any = true;
+                    }
+                }
+            }
+        });
+        if !changed_any {
+            return;
+        }
+        if let Some(track) = self.current_track.clone() {
+            let _ = self.store.remember_track_album(&track);
+            let album_text = track.album.clone().unwrap_or_default();
+            let album_id_text = track.album_id.clone().unwrap_or_default();
+            ui.set_now_album(album_text.clone().into());
+            ui.set_now_album_id(album_id_text.into());
+            let artist = now_artist_line(&track, &self.settings.content.language);
+            let desc = if album_text.trim().is_empty() {
+                artist
+            } else {
+                format!("{artist}    {album_text}")
+            };
+            ui.set_now_description(desc.into());
+        }
+        if let Some((list, idx)) = self.track_menu_origin.clone() {
+            if let Some(track) = self.row_track(&list, idx) {
+                ui.set_track_menu_title(track.title.clone().into());
+                ui.set_track_menu_subtitle(track.artists.clone().into());
+                self.sync_track_menu_album(ui, &track);
+            }
+        }
+        self.persist_queue_state();
+    }
+
+    fn for_each_card_list_mut(&mut self, mut f: impl FnMut(&mut CardList)) {
+        f(&mut self.quick);
+        for row in &mut self.rows {
+            f(row);
+        }
+        f(&mut self.search);
+        f(&mut self.search_videos);
+        f(&mut self.search_suggestions);
+        f(&mut self.search_albums);
+        f(&mut self.search_artists);
+        f(&mut self.search_playlists);
+        f(&mut self.liked);
+        f(&mut self.disliked);
+        f(&mut self.recent);
+        f(&mut self.followed_artists);
+        f(&mut self.saved_albums);
+        f(&mut self.saved_playlists);
+        f(&mut self.saved_tracks);
+        f(&mut self.downloaded_tracks);
+        f(&mut self.queue_list);
+        f(&mut self.local_playlists);
+        f(&mut self.local_mix);
+        f(&mut self.recently_added);
+        f(&mut self.more_albums);
+        f(&mut self.detail_tracks);
+        for cards in &mut self.detail_cards {
+            f(cards);
+        }
+        f(&mut self.stats_artists);
+        f(&mut self.stats_albums);
+        f(&mut self.stats_tracks);
+    }
+
     /// Flush due durable local->remote writes. When `then_sync` is set the full
     /// remote library snapshot is fetched after the outbox attempt finishes so
     /// acknowledged writes are visible and pending failures stay protected.
@@ -7458,31 +7836,140 @@ impl AppState {
     }
 
     fn show_track_menu(&mut self, ui: &AppWindow, list: &str, idx: usize) {
-        let Some(track) = self.row_track(list, idx) else { return; };
+        let Some(mut track) = self.row_track(list, idx) else { return; };
+        // Rows coming from old persisted state or video-only renderers may miss the album;
+        // fill it from the local track->album map before showing the sheet.
+        self.store.hydrate_track_album(&mut track);
         let liked = self.store.is_liked(&track.id);
         let disliked = self.store.is_disliked(&track.id);
         let in_queue = self.queue.iter().any(|t| t.id == track.id);
         let local_detail = list == "detail" && self.detail_local_id.is_some();
+        let from_queue = list == "queue";
+        let (cover, cover_key) = Self::cover_for(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            track.thumbnail.as_deref(),
+            96,
+            false,
+        );
         self.track_menu_target = Some(track.clone());
         self.track_menu_origin = Some((list.to_string(), idx));
+        self.track_menu_cover_key = cover_key;
         ui.set_track_menu_title(track.title.clone().into());
         ui.set_track_menu_subtitle(track.artists.clone().into());
+        ui.set_track_menu_cover(cover);
+        self.sync_track_menu_album(ui, &track);
         ui.set_track_menu_liked(liked);
         ui.set_track_menu_disliked(disliked);
         ui.set_track_menu_in_queue(in_queue);
         ui.set_track_menu_local(local_detail);
+        ui.set_track_menu_from_queue(from_queue);
         ui.set_track_menu_can_up(local_detail && idx > 0);
         ui.set_track_menu_can_down(local_detail && idx + 1 < self.detail_tracks.entries.len());
+        let download_state = if self.store.is_downloaded(&track.id) {
+            "downloaded"
+        } else if self.downloading.contains(&track.id) {
+            "downloading"
+        } else {
+            "none"
+        };
+        ui.set_track_menu_download_state(download_state.into());
         ui.set_show_track_menu(true);
+        // Video rows and old persisted rows may have no album (or only a name without
+        // the MPREb id). Resolve it in the background so the sheet's Album action works
+        // immediately instead of staying on "No album".
+        let missing_name = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        let missing_id = track
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        if missing_name || missing_id {
+            let catalog = self.catalog.clone();
+            let tx = self.event_tx.clone();
+            let track_id = track.id.clone();
+            let title = track.title.clone();
+            let artists = track.artists.clone();
+            let album_name = track.album.clone().unwrap_or_default();
+            self.runtime.spawn(async move {
+                let result = if missing_name || album_name.trim().is_empty() {
+                    catalog.resolve_track_album(&title, &artists).await
+                } else {
+                    match catalog.find_album(&album_name, &artists).await {
+                        Ok(Some(card)) => Ok((Some(card.title), Some(card.id))),
+                        Ok(None) => Ok((None, None)),
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Ok((album, album_id)) = result {
+                    if album.is_some() || album_id.is_some() {
+                        let _ = tx.send(UiEvent::TrackAlbumResolved {
+                            track_id,
+                            album,
+                            album_id,
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn sync_track_menu_album(&self, ui: &AppWindow, track: &Track) {
+        let album = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        let album_id = track
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        ui.set_track_menu_album(album.into());
+        ui.set_track_menu_album_id(album_id.into());
+    }
+
+    fn sync_track_menu_download(&self, ui: &AppWindow, track_id: &str) {
+        if self
+            .track_menu_target
+            .as_ref()
+            .map(|t| t.id == track_id)
+            .unwrap_or(false)
+        {
+            let state = if self.store.is_downloaded(track_id) {
+                "downloaded"
+            } else if self.downloading.contains(track_id) {
+                "downloading"
+            } else {
+                "none"
+            };
+            ui.set_track_menu_download_state(state.into());
+        }
     }
 
     fn close_track_menu(&mut self, ui: &AppWindow) {
         ui.set_show_track_menu(false);
         ui.set_track_menu_local(false);
+        ui.set_track_menu_from_queue(false);
         ui.set_track_menu_can_up(false);
         ui.set_track_menu_can_down(false);
+        ui.set_track_menu_album("".into());
+        ui.set_track_menu_album_id("".into());
+        ui.set_track_menu_cover(Image::default());
         self.track_menu_target = None;
         self.track_menu_origin = None;
+        self.track_menu_cover_key = None;
     }
 
     fn insert_track_after_current(&mut self, ui: &AppWindow, track: Track, play_next: bool) {
@@ -9376,6 +9863,7 @@ impl AppState {
                             .map(|t| t.artists.trim().is_empty())
                             .unwrap_or(false);
                         apply_song_info_metadata(ui, &info, thumb, artist_unknown);
+                        self.apply_song_info_album(ui, &track_id, &info);
                         if self.song_info_cache.len() >= 256
                             && !self.song_info_cache.contains_key(&track_id)
                         {
@@ -9385,6 +9873,18 @@ impl AppState {
                     }
                     Err(e) => eprintln!("[songinfo] {track_id}: {e}"),
                 }
+            }
+            UiEvent::TrackAlbumResolved {
+                track_id,
+                album,
+                album_id,
+            } => {
+                let info = SongInfo {
+                    album,
+                    album_id,
+                    ..Default::default()
+                };
+                self.apply_song_info_album(ui, &track_id, &info);
             }
             UiEvent::GenrePage { seq, result } => {
                 if seq != self.genre_seq {
@@ -9916,6 +10416,9 @@ impl AppState {
                     ui.set_now_cover(image.clone());
                     self.sync_island();
                 }
+                if self.track_menu_cover_key.as_deref() == Some(key.as_str()) {
+                    ui.set_track_menu_cover(image.clone());
+                }
                 if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
                     ui.set_now_backdrop(image);
                 }
@@ -10011,6 +10514,7 @@ impl AppState {
                         }
                     }
                 }
+                self.sync_track_menu_download(ui, &track.id);
             }
             UiEvent::LastFmLogin(result) => {
                 match result {
@@ -10183,7 +10687,7 @@ impl AppState {
                 .unwrap_or(false);
         ui.set_detail_is_playing(detail_playing);
         let now = Instant::now();
-        self.tick_tray_popup();
+        self.tick_tray_popup(ui);
         if let Some(at) = self.island_shrink_at {
             if now >= at {
                 self.island_shrink_at = None;
@@ -11266,6 +11770,13 @@ impl AppState {
     }
 
     fn persist_queue_state(&self) {
+        // Keep the local track->album map current so restored/legacy rows keep albums.
+        for track in &self.queue {
+            let _ = self.store.remember_track_album(track);
+        }
+        if let Some(track) = &self.current_track {
+            let _ = self.store.remember_track_album(track);
+        }
         if !self.settings.playback.save_recent_song_and_queue || self.queue.is_empty() {
             return;
         }
@@ -12365,7 +12876,20 @@ fn now_artist_line(track: &Track, locale: &str) -> String {
 fn apply_now_metadata(ui: &AppWindow, track: &Track, locale: &str) {
     let unknown_artist = localization::host_text(locale, "unknown_artist");
     let artist = now_artist_line(track, locale);
-    let album = track.album.clone().unwrap_or_default();
+    let album = track
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let album_id = track
+        .album_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string();
     let author = if artist == unknown_artist {
         String::new()
     } else {
@@ -12374,6 +12898,7 @@ fn apply_now_metadata(ui: &AppWindow, track: &Track, locale: &str) {
     ui.set_now_subtitle(artist.clone().into());
     ui.set_now_artist(artist.clone().into());
     ui.set_now_album(album.clone().into());
+    ui.set_now_album_id(album_id.into());
     ui.set_now_author(author.into());
     ui.set_now_author_subs("".into());
     ui.set_now_upload_date("".into());
@@ -12432,6 +12957,7 @@ fn clear_now_metadata(ui: &AppWindow) {
     ui.set_now_subtitle("Aira".into());
     ui.set_now_artist("".into());
     ui.set_now_album("".into());
+    ui.set_now_album_id("".into());
     ui.set_now_author("".into());
     ui.set_now_author_subs("".into());
     ui.set_now_upload_date("".into());
@@ -12870,6 +13396,7 @@ mod tests {
             title: format!("Title {id}"),
             artists: "Artist".into(),
             album: None,
+            album_id: None,
             duration_secs: Some(180),
             thumbnail: None,
         }

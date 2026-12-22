@@ -1250,6 +1250,8 @@ pub struct TrayMenuLabels {
     pub open_mini_player: String,
     pub close_mini_player: String,
     pub quit: String,
+    pub now_playing: String,
+    pub paused: String,
 }
 
 impl Default for TrayMenuLabels {
@@ -1267,6 +1269,8 @@ impl Default for TrayMenuLabels {
             open_mini_player: "Open mini player".into(),
             close_mini_player: "Close mini player".into(),
             quit: "Quit".into(),
+            now_playing: "Now playing".into(),
+            paused: "Paused".into(),
         }
     }
 }
@@ -2394,26 +2398,48 @@ pub fn configure_island_window(_title: &str, _x: i32, _y: i32, _width: i32, _hei
 /// Window title of the custom Slint tray popup (must match `TrayPopupWindow.title` in app.slint).
 pub const TRAY_POPUP_TITLE: &str = "Aira Tray Menu";
 
-/// Pure placement helper for the custom tray popup: right-align near the cursor, above it when
-/// there is room (Windows notification area sits at the bottom of the screen), clamped to the
-/// monitor work area. `cursor` and `size` are screen pixels; `work` is `(left, top, right, bottom)`.
+/// Pure placement helper for the custom tray popup: anchor the popup's left edge near the
+/// cursor/tray icon so it opens toward the RIGHT, above the cursor when there is room (Windows
+/// notification area sits at the bottom of the screen), and clamp to the monitor work area so it
+/// never leaves the right/bottom edge. `cursor` and `size` are screen pixels; `work` is
+/// `(left, top, right, bottom)`.
 pub fn tray_popup_position(
     cursor: (i32, i32),
     size: (i32, i32),
     work: (i32, i32, i32, i32),
 ) -> (i32, i32) {
-    let margin = 8;
+    const MARGIN: i32 = 8;
+    const ANCHOR_OFFSET: i32 = 16;
     let (wl, wt, wr, wb) = work;
-    let max_x = (wr - size.0 - margin).max(wl + margin);
-    let max_y = (wb - size.1 - margin).max(wt + margin);
-    let x = (cursor.0 - size.0 + 16).clamp(wl + margin, max_x);
-    let mut y = cursor.1 - size.1 - margin;
+    let max_x = (wr - size.0 - MARGIN).max(wl + MARGIN);
+    let max_y = (wb - size.1 - MARGIN).max(wt + MARGIN);
+    // Left edge near the cursor (slightly overlapping the icon), extending to the right.
+    // Near the right edge of the work area the clamp keeps the whole popup on screen.
+    let x = (cursor.0 - ANCHOR_OFFSET).clamp(wl + MARGIN, max_x);
+    let mut y = cursor.1 - size.1 - MARGIN;
     // If the cursor is near the top (e.g. a vertical taskbar on the left), open below it instead.
-    if y < wt + margin {
-        y = cursor.1 + 16;
+    if y < wt + MARGIN {
+        y = cursor.1 + ANCHOR_OFFSET;
     }
-    let y = y.clamp(wt + margin, max_y);
+    let y = y.clamp(wt + MARGIN, max_y);
     (x, y)
+}
+
+/// Logical width of the custom Slint tray popup (`TrayPopupWindow.width` in app.slint).
+pub const TRAY_POPUP_LOGICAL_WIDTH: f32 = 248.0;
+
+/// Logical height of the custom Slint tray popup. Mirrors `TrayPopupWindow.menu-height`:
+/// 311 px base menu + 43 px for the "Open Aira" row when the main window is hidden
+/// + 67 px for the active-track header (58 px row + 9 px divider) when a track is loaded.
+pub fn tray_popup_logical_height(window_visible: bool, has_track: bool) -> f32 {
+    let mut height = 311.0;
+    if !window_visible {
+        height += 43.0;
+    }
+    if has_track {
+        height += 67.0;
+    }
+    height
 }
 
 /// Work area of the primary monitor in physical pixels `(left, top, right, bottom)`.
@@ -4476,21 +4502,47 @@ pub fn is_window_rect_visible_on_screen(x: i32, y: i32, width: u32, height: u32)
 #[cfg(test)]
 mod tests {
     #[test]
-    fn tray_popup_position_anchors_above_bottom_tray_and_clamps_to_work_area() {
+    fn tray_popup_position_opens_rightward_and_clamps_to_work_area() {
         let work = (0, 0, 1920, 1040);
-        // Cursor in the bottom-right notification area: popup's right edge near cursor, above it.
-        let (x, y) = super::tray_popup_position((1920, 1030), (248, 311), work);
+        // Cursor near the bottom tray with room to the right: popup's LEFT edge sits near the
+        // cursor (16 px overlap) and the panel extends rightward, above the cursor.
+        let (x, y) = super::tray_popup_position((1000, 1030), (248, 311), work);
+        assert_eq!(x, 1000 - 16);
+        assert!(
+            x + 248 > 1000,
+            "popup must extend to the right of the cursor"
+        );
+        assert_eq!(y, 1030 - 311 - 8);
+        // Cursor at the bottom-right notification area: rightward placement would overflow, so
+        // the x clamp pins the right edge 8 px inside the work area (never off-screen).
+        let (x, y) = super::tray_popup_position((1910, 1030), (248, 311), work);
         assert_eq!(x, 1920 - 248 - 8);
+        assert!(x + 248 <= 1920 - 8);
         assert_eq!(y, 1030 - 311 - 8);
         // Cursor near the left/top edge: clamped inside margins and opened below the cursor.
         let (x, y) = super::tray_popup_position((5, 30), (248, 311), work);
         assert_eq!(x, 8);
         assert_eq!(y, 46);
-        // Multi-monitor work area with a non-zero origin.
+        // Very small work area: still anchored to the top-left margin, never inverted.
+        let (x, y) = super::tray_popup_position((100, 100), (248, 311), (0, 0, 200, 200));
+        assert_eq!((x, y), (8, 8));
+        // Multi-monitor work area with a non-zero origin: rightward anchor with clamping.
         let work = (1920, 40, 3840, 1080);
-        let (x, y) = super::tray_popup_position((3800, 1060), (248, 311), work);
-        assert!(x >= 1928 && x <= 3840 - 248 - 8);
+        let (x, y) = super::tray_popup_position((2000, 1060), (248, 311), work);
+        assert_eq!(x, 2000 - 16);
+        assert!(x + 248 <= 3840 - 8);
         assert!(y >= 48 && y <= 1080 - 311 - 8);
+        let (x, y) = super::tray_popup_position((3800, 1060), (248, 311), work);
+        assert_eq!(x, 3840 - 248 - 8);
+        assert!(y >= 48 && y <= 1080 - 311 - 8);
+    }
+
+    #[test]
+    fn tray_popup_height_matches_slint_menu_height() {
+        assert_eq!(super::tray_popup_logical_height(true, false), 311.0);
+        assert_eq!(super::tray_popup_logical_height(false, false), 354.0);
+        assert_eq!(super::tray_popup_logical_height(true, true), 378.0);
+        assert_eq!(super::tray_popup_logical_height(false, true), 421.0);
     }
 
     use super::*;

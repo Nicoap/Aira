@@ -70,6 +70,8 @@ pub fn tray_menu_labels(locale: &str) -> TrayMenuLabels {
             open_mini_player: "Открыть мини-плеер".into(),
             close_mini_player: "Закрыть мини-плеер".into(),
             quit: "Выход".into(),
+            now_playing: "Сейчас играет".into(),
+            paused: "Пауза".into(),
         }
     } else {
         TrayMenuLabels::default()
@@ -163,6 +165,11 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "invalid_color_format",
         "Invalid color format. Use #RRGGBB",
         "Неверный формат цвета. Используйте #RRGGBB",
+    ),
+    (
+        "link_copied",
+        "Link copied to clipboard",
+        "Ссылка скопирована в буфер обмена",
     ),
     (
         "code_copied",
@@ -654,6 +661,9 @@ mod tests {
         assert_eq!(ru.quit, "Выход");
         assert_eq!(ru.play, "Воспроизвести");
         assert_ne!(ru.previous, en.previous);
+        assert_eq!(en.now_playing, "Now playing");
+        assert_eq!(ru.now_playing, "Сейчас играет");
+        assert_eq!(ru.paused, "Пауза");
     }
 
     #[test]
