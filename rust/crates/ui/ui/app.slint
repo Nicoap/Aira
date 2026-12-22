@@ -9132,15 +9132,6 @@ export component AppWindow inherits Window {
                                         }
                                         if root.saved-playlists.length == 0 : Text { text: @tr("No favorite playlists"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                         Rectangle { height: 8px; }
-                                        Text { text: @tr("Saved albums"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
-                                        if root.saved-albums.length > 0 : CardGrid {
-                                            items: root.saved-albums;
-                                            card-clicked(idx) => { root.open-saved-album(idx); }
-                                            artist-clicked(name) => { root.open-artist(name); }
-                                            context-menu(idx) => { root.row-context("saved-albums", idx); }
-                                        }
-                                        if root.saved-albums.length == 0 : Text { text: @tr("No saved albums"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                        Rectangle { height: 8px; }
                                         Text { text: @tr("Saved songs"); color: Theme.on-background; font-family: "Poppins"; font-size: 20px; font-weight: 700; horizontal-alignment: left; }
                                         if root.saved-tracks.length > 0 : VerticalLayout {
                                             width: 100%;
@@ -9965,14 +9956,13 @@ export component AppWindow inherits Window {
                                         subtitle: @tr("Restore the solid theme background");
                                         clicked => { root.setting-changed("background-clear", "clear"); }
                                     }
-                                    if root.background-image-enabled : Rectangle {
-                                        background: transparent;
-                                        height: bg-sliders.preferred-height + 8px;
-                                        bg-sliders := VerticalLayout {
-                                            spacing: 8px;
-                                            width: 100%;
-                                            padding-left: 16px;
-                                            padding-right: 16px;
+                                    if root.background-image-enabled : VerticalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
                                             HorizontalLayout {
                                                 width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
                                                 Text { width: 184px; text: @tr("Background brightness"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
@@ -10062,19 +10052,17 @@ export component AppWindow inherits Window {
                                                 }
                                                 Text { width: 52px; text: "" + Math.round(root.background-offset-y * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                        }
                                     }
                                     // Translucent panel backgrounds: only the rail, bottom MiniPlayer
                                     // bar and maximized right side pane backgrounds fade (30%..100%);
                                     // their text/icons, blur and custom background stay intact.
-                                    Rectangle {
-                                        background: transparent;
-                                        height: panel-opacity-sliders.preferred-height + 16px;
-                                        panel-opacity-sliders := VerticalLayout {
-                                            spacing: 8px;
-                                            width: 100%;
-                                            padding-left: 16px;
-                                            padding-right: 16px;
+                                    VerticalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
                                             Text {
                                                 width: 100%;
                                                 text: @tr("Panel opacity");
@@ -10126,7 +10114,6 @@ export component AppWindow inherits Window {
                                                 }
                                                 Text { width: 52px; text: "" + Math.round(root.now-playing-pane-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                             }
-                                        }
                                     }
                                     SettingRow {
                                         title: @tr("Blur player background");
