@@ -118,10 +118,10 @@ fn fx_popover_renders_all_sections_and_emits_callbacks() {
     }
     let steps = Rc::new(RefCell::new(Vec::<String>::new()));
     {
-        let steps = steps.clone();
-        ui.on_speed_step(move |d| steps.borrow_mut().push(format!("speed:{d}")));
-        let steps2 = steps.clone();
-        ui.on_pitch_step(move |d| steps2.borrow_mut().push(format!("pitch:{d}")));
+        let speed_steps = steps.clone();
+        let pitch_steps = steps.clone();
+        ui.on_speed_step(move |d| speed_steps.borrow_mut().push(format!("speed:{d}")));
+        ui.on_pitch_step(move |d| pitch_steps.borrow_mut().push(format!("pitch:{d}")));
     }
     let resets = Rc::new(RefCell::new(0u32));
     {
@@ -249,9 +249,9 @@ fn fx_popover_renders_all_sections_and_emits_callbacks() {
         );
     }
 
-    // First remix chip ("slowed"): remix card inner starts at x=674, y=72+90+8+10=180; title 20 +
-    // spacing 6 -> first chip row y=206..242, centre 224; ScrollView starts after 70px label + 8.
-    send_click(&ui, 674.0 + 70.0 + 8.0 + 24.0, 180.0 + 20.0 + 6.0 + 18.0);
+    // First remix chip ("slowed"): remix card inner starts at x=674, y=170+10=180; title 20 +
+    // spacing 6 + caption 12 + spacing 2 -> chip row y=220..256, centre 238; chips span full width.
+    send_click(&ui, 674.0 + 24.0, 180.0 + 20.0 + 6.0 + 12.0 + 2.0 + 18.0);
     assert_eq!(
         *toggled.borrow(),
         vec!["slowed".to_string()],
@@ -271,13 +271,17 @@ fn fx_popover_renders_all_sections_and_emits_callbacks() {
     assert_eq!(*resets.borrow(), 1, "Header reset emits reset-speed-pitch");
 
     // EQ preset chip (first "Flat") emits setting-changed("eq-preset", "Flat") and EQ Reset emits
-    // setting-changed("eq-reset", ""). EQ card starts at y = 6+8+8+8+34+8+90+8+146+8 = 324.
+    // setting-changed("eq-reset", ""). EQ card starts at y = 6+8+8+8+34+8+90+8+154+8 = 332.
     let eq_card_x = 644.0 + 18.0 + 14.0;
     // EQ header: title + preset name + Reset EQ + 52 px switch at the far right.
-    let eq_header_y = 324.0 + 10.0 + 16.0;
-    send_click(&ui, eq_card_x + (584.0 - 28.0) - 26.0, eq_header_y);
-    // Preset row starts below header (32 + 8): first chip at x = eq_card_x, y = 324+10+32+8+17.
-    send_click(&ui, eq_card_x + 24.0, 324.0 + 10.0 + 32.0 + 8.0 + 17.0);
+    let eq_header_y = 332.0 + 10.0 + 16.0;
+    send_click(
+        &ui,
+        eq_card_x + (584.0 - 28.0) - 52.0 - 8.0 - 35.0,
+        eq_header_y,
+    );
+    // Preset row starts below header (32 + 8): first chip at x = eq_card_x, y = 332+10+32+8+17.
+    send_click(&ui, eq_card_x + 24.0, 332.0 + 10.0 + 32.0 + 8.0 + 17.0);
     {
         let log = setting_changes.borrow();
         assert!(

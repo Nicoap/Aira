@@ -2005,5 +2005,5 @@ msgid "Space & tone"
 msgstr "Пространство и тембр"
 
 msgid "Reset EQ"
-msgstr "Сброс эквалайзера"
+msgstr "Сброс EQ"
 
