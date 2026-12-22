@@ -282,7 +282,7 @@ fn player_sheets_info_sheet_and_long_press() {
     ])));
     ui.set_show_playlist_picker(true);
     settle(20);
-    check_sheet_bounds(&ui, "playlist picker", SHEET_HIGH, picker_x, picker_w);
+    check_sheet_bounds(&ui, "playlist picker", SHEET_SURFACE, picker_x, picker_w);
     ui.set_show_playlist_picker(false);
     settle(6);
 

@@ -17585,7 +17585,8 @@ mod tests {
         assert!(src.contains("in property <bool> panel-active: true;"));
         assert!(src.contains("panel-active: root.compact-panel;"));
         assert!(src.contains("panel-active: root.now-visible && root.now-maximized;"));
-        assert_eq!(src.matches("active: root.panel-active;").count(), 2);
+        assert!(src.contains("active: root.panel-active;"));
+        assert!(src.contains("active: root.panel-active && !root.pane-collapsed;"));
         assert!(src.contains("if root.active && root.tab == \"queue\" : VerticalLayout {"));
         assert!(src.contains("if root.active && root.tab == \"lyrics\" : VerticalLayout {"));
         assert!(src.contains("if root.active && root.tab == \"description\" : ScrollView {"));

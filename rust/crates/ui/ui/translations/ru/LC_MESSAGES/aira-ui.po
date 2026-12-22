@@ -2040,6 +2040,7 @@ msgstr "Свернуть боковую панель"
 
 msgid "Expand side panel"
 msgstr "Развернуть боковую панель"
+
 msgid "Track details"
 msgstr "Сведения о треке"
 
