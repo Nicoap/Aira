@@ -2598,29 +2598,25 @@ fn install_callbacks(
         ui.on_queue_move(move |from, to| {
             if let Some(_ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                let len = s.queue.len();
-                if len < 2 {
-                    return;
-                }
                 let from = from.max(0) as usize;
                 let to = to.max(0) as usize;
-                if from >= len || to >= len || from == to {
+                let reordered = {
+                    let state = &mut *s;
+                    reorder_queue_state(
+                        &mut state.queue,
+                        &mut state.queue_index,
+                        &mut state.shuffle_order,
+                        &mut state.shuffle_cursor,
+                        from,
+                        to,
+                    )
+                };
+                if !reordered {
                     return;
                 }
-                let track = s.queue.remove(from);
-                s.queue.insert(to, track);
-                if let Some(cur) = s.queue_index {
-                    s.queue_index = Some(if cur == from {
-                        to
-                    } else if from < cur && to >= cur {
-                        cur - 1
-                    } else if from > cur && to <= cur {
-                        cur + 1
-                    } else {
-                        cur
-                    });
-                }
-                if s.shuffle_on {
+                // Shuffle order is normally remapped in place (keeps the shuffled next/previous
+                // sequence and current cursor); only rebuild if it was not a valid permutation.
+                if s.shuffle_on && s.shuffle_order.len() != s.queue.len() {
                     let cur = s.queue_index.unwrap_or(0);
                     s.rebuild_shuffle_order(cur);
                 }
@@ -4571,6 +4567,55 @@ fn append_shuffle_index(order: &mut Vec<usize>, old_len: usize, new_index: usize
     }
 }
 
+/// Apply a drag / context-menu reorder (`from` -> `to`, final source index) to the playback
+/// queue. The currently playing entry stays selected by identity (its index follows the move),
+/// and a shuffle permutation (if present) is remapped to the new source indices so it remains
+/// a valid permutation of the same tracks and the shuffle cursor keeps pointing at the current
+/// entry. Returns `false` for out-of-range or no-op moves.
+fn reorder_queue_state<T>(
+    queue: &mut Vec<T>,
+    queue_index: &mut Option<usize>,
+    shuffle_order: &mut [usize],
+    shuffle_cursor: &mut usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    let len = queue.len();
+    if len < 2 || from >= len || to >= len || from == to {
+        return false;
+    }
+    let item = queue.remove(from);
+    queue.insert(to, item);
+    if let Some(cur) = *queue_index {
+        *queue_index = Some(if cur == from {
+            to
+        } else if from < cur && to >= cur {
+            cur - 1
+        } else if from > cur && to <= cur {
+            cur + 1
+        } else {
+            cur
+        });
+    }
+    for slot in shuffle_order.iter_mut() {
+        *slot = if *slot == from {
+            to
+        } else if from < to && *slot > from && *slot <= to {
+            *slot - 1
+        } else if from > to && *slot >= to && *slot < from {
+            *slot + 1
+        } else {
+            *slot
+        };
+    }
+    if let Some(cur) = *queue_index {
+        if let Some(pos) = shuffle_order.iter().position(|&index| index == cur) {
+            *shuffle_cursor = pos;
+        }
+    }
+    true
+}
+
 /// Upcoming source indices in actual playback order (shuffle order when active,
 /// sequential otherwise), wrapping only for repeat-all and never returning the
 /// current entry or duplicates.
@@ -6421,27 +6466,51 @@ impl AppState {
         active
     }
 
+    /// Convert timed display lines into Slint model rows. Rich-sync words get an `end_ms`
+    /// (next word start, else line end, else a 500 ms fallback) so the UI can wipe each word
+    /// left-to-right over its real duration like Kotlin `AnimatedWord`.
+    fn lyric_line_items(lines: &[LyricDisplayLine]) -> Vec<LyricLineItem> {
+        lines
+            .iter()
+            .map(|line| {
+                let words: Vec<LyricWordItem> = line
+                    .words
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (start, text))| {
+                        let end = line
+                            .words
+                            .get(index + 1)
+                            .map(|(next_start, _)| *next_start)
+                            .unwrap_or_else(|| {
+                                if line.end_ms > *start {
+                                    line.end_ms
+                                } else {
+                                    start.saturating_add(500)
+                                }
+                            });
+                        LyricWordItem {
+                            start_ms: (*start).min(i32::MAX as u64) as i32,
+                            end_ms: end.max(*start).min(i32::MAX as u64) as i32,
+                            text: text.clone().into(),
+                        }
+                    })
+                    .collect();
+                LyricLineItem {
+                    time_ms: line.start_ms.min(i32::MAX as u64) as i32,
+                    end_ms: line.end_ms.min(i32::MAX as u64) as i32,
+                    text: line.text.clone().into(),
+                    words: model_rc(words),
+                }
+            })
+            .collect()
+    }
+
     fn apply_lyrics_document(&mut self, ui: &AppWindow, doc: &LyricsDocument, meta: &str) {
         let (synced, lines) = Self::apply_lyrics_document_internal(doc);
         self.lyrics_synced = synced;
         self.lyrics_lines = lines;
-        let items: Vec<LyricLineItem> = self
-            .lyrics_lines
-            .iter()
-            .map(|line| LyricLineItem {
-                time_ms: line.start_ms.min(i32::MAX as u64) as i32,
-                text: line.text.clone().into(),
-                words: model_rc(
-                    line.words
-                        .iter()
-                        .map(|(start, text)| LyricWordItem {
-                            start_ms: (*start).min(i32::MAX as u64) as i32,
-                            text: text.clone().into(),
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-            })
-            .collect();
+        let items = Self::lyric_line_items(&self.lyrics_lines);
         ui.set_lyrics_lines(model_rc(items));
         ui.set_lyrics_meta(meta.into());
         self.lyrics_active = -1;
@@ -12772,6 +12841,97 @@ mod tests {
             (62_345, "two".to_string()),
         ]);
         assert!(AppState::parse_rich_sync_words("no timestamps").is_empty());
+    }
+
+    #[test]
+    fn lyric_line_items_assign_word_end_timings_for_rich_sync_wipes() {
+        let lines = vec![
+            LyricDisplayLine {
+                start_ms: 1_000,
+                end_ms: 3_000,
+                text: "one two".into(),
+                words: vec![(1_000, "one".into()), (1_500, "two".into())],
+            },
+            LyricDisplayLine {
+                start_ms: 4_000,
+                end_ms: 0,
+                text: "solo".into(),
+                words: vec![(4_000, "solo".into())],
+            },
+        ];
+        let items = AppState::lyric_line_items(&lines);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].time_ms, 1_000);
+        assert_eq!(items[0].end_ms, 3_000);
+        assert_eq!(items[0].text, "one two");
+        let words = items[0].words.clone();
+        assert_eq!(words.row_count(), 2);
+        let w0 = words.row_data(0).unwrap();
+        let w1 = words.row_data(1).unwrap();
+        assert_eq!((w0.start_ms, w0.end_ms, w0.text.as_str()), (1_000, 1_500, "one"));
+        // Last word without a valid line end falls back to line end (w1 -> 3000).
+        assert_eq!((w1.start_ms, w1.end_ms, w1.text.as_str()), (1_500, 3_000, "two"));
+        // Invalid line end (0) falls back to start + 500 ms.
+        let solo = items[1].words.row_data(0).unwrap();
+        assert_eq!((solo.start_ms, solo.end_ms), (4_000, 4_500));
+    }
+
+    #[test]
+    fn queue_reorder_keeps_current_track_and_updates_sequential_playback() {
+        let mut queue = vec!["a", "b", "c", "d"];
+        let mut current = Some(1usize); // b
+        let mut shuffle = Vec::new();
+        let mut cursor = 0usize;
+        assert!(reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 3, 0));
+        assert_eq!(queue, vec!["d", "a", "b", "c"]);
+        assert_eq!(current, Some(2), "current track b moved from index 1 to 2");
+        assert_eq!(queue[current.unwrap()], "b");
+        // Moving the current row itself updates its index.
+        assert!(reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 2, 0));
+        assert_eq!(queue, vec!["b", "d", "a", "c"]);
+        assert_eq!(current, Some(0));
+        // Moving a row across the current one shifts the current index.
+        assert!(reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 3, 1));
+        assert_eq!(queue, vec!["b", "c", "d", "a"]);
+        assert_eq!(current, Some(0));
+        // Out of range / no-op moves are rejected.
+        assert!(!reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 0, 0));
+        assert!(!reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 0, 9));
+        // Next-track semantic: after current b at 0, sequential order plays c, d, a.
+        assert_eq!(&queue[current.unwrap() + 1..], &["c", "d", "a"]);
+    }
+
+    #[test]
+    fn queue_reorder_remaps_shuffle_order_and_keeps_current_cursor() {
+        // Shuffle playback order is [c, a, d, b] (source indices), current is a at source 0.
+        let mut queue = vec!["a", "b", "c", "d"];
+        let mut current = Some(0usize);
+        let mut shuffle = vec![2usize, 0, 3, 1];
+        let mut cursor = 1usize;
+        // Drag source index 2 ("c") to index 0 -> source [c, a, b, d]; shuffle maps to [0, 1, 3, 2].
+        assert!(reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 2, 0));
+        assert_eq!(queue, vec!["c", "a", "b", "d"]);
+        assert_eq!(current, Some(1), "current a stays selected at new source index 1");
+        let mut sorted = shuffle.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3], "shuffle order stays a permutation");
+        assert_eq!(shuffle, vec![0, 1, 3, 2]);
+        // Same shuffled track sequence and cursor still points at the current entry.
+        assert_eq!(cursor, 1);
+        assert_eq!(shuffle[cursor], current.unwrap());
+        assert_eq!(queue[shuffle[cursor]], "a");
+
+        // Move the current entry in source order: index 1 -> 3 => [c, b, d, a].
+        assert!(reorder_queue_state(&mut queue, &mut current, &mut shuffle, &mut cursor, 1, 3));
+        assert_eq!(queue, vec!["c", "b", "d", "a"]);
+        assert_eq!(current, Some(3));
+        assert_eq!(shuffle, vec![0, 3, 2, 1]);
+        assert_eq!(cursor, 1);
+        assert_eq!(shuffle[cursor], 3);
+        assert_eq!(queue[shuffle[cursor]], "a");
+        let mut sorted = shuffle.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3]);
     }
 
     #[test]

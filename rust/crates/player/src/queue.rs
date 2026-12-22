@@ -1495,6 +1495,50 @@ mod tests {
     }
 
     #[test]
+    fn move_item_reorders_next_and_previous_playback_sequence() {
+        let mut queue = queue_of(&["a", "b", "c", "d"]);
+        queue.select_index(0); // a
+        let current_id = queue.current_entry_id().unwrap();
+        queue.move_item(2, 0).unwrap(); // [c, a, b, d]
+        assert_eq!(titles(&queue), vec!["c", "a", "b", "d"]);
+        assert_eq!(queue.current_entry_id(), Some(current_id));
+        assert_eq!(queue.current_index(), Some(1));
+        // Sequential playback after a now follows the reordered list: b, then d.
+        assert_eq!(queue.peek_next(), Some(2));
+        assert_eq!(queue.next().map(|t| t.id), Some("b"));
+        assert_eq!(queue.next().map(|t| t.id), Some("d"));
+        // Previous goes back through the new order.
+        assert_eq!(queue.previous().map(|t| t.id), Some("b"));
+        assert_eq!(queue.previous().map(|t| t.id), Some("a"));
+        assert_eq!(queue.previous().map(|t| t.id), Some("c"));
+    }
+
+    #[test]
+    fn move_in_playback_order_changes_the_next_track_played_while_shuffled() {
+        let mut queue = queue_of(&["a", "b", "c", "d"]);
+        queue.set_shuffle_enabled_with_seed(true, 21);
+        let order_before = queue.playback_order_indices();
+        let current_id = queue.current_entry_id().unwrap();
+        assert_eq!(order_before[0], queue.current_index().unwrap());
+        // Move the third shuffled entry ahead of the second.
+        queue.move_in_playback_order(2, 1).unwrap();
+        let order_after = queue.playback_order_indices();
+        assert_eq!(
+            order_after,
+            vec![
+                order_before[0],
+                order_before[2],
+                order_before[1],
+                order_before[3]
+            ]
+        );
+        assert_eq!(queue.current_entry_id(), Some(current_id));
+        let expected_next = queue.item_at(order_after[1]).unwrap().id;
+        assert_eq!(queue.next().map(|t| t.id), Some(expected_next));
+        assert_eq!(queue.current_index(), Some(order_after[1]));
+    }
+
+    #[test]
     fn remove_non_current_and_current_selection_rules() {
         let mut queue = queue_of(&["a", "b", "c", "d"]);
         queue.select_index(1); // b

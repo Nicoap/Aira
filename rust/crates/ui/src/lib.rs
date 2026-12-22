@@ -1,5 +1,31 @@
 slint::include_modules!();
 
+/// Scroll offset (positive pixels scrolled down from the top, clamped to the scroll range)
+/// that vertically centres a lyric line, mirroring Kotlin `LazyListState.animateScrollAndCentralizeItem`.
+/// `line_top` and `line_height` are measured in the scroll content's coordinate space.
+pub fn lyric_center_scroll_offset(
+    viewport_h: f32,
+    content_h: f32,
+    line_top: f32,
+    line_height: f32,
+) -> f32 {
+    if viewport_h <= 0.0 || content_h <= 0.0 || line_height <= 0.0 {
+        return 0.0;
+    }
+    let max_offset = (content_h - viewport_h).max(0.0);
+    (line_top + line_height * 0.5 - viewport_h * 0.5).clamp(0.0, max_offset)
+}
+
+/// Target queue slot for a dragged row whose original top is `from * row_h` and which has
+/// moved vertically by `dy` (nearest slot to the dragged row's centre).
+pub fn queue_drop_slot(from: usize, dy: f32, row_h: f32, len: usize) -> usize {
+    if len == 0 || row_h <= 0.0 {
+        return 0;
+    }
+    let raw = ((from as f32 * row_h + dy) / row_h).round();
+    raw.clamp(0.0, (len - 1) as f32) as usize
+}
+
 /// Build the Dynamic Island bottom-edge waveform polyline in island logical coordinates.
 ///
 /// Port of Kotlin `DynamicIsland.kt` (`appendBottomWave` / `buildIslandWaveEdgePath`):

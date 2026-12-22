@@ -38,11 +38,13 @@ export struct GenreChip {
 
 export struct LyricWordItem {
     start-ms: int,
+    end-ms: int,
     text: string,
 }
 
 export struct LyricLineItem {
     time-ms: int,
+    end-ms: int,
     text: string,
     words: [LyricWordItem],
 }
@@ -617,6 +619,80 @@ component SeekBar inherits Rectangle {
     }
 }
 
+// Single-line text that stays clipped at rest and scrolls (40 dp/s) only while hovered and
+// overflowing, mirroring Kotlin's hoverMarquee() on titles/artists/cards/queue rows/island.
+component MarqueeText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: #FFFFFF;
+    in property <length> font-size: 15px;
+    in property <int> font-weight: 700;
+    // Inside clickable rows the row's own TouchArea owns hit-testing and feeds its hover
+    // state here, so this component's internal TouchArea is disabled and never steals clicks.
+    in property <bool> use-external-hover: false;
+    in property <bool> external-hover: false;
+
+    property <length> shift: 0px;
+    property <bool> overflowing: main-text.preferred-width > self.width + 0.5px;
+    property <length> gap: max(8px, self.width / 3);
+
+    width: 100%;
+    height: max(self.font-size * 1.5, 18px);
+    background: transparent;
+    clip: true;
+
+    ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        enabled: !root.use-external-hover;
+        mouse-cursor: pointer;
+    }
+    property <bool> hovered: root.use-external-hover ? root.external-hover : ta.has-hover;
+
+    // basicMarquee(velocity = 40.dp, spacing = 1/3 container, repeatDelay = 600ms).
+    Timer {
+        interval: 16ms;
+        running: root.hovered && root.overflowing;
+        triggered => {
+            root.shift = root.shift + 0.64px;
+            if (root.shift >= main-text.preferred-width + root.gap) {
+                root.shift = 0px;
+            }
+        }
+    }
+    changed text => { root.shift = 0px; }
+    changed hovered => { if (!root.hovered) { root.shift = 0px; } }
+
+    main-text := Text {
+        x: -root.shift;
+        y: 0;
+        width: max(parent.width, self.preferred-width);
+        height: parent.height;
+        text: root.text;
+        color: root.text-color;
+        font-family: "Poppins";
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    if root.hovered && root.overflowing && root.shift > main-text.preferred-width : Text {
+        x: main-text.preferred-width + root.gap - root.shift;
+        y: 0;
+        width: main-text.width;
+        height: parent.height;
+        text: root.text;
+        color: root.text-color;
+        font-family: "Poppins";
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+}
+
 // Old GradientSwitch: 52x32 pill, 24 dp thumb, 4 dp inset, accent gradient when on.
 component GradientSwitch inherits Rectangle {
     in-out property <bool> checked: false;
@@ -762,34 +838,30 @@ component MediaCard inherits Rectangle {
             }
         }
     }
-    Text {
-        x: 10px; y: root.art-size + 22px;
+    MarqueeText {
+        x: 10px; y: root.art-size + 20px;
         width: root.art-size;
+        height: 20px;
         text: root.item.title;
-        color: ta.has-hover ? Theme.primary : Theme.on-surface;
-        font-family: "Poppins";
+        text-color: ta.has-hover ? Theme.primary : Theme.on-surface;
         font-size: 13px;
         font-weight: 700;
-        overflow: elide;
-        wrap: no-wrap;
-        horizontal-alignment: left;
-        animate color { duration: 170ms; easing: ease-out; }
+        use-external-hover: true;
+        external-hover: ta.has-hover;
     }
     Rectangle {
         x: 10px; y: root.art-size + 42px;
         width: root.art-size; height: 16px;
         background: transparent;
-        Text {
+        MarqueeText {
+            x: 0; y: 0;
             width: 100%; height: 100%;
             text: root.item.subtitle;
-            color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
-            font-family: "Poppins";
+            text-color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
             font-size: 11px;
             font-weight: 500;
-            overflow: elide;
-            wrap: no-wrap;
-            horizontal-alignment: left;
-            vertical-alignment: center;
+            use-external-hover: true;
+            external-hover: artist-ta.has-hover;
         }
         artist-ta := TouchArea {
             width: 100%; height: 100%;
@@ -873,32 +945,30 @@ component TrackRow inherits Rectangle {
             min-width: 0px;
             alignment: center; cross-axis-alignment: start;
             spacing: 1px;
-            Text {
+            MarqueeText {
                 width: 100%;
+                height: 20px;
                 text: root.item.title;
-                color: Theme.on-surface;
-                font-family: "Poppins";
+                text-color: Theme.on-surface;
                 font-size: 13px;
                 font-weight: 700;
-                overflow: elide;
-                wrap: no-wrap;
-                horizontal-alignment: left;
+                use-external-hover: true;
+                external-hover: ta.has-hover;
             }
             Rectangle {
                 width: 100%;
                 min-width: 0px;
                 height: 16px;
                 background: transparent;
-                Text {
-                    width: 100%;
+                MarqueeText {
+                    x: 0; y: 0;
+                    width: 100%; height: 100%;
                     text: root.item.subtitle;
-                    color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
-                    font-family: "Poppins";
+                    text-color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
                     font-size: 11px;
                     font-weight: 500;
-                    overflow: elide;
-                    wrap: no-wrap;
-                    horizontal-alignment: left;
+                    use-external-hover: true;
+                    external-hover: artist-ta.has-hover;
                 }
                 artist-ta := TouchArea {
                     width: 100%; height: 100%;
@@ -936,35 +1006,73 @@ component TrackRow inherits Rectangle {
     }
 }
 
-// Dense 60 dp queue row (old MaximizedQueue.QueueRow).
+// Dense 60 dp queue row (old MaximizedQueue.QueueRow). Pointer drag-to-reorder uses the
+// main hit layer: a 5 px movement starts a drag, release commits the new slot via the host.
 component QueueRow inherits Rectangle {
     in property <CardItem> item;
     in property <bool> current: false;
     in property <bool> liked: false;
     in property <bool> disliked: false;
+    in property <bool> interactive: true;
+    in property <bool> dragging: false;
     callback clicked();
     callback like();
     callback more();
     callback context-menu();
     callback artist-clicked();
+    callback drag-start();
+    callback drag-move(length, length);
+    callback drag-end();
+    callback drag-cancel();
 
     property <bool> pulse: false;
+    property <bool> drag-moved: false;
     Timer {
         interval: 380ms;
-        running: root.current;
+        running: root.current && root.interactive;
         triggered => { root.pulse = !root.pulse; }
     }
 
     height: 60px;
-    background: ta.has-hover ? Theme.on-surface.with-alpha(0.05) : transparent;
+    border-radius: root.dragging ? 10px : 0px;
+    border-width: root.dragging ? 1px : 0px;
+    border-color: Theme.primary.with-alpha(0.45);
+    background: root.dragging
+        ? Theme.surface-container-high
+        : (ta.has-hover && root.interactive ? Theme.on-surface.with-alpha(0.05) : transparent);
+    drop-shadow-blur: root.dragging ? 18px : 0px;
+    drop-shadow-offset-y: root.dragging ? 6px : 0px;
+    drop-shadow-color: root.dragging ? #00000099 : transparent;
     animate background { duration: 140ms; easing: ease-out; }
 
     ta := TouchArea {
         x: 0; y: 0; width: max(0px, parent.width - 72px); height: 100%;
-        clicked => { root.clicked(); }
+        enabled: root.interactive;
+        mouse-cursor: grab;
+        clicked => { if (!root.drag-moved) { root.clicked(); } }
         pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                root.context-menu();
+            if (!root.interactive) { return; }
+            if (ev.kind == PointerEventKind.down) {
+                if (ev.button == PointerEventButton.left) {
+                    root.drag-moved = false;
+                } else if (ev.button == PointerEventButton.right) {
+                    root.context-menu();
+                }
+            } else if (ev.kind == PointerEventKind.move) {
+                if (self.pressed) {
+                    let dy = self.mouse-y - self.pressed-y;
+                    if (!root.drag-moved && abs(dy) >= 5px) {
+                        root.drag-moved = true;
+                        root.drag-start();
+                    }
+                    if (root.drag-moved) {
+                        root.drag-move(dy, self.mouse-y);
+                    }
+                }
+            } else if (ev.kind == PointerEventKind.up) {
+                if (root.drag-moved) { root.drag-end(); }
+            } else if (ev.kind == PointerEventKind.cancel) {
+                if (root.drag-moved) { root.drag-cancel(); }
             }
         }
     }
@@ -1007,35 +1115,34 @@ component QueueRow inherits Rectangle {
             min-width: 0px;
             alignment: center; cross-axis-alignment: start;
             spacing: 1px;
-            Text {
+            MarqueeText {
                 width: 100%;
+                height: 20px;
                 text: root.item.title;
-                color: root.current ? Theme.primary : Theme.on-surface;
-                font-family: "Poppins";
+                text-color: root.current ? Theme.primary : Theme.on-surface;
                 font-size: 15px;
                 font-weight: root.current ? 700 : 500;
-                overflow: elide;
-                wrap: no-wrap;
-                horizontal-alignment: left;
+                use-external-hover: true;
+                external-hover: ta.has-hover;
             }
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 height: 16px;
                 background: transparent;
-                Text {
-                    width: 100%;
+                MarqueeText {
+                    x: 0; y: 0;
+                    width: 100%; height: 100%;
                     text: root.item.subtitle;
-                    color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
-                    font-family: "Poppins";
+                    text-color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
                     font-size: 11px;
                     font-weight: 500;
-                    overflow: elide;
-                    wrap: no-wrap;
-                    horizontal-alignment: left;
+                    use-external-hover: true;
+                    external-hover: artist-ta.has-hover;
                 }
                 artist-ta := TouchArea {
                     width: 100%; height: 100%;
+                    enabled: root.interactive;
                     clicked => { if (root.item.artists != "") { root.artist-clicked(); } }
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
@@ -1054,7 +1161,7 @@ component QueueRow inherits Rectangle {
                 tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
-            like-ta := TouchArea { clicked => { root.like(); } }
+            like-ta := TouchArea { enabled: root.interactive; clicked => { root.like(); } }
         }
         Rectangle {
             width: 30px; height: 30px;
@@ -1064,7 +1171,7 @@ component QueueRow inherits Rectangle {
                 name: "more-vert"; icon-size: 18px; tint: Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
-            more-ta := TouchArea { clicked => { root.more(); } }
+            more-ta := TouchArea { enabled: root.interactive; clicked => { root.more(); } }
         }
     }
 }
@@ -1636,6 +1743,198 @@ component PaneTab inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// Rich-sync word matching Kotlin `AnimatedWord`: pending words are light grey, past words
+// are white, and the active word is revealed left-to-right (white wipe over its duration).
+component RichLyricWord inherits Rectangle {
+    in property <string> text;
+    in property <int> start-ms: 0;
+    in property <int> end-ms: 0;
+    in property <int> time-ms: 0;
+    in property <bool> current-line: false;
+    property <float> progress: root.current-line
+        ? clamp((root.time-ms - root.start-ms) / max(100, root.end-ms - root.start-ms), 0.0, 1.0)
+        : 0.0;
+
+    width: word-base.preferred-width;
+    height: 32px;
+    background: transparent;
+
+    word-base := Text {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: root.current-line ? #D3D3D399 : #D3D3D359;
+        font-family: "Poppins";
+        font-size: 23px;
+        font-weight: 700;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+    if root.current-line && root.progress > 0.0 : Rectangle {
+        x: 0; y: 0;
+        width: word-base.preferred-width * root.progress;
+        height: parent.height;
+        clip: true;
+        background: transparent;
+        Text {
+            x: 0; y: 0;
+            width: word-base.preferred-width;
+            height: parent.height;
+            text: root.text;
+            color: #FFFFFF;
+            font-family: "Poppins";
+            font-size: 23px;
+            font-weight: 700;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+}
+
+// Shared scrolling lyrics list used by the SidePane Lyrics tab and the fullscreen overlay.
+// Port of Kotlin `LyricsView`: every line is rendered (24 px vertical spacing = 12 dp top +
+// 12 dp bottom), sung/current lines are headlineLarge 23 px Bold, upcoming lines headlineMedium
+// 20 px Bold, non-current lines are LightGray at 35 %, the current line is white, rich-sync
+// lines highlight word by word, click/tap seeks, and the active line smoothly scrolls to the
+// vertical centre (save for the first/last lines, clamped like the old LazyListState helper).
+component LyricsList inherits Rectangle {
+    in property <[LyricLineItem]> lines;
+    in property <int> active: -1;
+    in property <int> time-ms: 0;
+    in property <length> pad-h: 24px;
+    in property <length> pad-v: 0px;
+    callback seek(int);
+
+    property <int> center-tick: 0;
+    property <bool> center-pending: false;
+    property <bool> animating: false;
+    property <length> anim-from: 0px;
+    property <length> anim-to: 0px;
+    property <float> anim-t: 0.0;
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    public function request-center(center-y: length) {
+        let viewport = lyrics-scroll.height;
+        let max-offset = max(0px, lyrics-col.preferred-height - viewport);
+        let desired = clamp(center-y - viewport / 2, 0px, max-offset);
+        root.anim-from = -lyrics-scroll.content-y;
+        root.anim-to = desired;
+        root.anim-t = 0.0;
+        root.animating = true;
+    }
+
+    // Wait one short beat after the active line/model changes so per-line heights have settled,
+    // then let the active row report its measured centre.
+    Timer {
+        interval: 40ms;
+        running: root.center-pending;
+        triggered => {
+            root.center-pending = false;
+            root.center-tick += 1;
+        }
+    }
+    // 280 ms ease-out scroll (old animateScrollAndCentralizeItem: 300 ms LinearOutSlowIn).
+    Timer {
+        interval: 16ms;
+        running: root.animating;
+        triggered => {
+            root.anim-t = root.anim-t + 16.0 / 280.0;
+            let t = min(1.0, root.anim-t);
+            let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+            let y = root.anim-from + (root.anim-to - root.anim-from) * eased;
+            lyrics-scroll.content-y = -y;
+            if (t >= 1.0) {
+                root.animating = false;
+            }
+        }
+    }
+    changed active => { root.center-pending = true; }
+    changed lines => { root.center-pending = true; }
+    init => { root.center-pending = true; }
+    changed width => { if (root.width > 0px) { root.center-pending = true; } }
+    changed height => { if (root.height > 0px) { root.center-pending = true; } }
+
+    lyrics-scroll := ScrollView {
+        x: 0; y: 0;
+        width: 100%; height: 100%;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        content-width: self.width;
+        content-height: max(lyrics-col.preferred-height, self.height);
+        mouse-drag-pan-enabled: false;
+
+        lyrics-col := VerticalLayout {
+            x: 0; y: 0;
+            width: 100%;
+            padding-left: root.pad-h;
+            padding-right: root.pad-h;
+            padding-top: root.pad-v;
+            padding-bottom: root.pad-v;
+            spacing: 0px;
+
+            for line[idx] in root.lines : Rectangle {
+                property <bool> is-current: idx == root.active;
+                property <int> tick-watch: root.center-tick;
+                width: 100%;
+                height: (line.words.length > 0 ? rich-flow.preferred-height : plain-line.preferred-height) + 24px;
+                background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.04) : transparent;
+                animate background { duration: 140ms; easing: ease-out; }
+
+                // Rich-sync line: word-by-word wipe on the active line, dim 23 px on others.
+                rich-flow := FlexboxLayout {
+                    visible: line.words.length > 0;
+                    x: 0; y: 12px;
+                    width: 100%;
+                    spacing: 4px;
+                    alignment: start;
+                    for word in line.words : RichLyricWord {
+                        text: word.text;
+                        start-ms: word.start-ms;
+                        end-ms: word.end-ms;
+                        time-ms: root.time-ms;
+                        current-line: idx == root.active;
+                    }
+                }
+                // Line-synced / plain timed line matching LyricsLineItem (headlineLarge 23 Bold
+                // for sung/current lines, headlineMedium 20 Bold for upcoming lines).
+                plain-line := Text {
+                    visible: line.words.length == 0;
+                    x: 0; y: 12px;
+                    width: 100%;
+                    text: line.text;
+                    color: idx == root.active ? Theme.on-surface : #D3D3D359;
+                    font-family: "Poppins";
+                    font-size: idx <= root.active ? 23px : 20px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                    horizontal-alignment: left;
+                    animate color { duration: 220ms; easing: ease-out; }
+                }
+                line-ta := TouchArea {
+                    x: 0; y: 0;
+                    width: 100%; height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.seek(line.time-ms); }
+                }
+                changed is-current => {
+                    if (self.is-current) { root.center-pending = true; }
+                }
+                changed tick-watch => {
+                    if (idx == root.active) {
+                        root.request-center(self.y + self.height / 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Right-hand SidePane: Lyrics / Queue / Description tabs.
 // ---------------------------------------------------------------------------
@@ -1679,6 +1978,71 @@ component SidePane inherits Rectangle {
     callback lyrics-seek(int);
     callback fullscreen-lyrics();
 
+    // Pointer drag-to-reorder state for the queue (compact + maximized share this component).
+    property <int> queue-drag-index: -1;
+    property <int> queue-drag-over: -1;
+    property <length> queue-drag-dy: 0px;
+    property <length> queue-drag-pointer-y: 0px;
+    property <length> queue-row-h: 60px;
+    // Mirrored from the queue ScrollView (which lives inside the Queue tab conditional) so
+    // drag callbacks at component scope can track pointer position and scroll extents.
+    property <length> queue-scroll-y: 0px;
+    property <length> queue-viewport-h: 0px;
+
+    // Target slot while dragging: rows between source and target shift by one (live reorder).
+    pure function queue-slot(idx: int) -> int {
+        let from = root.queue-drag-index;
+        let to = root.queue-drag-over;
+        if (from < 0 || to < 0) { return idx; }
+        if (idx == from) { return to; }
+        if (from < to && idx > from && idx <= to) { return idx - 1; }
+        if (from > to && idx >= to && idx < from) { return idx + 1; }
+        return idx;
+    }
+
+    public function queue-drag-begin(idx: int) {
+        root.queue-drag-index = idx;
+        root.queue-drag-over = idx;
+        root.queue-drag-dy = 0px;
+        root.queue-drag-pointer-y = root.queue-viewport-h * 0.5;
+        root.queue-menu = -1;
+    }
+
+    public function queue-recompute-over(idx: int) {
+        root.queue-drag-over = clamp(round((idx * root.queue-row-h + root.queue-drag-dy) / root.queue-row-h), 0, max(0, root.queue-items.length - 1));
+    }
+
+    public function queue-drag-update(idx: int, dy: length, mouse-y: length) {
+        if (root.queue-drag-index != idx) { return; }
+        root.queue-drag-dy = dy;
+        // Pointer position in the queue viewport (content-y is <= 0) drives edge auto-scroll.
+        root.queue-drag-pointer-y = root.queue-scroll-y + idx * root.queue-row-h + dy + mouse-y;
+        root.queue-recompute-over(idx);
+    }
+
+    public function queue-drag-reset() {
+        root.queue-drag-index = -1;
+        root.queue-drag-over = -1;
+        root.queue-drag-dy = 0px;
+    }
+
+    public function queue-drag-finish(idx: int) {
+        if (root.queue-drag-index != idx) { root.queue-drag-reset(); return; }
+        let from = root.queue-drag-index;
+        let to = root.queue-drag-over;
+        root.queue-drag-reset();
+        if (from >= 0 && to >= 0 && from != to) {
+            root.move-queue(from, to);
+        }
+    }
+
+    // If the host replaces the queue while a drag is in flight, cancel cleanly.
+    changed queue-items => {
+        if (root.queue-drag-index >= root.queue-items.length || root.queue-items.length == 0) {
+            root.queue-drag-reset();
+        }
+    }
+
     background: transparent;
 
     VerticalLayout {
@@ -1703,15 +2067,16 @@ component SidePane inherits Rectangle {
             vertical-stretch: 1;
             background: transparent;
 
-            // Lyrics tab
+            // Lyrics tab (old NowPlayingMaximizedScreen LyricsTab): sync/provider meta header,
+            // full scrollable LyricsView with 24 px horizontal padding and tap-to-seek.
             if root.tab == "lyrics" : VerticalLayout {
                 x: 0; y: 0; width: 100%; height: 100%;
                 spacing: 0px;
                 HorizontalLayout {
-                    height: 32px;
+                    height: 36px;
                     padding-left: 24px;
                     padding-right: 8px;
-                    padding-top: 4px;
+                    padding-top: 8px;
                     alignment: stretch;
                     cross-axis-alignment: center;
                     Text {
@@ -1721,7 +2086,10 @@ component SidePane inherits Rectangle {
                         font-family: "Poppins";
                         font-size: 11px;
                         font-weight: 500;
+                        horizontal-alignment: left;
                         vertical-alignment: center;
+                        overflow: elide;
+                        wrap: no-wrap;
                     }
                     IconButton {
                         glyph: "maximize"; btn-size: 28px; glyph-size: 15px;
@@ -1734,7 +2102,7 @@ component SidePane inherits Rectangle {
                     width: 100%;
                     background: transparent;
                     Text {
-                        text: @tr("Loading lyrics…");
+                        text: @tr("Loading lyrics:");
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -1757,66 +2125,13 @@ component SidePane inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                // Synced lyrics window matching Kotlin LyricsView:
-                // headlineLarge 23px Bold for sung/current lines, headlineMedium 20px Bold
-                // for upcoming lines, 12px vertical padding per line, dim LightGray at 35%
-                // except the current line (white). Active line stays vertically centered.
-                if !root.lyrics-loading && root.lyrics-lines.length > 0 : Rectangle {
-                    width: 100%;
-                    vertical-stretch: 1;
-                    clip: true;
-                    background: transparent;
-                    lyrics-window := VerticalLayout {
-                        x: 0; y: 0;
-                        width: 100%; height: 100%;
-                        padding-left: 24px;
-                        padding-right: 24px;
-                        padding-top: 0px;
-                        padding-bottom: 0px;
-                        spacing: 0px;
-                        alignment: center;
-                        for line[idx] in root.lyrics-lines : Rectangle {
-                            visible: root.lyrics-active >= 0
-                                ? (idx >= root.lyrics-active - 1 && idx <= root.lyrics-active + 1)
-                                : (idx <= 2);
-                            width: 100%;
-                            height: (idx == root.lyrics-active && line.words.length > 0
-                                ? active-word-flow.preferred-height
-                                : lyric-line-text.preferred-height) + 24px;
-                            background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.04) : transparent;
-                            active-word-flow := FlexboxLayout {
-                                visible: idx == root.lyrics-active && line.words.length > 0;
-                                x: 4px; y: 12px;
-                                width: parent.width - 8px;
-                                spacing: 5px;
-                                for word in line.words : Text {
-                                    text: word.text;
-                                    color: word.start-ms <= root.lyrics-time-ms ? Theme.on-surface : #99D3D3D3;
-                                    font-family: "Poppins";
-                                    font-size: 23px;
-                                    font-weight: 700;
-                                    animate color { duration: 140ms; easing: ease-out; }
-                                }
-                            }
-                            lyric-line-text := Text {
-                                visible: !(idx == root.lyrics-active && line.words.length > 0);
-                                x: 4px; y: 12px;
-                                width: parent.width - 8px;
-                                text: line.text;
-                                color: idx == root.lyrics-active ? Theme.on-surface : #59D3D3D3;
-                                font-family: "Poppins";
-                                font-size: idx <= root.lyrics-active ? 23px : 20px;
-                                font-weight: 700;
-                                wrap: word-wrap;
-                                horizontal-alignment: left;
-                                animate color { duration: 220ms; easing: ease-out; }
-                            }
-                            line-ta := TouchArea {
-                                x: 0; y: 0; width: 100%; height: 100%;
-                                clicked => { root.lyrics-seek(line.time-ms); }
-                            }
-                        }
-                    }
+                if !root.lyrics-loading && root.lyrics-lines.length > 0 : LyricsList {
+                    lines: root.lyrics-lines;
+                    active: root.lyrics-active;
+                    time-ms: root.lyrics-time-ms;
+                    pad-h: 24px;
+                    pad-v: 4px;
+                    seek(ms) => { root.lyrics-seek(ms); }
                 }
                 if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text != "" : ScrollView {
                     width: 100%;
@@ -1831,11 +2146,13 @@ component SidePane inherits Rectangle {
                         padding-top: 4px;
                         padding-bottom: 24px;
                         Text {
+                            width: 100%;
                             text: root.lyrics-text;
                             color: Theme.on-surface;
                             font-family: "Poppins";
-                            font-size: 20px;
-                            font-weight: 600;
+                            font-size: 23px;
+                            font-weight: 700;
+                            line-height-factor: 1.6;
                             wrap: word-wrap;
                             horizontal-alignment: left;
                         }
@@ -1891,25 +2208,119 @@ component SidePane inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                if root.queue-items.length > 0 : ScrollView {
+                // Queue list with pointer drag-and-drop reordering (old MaximizedQueue
+                // LazyColumn + DraggableItem, adapted to a pointer press/move/release gesture).
+                // Rows are absolutely positioned inside the ScrollView content so the dragged
+                // row can follow the pointer while siblings slide to their preview slots.
+                if root.queue-items.length > 0 : queue-scroll := ScrollView {
                     width: 100%;
                     vertical-stretch: 1;
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                     vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.width;
-                    content-height: queue-col.preferred-height;
-                    queue-col := VerticalLayout {
-                        spacing: 0px;
+                    content-height: max(root.queue-items.length * root.queue-row-h, self.height);
+                    mouse-drag-pan-enabled: false;
+
+                    Rectangle {
+                        property <length> scroll-y-watch: queue-scroll.content-y;
+                        property <length> vp-h-watch: queue-scroll.height;
+                        x: 0; y: 0;
+                        width: 100%;
+                        height: root.queue-items.length * root.queue-row-h;
+                        background: transparent;
+                        init => {
+                            root.queue-scroll-y = queue-scroll.content-y;
+                            root.queue-viewport-h = queue-scroll.height;
+                        }
+                        changed scroll-y-watch => { root.queue-scroll-y = self.scroll-y-watch; }
+                        changed vp-h-watch => { root.queue-viewport-h = self.vp-h-watch; }
+
+                        // Auto-scroll while dragging near the top/bottom edge of the queue
+                        // viewport, keeping the dragged row under the pointer and recomputing
+                        // the pending drop slot.
+                        Timer {
+                            interval: 16ms;
+                            running: root.queue-drag-index >= 0;
+                            triggered => {
+                                if (root.queue-drag-index >= 0 && queue-scroll.height > 0px) {
+                                    let edge = 44px;
+                                    let old-y = queue-scroll.content-y;
+                                    let max-scroll = max(0px, root.queue-items.length * root.queue-row-h - queue-scroll.height);
+                                    let min-y = -max-scroll;
+                                    let new-y = (root.queue-drag-pointer-y < edge && old-y < 0px)
+                                        ? min(0px, old-y + 6px)
+                                        : ((root.queue-drag-pointer-y > queue-scroll.height - edge && old-y > min-y)
+                                            ? max(min-y, old-y - 6px)
+                                            : old-y);
+                                    if (new-y != old-y) {
+                                        queue-scroll.content-y = new-y;
+                                        root.queue-scroll-y = new-y;
+                                        root.queue-drag-dy = root.queue-drag-dy - (new-y - old-y);
+                                        root.queue-recompute-over(root.queue-drag-index);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Drop placeholder at the pending slot.
+                        if root.queue-drag-index >= 0 && root.queue-drag-over >= 0 : Rectangle {
+                            x: 4px;
+                            y: root.queue-drag-over * root.queue-row-h + 4px;
+                            width: parent.width - 8px;
+                            height: root.queue-row-h - 8px;
+                            border-radius: 10px;
+                            background: Theme.primary.with-alpha(0.06);
+                            border-width: 1px;
+                            border-color: Theme.primary.with-alpha(0.35);
+                        }
+
                         for item[idx] in root.queue-items : QueueRow {
+                            x: 0;
+                            // The source row stays at its original y (invisible) so the grabbed
+                            // TouchArea keeps receiving pointer moves with a stable delta.
+                            y: idx == root.queue-drag-index
+                                ? idx * root.queue-row-h
+                                : root.queue-slot(idx) * root.queue-row-h;
+                            width: 100%;
+                            height: root.queue-row-h;
+                            opacity: idx == root.queue-drag-index ? 0.0 : 1.0;
+                            animate y {
+                                duration: root.queue-drag-index >= 0 && idx != root.queue-drag-index ? 140ms : 0ms;
+                                easing: ease-out;
+                            }
                             item: item;
                             current: item.id == root.current-id;
                             liked: item.liked;
                             disliked: item.disliked;
+                            drag-start => { root.queue-drag-begin(idx); }
+                            drag-move(dy, my) => { root.queue-drag-update(idx, dy, my); }
+                            drag-end => { root.queue-drag-finish(idx); }
+                            drag-cancel => { root.queue-drag-reset(); }
                             clicked => { root.play-queue(idx); }
                             like => { root.like-queue(idx); }
                             more => { root.queue-menu = idx; }
                             context-menu => { root.queue-menu = idx; }
                             artist-clicked => { root.open-artist(item.artists); }
+                        }
+
+                        // Elevated drag ghost drawn on top of the live-reordered siblings.
+                        for item2[jdx] in root.queue-items : QueueRow {
+                            visible: jdx == root.queue-drag-index;
+                            x: 0;
+                            y: jdx * root.queue-row-h + root.queue-drag-dy;
+                            width: 100%;
+                            height: root.queue-row-h;
+                            item: item2;
+                            current: item2.id == root.current-id;
+                            liked: item2.liked;
+                            disliked: item2.disliked;
+                            interactive: false;
+                            dragging: true;
+                            clicked => { }
+                            like => { }
+                            more => { }
+                            context-menu => { }
+                            artist-clicked => { }
                         }
                     }
                 }
@@ -2510,30 +2921,25 @@ component NowPlayingPanel inherits Rectangle {
                     min-width: 0px;
                     spacing: 4px;
                     alignment: center; cross-axis-alignment: start;
-                    Text {
+                    MarqueeText {
                         width: 100%;
+                        height: 30px;
                         text: root.title;
-                        color: Theme.on-surface;
-                        font-family: "Poppins";
+                        text-color: Theme.on-surface;
                         font-size: 22px;
                         font-weight: 600;
-                        horizontal-alignment: left;
-                        overflow: elide;
-                        wrap: no-wrap;
                     }
                     Rectangle {
                         width: 100%; height: 26px; background: transparent;
-                        Text {
+                        MarqueeText {
+                            x: 0; y: 0;
                             width: 100%; height: 100%;
                             text: root.subtitle;
-                            color: np-compact-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
-                            font-family: "Poppins";
+                            text-color: np-compact-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
                             font-size: 17px;
                             font-weight: 500;
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            wrap: no-wrap;
+                            use-external-hover: true;
+                            external-hover: np-compact-artist-ta.has-hover;
                         }
                         np-compact-artist-ta := TouchArea {
                             width: 100%; height: 100%;
@@ -2678,31 +3084,26 @@ component NowPlayingPanel inherits Rectangle {
                         min-width: 0px;
                         spacing: 4px;
                         alignment: center; cross-axis-alignment: start;
-                        Text {
+                        MarqueeText {
                             width: 100%;
                             min-width: 0px;
+                            height: 36px;
                             text: root.title;
-                            color: Theme.on-surface;
-                            font-family: "Poppins";
+                            text-color: Theme.on-surface;
                             font-size: 26px;
                             font-weight: 600;
-                            horizontal-alignment: left;
-                            overflow: elide;
-                            wrap: no-wrap;
                         }
                         Rectangle {
                             width: 100%; height: 28px; background: transparent;
-                            Text {
+                            MarqueeText {
+                                x: 0; y: 0;
                                 width: 100%; height: 100%;
                                 text: root.subtitle == "" ? " " : root.subtitle;
-                                color: np-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
-                                font-family: "Poppins";
+                                text-color: np-artist-ta.has-hover && root.subtitle != "" && root.current-id != "" ? Theme.primary : Theme.on-surface-variant;
                                 font-size: 18px;
                                 font-weight: 500;
-                                horizontal-alignment: left;
-                                vertical-alignment: center;
-                                overflow: elide;
-                                wrap: no-wrap;
+                                use-external-hover: true;
+                                external-hover: np-artist-ta.has-hover;
                             }
                             np-artist-ta := TouchArea {
                                 width: 100%; height: 100%;
@@ -2987,7 +3388,7 @@ component MiniPlayerBar inherits Rectangle {
     background: root.bar-bg;
 
     Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.outline-variant; }
-    TouchArea {
+    mini-bar-ta := TouchArea {
         x: 0; y: 1px;
         width: 100%; height: parent.height - 1px;
         clicked => { root.open-now-playing(); }
@@ -3027,31 +3428,28 @@ component MiniPlayerBar inherits Rectangle {
                 min-width: 0px;
                 alignment: center; cross-axis-alignment: start;
                 spacing: 2px;
-                Text {
+                MarqueeText {
                     text: root.title;
                     width: 100%;
                     min-width: 0px;
-                    color: Theme.on-surface;
-                    font-family: "Poppins";
+                    height: 21px;
+                    text-color: Theme.on-surface;
                     font-size: 14px;
                     font-weight: 600;
-                    horizontal-alignment: left;
-                    overflow: elide;
-                    wrap: no-wrap;
+                    use-external-hover: true;
+                    external-hover: mini-bar-ta.has-hover;
                 }
                 Rectangle {
                     width: 100%; height: 17px; background: transparent;
-                    Text {
-                        text: root.subtitle;
+                    MarqueeText {
+                        x: 0; y: 0;
                         width: 100%; height: 100%;
-                        color: mini-artist-ta.has-hover && root.subtitle != "" ? Theme.primary : Theme.on-surface-variant;
-                        font-family: "Poppins";
+                        text: root.subtitle;
+                        text-color: mini-artist-ta.has-hover && root.subtitle != "" ? Theme.primary : Theme.on-surface-variant;
                         font-size: 11px;
                         font-weight: 500;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        wrap: no-wrap;
+                        use-external-hover: true;
+                        external-hover: mini-artist-ta.has-hover;
                     }
                     mini-artist-ta := TouchArea {
                         width: 100%; height: 100%;
@@ -8158,7 +8556,10 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
 
-    // ---- Fullscreen lyrics overlay (old FullscreenLyricsSheet): large centered lyrics ----
+    // ---- Fullscreen lyrics overlay (old FullscreenLyricsSheet): blurred cover backdrop,
+    // Apple-Music-style song header (45 dp poster, title/artist hover marquee, like/more),
+    // shared LyricsList (50 dp horizontal padding, 23/20 px, word-level rich sync, active
+    // line centred + tap-to-seek), always-visible seek bar/time and transport controls. ----
     if root.show-fullscreen-lyrics : Rectangle {
         x: 0; y: 0; width: 100%; height: 100%;
         background: #000000;
@@ -8180,36 +8581,57 @@ fullscreen => { root.enter-fullscreen(); }
         }
         VerticalLayout {
             x: 0; y: 0; width: 100%; height: 100%;
-            padding-left: 24px; padding-right: 24px; padding-top: 16px; padding-bottom: 24px;
+            padding-top: 12px; padding-bottom: 10px;
             spacing: 0px;
+            // Header: Kotlin padding horizontal 36 dp, vertical 12 dp; cover 45 dp rounded 8.
             HorizontalLayout {
-                width: 100%; height: 56px;
-                spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                width: 100%; height: 69px;
+                padding-left: 36px; padding-right: 36px;
+                spacing: 12px; alignment: stretch; cross-axis-alignment: center;
                 IconButton {
-                    glyph: "chevron-down"; btn-size: 40px; glyph-size: 22px; fg: #ffffff;
+                    glyph: "chevron-down"; btn-size: 36px; glyph-size: 20px; fg: #ffffff;
                     clicked => { root.close-fullscreen-lyrics(); }
+                }
+                Rectangle {
+                    width: 45px; height: 45px;
+                    border-radius: 8px;
+                    clip: true;
+                    background: #FFFFFF1A;
+                    Icon { name: "note"; icon-size: 18px; tint: #ffffff66; x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2; }
+                    Image { source: root.now-cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
                 }
                 VerticalLayout {
                     horizontal-stretch: 1; min-width: 0px;
                     alignment: center; cross-axis-alignment: start; spacing: 1px;
-                    Text {
+                    MarqueeText {
                         width: 100%;
+                        height: 20px;
                         text: root.now-title;
-                        color: #ffffff; font-family: "Poppins"; font-size: 16px; font-weight: 600;
-                        horizontal-alignment: left; overflow: elide; wrap: no-wrap;
+                        text-color: #ffffff;
+                        font-size: 14px;
+                        font-weight: 600;
                     }
-                    Text {
+                    MarqueeText {
                         width: 100%;
+                        height: 16px;
                         text: root.now-subtitle;
-                        color: #ffffffA6; font-family: "Poppins"; font-size: 12px; font-weight: 500;
-                        horizontal-alignment: left; overflow: elide; wrap: no-wrap;
+                        text-color: #ffffffB3;
+                        font-size: 11px;
+                        font-weight: 500;
                     }
                 }
                 IconButton {
-                    glyph: "more-vert"; btn-size: 40px; glyph-size: 20px; fg: #ffffff;
+                    glyph: root.liked ? "heart" : "heart-o";
+                    btn-size: 38px; glyph-size: 20px;
+                    fg: root.liked ? Theme.primary : #ffffff;
+                    clicked => { root.toggle-like(); }
+                }
+                IconButton {
+                    glyph: "more-vert"; btn-size: 38px; glyph-size: 20px; fg: #ffffff;
                     clicked => { root.show-now-menu = true; }
                 }
             }
+            // Lyrics: Kotlin Box(weight 1).padding(horizontal = 50.dp) wrapping shared LyricsView.
             Rectangle {
                 width: 100%;
                 vertical-stretch: 1;
@@ -8230,58 +8652,13 @@ fullscreen => { root.enter-fullscreen(); }
                         horizontal-alignment: center; vertical-alignment: center;
                     }
                 }
-                if !root.lyrics-loading && root.lyrics-lines.length > 0 : fs-lyrics-list := ListView {
-                    x: 0; y: 0; width: 100%; height: 100%;
-                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                    property <int> active-line: root.lyrics-active;
-                    init => {
-                        if (self.active-line >= 0 && self.active-line < root.lyrics-lines.length) {
-                            self.ensure-row-visible(self.active-line, ScrollBehavior.instant);
-                        }
-                    }
-                    changed active-line => {
-                        if (self.active-line >= 0 && self.active-line < root.lyrics-lines.length) {
-                            self.ensure-row-visible(self.active-line, ScrollBehavior.smooth);
-                        }
-                    }
-                    for line[idx] in root.lyrics-lines : Rectangle {
-                        width: 100%;
-                        height: (idx == root.lyrics-active && line.words.length > 0 ? word-flow.preferred-height : line-text.preferred-height) + 30px;
-                        background: line-ta.has-hover ? #ffffff0F : transparent;
-                        line-text := Text {
-                            visible: !(idx == root.lyrics-active && line.words.length > 0);
-                            x: 48px; y: 8px;
-                            width: parent.width - 96px;
-                            text: line.text;
-                            color: idx == root.lyrics-active ? Theme.primary : (root.lyrics-active >= 0 ? #ffffff80 : #ffffffE6);
-                            font-family: "Poppins";
-                            font-size: idx == root.lyrics-active ? 26px : 22px;
-                            font-weight: idx == root.lyrics-active || (root.lyrics-active >= 0 && idx < root.lyrics-active) ? 700 : 500;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                            animate color { duration: 220ms; easing: ease-out; }
-                        }
-                        word-flow := FlexboxLayout {
-                            visible: idx == root.lyrics-active && line.words.length > 0;
-                            x: 48px; y: 8px;
-                            width: parent.width - 96px;
-                            spacing: 6px;
-                            alignment: center;
-                            for word in line.words : Text {
-                                text: word.text;
-                                color: word.start-ms <= root.lyrics-time-ms ? Theme.primary : #ffffff59;
-                                font-family: "Poppins";
-                                font-size: 26px;
-                                font-weight: 700;
-                                animate color { duration: 140ms; easing: ease-out; }
-                            }
-                        }
-                        line-ta := TouchArea {
-                            x: 0; y: 0; width: 100%; height: 100%;
-                            clicked => { root.lyrics-seek(line.time-ms); }
-                        }
-                    }
+                if !root.lyrics-loading && root.lyrics-lines.length > 0 : LyricsList {
+                    lines: root.lyrics-lines;
+                    active: root.lyrics-active;
+                    time-ms: root.lyrics-time-ms;
+                    pad-h: 50px;
+                    pad-v: 4px;
+                    seek(ms) => { root.lyrics-seek(ms); }
                 }
                 if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text != "" : ScrollView {
                     x: 0; y: 0; width: 100%; height: 100%;
@@ -8290,25 +8667,105 @@ fullscreen => { root.enter-fullscreen(); }
                     content-width: self.width;
                     content-height: fs-lyrics-col2.preferred-height;
                     fs-lyrics-col2 := VerticalLayout {
-                        padding-left: 48px; padding-right: 48px; padding-top: 12px; padding-bottom: 24px;
+                        padding-left: 50px; padding-right: 50px; padding-top: 8px; padding-bottom: 24px;
                         Text {
                             width: 100%;
                             text: root.lyrics-text;
-                            color: #ffffffE6;
+                            color: #ffffff;
                             font-family: "Poppins";
-                            font-size: 22px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
+                            font-size: 23px;
+                            font-weight: 700;
+                            line-height-factor: 1.6;
+                            horizontal-alignment: left;
                             wrap: word-wrap;
                         }
                     }
                 }
             }
-            Text {
-                width: 100%; height: 24px;
-                text: root.lyrics-meta == "" ? @tr("Lyrics") : root.lyrics-meta;
-                color: #ffffff8C; font-family: "Poppins"; font-size: 11px; font-weight: 500;
-                horizontal-alignment: center; vertical-alignment: center;
+            // Progress bar + time + transport (old FullscreenLyricsSheet bottom block).
+            VerticalLayout {
+                width: 100%;
+                height: 128px;
+                vertical-stretch: 0;
+                alignment: start;
+                padding-left: 40px; padding-right: 40px;
+                spacing: 4px;
+                SeekBar {
+                    width: 100%;
+                    height: 22px;
+                    value: root.position;
+                    active-color: #ffffff;
+                    active-color2: #ffffff;
+                    track-color: #ffffff38;
+                    thumb-color: #ffffff;
+                    thumb-size: 10px;
+                    hover-thumb: true;
+                    changed(v) => { root.seek(v); }
+                }
+                HorizontalLayout {
+                    width: 100%;
+                    alignment: stretch; cross-axis-alignment: center;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.position-text;
+                        color: #ffffffB3; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                        horizontal-alignment: left;
+                    }
+                    Text {
+                        text: root.duration-text;
+                        color: #ffffffB3; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                        horizontal-alignment: right;
+                    }
+                }
+                Rectangle { height: 4px; }
+                HorizontalLayout {
+                    width: 100%;
+                    alignment: center; cross-axis-alignment: center;
+                    spacing: 8px;
+                    IconButton {
+                        glyph: "shuffle"; btn-size: 38px; glyph-size: 20px;
+                        fg: root.shuffle-on ? Theme.primary : #ffffffB3;
+                        clicked => { root.toggle-shuffle(); }
+                    }
+                    Rectangle { width: 4px; }
+                    IconButton {
+                        glyph: "prev"; btn-size: 42px; glyph-size: 28px;
+                        fg: #ffffff;
+                        clicked => { root.prev-track(); }
+                    }
+                    Rectangle { width: 4px; }
+                    Rectangle {
+                        width: 46px; height: 46px; border-radius: 23px;
+                        background: #ffffff;
+                        Icon {
+                            name: root.is-playing ? "pause" : "play";
+                            icon-size: 26px;
+                            tint: #111111;
+                            x: (parent.width - 26px) / 2;
+                            y: (parent.height - 26px) / 2;
+                        }
+                        play-ta := TouchArea { clicked => { root.toggle-play(); } }
+                    }
+                    Rectangle { width: 4px; }
+                    IconButton {
+                        glyph: "next"; btn-size: 42px; glyph-size: 28px;
+                        fg: #ffffff;
+                        clicked => { root.next-track(); }
+                    }
+                    Rectangle { width: 4px; }
+                    IconButton {
+                        glyph: root.repeat-mode == "one" ? "repeat-one" : "repeat";
+                        btn-size: 38px; glyph-size: 20px;
+                        fg: root.repeat-mode == "off" ? #ffffffB3 : Theme.primary;
+                        clicked => { root.cycle-repeat(); }
+                    }
+                }
+                Text {
+                    width: 100%; height: 22px;
+                    text: root.lyrics-meta == "" ? @tr("Lyrics") : root.lyrics-meta;
+                    color: #ffffff8C; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
             }
         }
     }
@@ -9849,72 +10306,6 @@ fullscreen => { root.enter-fullscreen(); }
     }
 }
 
-
-// Single-line text that stays clipped at rest and scrolls (40 dp/s) only while hovered and
-// overflowing, mirroring Kotlin's hoverMarquee() on the Dynamic Island title/artist.
-component MarqueeText inherits Rectangle {
-    in property <string> text;
-    in property <color> text-color: #FFFFFF;
-    in property <length> font-size: 15px;
-    in property <int> font-weight: 700;
-
-    property <length> shift: 0px;
-    property <bool> overflowing: main-text.preferred-width > self.width + 0.5px;
-    property <length> gap: max(8px, self.width / 3);
-
-    width: 100%;
-    height: max(self.font-size * 1.5, 18px);
-    background: transparent;
-    clip: true;
-
-    ta := TouchArea { x: 0; y: 0; width: 100%; height: 100%; }
-    property <bool> hovered: ta.has-hover;
-
-    // basicMarquee(velocity = 40.dp, spacing = 1/3 container, repeatDelay = 600ms).
-    Timer {
-        interval: 16ms;
-        running: root.hovered && root.overflowing;
-        triggered => {
-            root.shift = root.shift + 0.64px;
-            if (root.shift >= main-text.preferred-width + root.gap) {
-                root.shift = 0px;
-            }
-        }
-    }
-    changed text => { root.shift = 0px; }
-    changed hovered => { if (!root.hovered) { root.shift = 0px; } }
-
-    main-text := Text {
-        x: -root.shift;
-        y: 0;
-        width: max(parent.width, self.preferred-width);
-        height: parent.height;
-        text: root.text;
-        color: root.text-color;
-        font-family: "Poppins";
-        font-size: root.font-size;
-        font-weight: root.font-weight;
-        horizontal-alignment: left;
-        vertical-alignment: center;
-        overflow: elide;
-        wrap: no-wrap;
-    }
-    if root.hovered && root.overflowing && root.shift > main-text.preferred-width : Text {
-        x: main-text.preferred-width + root.gap - root.shift;
-        y: 0;
-        width: main-text.width;
-        height: parent.height;
-        text: root.text;
-        color: root.text-color;
-        font-family: "Poppins";
-        font-size: root.font-size;
-        font-weight: root.font-weight;
-        horizontal-alignment: left;
-        vertical-alignment: center;
-        overflow: elide;
-        wrap: no-wrap;
-    }
-}
 
 // Spinning vinyl record used in the compact Dynamic Island in place of the old bar/waveform
 // visualizer. The disc and its album-art label rotate while playback is active and freeze in
