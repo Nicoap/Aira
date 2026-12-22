@@ -3285,6 +3285,7 @@ component NowPlayingPanel inherits Rectangle {
     callback maximize();
     callback mini-player();
     callback more();
+    callback open-info();
     callback toggle-play();
     callback prev-track();
     callback next-track();
@@ -3570,7 +3571,7 @@ component NowPlayingPanel inherits Rectangle {
                     glyph: "info";
                     btn-size: 36px; glyph-size: 22px;
                     fg: Theme.on-surface-variant;
-                    clicked => { root.more(); }
+                    clicked => { root.open-info(); }
                 }
             }
 
@@ -3791,7 +3792,7 @@ component NowPlayingPanel inherits Rectangle {
                         glyph: "info";
                         btn-size: 40px; glyph-size: 24px;
                         fg: Theme.on-surface-variant;
-                        clicked => { root.more(); }
+                        clicked => { root.open-info(); }
                     }
                 }
 
@@ -8771,6 +8772,7 @@ export component AppWindow inherits Window {
                             maximize => { root.now-maximized = true; }
                             mini-player => { root.toggle-mini-player(); }
                             more => { root.show-now-menu = true; }
+                            open-info => { root.show-info-sheet = true; }
                             toggle-play => { root.toggle-play(); }
                             prev-track => { root.prev-track(); }
                             next-track => { root.next-track(); }
@@ -8789,94 +8791,6 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Maximized Now Playing overlay: covers the content area only
-                // (rail and bottom mini bar remain visible), black backdrop.
-                if false : Rectangle {
-                    x: 0; y: 0;
-                    width: 100%; height: 100%;
-                    background: #000000;
-                    NowPlayingPanel {
-                        x: 0; y: 0; width: 100%; height: 100%;
-                        compact: false;
-                        glow-color: root.now-glow-color;
-                        is-playing: root.is-playing;
-                        liked: root.liked;
-                        disliked: root.disliked;
-                        shuffle-on: root.shuffle-on;
-                        repeat-mode: root.repeat-mode;
-                        position: root.position;
-                        volume: root.volume;
-                        position-text: root.position-text;
-                        duration-text: root.duration-text;
-                        title: root.now-title;
-                        subtitle: root.now-subtitle;
-                        context: root.now-subtitle == "" ? @tr("Queue") : root.now-subtitle;
-                        description: root.now-description;
-                        author: root.now-author;
-                        author-subs: root.now-author-subs;
-                        album: root.now-album;
-                        album-id: root.now-album-id;
-                        upload-date: root.now-upload-date;
-                        view-count: root.now-view-count;
-                        like-count: root.now-like-count;
-                        dislike-count: root.now-dislike-count;
-                        info-description: root.now-info-description;
-                        author-thumbnail: root.now-author-thumbnail;
-                        cover: root.now-cover;
-                        backdrop: root.now-backdrop;
-                        blur-background: root.blur-player-background;
-                        custom-background: root.custom-bg-photo-ready;
-                        background-photo: root.background-image;
-                        background-photo-aspect: root.background-image-aspect;
-                        background-fit: root.background-fit;
-                        background-photo-scale: root.background-scale;
-                        background-offset-x: root.background-offset-x;
-                        background-offset-y: root.background-offset-y;
-                        background-photo-opacity: root.background-image-opacity;
-                        background-scrim-alpha: root.theme-dark ? 0.50 : 0.38;
-                        np-tab: root.np-tab;
-                        description-tab <=> root.np-description-tab;
-                        lyrics-text: root.lyrics-text;
-                        lyrics-loading: root.lyrics-loading;
-                        lyrics-meta: root.lyrics-meta;
-                        lyrics-lines: root.lyrics-lines;
-                        lyrics-active: root.lyrics-active;
-                        lyrics-time-ms: root.lyrics-time-ms;
-                        lyrics-seek(ms) => { root.lyrics-seek(ms); }
-                        queue-items: root.queue-items;
-                        current-id: root.now-track-id;
-                        current-liked: root.liked;
-                        endless-queue <=> root.endless-queue;
-                        queue-like(idx) => { root.queue-like(idx); }
-                        queue-remove(idx) => { root.queue-remove(idx); }
-                        queue-move(from, to) => { root.queue-move(from, to); }
-queue-context(idx) => { root.row-context("queue", idx); }
-open-artist(name) => { root.open-artist(name); }
-open-album(id) => { root.open-album(id); }
-fullscreen => { root.enter-fullscreen(); }
-                        queue-dedupe => { root.queue-dedupe(); }
-                        endless-changed(v) => { root.setting-changed("endless-queue", v ? "true" : "false"); }
-                        collapse => { root.now-maximized = false; }
-                        maximize => { }
-                        mini-player => { root.toggle-mini-player(); }
-                        more => { root.show-now-menu = true; }
-                        toggle-play => { root.toggle-play(); }
-                        prev-track => { root.prev-track(); }
-                        next-track => { root.next-track(); }
-                        seek(v) => { root.seek(v); }
-                        set-volume(v) => { root.set-volume(v); }
-                        toggle-like => { root.toggle-like(); }
-                        toggle-dislike => { root.toggle-dislike(); }
-                        toggle-shuffle => { root.toggle-shuffle(); }
-                        cycle-repeat => { root.cycle-repeat(); }
-                        open-lyrics => { root.open-lyrics(); }
-            fullscreen-lyrics => { root.open-fullscreen-lyrics(); }
-                        open-queue-tab => { root.open-queue-tab(); }
-                        play-queue(idx) => { root.play-queue(idx); }
-                        add-to-playlist => { root.open-playlist-picker(); }
-                        start-radio => { root.start-radio(); }
-                    }
-                }
             }
         }
 
@@ -9054,6 +8968,7 @@ fullscreen => { root.enter-fullscreen(); }
             maximize => { }
             mini-player => { root.toggle-mini-player(); }
             more => { root.show-now-menu = true; }
+            open-info => { root.show-info-sheet = true; }
             toggle-play => { root.toggle-play(); }
             prev-track => { root.prev-track(); }
             next-track => { root.next-track(); }
