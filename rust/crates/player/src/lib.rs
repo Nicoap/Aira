@@ -14,9 +14,96 @@ type FnGetProp = unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut
 type FnCommand = unsafe extern "C" fn(*mut MpvHandle, *mut *const c_char) -> c_int;
 type FnTerminate = unsafe extern "C" fn(*mut MpvHandle);
 type FnErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnRenderCreate =
+    unsafe extern "C" fn(*mut *mut c_void, *mut MpvHandle, *mut MpvRenderParam) -> c_int;
+type FnRenderSetCallback =
+    unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void);
+type FnRenderUpdate = unsafe extern "C" fn(*mut c_void) -> u64;
+type FnRender = unsafe extern "C" fn(*mut c_void, *mut MpvRenderParam) -> c_int;
+type FnRenderFree = unsafe extern "C" fn(*mut c_void);
 
 const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
+
+// libmpv render.h constants (MPV_RENDER_API_TYPE_SW).
+const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
+const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
+const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
+const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+const MAX_VIDEO_FRAME_DIM: u32 = 1280;
+
+#[repr(C)]
+struct MpvRenderParam {
+    kind: c_int,
+    data: *mut c_void,
+}
+
+/// One decoded video frame in RGBA8 (alpha 255), ready to upload into Slint's `Image`.
+/// Mirrors Kotlin's `VlcVideoFrameSurface` (BGRA frames scaled to max 1280 px, rendered by
+/// Compose/Skia inside the Native UI instead of a separate native child window).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Scale a decoded video size so its longest side is at most `max_dim`, preserving aspect.
+pub fn scaled_frame_size(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return (0, 0);
+    }
+    let longest = width.max(height);
+    if longest <= max_dim {
+        return (width, height);
+    }
+    let scale = max_dim as f64 / longest as f64;
+    (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    )
+}
+
+/// Software-render output state for `vo=libmpv` + `MPV_RENDER_API_TYPE_SW`.
+struct SoftwareRender {
+    ctx: *mut c_void,
+    f_update: FnRenderUpdate,
+    f_render: FnRender,
+    f_free: FnRenderFree,
+    storage: Vec<u8>,
+    offset: usize,
+    rgba: Vec<u8>,
+}
+
+impl SoftwareRender {
+    fn ensure_buffer(&mut self, width: u32, height: u32) -> usize {
+        let len = width as usize * height as usize * 4;
+        if self.storage.len() < len + 64 {
+            self.storage = vec![0u8; len + 64];
+        }
+        let base = self.storage.as_ptr() as usize;
+        // mpv recommends a 64-byte aligned surface pointer for its fast SIMD paths.
+        self.offset = (64 - (base % 64)) % 64;
+        len
+    }
+
+    fn buf_ptr_mut(&mut self) -> *mut u8 {
+        unsafe { self.storage.as_mut_ptr().add(self.offset) }
+    }
+}
+
+impl Drop for SoftwareRender {
+    fn drop(&mut self) {
+        unsafe {
+            (self.f_free)(self.ctx);
+        }
+    }
+}
+
+unsafe extern "C" fn render_update_noop(_ctx: *mut c_void) {}
 
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackState {
@@ -35,6 +122,7 @@ pub struct MpvPlayer {
     f_command: FnCommand,
     f_terminate: FnTerminate,
     f_error_string: FnErrorString,
+    render: Option<SoftwareRender>,
     // Loaded library must outlive the function pointers.
     _lib: Library,
     _not_send_sync: std::marker::PhantomData<*const ()>,
@@ -44,23 +132,33 @@ pub struct MpvPlayer {
 impl MpvPlayer {
     /// Creates an audio-only player (`vo=null`, video track disabled).
     pub fn new() -> Result<Self> {
-        Self::new_with_video(false, None)
+        Self::new_with_mode(false, None, None)
     }
 
-    /// Creates a player that renders video in its own mpv window (fallback only; on Windows
-    /// Aira embeds the video in the main window via [`MpvPlayer::new_video_embedded`]).
+    /// Creates a player that renders video in its own mpv window (fallback only; the desktop
+    /// embeds video in Slint via [`MpvPlayer::new_video_rendered`]).
     pub fn new_video() -> Result<Self> {
-        Self::new_with_video(true, None)
+        Self::new_with_mode(true, None, None)
     }
 
     /// Creates a video player whose output is attached to `window_id` (on Windows an HWND).
     /// libmpv creates its video child window inside that window, scaled with black bars to
-    /// preserve the video aspect ratio, matching Kotlin's inline `MediaPlayerView`.
+    /// preserve the video aspect ratio. Legacy fallback path; the desktop prefers
+    /// [`MpvPlayer::new_video_rendered`] so video is composed by Slint with UI on top.
     pub fn new_video_embedded(window_id: isize) -> Result<Self> {
-        Self::new_with_video(true, Some(window_id))
+        Self::new_with_mode(true, Some(window_id), None)
     }
 
-    fn new_with_video(video: bool, wid: Option<isize>) -> Result<Self> {
+    /// Creates a video player that renders decoded frames into CPU memory through libmpv's
+    /// software render API (`vo=libmpv`). [`MpvPlayer::next_video_frame`] returns RGBA frames
+    /// for Slint, matching Kotlin's `VlcVideoFrameSurface` -> Compose canvas pipeline (no
+    /// native child HWND, so clipping, rounded corners, z-order and controls work normally).
+    pub fn new_video_rendered() -> Result<Self> {
+        Self::new_with_mode(true, None, Some(()))
+    }
+
+    fn new_with_mode(video: bool, wid: Option<isize>, rendered: Option<()>) -> Result<Self> {
+        let software_render = rendered.is_some();
         let path = find_libmpv().context(
             "libmpv-2.dll не найден. Запустите rust/scripts/fetch-mpv.ps1 или задайте AIRA_MPV_DLL",
         )?;
@@ -76,19 +174,31 @@ impl MpvPlayer {
             let f_command: FnCommand = *lib.get(b"mpv_command\0")?;
             let f_terminate: FnTerminate = *lib.get(b"mpv_terminate_destroy\0")?;
             let f_error_string: FnErrorString = *lib.get(b"mpv_error_string\0")?;
+            let render_fns = if software_render {
+                Some((
+                    *lib.get::<FnRenderCreate>(b"mpv_render_context_create\0")?,
+                    *lib.get::<FnRenderSetCallback>(b"mpv_render_context_set_update_callback\0")?,
+                    *lib.get::<FnRenderUpdate>(b"mpv_render_context_update\0")?,
+                    *lib.get::<FnRender>(b"mpv_render_context_render\0")?,
+                    *lib.get::<FnRenderFree>(b"mpv_render_context_free\0")?,
+                ))
+            } else {
+                None
+            };
 
             let ctx = f_create();
             if ctx.is_null() {
                 bail!("mpv_create вернул NULL");
             }
 
-            let player = Self {
+            let mut player = Self {
                 ctx,
                 f_set_property,
                 f_get_prop,
                 f_command,
                 f_terminate,
                 f_error_string,
+                render: None,
                 _lib: lib,
                 _not_send_sync: std::marker::PhantomData,
             };
@@ -96,7 +206,11 @@ impl MpvPlayer {
             let log_path = std::env::var("AIRA_MPV_LOG")
                 .ok()
                 .filter(|path| !path.trim().is_empty());
-            let opts = player_options(video, wid, log_path);
+            let opts = if software_render {
+                player_options_rendered(log_path)
+            } else {
+                player_options(video, wid, log_path)
+            };
 
             for (k, v) in &opts {
                 let ck = CString::new(k.as_str()).unwrap();
@@ -113,6 +227,37 @@ impl MpvPlayer {
                 let msg = player.err(rc);
                 f_terminate(ctx);
                 bail!("mpv_initialize: {msg}");
+            }
+            if let Some((f_render_create, f_render_set_cb, f_update, f_render, f_free)) = render_fns
+            {
+                let api = b"sw\0";
+                let mut params = [
+                    MpvRenderParam {
+                        kind: MPV_RENDER_PARAM_API_TYPE,
+                        data: api.as_ptr() as *mut c_void,
+                    },
+                    MpvRenderParam {
+                        kind: 0,
+                        data: std::ptr::null_mut(),
+                    },
+                ];
+                let mut rctx: *mut c_void = std::ptr::null_mut();
+                let rc = f_render_create(&mut rctx, ctx, params.as_mut_ptr());
+                if rc < 0 {
+                    let msg = player.err(rc);
+                    f_terminate(ctx);
+                    bail!("mpv_render_context_create(sw): {msg}");
+                }
+                f_render_set_cb(rctx, Some(render_update_noop), std::ptr::null_mut());
+                player.render = Some(SoftwareRender {
+                    ctx: rctx,
+                    f_update,
+                    f_render,
+                    f_free,
+                    storage: Vec::new(),
+                    offset: 0,
+                    rgba: Vec::new(),
+                });
             }
             let _ = player.set_volume(100.0);
             Ok(player)
@@ -163,6 +308,24 @@ impl MpvPlayer {
                 cn.as_ptr(),
                 MPV_FORMAT_DOUBLE,
                 &mut value as *mut f64 as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            None
+        } else {
+            Some(value)
+        }
+    }
+
+    fn get_int64(&self, name: &str) -> Option<i64> {
+        let cn = CString::new(name).unwrap();
+        let mut value: i64 = 0;
+        let rc = unsafe {
+            (self.f_get_prop)(
+                self.ctx,
+                cn.as_ptr(),
+                MPV_FORMAT_INT64,
+                &mut value as *mut i64 as *mut c_void,
             )
         };
         if rc < 0 {
@@ -321,6 +484,93 @@ impl MpvPlayer {
         }
     }
 
+    /// Decoded display size of the current video (rotation/aspect applied), if known.
+    fn video_display_size(&self) -> Option<(u32, u32)> {
+        for (w_key, h_key) in [
+            ("dwidth", "dheight"),
+            ("video-params/w", "video-params/h"),
+            ("width", "height"),
+        ] {
+            if let (Some(w), Some(h)) = (self.get_int64(w_key), self.get_int64(h_key)) {
+                if w > 0 && h > 0 {
+                    let rotate = self.get_int64("video-params/rotate").unwrap_or(0).abs() % 180;
+                    if rotate == 90 {
+                        return Some((h as u32, w as u32));
+                    }
+                    return Some((w as u32, h as u32));
+                }
+            }
+        }
+        None
+    }
+
+    /// Render the next decoded video frame to RGBA for Slint when libmpv signals a new frame.
+    /// Returns `None` when no new frame is pending or no video is configured yet. Only the
+    /// player created with [`MpvPlayer::new_video_rendered`] produces frames here.
+    pub fn next_video_frame(&mut self) -> Option<VideoFrame> {
+        // `mpv_render_context_update` must be polled every UI tick even before video dimensions
+        // are available, otherwise libmpv's core blocks waiting for the render API consumer.
+        let (rctx, f_update) = {
+            let render = self.render.as_ref()?;
+            (render.ctx, render.f_update)
+        };
+        let flags = unsafe { f_update(rctx) };
+        if flags & MPV_RENDER_UPDATE_FRAME == 0 {
+            return None;
+        }
+        let (src_w, src_h) = self.video_display_size()?;
+        let render = self.render.as_mut()?;
+        let (width, height) = scaled_frame_size(src_w, src_h, MAX_VIDEO_FRAME_DIM);
+        if width < 2 || height < 2 {
+            return None;
+        }
+        let len = render.ensure_buffer(width, height);
+        let stride = width as usize * 4;
+        let size = [width as c_int, height as c_int];
+        let mut format = *b"rgb0\0";
+        let mut stride_val: usize = stride;
+        let buf_ptr = render.buf_ptr_mut();
+        let mut params = [
+            MpvRenderParam {
+                kind: MPV_RENDER_PARAM_SW_SIZE,
+                data: size.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                kind: MPV_RENDER_PARAM_SW_FORMAT,
+                data: format.as_mut_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                kind: MPV_RENDER_PARAM_SW_STRIDE,
+                data: &mut stride_val as *mut usize as *mut c_void,
+            },
+            MpvRenderParam {
+                kind: MPV_RENDER_PARAM_SW_POINTER,
+                data: buf_ptr as *mut c_void,
+            },
+            MpvRenderParam {
+                kind: 0,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let rc = unsafe { (render.f_render)(render.ctx, params.as_mut_ptr()) };
+        if rc < 0 {
+            return None;
+        }
+        let raw = &render.storage[render.offset..render.offset + len];
+        let mut rgba = std::mem::take(&mut render.rgba);
+        rgba.clear();
+        rgba.extend_from_slice(raw);
+        // libmpv "rgb0" leaves the 4th byte undefined; Slint RGBA needs opaque alpha.
+        for alpha in rgba.iter_mut().skip(3).step_by(4) {
+            *alpha = 255;
+        }
+        Some(VideoFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+
     pub fn state(&self) -> PlaybackState {
         PlaybackState {
             time: self.get_double("time-pos").unwrap_or(0.0),
@@ -335,6 +585,8 @@ impl MpvPlayer {
 
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
+        // The render context must be freed before the mpv core is destroyed.
+        self.render = None;
         unsafe {
             (self.f_terminate)(self.ctx);
         }
@@ -407,6 +659,50 @@ fn player_options(
         // resolver appends `range=0-<clen>` where the API format exposes a length.
     }
     // Opt-in diagnostic logging: AIRA_MPV_LOG=<path> makes libmpv write its log there.
+    if let Some(path) = log_path {
+        opts.push(("log-file".into(), path));
+        opts.push(("msg-level".into(), "all=v".into()));
+    }
+    opts
+}
+
+/// Software-rendered inline video options: libmpv output goes to the render API instead of a
+/// native window/child HWND. `video-timing-offset=0` keeps render calls non-blocking; the host
+/// UI tick throttles frame uploads instead (Kotlin: max 30 fps).
+fn player_options_rendered(log_path: Option<String>) -> Vec<(String, String)> {
+    let mut opts: Vec<(String, String)> = [
+        ("config", "no"),
+        ("terminal", "no"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("osc", "no"),
+        ("load-scripts", "no"),
+        ("ytdl", "no"),
+        ("osd-level", "0"),
+        ("audio-display", "no"),
+        ("idle", "yes"),
+        ("keep-open", "no"),
+        ("cache", "yes"),
+        ("demuxer-max-bytes", "16MiB"),
+        ("demuxer-max-back-bytes", "8MiB"),
+        ("audio-client-name", "Aira"),
+        ("hwdec", "no"),
+        ("vo", "libmpv"),
+        ("vid", "auto"),
+        ("sws-fast", "yes"),
+        ("video-timing-offset", "0"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    // Opt-in test/CI hook: headless agents often have no WASAPI endpoint, where mpv's audio
+    // output init can stall before the first video frame. `AIRA_MPV_AO=null` keeps the full
+    // video/audio decode+sync path while discarding audio; production leaves it unset.
+    if let Ok(ao) = std::env::var("AIRA_MPV_AO") {
+        if !ao.trim().is_empty() {
+            opts.push(("ao".into(), ao.trim().to_string()));
+        }
+    }
     if let Some(path) = log_path {
         opts.push(("log-file".into(), path));
         opts.push(("msg-level".into(), "all=v".into()));
@@ -491,5 +787,30 @@ mod tests {
         assert_eq!(option(&opts, "msg-level"), Some("all=v"));
         let opts = player_options(false, None, None);
         assert_eq!(option(&opts, "log-file"), None);
+    }
+
+    #[test]
+    fn software_rendered_video_has_no_native_window() {
+        let opts = player_options_rendered(None);
+        assert_eq!(option(&opts, "vo"), Some("libmpv"));
+        assert_eq!(option(&opts, "vid"), Some("auto"));
+        assert_eq!(option(&opts, "wid"), None);
+        assert_eq!(option(&opts, "title"), None);
+        assert_eq!(option(&opts, "geometry"), None);
+        assert_eq!(option(&opts, "force-window"), None);
+        assert_eq!(option(&opts, "sws-fast"), Some("yes"));
+        assert_eq!(option(&opts, "video-timing-offset"), Some("0"));
+        assert_eq!(option(&opts, "osd-level"), Some("0"));
+    }
+
+    #[test]
+    fn frame_size_keeps_aspect_and_caps_longest_side() {
+        assert_eq!(scaled_frame_size(1920, 1080, 1280), (1280, 720));
+        assert_eq!(scaled_frame_size(1080, 1920, 1280), (720, 1280));
+        assert_eq!(scaled_frame_size(720, 720, 1280), (720, 720));
+        assert_eq!(scaled_frame_size(640, 360, 1280), (640, 360));
+        assert_eq!(scaled_frame_size(1000, 500, 1280), (1000, 500));
+        assert_eq!(scaled_frame_size(0, 500, 1280), (0, 0));
+        assert_eq!(scaled_frame_size(500, 500, 0), (0, 0));
     }
 }

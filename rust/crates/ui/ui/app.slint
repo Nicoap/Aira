@@ -3284,9 +3284,13 @@ component NowPlayingPanel inherits Rectangle {
     in property <length> compact-art-size: 240px;
     in property <color> glow-color: Theme.primary;
     // Inline video mode (old MediaPlayerViewWithSubtitle): the artwork slot switches to a 16:9
-    // black frame and reports its absolute window rectangle so the host can place the embedded
-    // mpv child window exactly over it.
+    // black frame and draws the decoded mpv frame (`video-frame`, RGBA from the software render
+    // API) with `contain`, exactly like Kotlin's `VlcVideoFrame(crop=false)` on a Compose canvas.
+    // The frame is part of the Slint tree, so clipping/rounded corners/z-order all work and
+    // controls/captions can be drawn on top.
     in property <bool> video-mode: false;
+    in property <image> video-frame;
+    in property <string> video-caption: "";
     out property <bool> video-surface-valid: false;
     out property <length> video-surface-x: 0px;
     out property <length> video-surface-y: 0px;
@@ -3491,6 +3495,31 @@ component NowPlayingPanel inherits Rectangle {
                         y: (parent.height - self.height) / 2;
                     }
                     if !root.video-mode : Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                    if root.video-mode : Image {
+                        source: root.video-frame;
+                        width: 100%; height: 100%;
+                        image-fit: contain;
+                    }
+                    if root.video-mode && root.video-caption != "" : Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - self.height - 12px;
+                        width: min(parent.width * 0.7, parent.width);
+                        height: 30px;
+                        border-radius: 4px;
+                        background: #00000080;
+                        Text {
+                            width: 100%; height: 100%;
+                            text: root.video-caption;
+                            color: #ffffff;
+                            font-family: "Poppins";
+                            font-size: 14px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                    }
                     init => {
                         root.video-surface-valid = true;
                         root.video-surface-x = self.absolute-position.x;
@@ -3696,6 +3725,11 @@ component NowPlayingPanel inherits Rectangle {
                             y: (parent.height - self.height) / 2;
                         }
                         if !root.video-mode : Image { source: root.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                        if root.video-mode : Image {
+                            source: root.video-frame;
+                            width: 100%; height: 100%;
+                            image-fit: contain;
+                        }
                         init => {
                             root.video-surface-valid = true;
                             root.video-surface-x = self.absolute-position.x;
@@ -4981,8 +5015,12 @@ export component AppWindow inherits Window {
     in-out property <float> eq-band9: 0.5;
     in-out property <float> eq-band10: 0.5;
     in-out property <bool> app-fullscreen: false;
-    // Host-driven inline video flag: true only while an embedded video surface is active.
+    // Host-driven inline video flag: true only while a video frame stream is active.
     in-out property <bool> video-mode: false;
+    // Latest decoded RGBA frame from libmpv (Kotlin VlcVideoFrameSurface parity) and the
+    // synced lyric line drawn over video as a caption.
+    in-out property <image> video-frame;
+    in-out property <string> video-caption: "";
     property <bool> video-active: root.video-mode && root.now-title != "" && root.now-track-id != "";
     in-out property <bool> listenbrainz-enabled: false;
     in-out property <bool> lastfm-enabled: false;
@@ -8754,6 +8792,8 @@ export component AppWindow inherits Window {
                             compact: true;
                             panel-active: root.compact-panel;
                             video-mode: root.video-active;
+                            video-frame: root.video-frame;
+                            video-caption: root.video-caption;
                             compact-art-size: root.compact-art-size;
                             glow-color: root.now-glow-color;
                             is-playing: root.is-playing;
@@ -8942,6 +8982,7 @@ export component AppWindow inherits Window {
             compact: false;
             panel-active: root.now-visible && root.now-maximized;
             video-mode: root.video-active;
+            video-frame: root.video-frame;
             glow-color: root.now-glow-color;
             is-playing: root.is-playing;
             liked: root.liked;
@@ -9033,7 +9074,7 @@ fullscreen => { root.enter-fullscreen(); }
         // show through the Zen player. When a custom photo/GIF is enabled it is layered ON TOP of
         // this opaque base (with its own readability scrim and the Zen gradient overlay below).
         Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #000000; }
-        if root.custom-bg-photo-ready : BackgroundPhoto {
+        if !root.video-active && root.custom-bg-photo-ready : BackgroundPhoto {
             x: 0; y: 0; width: 100%; height: 100%;
             photo: root.background-image;
             photo-aspect: root.background-image-aspect;
@@ -9045,17 +9086,28 @@ fullscreen => { root.enter-fullscreen(); }
             theme-background: root.theme-background;
             scrim-alpha: root.theme-dark ? 0.50 : 0.38;
         }
-        if !root.custom-bg-photo-ready : Image {
+        if !root.video-active && !root.custom-bg-photo-ready : Image {
             x: 0; y: 0; width: 100%; height: 100%;
             source: root.now-cover;
             image-fit: ImageFit.cover;
             opacity: 0.32;
         }
+        // Zen video fills the whole window behind the controls (old FullscreenPlayer
+        // `MediaPlayerViewWithSubtitle.fillMaxSize()`): aspect-preserving `contain` gives black
+        // bars for portrait/square/4:3 formats, Slint controls and captions overlay naturally.
+        if root.video-active : Image {
+            x: 0; y: 0; width: 100%; height: 100%;
+            source: root.video-frame;
+            image-fit: contain;
+        }
         Rectangle {
             x: 0; y: 0; width: 100%; height: 100%;
-            background: root.custom-bg-photo-ready
-                ? @linear-gradient(180deg, #000000C0 0%, #00000059 32%, #00000066 62%, #000000D8 100%)
-                : @linear-gradient(180deg, #000000E0 0%, #00000080 35%, #00000099 65%, #000000F0 100%);
+            visible: !root.video-active || root.zen-controls-visible;
+            background: root.video-active
+                ? @linear-gradient(180deg, #000000B0 0%, #00000000 20%, #00000000 72%, #000000D8 100%)
+                : (root.custom-bg-photo-ready
+                    ? @linear-gradient(180deg, #000000C0 0%, #00000059 32%, #00000066 62%, #000000D8 100%)
+                    : @linear-gradient(180deg, #000000E0 0%, #00000080 35%, #00000099 65%, #000000F0 100%));
         }
         // Gesture surfaces: fill the empty Zen areas, block click-through to the hidden shell,
         // toggle controls on tap and seek ±5 s on double-tap (old FullscreenPlayer).
@@ -9099,6 +9151,26 @@ fullscreen => { root.enter-fullscreen(); }
                 width: 100%; height: 100%; text: @tr("+5");
                 color: #ffffff; font-family: "Poppins"; font-size: 18px; font-weight: 700;
                 horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        if root.video-active && root.video-caption != "" : Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - (root.zen-controls-visible ? 126px : 36px);
+            width: min(parent.width * 0.7, parent.width);
+            height: 34px;
+            border-radius: 4px;
+            background: #00000080;
+            Text {
+                width: 100%; height: 100%;
+                text: root.video-caption;
+                color: #ffffff;
+                font-family: "Poppins";
+                font-size: 18px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
             }
         }
         VerticalLayout {
@@ -11379,33 +11451,26 @@ fullscreen => { root.enter-fullscreen(); }
         }
     }
     }
-    // ---- Inline video surface geometry (Kotlin MediaPlayerViewWithSubtitle placement) ----
-    // The host places a native mpv child HWND over these logical client coordinates. Compact and
-    // maximized panels report their artwork frame; Zen fits 16:9 inside the area left free by the
-    // header/controls (native child windows always draw above Slint content).
-    property <length> zen-video-top: root.zen-controls-visible ? 68px : 0px;
-    property <length> zen-video-bottom: root.zen-controls-visible ? 118px : 0px;
-    property <length> zen-video-avail-h: max(0px, root.height - root.zen-video-top - root.zen-video-bottom);
-    property <length> zen-video-w: min(root.width, root.zen-video-avail-h * (16.0 / 9.0));
-    property <length> zen-video-h: root.zen-video-w * (9.0 / 16.0);
-    property <length> zen-video-x: (root.width - root.zen-video-w) / 2;
-    property <length> zen-video-y: root.zen-video-top + (root.zen-video-avail-h - root.zen-video-h) / 2;
+    // ---- Inline video slot geometry (Kotlin MediaPlayerViewWithSubtitle placement) ----
+    // The video frame is drawn inside the Slint tree itself (no native child HWND). Compact and
+    // maximized panels report their 16:9 artwork frame; Zen draws the frame full-window with
+    // `image-fit: contain` behind the overlaid controls. Exported for headless layout tests.
     out property <bool> video-surface-visible: root.video-active && (root.app-fullscreen
-        ? (!root.show-fullscreen-lyrics && root.zen-video-w >= 160px)
+        ? !root.show-fullscreen-lyrics
         : ((root.now-visible && root.now-maximized)
             ? np-max.video-surface-valid
             : (root.compact-panel ? np-compact.video-surface-valid : false)));
     out property <length> video-surface-x: root.app-fullscreen
-        ? root.zen-video-x
+        ? 0px
         : ((root.now-visible && root.now-maximized) ? np-max.video-surface-x : np-compact.video-surface-x);
     out property <length> video-surface-y: root.app-fullscreen
-        ? root.zen-video-y
+        ? 0px
         : ((root.now-visible && root.now-maximized) ? np-max.video-surface-y : np-compact.video-surface-y);
     out property <length> video-surface-w: root.app-fullscreen
-        ? root.zen-video-w
+        ? root.width
         : ((root.now-visible && root.now-maximized) ? np-max.video-surface-w : np-compact.video-surface-w);
     out property <length> video-surface-h: root.app-fullscreen
-        ? root.zen-video-h
+        ? root.height
         : ((root.now-visible && root.now-maximized) ? np-max.video-surface-h : np-compact.video-surface-h);
 }
 

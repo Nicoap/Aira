@@ -49,7 +49,6 @@ use aira_core::{
     CardKind, Catalog, HomeFeed, LikeStatus, ResolvedMedia, SongInfo, Store, Track,
 };
 use aira_player::MpvPlayer;
-use video_surface::VideoRect;
 use aira_ui::{
     island_bottom_edge_path, island_silhouette_path, AccountItem, AppWindow, CardItem, CheckOption,
     GenreChip, HomeRowItem, IslandWindow,
@@ -1083,9 +1082,8 @@ fn main() -> anyhow::Result<()> {
         download_cancels: HashMap::new(),
         player_video_mode: false,
         player_video_embedded: false,
-        video_surface: None,
-        video_surface_parent: 0,
         video_subtitle_line: String::new(),
+        video_frame_live: false,
         stalled_since: None,
         sleep_deadline: None,
         sleep_end_of_track: false,
@@ -1290,16 +1288,31 @@ fn main() -> anyhow::Result<()> {
         st.island_wave_timer = Some(island_wave_timer);
     }
 
+    // Pull decoded video frames into Slint at ~60 Hz polling (mpv signals new frames at video
+    // fps, capped by the render API; Kotlin's VlcVideoFrameSurface also caps near 30 fps).
+    let video_timer = slint::Timer::default();
+    {
+        let state_timer = state.clone();
+        let ui_weak = ui.as_weak();
+        video_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let mut st = state_timer.borrow_mut();
+                    st.sync_video_surface(&ui);
+                }
+            },
+        );
+    }
+
     if !startup_silent {
         ui.show()?;
     }
     {
-        let mut st = state.borrow_mut();
+        let st = state.borrow_mut();
         // Main window must behave like a normal window; never inherit topmost styling.
         st.ensure_main_window_normal(&ui);
-        if !startup_silent {
-            let _ = st.ensure_video_host(&ui);
-        }
     }
     {
         let scale = ui.window().scale_factor().max(1.0);
@@ -5451,14 +5464,13 @@ struct AppState {
     downloading: HashSet<String>,
     download_cancels: HashMap<String, Arc<AtomicBool>>,
     player_video_mode: bool,
-    /// True when the current video player renders into Aira's embedded child surface (not a
-    /// separate mpv window).
+    /// True when the current video player renders frames into Slint via libmpv's software
+    /// render API (`MpvPlayer::new_video_rendered`) instead of an audio-only player.
     player_video_embedded: bool,
-    /// Native child window hosting libmpv's embedded video output.
-    video_surface: Option<video_surface::VideoSurface>,
-    video_surface_parent: isize,
-    /// Last synced lyric line pushed to mpv's subtitle OSD over embedded video.
+    /// Last synced lyric line pushed as the video caption overlay in Slint.
     video_subtitle_line: String,
+    /// True when a video-frame image was uploaded and must be cleared when video ends.
+    video_frame_live: bool,
     stalled_since: Option<Instant>,
     sleep_deadline: Option<Instant>,
     sleep_end_of_track: bool,
@@ -5826,30 +5838,6 @@ fn main_window_native_visible(ui: &AppWindow) -> bool {
 }
 
 impl AppState {
-    /// Create (lazily, once the main native window exists) the child HWND that hosts libmpv's
-    /// embedded video output. Returns its handle for `MpvPlayer::new_video_embedded`.
-    fn ensure_video_host(&mut self, ui: &AppWindow) -> Option<isize> {
-        let parent = main_window_hwnd(ui)?;
-        if self.video_surface.is_none() || self.video_surface_parent != parent {
-            match video_surface::VideoSurface::create(parent) {
-                Ok(surface) => {
-                    eprintln!(
-                        "[video] embedded surface ready host=0x{:x} parent=0x{:x}",
-                        surface.hwnd(),
-                        parent
-                    );
-                    self.video_surface = Some(surface);
-                    self.video_surface_parent = parent;
-                }
-                Err(e) => {
-                    eprintln!("[video] embedded surface unavailable: {e}");
-                    return None;
-                }
-            }
-        }
-        self.video_surface.as_ref().map(|s| s.hwnd())
-    }
-
     /// Main window is a normal top-level window, never topmost (Island/tray popup are separate).
     fn ensure_main_window_normal(&self, ui: &AppWindow) {
         if let Some(hwnd) = main_window_hwnd(ui) {
@@ -5857,65 +5845,41 @@ impl AppState {
         }
     }
 
-    /// Keep the embedded mpv child window aligned with the active Now Playing/Zen video slot and
-    /// push the current synced lyric line as a subtitle over the video. Called every UI tick.
+    /// Pull newly decoded libmpv frames into the Slint `video-frame` image (Kotlin
+    /// `VlcVideoFrameSurface` parity: video is drawn by the UI canvas itself, so compact/
+    /// maximized 16:9 slots clip and round it, Zen overlays controls on top, and no native
+    /// child HWND can cover Slint content). Also publishes the synced lyric caption. Called
+    /// from the 16 ms video timer while video playback is active.
     fn sync_video_surface(&mut self, ui: &AppWindow) {
         let active = self.player_video_mode
             && self.player_video_embedded
             && self.player.is_some()
             && self.current_track.is_some();
-        let state_ok = if active {
-            self.player
-                .as_ref()
-                .map(|player| {
-                    let ps = player.state();
-                    let freshly_loading = self
-                        .loaded_at
-                        .map(|at| at.elapsed() < Duration::from_millis(2500))
-                        .unwrap_or(false);
-                    !ps.eof && (!ps.idle || ps.paused || freshly_loading)
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        // Only report video mode while a video stream is actually loaded/playing/paused, so a
-        // stopped/ended track returns to the artwork view immediately.
-        let mode = active && state_ok;
+        // Kotlin keeps the video slot active for the whole video-track playback (black until the
+        // first frame, last frame while paused/buffering). `player_video_mode` is cleared on stop/
+        // error/track change, so no per-tick mpv property polling is needed here.
+        let mode = active;
         if ui.get_video_mode() != mode {
             ui.set_video_mode(mode);
         }
         if !active {
-            if let Some(surface) = self.video_surface.as_mut() {
-                surface.apply(false, None);
+            if self.video_frame_live {
+                self.video_frame_live = false;
+                ui.set_video_frame(Image::default());
             }
-            self.video_subtitle_line.clear();
+            if !self.video_subtitle_line.is_empty() {
+                self.video_subtitle_line.clear();
+                ui.set_video_caption("".into());
+            }
             return;
         }
-        let visible = state_ok && ui.get_video_surface_visible();
-        if visible && self.video_surface.is_none() {
-            let _ = self.ensure_video_host(ui);
+        if let Some(player) = self.player.as_mut() {
+            if let Some(frame) = player.next_video_frame() {
+                ui.set_video_frame(video_surface::frame_to_image(&frame));
+                self.video_frame_live = true;
+            }
         }
-        let rect = if visible {
-            let scale = ui.window().scale_factor().max(1.0);
-            VideoRect::from_logical(
-                ui.get_video_surface_x(),
-                ui.get_video_surface_y(),
-                ui.get_video_surface_w(),
-                ui.get_video_surface_h(),
-                scale,
-            )
-        } else {
-            None
-        };
-        if let Some(surface) = self.video_surface.as_mut() {
-            surface.apply(visible && rect.is_some(), rect);
-        }
-        if !visible {
-            self.video_subtitle_line.clear();
-            return;
-        }
-        // Synced lyrics double as video subtitles, like Kotlin's MediaPlayerViewWithSubtitle.
+        // Synced lyrics double as video captions, like Kotlin's MediaPlayerViewWithSubtitle.
         let line = if self.lyrics_synced && self.lyrics_active >= 0 {
             self.lyrics_lines
                 .get(self.lyrics_active as usize)
@@ -5926,9 +5890,7 @@ impl AppState {
         };
         if line != self.video_subtitle_line {
             self.video_subtitle_line = line.clone();
-            if let Some(player) = &self.player {
-                let _ = player.show_subtitle(&line);
-            }
+            ui.set_video_caption(line.into());
         }
     }
 
@@ -6395,7 +6357,6 @@ impl AppState {
         set_main_window_native_visible(ui, true);
         ui.window().set_minimized(false);
         self.ensure_main_window_normal(ui);
-        let _ = self.ensure_video_host(ui);
         focus_main_window(ui);
         // Some Windows shells deactivate the foreground lock right after a tray click; retry on
         // the next UI tick if the first SetForegroundWindow was refused while hidden.
@@ -10676,6 +10637,16 @@ impl AppState {
                             (None, false)
                         };
                         let want_video_window = video_url.is_some();
+                        // A new stream invalidates the previous decoded frame/caption immediately,
+                        // even when the same rendered player instance is reused for the next track.
+                        if self.video_frame_live {
+                            self.video_frame_live = false;
+                            ui.set_video_frame(Image::default());
+                        }
+                        if !self.video_subtitle_line.is_empty() {
+                            self.video_subtitle_line.clear();
+                            ui.set_video_caption("".into());
+                        }
                         if self.player.is_none() || self.player_video_mode != want_video_window {
                             if let Some(p) = &self.player {
                                 let _ = p.stop();
@@ -10683,31 +10654,29 @@ impl AppState {
                             self.player = None;
                             self.player_video_embedded = false;
                             let created = if want_video_window {
-                                // Prefer embedding mpv inside Aira's own child surface, matching
-                                // Kotlin's inline video. Fall back to a separate window only if the
-                                // host handles are unavailable or libmpv rejects the wid attachment.
-                                let embed_hwnd = self.ensure_video_host(ui);
-                                match embed_hwnd {
-                                    Some(hwnd) => match MpvPlayer::new_video_embedded(hwnd) {
-                                        Ok(p) => {
-                                            self.player_video_embedded = true;
-                                            Ok(p)
-                                        }
-                                        Err(e) => {
-                                            eprintln!("[video] embedded mpv init failed ({e:#}); using separate video window");
-                                            MpvPlayer::new_video()
-                                        }
-                                    },
-                                    None => MpvPlayer::new_video(),
+                                // Software-rendered frames uploaded into Slint (Kotlin
+                                // VlcVideoFrameSurface parity): no native child HWND, so UI
+                                // clipping/z-order/controls behave normally. If libmpv lacks the
+                                // render API, keep audio playing instead of opening a detached window.
+                                match MpvPlayer::new_video_rendered() {
+                                    Ok(p) => {
+                                        self.player_video_embedded = true;
+                                        Ok(p)
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[video] software video renderer init failed ({e:#}); falling back to audio-only");
+                                        self.player_video_embedded = false;
+                                        MpvPlayer::new()
+                                    }
                                 }
                             } else {
                                 MpvPlayer::new()
                             };
                             match created {
                                 Ok(p) => {
-
                                     self.player = Some(p);
-                                    self.player_video_mode = want_video_window;
+                                    self.player_video_mode =
+                                        want_video_window && self.player_video_embedded;
                                     self.apply_playback_processing();
                                 }
                                 Err(e) => {
@@ -10726,11 +10695,15 @@ impl AppState {
                             None
                         };
                         let load_result = if let Some(player) = &self.player {
-                            if let Some(vu) = video_url.as_deref() {
-                                if video_muxed {
-                                    player.load(vu)
+                            if self.player_video_mode {
+                                if let Some(vu) = video_url.as_deref() {
+                                    if video_muxed {
+                                        player.load(vu)
+                                    } else {
+                                        player.load_with_audio(vu, Some(&media.audio_url))
+                                    }
                                 } else {
-                                    player.load_with_audio(vu, Some(&media.audio_url))
+                                    player.load(&media.audio_url)
                                 }
                             } else {
                                 player.load(&media.audio_url)
@@ -10739,7 +10712,7 @@ impl AppState {
                             return;
                         };
                         let mut load_result = load_result;
-                        if load_result.is_err() && want_video_window {
+                        if load_result.is_err() && self.player_video_mode {
                             if let Some(player) = &self.player {
                                 let _ = player.stop();
                             }
