@@ -14573,6 +14573,7 @@ mod tests {
             thumbnail: Some("https://example/one.jpg".into()),
             round: false,
             track: None,
+            playlist_id: None,
         };
         let mut card2 = card.clone();
         card2.key = "track:t2".into();
