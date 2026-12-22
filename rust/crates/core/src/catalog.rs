@@ -17,8 +17,8 @@ use rustypipe::param::{Country, Language, StreamFilter};
 
 pub use rustypipe::client::OauthDeviceCode;
 use crate::models::{
-    Card, CardKind, DetailPage, ExploreFeed, GenreItem, GenrePage, GenreSection, HomeFeed,
-    HomeSection, LikeStatus, LyricsData, MoreAlbumsPage, PlaylistPage, RemoteCollection,
+    Card, CardKind, DetailPage, ExploreFeed, ExploreShortcut, GenreItem, GenrePage, GenreSection,
+    HomeFeed, HomeSection, LikeStatus, LyricsData, MoreAlbumsPage, PlaylistPage, RemoteCollection,
     SearchResults, SearchSuggestion, Track,
 };
 use crate::ratings::{self, SessionScope};
@@ -42,6 +42,23 @@ const GENRES_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Music shelf cannot hold the whole screen hostage; already-successful sections
 /// are still returned as partial results.
 const SECTION_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Append a shelf unless it is empty or another shelf with the same normalized title was
+/// already merged (YouTube Music Home and Explore share several shelf names).
+fn append_unique_home_section(
+    sections: &mut Vec<HomeSection>,
+    seen_titles: &mut HashSet<String>,
+    section: HomeSection,
+) {
+    if section.cards.is_empty() {
+        return;
+    }
+    let key = section.title.trim().to_lowercase();
+    if !key.is_empty() && !seen_titles.insert(key) {
+        return;
+    }
+    sections.push(section);
+}
 
 #[derive(Clone)]
 struct CachedHome {
@@ -779,6 +796,12 @@ impl Catalog {
                     None,
                     false
                 )),
+                timed_section(self.fetch_web_browse(
+                    Some(crate::ytmusic_account::EXPLORE_BROWSE_ID),
+                    None,
+                    None,
+                    false
+                )),
                 charts_fut,
                 timed_section(q_albums.music_new_albums()),
                 timed_section(q_videos.music_new_videos())
@@ -787,7 +810,7 @@ impl Catalog {
 
         let (
             (personal_sections, personal_picks),
-            (raw_home_res, charts_res, albums_res, videos_res),
+            (raw_home_res, raw_explore_res, charts_res, albums_res, videos_res),
         ) = tokio::join!(personal_fut, public_fut);
 
         let mut errors: Vec<String> = Vec::new();
@@ -818,15 +841,10 @@ impl Catalog {
         let mut sections: Vec<HomeSection> = Vec::new();
         let mut seen_titles: HashSet<String> = HashSet::new();
         let mut push_section = |sections: &mut Vec<HomeSection>, section: HomeSection| {
-            if section.cards.is_empty() {
-                return;
-            }
-            let key = section.title.trim().to_lowercase();
-            if !key.is_empty() && !seen_titles.insert(key) {
-                return;
-            }
-            sections.push(section);
+            append_unique_home_section(sections, &mut seen_titles, section);
         };
+        let mut home_continuation: Option<String> = None;
+        let mut explore_shortcuts: Vec<ExploreShortcut> = Vec::new();
 
         // Raw YouTube Music Home shelves first (signed-in account mixes,
         // Quick picks, Listen again, moods, etc.; logged-out home shelves too).
@@ -836,7 +854,21 @@ impl Catalog {
                 quick_picks = parsed.quick_picks;
                 quick_title = parsed.quick_title;
             }
+            home_continuation = parsed
+                .continuation
+                .filter(|token| !token.trim().is_empty());
             for section in parsed.sections {
+                push_section(&mut sections, section);
+            }
+        }
+
+        // YouTube Music Explore (FEmusic_explore): category shortcuts and its shelves
+        // (New albums & singles, Trending, New music videos, ...) live directly in Home
+        // next to the personal shelves instead of behind a separate page.
+        if let Ok(value) = raw_explore_res {
+            let explore = crate::ytmusic_account::parse_explore(&value);
+            explore_shortcuts = explore.shortcuts;
+            for section in explore.sections {
                 push_section(&mut sections, section);
             }
         }
@@ -906,9 +938,43 @@ impl Catalog {
         let _ = home_limit;
         sections.truncate(30);
 
-        let feed = HomeFeed { quick_picks, quick_title, sections };
+        let feed = HomeFeed {
+            quick_picks,
+            quick_title,
+            sections,
+            explore_shortcuts,
+            continuation: home_continuation,
+        };
         self.store_home_cache(cache_key, &feed);
         Ok(feed)
+    }
+
+    /// Fetch the next page of YouTube Music Home shelves using the continuation token returned
+    /// with the first home page. Explore shelves are already embedded in the first page.
+    pub async fn home_continuation(&self, continuation: &str) -> Result<HomeFeed> {
+        let token = continuation.trim();
+        if token.is_empty() {
+            return Err(anyhow!("empty home continuation token"));
+        }
+        let value = self
+            .fetch_web_browse(
+                Some(crate::ytmusic_account::HOME_BROWSE_ID),
+                None,
+                Some(token),
+                false,
+            )
+            .await?;
+        let parsed = crate::ytmusic_account::parse_home(&value);
+        if parsed.quick_picks.is_empty() && parsed.sections.is_empty() {
+            return Err(anyhow!("YouTube Music returned no more Home shelves"));
+        }
+        Ok(HomeFeed {
+            quick_picks: parsed.quick_picks,
+            quick_title: parsed.quick_title,
+            sections: parsed.sections,
+            explore_shortcuts: Vec::new(),
+            continuation: parsed.continuation,
+        })
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Card>> {
@@ -3480,6 +3546,60 @@ mod tests {
         assert_eq!(parse_content_country("us"), Country::Us);
         assert_eq!(parse_content_country(""), Country::Vn);
         assert_eq!(parse_content_country("not-a-country"), Country::Vn);
+    }
+
+    #[test]
+    fn home_section_merge_keeps_explore_shelves_and_drops_duplicate_titles() {
+        let card = |id: &str| Card {
+            key: format!("track:{id}"),
+            kind: CardKind::Track,
+            id: id.to_string(),
+            title: id.to_string(),
+            subtitle: String::new(),
+            thumbnail: None,
+            round: false,
+            track: None,
+        };
+        let mut sections = Vec::new();
+        let mut seen = HashSet::new();
+        append_unique_home_section(
+            &mut sections,
+            &mut seen,
+            HomeSection {
+                title: "Quick picks".into(),
+                cards: vec![card("a")],
+            },
+        );
+        // Explore shelf with a new title is appended next to the YTM Home shelf.
+        append_unique_home_section(
+            &mut sections,
+            &mut seen,
+            HomeSection {
+                title: "Trending".into(),
+                cards: vec![card("b")],
+            },
+        );
+        // Same shelf title (case/whitespace-insensitive) from another source is skipped.
+        append_unique_home_section(
+            &mut sections,
+            &mut seen,
+            HomeSection {
+                title: " quick picks ".into(),
+                cards: vec![card("c")],
+            },
+        );
+        append_unique_home_section(
+            &mut sections,
+            &mut seen,
+            HomeSection {
+                title: "Empty".into(),
+                cards: Vec::new(),
+            },
+        );
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].title, "Quick picks");
+        assert_eq!(sections[1].title, "Trending");
+        assert_eq!(sections[1].cards[0].id, "b");
     }
 
     #[test]

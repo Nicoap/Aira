@@ -192,6 +192,8 @@ pub fn home_feed_from_parsed(parsed: ParsedHome) -> HomeFeed {
         quick_picks: parsed.quick_picks,
         quick_title: parsed.quick_title,
         sections: parsed.sections,
+        explore_shortcuts: Vec::new(),
+        continuation: parsed.continuation,
     }
 }
 
@@ -1096,6 +1098,18 @@ mod tests {
         );
         assert!(playlist.thumbnail.is_some());
         assert!(parsed.continuation.is_some());
+    }
+
+    #[test]
+    fn home_feed_keeps_home_continuation_token() {
+        let parsed = parse_home(&fixture(HOME_SIGNED_IN));
+        let feed = home_feed_from_parsed(parsed);
+        assert_eq!(feed.continuation.as_deref(), Some("HOME_CONT_TOKEN"));
+        assert!(feed.explore_shortcuts.is_empty());
+
+        let parsed = parse_home(&fixture(HOME_LOGGED_OUT));
+        let feed = home_feed_from_parsed(parsed);
+        assert!(feed.continuation.is_some());
     }
 
     #[test]

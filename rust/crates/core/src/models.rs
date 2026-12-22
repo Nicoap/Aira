@@ -298,6 +298,10 @@ pub struct HomeFeed {
     /// "Быстрый выбор", ...). Empty when the host should use its default label.
     pub quick_title: String,
     pub sections: Vec<HomeSection>,
+    /// Explore category tiles (New releases, Charts, Moods & genres, ...) embedded in Home.
+    pub explore_shortcuts: Vec<ExploreShortcut>,
+    /// Continuation token for the next page of Home shelves (`Load more`).
+    pub continuation: Option<String>,
 }
 
 /// Clickable category tile returned by the Explore feed (old `musicNavigationButtonRenderer`).

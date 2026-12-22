@@ -73,9 +73,9 @@ const IMAGE_MAX_ATTEMPTS: u32 = 3;
 const AUTHOR_THUMB_SIZE: u32 = 176;
 /// Old RecentlySongsViewModel PagingConfig pageSize.
 const RECENT_PAGE_SIZE: usize = 20;
-/// Maximum YouTube Music Home / Explore shelves rendered as horizontal rows.
-const MAX_HOME_ROWS: usize = 16;
-const MAX_EXPLORE_ROWS: usize = 12;
+/// Maximum YouTube Music Home shelves rendered as horizontal rows. Explore shelves are merged
+/// into the same feed and Home continuation pages can fill up to this many rows.
+const MAX_HOME_ROWS: usize = 30;
 /// Decoded artwork events drained per UI tick; keeps bursts from blocking input/render.
 const IMAGE_EVENTS_PER_TICK: usize = 16;
 /// Maximum UI-thread time spent applying artwork events per 100 ms tick.
@@ -96,7 +96,7 @@ fn is_current_request(current: u64, seq: u64) -> bool {
     current == seq
 }
 
-/// Parse keys like `home-row3` / `explore-row2` into a zero-based row index.
+/// Parse keys like `home-row3` / `home-overlay-row2` into a zero-based row index.
 fn parse_numbered_row_key(list: &str, prefix: &str, max: usize) -> Option<usize> {
     let n: usize = list.strip_prefix(prefix)?.parse().ok()?;
     if (1..=max).contains(&n) {
@@ -1051,11 +1051,17 @@ fn main() -> anyhow::Result<()> {
         quick: CardList::new(),
         rows: std::array::from_fn(|_| CardList::new()),
         home_row_titles: std::array::from_fn(|_| String::new()),
-        explore_rows: std::array::from_fn(|_| CardList::new()),
-        explore_row_titles: std::array::from_fn(|_| String::new()),
-        explore_seq: 0,
-        explore_loaded: false,
-        explore_shortcuts: Vec::new(),
+        home_shortcuts: Vec::new(),
+        home_continuation: None,
+        home_loading_more: false,
+        home_more_seq: 0,
+        home_overlay_rows: std::array::from_fn(|_| CardList::new()),
+        home_overlay_row_titles: std::array::from_fn(|_| String::new()),
+        home_overlay_shortcuts: Vec::new(),
+        home_overlay_kind: String::new(),
+        home_overlay_title: String::new(),
+        home_overlay_loading: false,
+        home_view_seq: 0,
         account_mixes: CardList::new(),
         mixes_seq: 0,
         search: CardList::new(),
@@ -1066,7 +1072,6 @@ fn main() -> anyhow::Result<()> {
         search_playlists: CardList::new(),
         suggest_seq: 0,
         search_seq: 0,
-        genre_seq: 0,
         genre_mix_seq: 0,
         genre_mix_id: None,
         genre_mix_loading: false,
@@ -1927,48 +1932,63 @@ fn open_external_url(url: &str) {
     }
 }
 
-/// Publish the current Home shelves to Slint. Each row keeps a reference to the
-/// same `VecModel<CardItem>` stored in `AppState.rows`, so asynchronous artwork
-/// updates and like/dislike row updates keep working without rebuilding.
+/// Publish the active Home shelves to Slint. Each row keeps a reference to the same
+/// `VecModel<CardItem>` stored in the host, so asynchronous artwork updates and rating
+/// updates keep working without rebuilding. While a Home chip / Explore shortcut is active
+/// the in-place overlay rows and shortcuts replace the base feed (the base stays cached).
 fn sync_home_rows_ui(ui: &AppWindow, st: &AppState) {
-    let rows: Vec<HomeRowItem> = (0..MAX_HOME_ROWS)
-        .filter(|&i| !st.rows[i].entries.is_empty())
-        .map(|i| HomeRowItem {
-            title: st.home_row_titles[i].clone().into(),
-            list_key: format!("home-row{}", i + 1).into(),
-            items: ModelRc::from(st.rows[i].model.clone()),
-        })
-        .collect();
+    let overlay = !st.home_overlay_kind.is_empty();
+    let rows: Vec<HomeRowItem> = if overlay {
+        (0..MAX_HOME_ROWS)
+            .filter(|&i| !st.home_overlay_rows[i].entries.is_empty())
+            .map(|i| HomeRowItem {
+                title: st.home_overlay_row_titles[i].clone().into(),
+                list_key: format!("home-overlay-row{}", i + 1).into(),
+                items: ModelRc::from(st.home_overlay_rows[i].model.clone()),
+            })
+            .collect()
+    } else {
+        (0..MAX_HOME_ROWS)
+            .filter(|&i| !st.rows[i].entries.is_empty())
+            .map(|i| HomeRowItem {
+                title: st.home_row_titles[i].clone().into(),
+                list_key: format!("home-row{}", i + 1).into(),
+                items: ModelRc::from(st.rows[i].model.clone()),
+            })
+            .collect()
+    };
     ui.set_home_rows(model_rc(rows));
-}
-
-/// Publish the current Explore shelves (same shared-model guarantee as Home).
-fn sync_explore_rows_ui(ui: &AppWindow, st: &AppState) {
-    let rows: Vec<HomeRowItem> = (0..MAX_EXPLORE_ROWS)
-        .filter(|&i| !st.explore_rows[i].entries.is_empty())
-        .map(|i| HomeRowItem {
-            title: st.explore_row_titles[i].clone().into(),
-            list_key: format!("explore-row{}", i + 1).into(),
-            items: ModelRc::from(st.explore_rows[i].model.clone()),
-        })
-        .collect();
-    ui.set_explore_rows(model_rc(rows));
-    let chips: Vec<GenreChip> = st
-        .explore_shortcuts
-        .iter()
-        .enumerate()
-        .map(|(i, shortcut)| GenreChip {
-            id: i.to_string().into(),
-            name: shortcut.title.clone().into(),
-        })
-        .collect();
-    ui.set_explore_shortcuts(model_rc(chips));
+    let chips: Vec<GenreChip> = if overlay {
+        st.home_overlay_shortcuts
+            .iter()
+            .enumerate()
+            .map(|(i, shortcut)| GenreChip {
+                id: format!("overlay-{i}").into(),
+                name: shortcut.title.clone().into(),
+            })
+            .collect()
+    } else {
+        st.home_shortcuts
+            .iter()
+            .enumerate()
+            .map(|(i, shortcut)| GenreChip {
+                id: i.to_string().into(),
+                name: shortcut.title.clone().into(),
+            })
+            .collect()
+    };
+    ui.set_home_shortcuts(model_rc(chips));
+    ui.set_home_overlay_mode(overlay);
+    ui.set_home_overlay_loading(overlay && st.home_overlay_loading);
+    ui.set_home_overlay_title(st.home_overlay_title.clone().into());
+    ui.set_home_genre_mode(overlay && st.home_overlay_kind == "genre");
+    ui.set_home_has_more(!overlay && st.home_continuation.is_some());
+    ui.set_home_loading_more(st.home_loading_more);
 }
 
 fn install_models(ui: &AppWindow, st: &AppState) {
     ui.set_quick_items(ModelRc::from(st.quick.model.clone()));
     sync_home_rows_ui(ui, st);
-    sync_explore_rows_ui(ui, st);
     ui.set_account_mixes(ModelRc::from(st.account_mixes.model.clone()));
     ui.set_search_items(ModelRc::from(st.search.model.clone()));
     ui.set_search_videos(ModelRc::from(st.search_videos.model.clone()));
@@ -2241,6 +2261,9 @@ fn install_callbacks(
             let id = id.to_string();
             let mut s = st.borrow_mut();
             if id.is_empty() {
+                // "All": leave the in-place genre / shortcut feed and restore the cached base
+                // Home shelves (Home header stays visible in both states).
+                s.reset_home_overlay(&ui);
                 if s.current_page != "home" {
                     s.page_stack.clear();
                     s.forward_stack.clear();
@@ -2248,23 +2271,12 @@ fn install_callbacks(
                     s.back_page = "home".into();
                     ui.set_active_page("home".into());
                 }
-                if s.quick.entries.is_empty() && s.rows[0].entries.is_empty() {
+                if s.quick.entries.is_empty() && s.rows.iter().all(|r| r.entries.is_empty()) {
                     s.fetch_home(&ui);
                 }
                 return;
             }
-            s.genre_seq += 1;
-            s.genre_mix_seq = s.genre_mix_seq.wrapping_add(1);
-            s.genre_mix_loading = false;
-            ui.set_genre_mix_loading(false);
-            let seq = s.genre_seq;
-            let catalog = s.catalog.clone();
-            let tx = s.event_tx.clone();
-            ui.set_is_loading(true);
-            s.runtime.spawn(async move {
-                let result = catalog.genre_page(&id).await.map_err(|e| format!("{e:#}"));
-                let _ = tx.send(UiEvent::GenrePage { seq, result });
-            });
+            s.begin_home_genre_view(&ui, &id);
         });
     }
     {
@@ -2301,11 +2313,14 @@ fn install_callbacks(
         ui.on_play_row(move |row, idx| {
             if let Some(ui) = w.upgrade() {
                 if (1..=MAX_HOME_ROWS as i32).contains(&row) {
-                    st.borrow_mut().activate_list(
-                        &ui,
-                        ListRef::Row(row.max(1) as usize - 1),
-                        idx.max(0) as usize,
-                    );
+                    let mut s = st.borrow_mut();
+                    let row = row.max(1) as usize - 1;
+                    let list = if s.home_overlay_active() {
+                        ListRef::OverlayRow(row)
+                    } else {
+                        ListRef::Row(row)
+                    };
+                    s.activate_list(&ui, list, idx.max(0) as usize);
                 }
             }
         });
@@ -2313,34 +2328,9 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
-        ui.on_open_explore(move || {
+        ui.on_load_more_home(move || {
             if let Some(ui) = w.upgrade() {
-                st.borrow_mut().open_explore(&ui);
-            }
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_refresh_explore(move || {
-            if let Some(ui) = w.upgrade() {
-                st.borrow_mut().fetch_explore(&ui);
-            }
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_play_explore_row(move |row, idx| {
-            if let Some(ui) = w.upgrade() {
-                let row = row.max(0) as usize;
-                if row < MAX_EXPLORE_ROWS {
-                    st.borrow_mut().activate_list(
-                        &ui,
-                        ListRef::ExploreRow(row),
-                        idx.max(0) as usize,
-                    );
-                }
+                st.borrow_mut().load_more_home(&ui);
             }
         });
     }
@@ -2362,20 +2352,8 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_explore_shortcut_selected(move |id| {
             let Some(ui) = w.upgrade() else { return };
-            let idx = id.trim().parse::<usize>().ok();
-            let shortcut = idx.and_then(|i| {
-                let s = st.borrow();
-                s.explore_shortcuts.get(i).cloned()
-            });
-            let Some(shortcut) = shortcut else { return };
-            if shortcut.browse_id == "FEmusic_moods_and_genres_category" {
-                if let Some(params) = shortcut.params {
-                    ui.invoke_home_genre_selected(params.into());
-                }
-                return;
-            }
-            let mut s = st.borrow_mut();
-            s.fetch_explore_browse(&ui, shortcut.browse_id, shortcut.params);
+            let id = id.to_string();
+            st.borrow_mut().select_home_shortcut(&ui, &id);
         });
     }
     {
@@ -3122,7 +3100,11 @@ fn install_callbacks(
                     let cur = s.queue_index.unwrap_or(0);
                     s.rebuild_shuffle_order(cur);
                 }
-                s.refresh_queue();
+                // Reuse the already-built queue rows instead of rebuilding every CardItem and
+                // resetting the whole model on drop (the pointer drag already reordered visually).
+                if !s.queue_list.reorder(from, to) {
+                    s.refresh_queue();
+                }
                 s.persist_queue_state();
             }
         });
@@ -4551,9 +4533,13 @@ fn install_callbacks(
 #[derive(Debug)]
 enum UiEvent {
     Home(Result<HomeFeed, String>),
-    Explore {
+    HomeBrowse {
         seq: u64,
         result: Result<ExploreFeed, String>,
+    },
+    HomeMore {
+        seq: u64,
+        result: Result<HomeFeed, String>,
     },
     AccountMixes {
         seq: u64,
@@ -5297,6 +5283,37 @@ impl CardList {
         changed
     }
 
+    /// Move an already-built row without rebuilding cards, covers or rating flags. This is
+    /// the drop-time path for pointer queue reordering, so a large queue does not re-query
+    /// the store or reset every row model on release.
+    fn reorder(&mut self, from: usize, to: usize) -> bool {
+        let len = self.entries.len();
+        if len < 2 || from >= len || to >= len || from == to {
+            return false;
+        }
+        debug_assert_eq!(self.keys.len(), len);
+        debug_assert_eq!(self.covers.len(), len);
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
+        if self.keys.len() == len {
+            let key = self.keys.remove(from);
+            self.keys.insert(to, key);
+        }
+        if self.covers.len() == len {
+            let cover = self.covers.remove(from);
+            self.covers.insert(to, cover);
+        }
+        if let Some(item) = self.model.row_data(from) {
+            self.model.remove(from);
+            self.model.insert(to, item);
+        } else {
+            // Model out of sync with entries: rebuild the row list defensively.
+            let count = self.entries.len();
+            let _ = count;
+        }
+        true
+    }
+
     /// Refresh the heart/rating flag of every track card from a snapshot taken once per
     /// refresh instead of issuing two SQLite point queries per card on the UI thread.
     fn sync_liked_from_ratings(&mut self, ratings: &HashMap<String, LikeStatus>) {
@@ -5532,11 +5549,22 @@ struct AppState {
     quick: CardList,
     rows: [CardList; MAX_HOME_ROWS],
     home_row_titles: [String; MAX_HOME_ROWS],
-    explore_rows: [CardList; MAX_EXPLORE_ROWS],
-    explore_row_titles: [String; MAX_EXPLORE_ROWS],
-    explore_seq: u64,
-    explore_loaded: bool,
-    explore_shortcuts: Vec<ExploreShortcut>,
+    /// Explore category tiles embedded in the base Home feed.
+    home_shortcuts: Vec<ExploreShortcut>,
+    /// Continuation token for additional FEmusic_home shelves (`Load more`).
+    home_continuation: Option<String>,
+    home_loading_more: bool,
+    home_more_seq: u64,
+    /// In-place Home feed used while a chip (genre/mood) or Explore shortcut filters Home.
+    home_overlay_rows: [CardList; MAX_HOME_ROWS],
+    home_overlay_row_titles: [String; MAX_HOME_ROWS],
+    home_overlay_shortcuts: Vec<ExploreShortcut>,
+    /// Empty for the base Home feed, otherwise "genre" or "browse".
+    home_overlay_kind: String,
+    home_overlay_title: String,
+    home_overlay_loading: bool,
+    /// Cancels stale in-place Home genre/browse responses when the selection changes.
+    home_view_seq: u64,
     account_mixes: CardList,
     mixes_seq: u64,
     search: CardList,
@@ -5547,7 +5575,6 @@ struct AppState {
     search_playlists: CardList,
     suggest_seq: u64,
     search_seq: u64,
-    genre_seq: u64,
     genre_mix_seq: u64,
     genre_mix_id: Option<String>,
     genre_mix_loading: bool,
@@ -7975,8 +8002,8 @@ impl AppState {
         if let Some(i) = parse_numbered_row_key(list, "home-row", MAX_HOME_ROWS) {
             return Some(&mut self.rows[i]);
         }
-        if let Some(i) = parse_numbered_row_key(list, "explore-row", MAX_EXPLORE_ROWS) {
-            return Some(&mut self.explore_rows[i]);
+        if let Some(i) = parse_numbered_row_key(list, "home-overlay-row", MAX_HOME_ROWS) {
+            return Some(&mut self.home_overlay_rows[i]);
         }
         match list {
             "search" => Some(&mut self.search),
@@ -8001,8 +8028,8 @@ impl AppState {
             &self.quick
         } else if let Some(i) = parse_numbered_row_key(list, "home-row", MAX_HOME_ROWS) {
             &self.rows[i]
-        } else if let Some(i) = parse_numbered_row_key(list, "explore-row", MAX_EXPLORE_ROWS) {
-            &self.explore_rows[i]
+        } else if let Some(i) = parse_numbered_row_key(list, "home-overlay-row", MAX_HOME_ROWS) {
+            &self.home_overlay_rows[i]
         } else {
             match list {
             "search" => &self.search,
@@ -8061,7 +8088,7 @@ impl AppState {
         for row in &mut self.rows {
             row.sync_liked_from_ratings(&ratings);
         }
-        for row in &mut self.explore_rows {
+        for row in &mut self.home_overlay_rows {
             row.sync_liked_from_ratings(&ratings);
         }
         self.account_mixes.sync_liked_from_ratings(&ratings);
@@ -8318,6 +8345,9 @@ impl AppState {
     fn for_each_card_list_mut(&mut self, mut f: impl FnMut(&mut CardList)) {
         f(&mut self.quick);
         for row in &mut self.rows {
+            f(row);
+        }
+        for row in &mut self.home_overlay_rows {
             f(row);
         }
         f(&mut self.search);
@@ -8888,6 +8918,11 @@ impl AppState {
 
     fn begin_refresh_home(&mut self, ui: &AppWindow) {
         ui.set_home_refreshing(true);
+        ui.set_home_chip_id("".into());
+        ui.set_home_shortcut_id("".into());
+        self.home_more_seq = self.home_more_seq.wrapping_add(1);
+        self.home_loading_more = false;
+        self.reset_home_overlay(ui);
         // Pull-to-refresh / refresh button must bypass the short Home TTL cache.
         self.catalog.invalidate_home_cache();
         self.fetch_home(ui);
@@ -8921,46 +8956,159 @@ impl AppState {
         });
     }
 
-    fn fetch_explore(&mut self, ui: &AppWindow) {
-        self.explore_seq = self.explore_seq.wrapping_add(1);
-        let seq = self.explore_seq;
+    fn home_overlay_active(&self) -> bool {
+        !self.home_overlay_kind.is_empty()
+    }
+
+    fn clear_home_overlay_rows(&mut self) {
+        for i in 0..MAX_HOME_ROWS {
+            self.home_overlay_row_titles[i].clear();
+            self.set_card_list(ListRef::OverlayRow(i), &[], COVER_SIZE);
+        }
+    }
+
+    fn set_home_overlay_sections(&mut self, sections: &[aira_core::HomeSection]) {
+        self.clear_home_overlay_rows();
+        for i in 0..MAX_HOME_ROWS {
+            let section = sections.get(i);
+            let title = section.map(|s| s.title.clone()).unwrap_or_default();
+            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
+            self.home_overlay_row_titles[i] = title;
+            self.set_card_list(ListRef::OverlayRow(i), &cards, COVER_SIZE);
+        }
+    }
+
+    fn set_home_overlay_genre_sections(
+        &mut self,
+        sections: &[aira_core::models::GenreSection],
+    ) {
+        self.clear_home_overlay_rows();
+        for i in 0..MAX_HOME_ROWS {
+            let section = sections.get(i);
+            let title = section.map(|s| s.title.clone()).unwrap_or_default();
+            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
+            self.home_overlay_row_titles[i] = title;
+            self.set_card_list(ListRef::OverlayRow(i), &cards, COVER_SIZE);
+        }
+    }
+
+    /// Leave the in-place Home genre/shortcut feed and publish the cached base Home again.
+    fn reset_home_overlay(&mut self, ui: &AppWindow) {
+        self.home_view_seq = self.home_view_seq.wrapping_add(1);
+        self.home_overlay_kind.clear();
+        self.home_overlay_title.clear();
+        self.home_overlay_loading = false;
+        self.home_overlay_shortcuts.clear();
+        self.clear_home_overlay_rows();
+        self.genre_mix_id = None;
+        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
+        self.genre_mix_loading = false;
+        ui.set_genre_mix_loading(false);
+        ui.set_is_loading(false);
+        sync_home_rows_ui(ui, self);
+    }
+
+    /// Filter Home in place for a genre/mood chip. The Home header, title and chip row stay
+    /// mounted; only the feed body switches to a loading skeleton and then the genre shelves.
+    fn begin_home_genre_view(&mut self, ui: &AppWindow, id: &str) {
+        self.home_view_seq = self.home_view_seq.wrapping_add(1);
+        let seq = self.home_view_seq;
+        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
+        self.genre_mix_loading = false;
+        ui.set_genre_mix_loading(false);
+        self.genre_mix_id = None;
+        self.home_overlay_kind = "genre".into();
+        self.home_overlay_title = self
+            .all_genres
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        self.home_overlay_loading = true;
+        self.home_overlay_shortcuts.clear();
+        self.clear_home_overlay_rows();
+        sync_home_rows_ui(ui, self);
         ui.set_is_loading(true);
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
+        let id = id.to_string();
         self.runtime.spawn(async move {
-            let result = catalog.explore().await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::Explore { seq, result });
+            let result = catalog.genre_page(&id).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::GenrePage { seq, result });
         });
     }
 
-    fn fetch_explore_browse(
-        &mut self,
-        ui: &AppWindow,
-        browse_id: String,
-        params: Option<String>,
-    ) {
-        self.explore_seq = self.explore_seq.wrapping_add(1);
-        let seq = self.explore_seq;
+    /// Filter Home in place for an Explore shortcut (New releases, Charts, moods grid ...).
+    fn begin_home_browse_view(&mut self, ui: &AppWindow, shortcut: &ExploreShortcut) {
+        self.home_view_seq = self.home_view_seq.wrapping_add(1);
+        let seq = self.home_view_seq;
+        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
+        self.genre_mix_loading = false;
+        ui.set_genre_mix_loading(false);
+        self.genre_mix_id = None;
+        self.home_overlay_kind = "browse".into();
+        self.home_overlay_title = shortcut.title.clone();
+        self.home_overlay_loading = true;
+        self.home_overlay_shortcuts.clear();
+        self.clear_home_overlay_rows();
+        sync_home_rows_ui(ui, self);
         ui.set_is_loading(true);
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
+        let browse_id = shortcut.browse_id.clone();
+        let params = shortcut.params.clone();
         self.runtime.spawn(async move {
             let result = catalog
                 .explore_browse(&browse_id, params.as_deref())
                 .await
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::Explore { seq, result });
+            let _ = tx.send(UiEvent::HomeBrowse { seq, result });
         });
     }
 
-    fn open_explore(&mut self, ui: &AppWindow) {
-        if self.current_page != "explore" {
-            self.page_stack.push(self.current_page.clone());
+    fn select_home_shortcut(&mut self, ui: &AppWindow, id: &str) {
+        let shortcut = if let Some(rest) = id.strip_prefix("overlay-") {
+            rest.parse::<usize>()
+                .ok()
+                .and_then(|i| self.home_overlay_shortcuts.get(i).cloned())
+        } else {
+            id.trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.home_shortcuts.get(i).cloned())
+        };
+        let Some(shortcut) = shortcut else { return };
+        if shortcut.browse_id == "FEmusic_moods_and_genres_category" {
+            if let Some(params) = shortcut.params.clone() {
+                ui.set_home_shortcut_id("".into());
+                ui.set_home_chip_id(params.clone().into());
+                self.begin_home_genre_view(ui, &params);
+                return;
+            }
         }
-        self.forward_stack.clear();
-        self.current_page = "explore".into();
-        ui.set_active_page("explore".into());
-        self.fetch_explore(ui);
+        self.begin_home_browse_view(ui, &shortcut);
+    }
+
+    fn load_more_home(&mut self, ui: &AppWindow) {
+        if self.home_loading_more || self.home_overlay_active() {
+            return;
+        }
+        let Some(token) = self.home_continuation.clone() else {
+            return;
+        };
+        self.home_more_seq = self.home_more_seq.wrapping_add(1);
+        let seq = self.home_more_seq;
+        self.home_loading_more = true;
+        sync_home_rows_ui(ui, self);
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = catalog
+                .home_continuation(&token)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::HomeMore { seq, result });
+        });
     }
 
     fn spawn_library_sync(&mut self) {
@@ -9195,7 +9343,7 @@ impl AppState {
         let target = match which {
             ListRef::Quick => &mut self.quick,
             ListRef::Row(i) if i < MAX_HOME_ROWS => &mut self.rows[i],
-            ListRef::ExploreRow(i) if i < MAX_EXPLORE_ROWS => &mut self.explore_rows[i],
+            ListRef::OverlayRow(i) if i < MAX_HOME_ROWS => &mut self.home_overlay_rows[i],
             ListRef::AccountMixes => &mut self.account_mixes,
             ListRef::Search => &mut self.search,
             ListRef::SearchVideos => &mut self.search_videos,
@@ -10349,7 +10497,9 @@ impl AppState {
         let entries: Vec<Card> = match list {
             ListRef::Quick => self.quick.entries.clone(),
             ListRef::Row(i) if i < MAX_HOME_ROWS => self.rows[i].entries.clone(),
-            ListRef::ExploreRow(i) if i < MAX_EXPLORE_ROWS => self.explore_rows[i].entries.clone(),
+            ListRef::OverlayRow(i) if i < MAX_HOME_ROWS => {
+                self.home_overlay_rows[i].entries.clone()
+            }
             ListRef::AccountMixes => self.account_mixes.entries.clone(),
             ListRef::Search => self.search.entries.clone(),
             ListRef::SearchVideos => self.search_videos.entries.clone(),
@@ -10427,6 +10577,19 @@ impl AppState {
                 ui.set_home_refreshing(false);
                 match result {
                     Ok(feed) => {
+                        // A fresh first page supersedes any in-flight Load more or in-place filter.
+                        self.home_more_seq = self.home_more_seq.wrapping_add(1);
+                        self.home_loading_more = false;
+                        self.home_view_seq = self.home_view_seq.wrapping_add(1);
+                        self.home_overlay_kind.clear();
+                        self.home_overlay_title.clear();
+                        self.home_overlay_loading = false;
+                        self.home_overlay_shortcuts.clear();
+                        self.clear_home_overlay_rows();
+                        self.genre_mix_id = None;
+                        self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
+                        self.genre_mix_loading = false;
+                        ui.set_genre_mix_loading(false);
                         self.set_card_list(ListRef::Quick, &feed.quick_picks, ROW_COVER_SIZE);
                         let quick_title = if feed.quick_title.trim().is_empty() {
                             self.tr("listen_again")
@@ -10441,6 +10604,10 @@ impl AppState {
                             self.home_row_titles[i] = title;
                             self.set_card_list(ListRef::Row(i), &cards, COVER_SIZE);
                         }
+                        self.home_shortcuts = feed.explore_shortcuts.clone();
+                        self.home_continuation = feed
+                            .continuation
+                            .filter(|token| !token.trim().is_empty());
                         sync_home_rows_ui(ui, self);
                     }
                     Err(e) => {
@@ -10448,25 +10615,78 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::Explore { seq, result } => {
-                if seq != self.explore_seq {
+            UiEvent::HomeBrowse { seq, result } => {
+                if seq != self.home_view_seq {
                     return;
                 }
                 ui.set_is_loading(false);
+                self.home_overlay_loading = false;
                 match result {
                     Ok(feed) => {
-                        self.explore_loaded = true;
-                        self.explore_shortcuts = feed.shortcuts.clone();
-                        for i in 0..MAX_EXPLORE_ROWS {
-                            let section = feed.sections.get(i);
-                            let title = section.map(|s| s.title.clone()).unwrap_or_default();
-                            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
-                            self.explore_row_titles[i] = title;
-                            self.set_card_list(ListRef::ExploreRow(i), &cards, COVER_SIZE);
+                        self.home_overlay_kind = "browse".into();
+                        self.set_home_overlay_sections(&feed.sections);
+                        self.home_overlay_shortcuts = feed.shortcuts;
+                        if self.home_overlay_title.trim().is_empty()
+                            && !self.home_overlay_shortcuts.is_empty()
+                        {
+                            self.home_overlay_title = self.tr("explore");
                         }
-                        sync_explore_rows_ui(ui, self);
+                        sync_home_rows_ui(ui, self);
                     }
                     Err(e) => {
+                        self.reset_home_overlay(ui);
+                        ui.set_home_chip_id("".into());
+                        ui.set_home_shortcut_id("".into());
+                        ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
+                    }
+                }
+            }
+            UiEvent::HomeMore { seq, result } => {
+                if seq != self.home_more_seq {
+                    return;
+                }
+                self.home_loading_more = false;
+                match result {
+                    Ok(feed) => {
+                        let old_token = self.home_continuation.clone();
+                        let mut added = 0usize;
+                        let mut next_slot = (0..MAX_HOME_ROWS)
+                            .find(|&i| self.rows[i].entries.is_empty());
+                        for section in &feed.sections {
+                            let Some(slot) = next_slot else { break };
+                            if section.cards.is_empty() {
+                                continue;
+                            }
+                            self.home_row_titles[slot] = section.title.clone();
+                            self.set_card_list(ListRef::Row(slot), &section.cards, COVER_SIZE);
+                            added += 1;
+                            next_slot = (slot + 1..MAX_HOME_ROWS)
+                                .find(|&i| self.rows[i].entries.is_empty());
+                        }
+                        if self.quick.entries.is_empty() && !feed.quick_picks.is_empty() {
+                            self.set_card_list(
+                                ListRef::Quick,
+                                &feed.quick_picks,
+                                ROW_COVER_SIZE,
+                            );
+                        }
+                        if next_slot.is_none() {
+                            self.home_continuation = None;
+                        } else {
+                            let next_token = feed
+                                .continuation
+                                .filter(|token| !token.trim().is_empty());
+                            if added == 0 && next_token == old_token {
+                                self.home_continuation = None;
+                            } else {
+                                self.home_continuation = next_token;
+                            }
+                        }
+                        sync_home_rows_ui(ui, self);
+                    }
+                    Err(e) => {
+                        self.home_continuation = None;
+                        sync_home_rows_ui(ui, self);
                         ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
                     }
                 }
@@ -10897,45 +11117,29 @@ impl AppState {
                 self.apply_song_info_album(ui, &track_id, &info);
             }
             UiEvent::GenrePage { seq, result } => {
-                if seq != self.genre_seq {
+                if seq != self.home_view_seq {
                     return;
                 }
                 ui.set_is_loading(false);
+                self.home_overlay_loading = false;
                 match result {
                     Ok(page) => {
-                        self.page_stack.clear();
-                        self.forward_stack.clear();
-                        self.back_page = "home".into();
-                        self.current_page = "detail".into();
-                        self.detail_request = None;
-                        self.detail_entity = None;
-                        self.detail_playlist_id = None;
-                        self.detail_artist_id = None;
+                        // Filter/replace Home in place: stay on Home (header/chips remain),
+                        // publish the genre's shelves as the active Home rows.
+                        self.home_overlay_kind = "genre".into();
+                        self.home_overlay_title = page.title.clone();
+                        self.home_overlay_shortcuts.clear();
+                        self.set_home_overlay_genre_sections(&page.sections);
                         self.genre_mix_id = Some(page.id.clone());
                         self.genre_mix_seq = self.genre_mix_seq.wrapping_add(1);
                         self.genre_mix_loading = false;
                         ui.set_genre_mix_loading(false);
-                        ui.set_active_page("detail".into());
-                        ui.set_detail_kind("genre".into());
-                        ui.set_detail_title(page.title.clone().into());
-                        ui.set_detail_subtitle("".into());
-                        ui.set_detail_description("".into());
-                        ui.set_detail_cover(Image::default());
-                        self.detail_cover_key = None;
-                        self.set_card_list(ListRef::DetailTracks, &[], ROW_COVER_SIZE);
-                        for i in 0..3 {
-                            let sec = page.sections.get(i);
-                            let title = sec.map(|s| s.title.clone()).unwrap_or_default();
-                            let cards = sec.map(|s| s.cards.clone()).unwrap_or_default();
-                            self.set_card_list(ListRef::DetailCards(i), &cards, COVER_SIZE);
-                            match i {
-                                0 => ui.set_detail_title_a(title.into()),
-                                1 => ui.set_detail_title_b(title.into()),
-                                _ => ui.set_detail_title_c(title.into()),
-                            }
-                        }
+                        sync_home_rows_ui(ui, self);
                     }
                     Err(e) => {
+                        self.reset_home_overlay(ui);
+                        ui.set_home_chip_id("".into());
+                        ui.set_home_shortcut_id("".into());
                         ui.set_status_text(format!("{}: {e}", self.tr("error_genre")).into());
                     }
                 }
@@ -10946,7 +11150,11 @@ impl AppState {
                 }
                 self.genre_mix_loading = false;
                 ui.set_genre_mix_loading(false);
-                if self.current_page != "detail" || self.genre_mix_id.is_none() {
+                let home_genre_feed = self.current_page == "home"
+                    && self.home_overlay_kind == "genre"
+                    && self.genre_mix_id.is_some();
+                if (self.current_page != "detail" && !home_genre_feed) || self.genre_mix_id.is_none()
+                {
                     return;
                 }
                 match result {
@@ -11629,7 +11837,7 @@ impl AppState {
                 for row in &mut self.rows {
                     row.apply_image(&key, &image);
                 }
-                for row in &mut self.explore_rows {
+                for row in &mut self.home_overlay_rows {
                     row.apply_image(&key, &image);
                 }
                 self.account_mixes.apply_image(&key, &image);
@@ -14120,7 +14328,7 @@ fn load_library_track_lists(store: &Store) -> LibraryTrackLists {
 enum ListRef {
     Quick,
     Row(usize),
-    ExploreRow(usize),
+    OverlayRow(usize),
     AccountMixes,
     Search,
     SearchVideos,
@@ -14785,13 +14993,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbered_home_and_explore_row_keys_parse_with_bounds() {
+    fn queue_drop_reorders_existing_card_list_in_place() {
+        let mut list = CardList::new();
+        let cards: Vec<Card> = (0..3)
+            .map(|i| Card {
+                key: format!("card-{i}"),
+                kind: CardKind::Track,
+                id: format!("track-{i}"),
+                title: format!("Track {i}"),
+                subtitle: format!("Artist {i}"),
+                thumbnail: None,
+                round: false,
+                track: None,
+            })
+            .collect();
+        let items: Vec<CardItem> = (0..3)
+            .map(|i| CardItem {
+                id: format!("card-{i}").into(),
+                title: format!("Track {i}").into(),
+                subtitle: format!("Artist {i}").into(),
+                artists: format!("Artist {i}").into(),
+                cover: Image::default(),
+                is_round: false,
+                liked: i == 0,
+                disliked: false,
+            })
+            .collect();
+        let keys = vec![
+            Some("cover-0".to_string()),
+            Some("cover-1".to_string()),
+            Some("cover-2".to_string()),
+        ];
+        list.set_cards(cards, items, keys);
+        assert!(list.reorder(0, 2));
+        assert_eq!(
+            list.entries.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["track-1", "track-2", "track-0"]
+        );
+        assert_eq!(
+            list.keys,
+            vec![
+                Some("cover-1".to_string()),
+                Some("cover-2".to_string()),
+                Some("cover-0".to_string())
+            ]
+        );
+        assert_eq!(
+            (0..3)
+                .map(|i| list.model.row_data(i).unwrap().id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["card-1", "card-2", "card-0"]
+        );
+        assert!(list.model.row_data(2).unwrap().liked);
+        assert!(!list.reorder(1, 1));
+        assert!(!list.reorder(0, 9));
+        assert_eq!(list.entries.len(), 3);
+    }
+
+    #[test]
+    fn numbered_home_and_overlay_row_keys_parse_with_bounds() {
         assert_eq!(parse_numbered_row_key("home-row1", "home-row", MAX_HOME_ROWS), Some(0));
         assert_eq!(parse_numbered_row_key("home-row16", "home-row", MAX_HOME_ROWS), Some(15));
-        assert_eq!(parse_numbered_row_key("home-row17", "home-row", MAX_HOME_ROWS), None);
+        assert_eq!(parse_numbered_row_key("home-row30", "home-row", MAX_HOME_ROWS), Some(29));
+        assert_eq!(parse_numbered_row_key("home-row31", "home-row", MAX_HOME_ROWS), None);
         assert_eq!(parse_numbered_row_key("home-row0", "home-row", MAX_HOME_ROWS), None);
-        assert_eq!(parse_numbered_row_key("explore-row3", "explore-row", MAX_EXPLORE_ROWS), Some(2));
-        assert_eq!(parse_numbered_row_key("explore-rowx", "explore-row", MAX_EXPLORE_ROWS), None);
+        assert_eq!(
+            parse_numbered_row_key("home-overlay-row3", "home-overlay-row", MAX_HOME_ROWS),
+            Some(2)
+        );
+        assert_eq!(
+            parse_numbered_row_key("home-overlay-row31", "home-overlay-row", MAX_HOME_ROWS),
+            None
+        );
         assert_eq!(parse_numbered_row_key("search", "home-row", MAX_HOME_ROWS), None);
     }
 

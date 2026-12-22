@@ -1694,59 +1694,77 @@ component FilterChip inherits Rectangle {
     }
 }
 
-// Horizontal strip for filter chips: fixed-height ScrollView with hidden scrollbars,
-// mouse-wheel (vertical or horizontal delta) mapped to horizontal scroll, mouse drag-pan,
-// and edge arrow buttons as a visible affordance whenever the row overflows.
-component ChipStrip inherits Rectangle {
-    in property <[GenreChip]> chips;
-    in property <string> selected-id: "";
-    in property <bool> show-check: true;
-    in property <bool> loading: false;
+// Shared horizontally scrollable strip: hidden scrollbars, vertical/horizontal mouse wheel
+// and trackpad deltas mapped to horizontal scroll, mouse drag-pan, and visible edge arrows.
+// Programmatic arrow clicks animate the scroll offset (Kotlin animateScrollBy); wheel and drag
+// remain 1:1 direct so continuous input never lags behind the pointer.
+component HScrollStrip inherits Rectangle {
     in property <length> row-height: 44px;
     in property <length> pad-left: 15px;
     in property <length> pad-right: 15px;
     in property <length> chip-gap: 4px;
-    callback chip-clicked(string);
+    in property <length> arrow-size: 24px;
+    in property <length> arrow-inset: 3px;
+    property <bool> smooth-active: false;
     out property <bool> overflowing: root.max-scroll > 0px;
     out property <length> scroll-x: scroll-area.content-x;
     property <length> max-scroll: max(0px, scroll-area.content-width - scroll-area.width);
-    property <length> arrow-size: 24px;
 
+    public function smooth-scroll-to(x: length) {
+        let target = max(-root.max-scroll, min(0px, x));
+        if (target == scroll-area.content-x) { return; }
+        root.smooth-active = true;
+        scroll-area.content-x = target;
+    }
+
+    public function scroll-by-pixels(dx: length) {
+        root.smooth-active = false;
+        scroll-area.content-x = max(-root.max-scroll, min(0px, scroll-area.content-x + dx));
+    }
+
+    // Drop the animation flag after the 200 ms tween so the next drag/wheel write is direct.
+    Timer {
+        interval: 240ms;
+        running: root.smooth-active;
+        triggered => { root.smooth-active = false; }
+    }
+
+    // Sibling behind the ScrollView (not an ancestor) so it never intercepts pointer drags:
+    // Flickable ignores a vertical wheel on a horizontal-only row, then the wheel event falls
+    // through to this TouchArea which maps it to horizontal scrolling.
     wheel-catcher := TouchArea {
         x: 0; y: 0; width: 100%; height: 100%;
         scroll-event(ev) => {
             let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
             if delta != 0px && root.max-scroll > 0px {
-                scroll-area.content-x = max(-root.max-scroll, min(0px, scroll-area.content-x + delta));
+                root.scroll-by-pixels(delta);
                 return accept;
             }
             return reject;
         }
-        scroll-area := ScrollView {
-            x: 0; y: 0; width: 100%; height: 100%;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-            mouse-drag-pan-enabled: true;
-            content-width: max(self.width, chips-row.preferred-width + root.pad-left + root.pad-right);
-            content-height: root.row-height;
-            chips-row := HorizontalLayout {
-                x: root.pad-left;
-                y: (root.row-height - self.preferred-height) / 2;
-                spacing: root.chip-gap;
-                alignment: start;
-                cross-axis-alignment: center;
-                for chip in root.chips : FilterChip {
-                    label: chip.name;
-                    selected: root.selected-id == chip.id;
-                    show-check: root.show-check;
-                    loading: root.loading && root.selected-id == chip.id;
-                    clicked => { root.chip-clicked(chip.id); }
-                }
-            }
+    }
+    scroll-area := ScrollView {
+        x: 0; y: 0; width: 100%; height: 100%;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        mouse-drag-pan-enabled: true;
+        content-width: max(self.width, chips-row.preferred-width + root.pad-left + root.pad-right);
+        content-height: root.row-height;
+        animate content-x {
+            duration: root.smooth-active ? 200ms : 0ms;
+            easing: cubic-bezier(0.2, 0.0, 0.0, 1.0);
+        }
+        chips-row := HorizontalLayout {
+            x: root.pad-left;
+            y: (root.row-height - self.preferred-height) / 2;
+            spacing: root.chip-gap;
+            alignment: start;
+            cross-axis-alignment: center;
+            @children
         }
     }
     if root.scroll-x < -1px : Rectangle {
-        x: 3px; y: (root.height - root.arrow-size) / 2;
+        x: root.arrow-inset; y: (root.height - root.arrow-size) / 2;
         width: root.arrow-size; height: root.arrow-size;
         border-radius: root.arrow-size / 2;
         background: #000000B8;
@@ -1761,12 +1779,12 @@ component ChipStrip inherits Rectangle {
         prev-ta := TouchArea {
             clicked => {
                 let step = max(120px, scroll-area.width * 0.72);
-                scroll-area.content-x = min(0px, scroll-area.content-x + step);
+                root.smooth-scroll-to(scroll-area.content-x + step);
             }
         }
     }
     if root.scroll-x > -root.max-scroll + 1px : Rectangle {
-        x: parent.width - root.arrow-size - 3px; y: (root.height - root.arrow-size) / 2;
+        x: parent.width - root.arrow-size - root.arrow-inset; y: (root.height - root.arrow-size) / 2;
         width: root.arrow-size; height: root.arrow-size;
         border-radius: root.arrow-size / 2;
         background: #000000B8;
@@ -1781,9 +1799,27 @@ component ChipStrip inherits Rectangle {
         next-ta := TouchArea {
             clicked => {
                 let step = max(120px, scroll-area.width * 0.72);
-                scroll-area.content-x = max(-root.max-scroll, scroll-area.content-x - step);
+                root.smooth-scroll-to(scroll-area.content-x - step);
             }
         }
+    }
+}
+
+// Horizontal row of selectable FilterChips (home genres, search filters, library tabs,
+// settings presets). Inherits the animated wheel/drag/arrow strip above.
+component ChipStrip inherits HScrollStrip {
+    in property <[GenreChip]> chips;
+    in property <string> selected-id: "";
+    in property <bool> show-check: true;
+    in property <bool> loading: false;
+    callback chip-clicked(string);
+
+    for chip in root.chips : FilterChip {
+        label: chip.name;
+        selected: root.selected-id == chip.id;
+        show-check: root.show-check;
+        loading: root.loading && root.selected-id == chip.id;
+        clicked => { root.chip-clicked(chip.id); }
     }
 }
 
@@ -1959,6 +1995,19 @@ component RemixChip inherits Rectangle {
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
+    }
+}
+
+// Horizontal row of toggleable RemixChips (Sound & remix popover). Same wheel/drag/arrow
+// behaviour as ChipStrip so overflowing presets are never clipped without an affordance.
+component RemixChipStrip inherits HScrollStrip {
+    in property <[RemixEffectItem]> effects;
+    callback effect-clicked(string);
+
+    for effect in root.effects : RemixChip {
+        label: effect.label;
+        selected: effect.active;
+        clicked => { root.effect-clicked(effect.id); }
     }
 }
 
@@ -2360,12 +2409,90 @@ component QueueRow inherits Rectangle {
     }
 }
 
+// Lightweight visual layer shown under the pointer while a queue row is being dragged.
+// It deliberately has no TouchAreas, Timers, marquees or list layout: the full QueueRow is
+// only instantiated once per queue entry, and the ghost updates with a single y binding.
+component QueueDragGhost inherits Rectangle {
+    in property <CardItem> item;
+    in property <bool> current: false;
+
+    width: 100%;
+    height: 60px;
+    border-radius: 10px;
+    background: root.current ? Theme.surface-container-highest : Theme.surface-bright;
+    border-width: 1px;
+    border-color: Theme.primary;
+    clip: true;
+
+    HorizontalLayout {
+        x: 0; y: 0; width: 100%; height: 100%;
+        padding-left: 24px;
+        padding-right: 16px;
+        spacing: 16px;
+        alignment: stretch;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 44px; height: 44px;
+            border-radius: 4px;
+            clip: true;
+            background: Theme.surface-variant;
+            Image { source: root.item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            cross-axis-alignment: start;
+            spacing: 2px;
+            Text {
+                width: 100%;
+                text: root.item.title;
+                color: root.current ? Theme.primary : Theme.on-surface;
+                font-family: "Poppins";
+                font-size: 15px;
+                font-weight: root.current ? 700 : 600;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+            Text {
+                width: 100%;
+                text: root.item.subtitle;
+                color: Theme.on-surface-variant;
+                font-family: "Poppins";
+                font-size: 11px;
+                font-weight: 500;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+        }
+        Icon { name: "queue"; icon-size: 18px; tint: Theme.primary; }
+    }
+}
+
 component CardRow inherits VerticalLayout {
     in property <string> heading;
     in property <[CardItem]> items;
     callback card-clicked(int);
     callback artist-clicked(string);
     callback context-menu(int);
+    property <bool> smooth-active: false;
+
+    public function smooth-scroll-to(x: length) {
+        let max-x = max(0px, row-scroll.content-width - row-scroll.width);
+        let target = max(-max-x, min(0px, x));
+        if (target == row-scroll.content-x) { return; }
+        root.smooth-active = true;
+        row-scroll.content-x = target;
+    }
+    Timer {
+        interval: 240ms;
+        running: root.smooth-active;
+        triggered => { root.smooth-active = false; }
+    }
 
     spacing: 8px;
     HorizontalLayout {
@@ -2396,8 +2523,13 @@ component CardRow inherits VerticalLayout {
             height: 100%;
             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            mouse-drag-pan-enabled: true;
             content-width: max(self.width, root.items.length * 184px);
             content-height: 236px;
+            animate content-x {
+                duration: root.smooth-active ? 200ms : 0ms;
+                easing: cubic-bezier(0.2, 0.0, 0.0, 1.0);
+            }
             HorizontalLayout {
                 x: 0; y: 0;
                 spacing: 8px;
@@ -2411,7 +2543,7 @@ component CardRow inherits VerticalLayout {
             }
         }
         // Original HoverScrollArrows: 40 dp black 72% circular buttons over card edges.
-        if row-scroll.content-x > 1px : Rectangle {
+        if row-scroll.content-x < -1px : Rectangle {
             x: 12px; y: 70px;
             width: 40px; height: 40px;
             border-radius: 20px;
@@ -2419,10 +2551,10 @@ component CardRow inherits VerticalLayout {
             opacity: prev-ta.has-hover ? 0.7 : 1.0;
             Icon { name: "chevron-left"; icon-size: 24px; tint: #ffffff; x: 8px; y: 8px; }
             prev-ta := TouchArea {
-                clicked => { row-scroll.content-x = max(0px, row-scroll.content-x - row-scroll.width * 0.8); }
+                clicked => { root.smooth-scroll-to(row-scroll.content-x + row-scroll.width * 0.8); }
             }
         }
-        if row-scroll.content-x < max(0px, row-scroll.content-width - row-scroll.width) - 1px : Rectangle {
+        if row-scroll.content-x > -max(0px, row-scroll.content-width - row-scroll.width) + 1px : Rectangle {
             x: parent.width - 52px; y: 70px;
             width: 40px; height: 40px;
             border-radius: 20px;
@@ -2431,8 +2563,7 @@ component CardRow inherits VerticalLayout {
             Icon { name: "chevron-right"; icon-size: 24px; tint: #ffffff; x: 8px; y: 8px; }
             next-ta := TouchArea {
                 clicked => {
-                    let max-x = max(0px, row-scroll.content-width - row-scroll.width);
-                    row-scroll.content-x = min(max-x, row-scroll.content-x + row-scroll.width * 0.8);
+                    root.smooth-scroll-to(row-scroll.content-x - row-scroll.width * 0.8);
                 }
             }
         }
@@ -2923,40 +3054,82 @@ component MoodTile inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
-// 3-row MoodTile grid with horizontal scroll (wheel mapped to horizontal + drag pan).
+// 3-row MoodTile grid with horizontal scroll (wheel mapped to horizontal + drag pan) and
+// animated edge arrows, mirroring Kotlin LazyHorizontalGrid + ScrollArrows.
 component MoodGrid inherits Rectangle {
     in property <[GenreChip]> items;
     in property <string> selected-id: "";
     callback chip-clicked(string);
     property <length> content-w: max(self.width, Math.ceil(root.items.length / 3) * 168px);
     property <length> max-scroll: max(0px, scroll-area.content-width - scroll-area.width);
+    property <bool> smooth-active: false;
+    property <length> arrow-size: 32px;
+
+    public function smooth-scroll-to(x: length) {
+        let target = max(-root.max-scroll, min(0px, x));
+        if (target == scroll-area.content-x) { return; }
+        root.smooth-active = true;
+        scroll-area.content-x = target;
+    }
+    Timer {
+        interval: 240ms;
+        running: root.smooth-active;
+        triggered => { root.smooth-active = false; }
+    }
 
     wheel-catcher := TouchArea {
         x: 0; y: 0; width: 100%; height: 100%;
         scroll-event(ev) => {
             let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
             if delta != 0px && root.max-scroll > 0px {
+                root.smooth-active = false;
                 scroll-area.content-x = max(-root.max-scroll, min(0px, scroll-area.content-x + delta));
                 return accept;
             }
             return reject;
         }
-        scroll-area := ScrollView {
-            x: 0; y: 0; width: 100%; height: 100%;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-            mouse-drag-pan-enabled: true;
-            content-width: root.content-w;
-            content-height: 210px;
-            for item[idx] in root.items : MoodTile {
-                x: Math.floor(idx / 3) * 168px;
-                y: Math.mod(idx, 3) * 62px;
-                width: 160px;
-                height: 50px;
-                label: item.name;
-                selected: root.selected-id == item.id;
-                clicked => { root.chip-clicked(item.id); }
-            }
+    }
+    scroll-area := ScrollView {
+        x: 0; y: 0; width: 100%; height: 100%;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        mouse-drag-pan-enabled: true;
+        content-width: root.content-w;
+        content-height: 210px;
+        animate content-x {
+            duration: root.smooth-active ? 200ms : 0ms;
+            easing: cubic-bezier(0.2, 0.0, 0.0, 1.0);
+        }
+        for item[idx] in root.items : MoodTile {
+            x: Math.floor(idx / 3) * 168px;
+            y: Math.mod(idx, 3) * 62px;
+            width: 160px;
+            height: 50px;
+            label: item.name;
+            selected: root.selected-id == item.id;
+            clicked => { root.chip-clicked(item.id); }
+        }
+    }
+    if scroll-area.content-x < -1px : Rectangle {
+        x: 3px; y: (root.height - root.arrow-size) / 2;
+        width: root.arrow-size; height: root.arrow-size;
+        border-radius: root.arrow-size / 2;
+        background: #000000B8;
+        opacity: prev-ta.has-hover ? 0.72 : 1.0;
+        Icon { name: "chevron-left"; icon-size: root.arrow-size * 0.62; tint: #ffffff; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+        prev-ta := TouchArea {
+            clicked => { root.smooth-scroll-to(scroll-area.content-x + max(120px, scroll-area.width * 0.8)); }
+        }
+    }
+    if scroll-area.content-x > -root.max-scroll + 1px : Rectangle {
+        x: parent.width - root.arrow-size - 3px; y: (root.height - root.arrow-size) / 2;
+        width: root.arrow-size; height: root.arrow-size;
+        border-radius: root.arrow-size / 2;
+        background: #000000B8;
+        opacity: next-ta.has-hover ? 0.72 : 1.0;
+        Icon { name: "chevron-right"; icon-size: root.arrow-size * 0.62; tint: #ffffff; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+        next-ta := TouchArea {
+            clicked => { root.smooth-scroll-to(scroll-area.content-x - max(120px, scroll-area.width * 0.8)); }
         }
     }
 }
@@ -3246,6 +3419,11 @@ component SidePane inherits Rectangle {
     // drag callbacks at component scope can track pointer position and scroll extents.
     property <length> queue-scroll-y: 0px;
     property <length> queue-viewport-h: 0px;
+    // Pointer moves are coalesced to one ghost update per 16 ms frame; the pending slot is
+    // still recomputed from the latest pointer so the drop target never lags behind.
+    property <bool> queue-drag-pending: false;
+    property <length> queue-pending-dy: 0px;
+    property <length> queue-pending-mouse-y: 0px;
 
     // Target slot while dragging: rows between source and target shift by one (live reorder).
     pure function queue-slot(idx: int) -> int {
@@ -3259,6 +3437,9 @@ component SidePane inherits Rectangle {
     }
 
     public function queue-drag-begin(idx: int) {
+        root.queue-drag-pending = false;
+        root.queue-pending-dy = 0px;
+        root.queue-pending-mouse-y = 0px;
         root.queue-drag-index = idx;
         root.queue-drag-over = idx;
         root.queue-drag-dy = 0px;
@@ -3267,18 +3448,34 @@ component SidePane inherits Rectangle {
     }
 
     public function queue-recompute-over(idx: int) {
-        root.queue-drag-over = clamp(round((idx * root.queue-row-h + root.queue-drag-dy) / root.queue-row-h), 0, max(0, root.queue-items.length - 1));
+        let dy = root.queue-drag-pending ? root.queue-pending-dy : root.queue-drag-dy;
+        root.queue-drag-over = clamp(round((idx * root.queue-row-h + dy) / root.queue-row-h), 0, max(0, root.queue-items.length - 1));
+    }
+
+    // Apply the latest coalesced pointer sample to the ghost and auto-scroll tracker.
+    public function queue-drag-flush() {
+        if (!root.queue-drag-pending || root.queue-drag-index < 0) { return; }
+        let idx = root.queue-drag-index;
+        let dy = root.queue-pending-dy;
+        root.queue-drag-pending = false;
+        root.queue-drag-dy = dy;
+        // Pointer position in the queue viewport (content-y is <= 0) drives edge auto-scroll.
+        root.queue-drag-pointer-y = root.queue-scroll-y + idx * root.queue-row-h + dy + root.queue-pending-mouse-y;
+        root.queue-recompute-over(idx);
     }
 
     public function queue-drag-update(idx: int, dy: length, mouse-y: length) {
         if (root.queue-drag-index != idx) { return; }
-        root.queue-drag-dy = dy;
-        // Pointer position in the queue viewport (content-y is <= 0) drives edge auto-scroll.
-        root.queue-drag-pointer-y = root.queue-scroll-y + idx * root.queue-row-h + dy + mouse-y;
+        root.queue-pending-dy = dy;
+        root.queue-pending-mouse-y = mouse-y;
+        root.queue-drag-pending = true;
+        // Update the target slot immediately (cheap integer compare); the per-pixel ghost y and
+        // pointer tracker are flushed by the 16 ms drag-frame timer.
         root.queue-recompute-over(idx);
     }
 
     public function queue-drag-reset() {
+        root.queue-drag-pending = false;
         root.queue-drag-index = -1;
         root.queue-drag-over = -1;
         root.queue-drag-dy = 0px;
@@ -3286,6 +3483,7 @@ component SidePane inherits Rectangle {
 
     public function queue-drag-finish(idx: int) {
         if (root.queue-drag-index != idx) { root.queue-drag-reset(); return; }
+        root.queue-drag-flush();
         let from = root.queue-drag-index;
         let to = root.queue-drag-over;
         root.queue-drag-reset();
@@ -3495,6 +3693,13 @@ component SidePane inherits Rectangle {
                         changed scroll-y-watch => { root.queue-scroll-y = self.scroll-y-watch; }
                         changed vp-h-watch => { root.queue-viewport-h = self.vp-h-watch; }
 
+                        // Coalesce pointer samples to one ghost/auto-scroll update per frame.
+                        Timer {
+                            interval: 16ms;
+                            running: root.queue-drag-index >= 0 && root.queue-drag-pending;
+                            triggered => { root.queue-drag-flush(); }
+                        }
+
                         // Auto-scroll while dragging near the top/bottom edge of the queue
                         // viewport, keeping the dragged row under the pointer and recomputing
                         // the pending drop slot.
@@ -3502,6 +3707,7 @@ component SidePane inherits Rectangle {
                             interval: 16ms;
                             running: root.queue-drag-index >= 0;
                             triggered => {
+                                root.queue-drag-flush();
                                 if (root.queue-drag-index >= 0 && queue-scroll.height > 0px) {
                                     let edge = 44px;
                                     let old-y = queue-scroll.content-y;
@@ -3563,25 +3769,12 @@ component SidePane inherits Rectangle {
                             artist-clicked => { root.open-artist(item.artists); }
                         }
 
-                        // Elevated drag ghost drawn on top of the live-reordered siblings.
-                        // A single conditional row replaces the old N-item duplicate repeater
-                        // (which kept a second complete queue of rows alive for every drag).
-                        if root.queue-drag-index >= 0 && root.queue-drag-index < root.queue-items.length : QueueRow {
+                        // Single lightweight ghost drawn on top of the live-reordered siblings.
+                        if root.queue-drag-index >= 0 && root.queue-drag-index < root.queue-items.length : QueueDragGhost {
                             x: 0;
                             y: root.queue-drag-index * root.queue-row-h + root.queue-drag-dy;
-                            width: 100%;
-                            height: root.queue-row-h;
                             item: root.queue-items[root.queue-drag-index];
                             current: root.queue-items[root.queue-drag-index].id == root.current-id;
-                            liked: root.queue-items[root.queue-drag-index].liked;
-                            disliked: root.queue-items[root.queue-drag-index].disliked;
-                            interactive: false;
-                            dragging: true;
-                            clicked => { }
-                            like => { }
-                            more => { }
-                            context-menu => { }
-                            artist-clicked => { }
                         }
                     }
                 }
@@ -5969,7 +6162,9 @@ export component AppWindow inherits Window {
     in property <[GenreChip]> home-chips;
     in property <[GenreChip]> home-moods;
     in property <[GenreChip]> home-genres;
+    in property <[GenreChip]> home-shortcuts;
     in-out property <string> home-chip-id: "";
+    in-out property <string> home-shortcut-id: "";
     in property <[CardItem]> local-playlists;
     in property <[CardItem]> local-mix-items;
     in property <[CardItem]> recently-added-items;
@@ -6000,8 +6195,12 @@ export component AppWindow inherits Window {
     in property <[CardItem]> quick-items;
     in property <string> quick-title: @tr("Listen again");
     in property <[HomeRowItem]> home-rows;
-    in property <[HomeRowItem]> explore-rows;
-    in property <[GenreChip]> explore-shortcuts;
+    in-out property <bool> home-overlay-mode: false;
+    in-out property <bool> home-overlay-loading: false;
+    in property <string> home-overlay-title: "";
+    in-out property <bool> home-genre-mode: false;
+    in property <bool> home-has-more: false;
+    in-out property <bool> home-loading-more: false;
     in property <[CardItem]> search-items;
     in property <[CardItem]> liked-items;
     in property <[CardItem]> disliked-items;
@@ -6257,10 +6456,8 @@ export component AppWindow inherits Window {
     callback open-saved-playlist(int);
     callback open-account-mix(int);
     callback play-saved-track(int);
-    callback open-explore();
-    callback refresh-explore();
-    callback play-explore-row(int, int);
     callback explore-shortcut-selected(string);
+    callback load-more-home();
     callback play-queue(int);
     callback queue-like(int);
     callback queue-remove(int);
@@ -6443,7 +6640,7 @@ export component AppWindow inherits Window {
     property <bool> compact-panel: root.now-visible && !root.now-maximized;
     property <length> compact-art-size: max(120px, min((root.height - 84px - 64px - 32px) * 0.4, (root.width - 80px) * 0.345 - 32px));
     property <float> grid-cols-f: max(2, Math.floor((page-host.width - 32px) / 184px));
-    property <bool> home-is-empty: !root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0;
+    property <bool> home-is-empty: !root.home-overlay-mode && !root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0;
     property <bool> detail-artist-clickable: (root.detail-kind == "album" || root.detail-kind == "playlist") && root.detail-subtitle != "" && root.detail-subtitle != "Artist" && root.detail-subtitle != "Playlist";
     property <bool> search-has-results:
         (root.search-tab == "tracks" || root.search-tab == "songs") ? root.search-items.length > 0
@@ -6815,7 +7012,6 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: left;
                                         }
                                     }
-                                    IconButton { glyph: "sparkle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.open-explore(); } }
                                     IconButton { glyph: "bell"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.show-notifications = true; } }
                                     IconButton { glyph: "history"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "recent"); } }
                                     IconButton { glyph: "shuffle"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.setting-changed("home", "local-mix"); } }
@@ -6838,6 +7034,7 @@ export component AppWindow inherits Window {
                                     loading: root.is-loading;
                                     chip-clicked(id) => {
                                         root.home-chip-id = id;
+                                        root.home-shortcut-id = "";
                                         root.home-genre-selected(id);
                                     }
                                 }
@@ -6870,230 +7067,264 @@ export component AppWindow inherits Window {
                                     padding-bottom: 32px;
                                     spacing: 28px;
 
-                                    // Loading shimmer ported from old HomeShimmer() (Shimmer.kt).
-                                    // home-col's 15 px horizontal padding matches the original Column padding.
-                                    if root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0 : HomeShimmer {
+                                    // ---- In-place feed for the selected Home chip / Explore shortcut ----
+                                    if root.home-overlay-mode : VerticalLayout {
                                         width: 100%;
-                                    }
+                                        spacing: 18px;
 
-                                    // Offline / empty state
-                                    if root.home-is-empty : Rectangle {
-                                        width: 100%;
-                                        height: 300px;
-                                        background: transparent;
-                                        VerticalLayout {
-                                            x: 0; y: 40px;
-                                            width: 100%;
-                                            alignment: center; cross-axis-alignment: center;
-                                            spacing: 10px;
-                                            Rectangle {
-                                                width: 72px; height: 72px; border-radius: 36px;
-                                                background: Theme.surface-container-high;
-                                                Icon { name: "note"; icon-size: 32px; tint: Theme.on-surface-variant; x: 20px; y: 20px; }
-                                            }
-                                            Text {
-                                                text: @tr("Can't connect");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: center;
-                                            }
-                                            Text {
-                                                width: 360px;
-                                                text: @tr("Check your internet connection and try again, or listen to your downloaded music.");
-                                                color: Theme.on-surface-variant;
-                                                font-family: "Poppins";
-                                                font-size: 13px;
-                                                font-weight: 500;
-                                                horizontal-alignment: center;
-                                                wrap: word-wrap;
-                                            }
-                                            Rectangle { height: 6px; }
-                                            TextButton {
-                                                label: @tr("Retry");
-                                                primary: true;
-                                                base-width: 120px;
-                                                clicked => { root.retry-home(); root.nav-home(); }
-                                            }
-                                        }
-                                    }
-
-                                    // First home shelf (Quick picks / Listen again horizontal carousel).
-                                    if root.quick-items.length > 0 : CardRow {
-                                        heading: root.quick-title;
-                                        items: root.quick-items;
-                                        card-clicked(idx) => { root.play-quick(idx); }
-                                        artist-clicked(name) => { root.open-artist(name); }
-                                        context-menu(idx) => { root.row-context("home-quick", idx); }
-                                    }
-
-                                    // Every shelf from YouTube Music Home (Mixes, Listen again, moods,
-                                    // charts, new releases, ...): dynamic list, no 4-row cap.
-                                    for row[idx] in root.home-rows : CardRow {
-                                        heading: row.title;
-                                        items: row.items;
-                                        card-clicked(ci) => { root.play-row(idx + 1, ci); }
-                                        artist-clicked(name) => { root.open-artist(name); }
-                                        context-menu(ci) => { root.row-context(row.list-key, ci); }
-                                    }
-
-                                    // Moods & moments (old 3-row horizontal grid, 160x50 tiles)
-                                    if root.home-moods.length > 0 : VerticalLayout {
-                                        spacing: 6px;
-                                        Text {
-                                            text: @tr("Moods & moments");
-                                            color: Theme.on-background;
-                                            font-family: "Poppins";
-                                            font-size: 20px;
-                                            font-weight: 700;
-                                            horizontal-alignment: left;
-                                        }
-                                        MoodGrid {
-                                            width: 100%; height: 210px;
-                                            items: root.home-moods;
-                                            selected-id: root.home-chip-id;
-                                            chip-clicked(id) => {
-                                                root.home-chip-id = id;
-                                                root.home-genre-selected(id);
-                                            }
-                                        }
-                                    }
-
-                                    // Genres (old 3-row horizontal grid)
-                                    if root.home-genres.length > 0 : VerticalLayout {
-                                        spacing: 6px;
-                                        Text {
-                                            text: @tr("Genre");
-                                            color: Theme.on-background;
-                                            font-family: "Poppins";
-                                            font-size: 20px;
-                                            font-weight: 700;
-                                            horizontal-alignment: left;
-                                        }
-                                        MoodGrid {
-                                            width: 100%; height: 210px;
-                                            items: root.home-genres;
-                                            selected-id: root.home-chip-id;
-                                            chip-clicked(id) => {
-                                                root.home-chip-id = id;
-                                                root.home-genre-selected(id);
-                                            }
-                                        }
-                                    }
-
-                                    // Old Home pagination footer (CenterLoadingBox inside a 200 dp item).
-                                    // Rust Home has no continuation paging yet, so the same indicator is
-                                    // shown for the real in-place chip/genre fetch over existing content.
-                                    if root.is-loading && !root.home-refreshing && (root.quick-items.length > 0 || root.home-rows.length > 0) : Rectangle {
-                                        width: 100%;
-                                        height: 200px;
-                                        background: transparent;
-                                        CenterLoadingBox {
-                                            x: (parent.width - 56px) / 2;
-                                            y: 72px;
-                                            running: root.is-loading;
-                                        }
-                                    }
-
-                                }
-                            }
-                        }
-
-                        // ===================================================
-                        // EXPLORE (YouTube Music FEmusic_explore shelves)
-                        // ===================================================
-                        if root.active-page == "explore" : Rectangle {
-                            opacity: root.page-enter;
-                            x: 0; y: 0; width: 100%; height: 100%;
-                            background: Theme.bg-active ? #00000000 : Theme.background;
-
-                            VerticalLayout {
-                                x: 0; y: 0; width: 100%; height: 100%;
-                                spacing: 0px;
-
-                                Rectangle {
-                                    width: 100%; height: 66px;
-                                    background: transparent;
-                                    HorizontalLayout {
-                                        width: 100%; height: 100%;
-                                        padding-left: 16px; padding-right: 14px;
-                                        alignment: stretch; cross-axis-alignment: center;
-                                        spacing: 8px;
-                                        TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.nav-home(); } }
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: @tr("Explore");
-                                            color: Theme.on-background;
-                                            font-family: "Poppins";
-                                            font-size: 20px;
-                                            font-weight: 700;
-                                            horizontal-alignment: left;
-                                        }
-                                        IconButton { glyph: "refresh"; btn-size: 40px; glyph-size: 21px; fg: Theme.on-background; clicked => { root.refresh-explore(); } }
-                                    }
-                                }
-
-                                if root.explore-shortcuts.length > 0 : ScrollView {
-                                    width: 100%; height: 44px;
-                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    content-width: max(self.width, explore-chips.preferred-width + 30px);
-                                    content-height: 44px;
-                                    explore-chips := HorizontalLayout {
-                                        x: 15px; y: 4px;
-                                        spacing: 4px;
-                                        alignment: start;
-                                        for chip in root.explore-shortcuts : FilterChip {
-                                            label: chip.name;
-                                            selected: false;
-                                            clicked => { root.explore-shortcut-selected(chip.id); }
-                                        }
-                                    }
-                                }
-
-                                ScrollView {
-                                    width: 100%;
-                                    vertical-stretch: 1;
-                                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                    content-width: self.width;
-                                    content-height: explore-col.preferred-height;
-                                    explore-col := VerticalLayout {
-                                        padding-left: 15px;
-                                        padding-right: 15px;
-                                        padding-top: 6px;
-                                        padding-bottom: 32px;
-                                        spacing: 28px;
-
-                                        if root.is-loading && root.explore-rows.length == 0 : VerticalLayout {
+                                        if root.home-overlay-loading : VerticalLayout {
                                             spacing: 14px;
                                             Rectangle { width: 160px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
                                             HorizontalLayout {
-                                                width: 100%; spacing: 8px;
+                                                width: 100%;
+                                                spacing: 8px;
                                                 for i in 4 : Rectangle { horizontal-stretch: 1; height: 156px; border-radius: 10px; background: Theme.surface-container; }
                                             }
                                             Rectangle { width: 190px; height: 20px; border-radius: 6px; background: Theme.surface-container-high; }
                                             HorizontalLayout {
-                                                width: 100%; spacing: 8px;
-                                                for i in 4 : Rectangle { horizontal-stretch: 1; height: 156px; border-radius: 10px; background: Theme.surface-container; }
+                                                width: 100%;
+                                                spacing: 8px;
+                                                alignment: stretch;
+                                                for i in 4 : VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 8px;
+                                                    Rectangle { width: 100%; height: 156px; border-radius: 10px; background: Theme.surface-container; }
+                                                    Rectangle { width: 70%; height: 13px; border-radius: 4px; background: Theme.surface-container-high; }
+                                                    Rectangle { width: 50%; height: 11px; border-radius: 4px; background: Theme.surface-container; }
+                                                }
                                             }
                                         }
-                                        if !root.is-loading && root.explore-rows.length == 0 : Text {
-                                            text: @tr("Can't connect");
-                                            color: Theme.on-surface-variant;
-                                            font-family: "Poppins";
-                                            font-size: 13px;
-                                            font-weight: 500;
+
+                                        if !root.home-overlay-loading : VerticalLayout {
+                                            width: 100%;
+                                            spacing: 6px;
+                                            HorizontalLayout {
+                                                width: 100%; height: 40px;
+                                                spacing: 8px;
+                                                alignment: stretch;
+                                                cross-axis-alignment: center;
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: root.home-overlay-title;
+                                                    color: Theme.on-background;
+                                                    font-family: "Poppins";
+                                                    font-size: 20px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: left;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    wrap: no-wrap;
+                                                }
+                                                if root.home-genre-mode : Rectangle {
+                                                    width: 142px; height: 40px;
+                                                    border-radius: 20px;
+                                                    background: home-mix-ta.pressed ? Theme.primary.with-alpha(0.8) : (home-mix-ta.has-hover ? Theme.accent-gradient-start : Theme.primary);
+                                                    animate background { duration: 140ms; easing: ease-out; }
+                                                    HorizontalLayout {
+                                                        x: 0; y: 0; width: 100%; height: 100%;
+                                                        spacing: 6px; alignment: center; cross-axis-alignment: center;
+                                                        Icon {
+                                                            name: root.genre-mix-loading ? "spinner" : "shuffle";
+                                                            icon-size: 18px;
+                                                            tint: Theme.on-primary;
+                                                        }
+                                                        Text {
+                                                            text: root.genre-mix-loading ? @tr("Building mix…") : @tr("Genre mix");
+                                                            color: Theme.on-primary;
+                                                            font-family: "Poppins";
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    home-mix-ta := TouchArea {
+                                                        clicked => { if !root.genre-mix-loading { root.play-genre-mix(); } }
+                                                    }
+                                                }
+                                            }
+                                            if root.home-shortcuts.length > 0 : ChipStrip {
+                                                width: 100%; height: 42px;
+                                                row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 4px;
+                                                chips: root.home-shortcuts;
+                                                selected-id: root.home-shortcut-id;
+                                                chip-clicked(id) => {
+                                                    root.home-shortcut-id = id;
+                                                    root.explore-shortcut-selected(id);
+                                                }
+                                            }
+                                            if root.home-rows.length == 0 && root.home-shortcuts.length == 0 : Text {
+                                                text: @tr("Can't connect");
+                                                color: Theme.on-surface-variant;
+                                                font-family: "Poppins";
+                                                font-size: 13px;
+                                                font-weight: 500;
+                                            }
+                                            for row[idx] in root.home-rows : CardRow {
+                                                heading: row.title;
+                                                items: row.items;
+                                                card-clicked(ci) => { root.play-row(idx + 1, ci); }
+                                                artist-clicked(name) => { root.open-artist(name); }
+                                                context-menu(ci) => { root.row-context(row.list-key, ci); }
+                                            }
                                         }
-                                        for row[idx] in root.explore-rows : CardRow {
+                                    }
+
+                                    // ---- Base Home feed (YTM + embedded Explore shelves) ----
+                                    if !root.home-overlay-mode : VerticalLayout {
+                                        width: 100%;
+                                        spacing: 28px;
+
+                                        // Loading shimmer ported from old HomeShimmer() (Shimmer.kt).
+                                        // home-col's 15 px horizontal padding matches the original Column padding.
+                                        if root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0 : HomeShimmer {
+                                            width: 100%;
+                                        }
+
+                                        // Offline / empty state
+                                        if root.home-is-empty : Rectangle {
+                                            width: 100%;
+                                            height: 300px;
+                                            background: transparent;
+                                            VerticalLayout {
+                                                x: 0; y: 40px;
+                                                width: 100%;
+                                                alignment: center; cross-axis-alignment: center;
+                                                spacing: 10px;
+                                                Rectangle {
+                                                    width: 72px; height: 72px; border-radius: 36px;
+                                                    background: Theme.surface-container-high;
+                                                    Icon { name: "note"; icon-size: 32px; tint: Theme.on-surface-variant; x: 20px; y: 20px; }
+                                                }
+                                                Text {
+                                                    text: @tr("Can't connect");
+                                                    color: Theme.on-background;
+                                                    font-family: "Poppins";
+                                                    font-size: 20px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                }
+                                                Text {
+                                                    width: 360px;
+                                                    text: @tr("Check your internet connection and try again, or listen to your downloaded music.");
+                                                    color: Theme.on-surface-variant;
+                                                    font-family: "Poppins";
+                                                    font-size: 13px;
+                                                    font-weight: 500;
+                                                    horizontal-alignment: center;
+                                                    wrap: word-wrap;
+                                                }
+                                                Rectangle { height: 6px; }
+                                                TextButton {
+                                                    label: @tr("Retry");
+                                                    primary: true;
+                                                    base-width: 120px;
+                                                    clicked => { root.retry-home(); root.nav-home(); }
+                                                }
+                                            }
+                                        }
+
+                                        // Explore category shortcuts (New releases, Charts, Moods & genres)
+                                        // embedded at the top of Home; selecting one filters Home in place.
+                                        if root.home-shortcuts.length > 0 : VerticalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: @tr("Explore");
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                            ChipStrip {
+                                                width: 100%; height: 42px;
+                                                row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 4px;
+                                                chips: root.home-shortcuts;
+                                                selected-id: root.home-shortcut-id;
+                                                chip-clicked(id) => {
+                                                    root.home-shortcut-id = id;
+                                                    root.explore-shortcut-selected(id);
+                                                }
+                                            }
+                                        }
+
+                                        // First home shelf (Quick picks / Listen again horizontal carousel).
+                                        if root.quick-items.length > 0 : CardRow {
+                                            heading: root.quick-title;
+                                            items: root.quick-items;
+                                            card-clicked(idx) => { root.play-quick(idx); }
+                                            artist-clicked(name) => { root.open-artist(name); }
+                                            context-menu(idx) => { root.row-context("home-quick", idx); }
+                                        }
+
+                                        // Every shelf from YouTube Music Home and embedded Explore
+                                        // (Mixes, Listen again, moods, charts, new releases, ...).
+                                        for row[idx] in root.home-rows : CardRow {
                                             heading: row.title;
                                             items: row.items;
-                                            card-clicked(ci) => { root.play-explore-row(idx, ci); }
+                                            card-clicked(ci) => { root.play-row(idx + 1, ci); }
                                             artist-clicked(name) => { root.open-artist(name); }
                                             context-menu(ci) => { root.row-context(row.list-key, ci); }
                                         }
+
+                                        // Home continuation ("Load more" shelves from FEmusic_home).
+                                        if root.home-has-more : Rectangle {
+                                            width: 100%; height: 46px;
+                                            background: transparent;
+                                            TextButton {
+                                                x: (parent.width - 156px) / 2; y: 2px;
+                                                label: @tr("Load more");
+                                                base-width: 156px;
+                                                clicked => { if !root.home-loading-more { root.load-more-home(); } }
+                                            }
+                                        }
+
+                                        // Moods & moments (old 3-row horizontal grid, 160x50 tiles)
+                                        if root.home-moods.length > 0 : VerticalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: @tr("Moods & moments");
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                            MoodGrid {
+                                                width: 100%; height: 210px;
+                                                items: root.home-moods;
+                                                selected-id: root.home-chip-id;
+                                                chip-clicked(id) => {
+                                                    root.home-chip-id = id;
+                                                    root.home-shortcut-id = "";
+                                                    root.home-genre-selected(id);
+                                                }
+                                            }
+                                        }
+
+                                        // Genres (old 3-row horizontal grid)
+                                        if root.home-genres.length > 0 : VerticalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: @tr("Genre");
+                                                color: Theme.on-background;
+                                                font-family: "Poppins";
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                horizontal-alignment: left;
+                                            }
+                                            MoodGrid {
+                                                width: 100%; height: 210px;
+                                                items: root.home-genres;
+                                                selected-id: root.home-chip-id;
+                                                chip-clicked(id) => {
+                                                    root.home-chip-id = id;
+                                                    root.home-shortcut-id = "";
+                                                    root.home-genre-selected(id);
+                                                }
+                                            }
+                                        }
                                     }
+
                                 }
                             }
                         }
@@ -11272,39 +11503,23 @@ fullscreen => { root.enter-fullscreen(); }
                         VerticalLayout {
                             width: 100%; spacing: 2px;
                             Text { width: 100%; height: 12px; text: @tr("Speed & pitch"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 600; horizontal-alignment: left; vertical-alignment: center; }
-                            ScrollView {
+                            RemixChipStrip {
                                 width: 100%; height: 36px;
-                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                content-width: max(self.width, remix-speed-row.preferred-width);
-                                content-height: 36px;
-                                remix-speed-row := HorizontalLayout {
-                                    spacing: 6px; alignment: start;
-                                    for effect in root.remix-speed-effects : RemixChip {
-                                        label: effect.label;
-                                        selected: effect.active;
-                                        clicked => { root.toggle-remix-effect(effect.id); }
-                                    }
-                                }
+                                row-height: 36px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
+                                arrow-size: 20px; arrow-inset: 2px;
+                                effects: root.remix-speed-effects;
+                                effect-clicked(id) => { root.toggle-remix-effect(id); }
                             }
                         }
                         VerticalLayout {
                             width: 100%; spacing: 2px;
                             Text { width: 100%; height: 12px; text: @tr("Space & tone"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 600; horizontal-alignment: left; vertical-alignment: center; }
-                            ScrollView {
+                            RemixChipStrip {
                                 width: 100%; height: 36px;
-                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                content-width: max(self.width, remix-tone-row.preferred-width);
-                                content-height: 36px;
-                                remix-tone-row := HorizontalLayout {
-                                    spacing: 6px; alignment: start;
-                                    for effect in root.remix-tone-effects : RemixChip {
-                                        label: effect.label;
-                                        selected: effect.active;
-                                        clicked => { root.toggle-remix-effect(effect.id); }
-                                    }
-                                }
+                                row-height: 36px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
+                                arrow-size: 20px; arrow-inset: 2px;
+                                effects: root.remix-tone-effects;
+                                effect-clicked(id) => { root.toggle-remix-effect(id); }
                             }
                         }
                     }
@@ -11330,25 +11545,25 @@ fullscreen => { root.enter-fullscreen(); }
                             }
                             GradientSwitch { checked <=> root.eq-enabled; toggled(v) => { root.setting-changed("eq-enabled", v ? "true" : "false"); } }
                         }
-                        ScrollView {
+                        ChipStrip {
                             width: 100%; height: 34px;
-                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                            content-width: max(self.width, fx-eq-presets.preferred-width);
-                            content-height: 34px;
-                            fx-eq-presets := HorizontalLayout {
-                                spacing: 6px; alignment: start;
-                                FilterChip { label: @tr("Flat"); show-check: false; selected: root.eq-preset == "Flat"; clicked => { root.setting-changed("eq-preset", "Flat"); } }
-                                FilterChip { label: @tr("Bass Boost"); show-check: false; selected: root.eq-preset == "Bass Boost"; clicked => { root.setting-changed("eq-preset", "Bass Boost"); } }
-                                FilterChip { label: @tr("Vocal Boost"); show-check: false; selected: root.eq-preset == "Vocal Boost"; clicked => { root.setting-changed("eq-preset", "Vocal Boost"); } }
-                                FilterChip { label: @tr("Treble Boost"); show-check: false; selected: root.eq-preset == "Treble Boost"; clicked => { root.setting-changed("eq-preset", "Treble Boost"); } }
-                                FilterChip { label: @tr("V-Shape"); show-check: false; selected: root.eq-preset == "V-Shape"; clicked => { root.setting-changed("eq-preset", "V-Shape"); } }
-                                FilterChip { label: @tr("Podcast"); show-check: false; selected: root.eq-preset == "Podcast"; clicked => { root.setting-changed("eq-preset", "Podcast"); } }
-                                FilterChip { label: @tr("Rock"); show-check: false; selected: root.eq-preset == "Rock"; clicked => { root.setting-changed("eq-preset", "Rock"); } }
-                                FilterChip { label: @tr("Pop"); show-check: false; selected: root.eq-preset == "Pop"; clicked => { root.setting-changed("eq-preset", "Pop"); } }
-                                FilterChip { label: @tr("Electronic"); show-check: false; selected: root.eq-preset == "Electronic"; clicked => { root.setting-changed("eq-preset", "Electronic"); } }
-                                FilterChip { label: @tr("Acoustic"); show-check: false; selected: root.eq-preset == "Acoustic"; clicked => { root.setting-changed("eq-preset", "Acoustic"); } }
-                            }
+                            row-height: 34px; pad-left: 0px; pad-right: 0px; chip-gap: 6px;
+                            arrow-size: 20px; arrow-inset: 2px;
+                            show-check: false;
+                            chips: [
+                                { id: "Flat", name: @tr("Flat") },
+                                { id: "Bass Boost", name: @tr("Bass Boost") },
+                                { id: "Vocal Boost", name: @tr("Vocal Boost") },
+                                { id: "Treble Boost", name: @tr("Treble Boost") },
+                                { id: "V-Shape", name: @tr("V-Shape") },
+                                { id: "Podcast", name: @tr("Podcast") },
+                                { id: "Rock", name: @tr("Rock") },
+                                { id: "Pop", name: @tr("Pop") },
+                                { id: "Electronic", name: @tr("Electronic") },
+                                { id: "Acoustic", name: @tr("Acoustic") }
+                            ];
+                            selected-id: root.eq-preset;
+                            chip-clicked(id) => { root.setting-changed("eq-preset", id); }
                         }
                         Rectangle {
                             width: 100%; height: 232px;
