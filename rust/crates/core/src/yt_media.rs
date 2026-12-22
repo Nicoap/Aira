@@ -614,7 +614,9 @@ pub async fn resolve_visionos_media(
         audio.url.as_deref().unwrap_or_default(),
         audio.content_length,
     );
-    let selected_video = if include_video {
+    // Old Kotlin: `shouldFindVideo = isVideo && watchVideoSetting`; never waste a video
+    // selection/probe on an audio-only (square-thumbnail) track.
+    let selected_video = if include_video && payload.is_video_track {
         select_video_format(&direct, video_quality, true).cloned()
     } else {
         None
@@ -714,7 +716,7 @@ pub async fn resolve_web_remix_media(
     let mut video_height = None;
     let mut video_mime = None;
     let mut video_content_length = None;
-    if include_video {
+    if include_video && payload.is_video_track {
         if let Some(candidate) = select_video_format(&payload.formats, video_quality, false) {
             let candidate = candidate.clone();
             let built = if let Some(url) = candidate.url.as_deref().filter(|u| !u.is_empty()) {
