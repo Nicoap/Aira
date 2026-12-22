@@ -5013,6 +5013,8 @@ export component AppWindow inherits Window {
     in-out property <[CardItem]> stats-albums;
     in-out property <[CardItem]> stats-tracks;
     in-out property <bool> show-now-menu: false;
+    // Local playlist options sheet (rename / delete), opened from the detail overflow button.
+    in-out property <bool> show-detail-menu: false;
     in-out property <bool> show-track-menu: false;
     in-out property <string> track-menu-title: "";
     in-out property <string> track-menu-subtitle: "";
@@ -5333,6 +5335,7 @@ export component AppWindow inherits Window {
 
     changed detail-title => {
         root.detail-desc-expanded = false;
+        root.show-detail-menu = false;
     }
 
     // Zen fullscreen player: controls auto-hide after 3 s (old FullscreenPlayer 3000 ms),
@@ -5380,6 +5383,7 @@ export component AppWindow inherits Window {
     }
     changed active-page => {
         root.page-enter = 0.0;
+        root.show-detail-menu = false;
         page-timer.running = true;
     }
 
@@ -7191,7 +7195,7 @@ export component AppWindow inherits Window {
                                                 clicked => { if !root.genre-mix-loading { root.play-genre-mix(); } }
                                             }
                                         }
-                                        if root.detail-kind != "genre" : IconButton {
+                                        if root.detail-kind != "genre" && root.detail-kind != "artist" : IconButton {
                                             glyph: "download"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
                                             clicked => { root.detail-download(); }
@@ -7219,16 +7223,6 @@ export component AppWindow inherits Window {
                                             fg: Theme.primary;
                                             clicked => { root.setting-changed("local", "suggest"); }
                                         }
-                                        if root.detail-kind == "local" : IconButton {
-                                            glyph: "edit"; btn-size: 40px; glyph-size: 22px;
-                                            fg: Theme.on-background;
-                                            clicked => { root.setting-changed("local", "rename"); }
-                                        }
-                                        if root.detail-kind == "local" : IconButton {
-                                            glyph: "close"; btn-size: 40px; glyph-size: 22px;
-                                            fg: Theme.on-background;
-                                            clicked => { root.setting-changed("local", "delete"); }
-                                        }
                                         if root.detail-kind != "artist" && root.detail-kind != "local" && root.detail-kind != "genre" : IconButton {
                                             glyph: "sensors"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
@@ -7240,10 +7234,10 @@ export component AppWindow inherits Window {
                                             fg: root.shuffle-on ? Theme.primary : Theme.on-background;
                                             clicked => { root.detail-toggle-shuffle(); }
                                         }
-                                        if root.detail-kind != "genre" : IconButton {
+                                        if root.detail-kind == "local" : IconButton {
                                             glyph: "more-vert"; btn-size: 40px; glyph-size: 22px;
-                                            fg: Theme.on-background;
-                                            clicked => { root.open-now-playing-menu(); }
+                                            fg: root.show-detail-menu ? Theme.primary : Theme.on-background;
+                                            clicked => { root.show-detail-menu = !root.show-detail-menu; }
                                         }
                                     }
                                     Rectangle { height: 8px; }
@@ -9637,6 +9631,119 @@ fullscreen => { root.enter-fullscreen(); }
                         label: @tr("Share");
                         glyph: "share";
                         clicked => { root.track-menu-share(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Local playlist options sheet (old Kotlin LocalPlaylistBottomSheet) ----
+    // Opened from the detail action-row overflow: rename is an edit action and delete is
+    // destructive, so neither belongs inline between the primary play/download/like cluster
+    // and the shuffle button. Mirrors the track context sheet geometry and action rows.
+    Rectangle {
+        visible: root.show-detail-menu;
+        opacity: root.show-detail-menu ? 1.0 : 0.0;
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #80000000;
+        animate opacity { duration: 150ms; easing: ease-out; }
+        TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-detail-menu = false; } }
+        Rectangle {
+            property <length> sheet-h: min(parent.height - 24px, max(200px, detail-menu-col.preferred-height + 24px));
+            x: 0;
+            y: parent.height - self.sheet-h + (root.show-detail-menu ? 12px : self.sheet-h + 24px);
+            width: 100%;
+            height: self.sheet-h + 12px;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.outline-variant;
+            animate y { duration: 220ms; easing: ease-out; }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { } }
+            ScrollView {
+                x: 0; y: 0; width: 100%; height: 100%;
+                content-width: self.width;
+                content-height: detail-menu-col.preferred-height;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                detail-menu-col := VerticalLayout {
+                    width: 100%;
+                    padding-top: 8px; padding-bottom: 12px;
+                    spacing: 0px;
+                    HorizontalLayout {
+                        width: 100%; height: 16px;
+                        alignment: center; cross-axis-alignment: center;
+                        Rectangle { width: 60px; height: 4px; border-radius: 2px; background: Theme.outline-variant; }
+                    }
+                    HorizontalLayout {
+                        width: 100%; height: 65px;
+                        padding-left: 10px; padding-right: 10px;
+                        spacing: 20px;
+                        alignment: start; cross-axis-alignment: center;
+                        Rectangle {
+                            width: 60px; height: 60px;
+                            border-radius: 10px;
+                            clip: true;
+                            background: Theme.surface-container-high;
+                            Icon {
+                                name: "note"; icon-size: 24px;
+                                tint: Theme.primary.with-alpha(0.4);
+                                x: (parent.width - 24px) / 2;
+                                y: (parent.height - 24px) / 2;
+                            }
+                            Image {
+                                source: root.detail-cover;
+                                width: 100%; height: 100%;
+                                image-fit: ImageFit.cover;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 2px;
+                            alignment: center; cross-axis-alignment: start;
+                            Text {
+                                width: 100%;
+                                text: root.detail-title;
+                                color: Theme.on-surface;
+                                font-family: "Poppins";
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: left;
+                                overflow: elide;
+                                wrap: no-wrap;
+                            }
+                            Text {
+                                width: 100%;
+                                text: root.detail-subtitle;
+                                color: Theme.on-surface-variant;
+                                font-family: "Poppins";
+                                font-size: 12px;
+                                font-weight: 500;
+                                horizontal-alignment: left;
+                                overflow: elide;
+                                wrap: no-wrap;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: 100%; height: 13px;
+                        background: transparent;
+                        Rectangle {
+                            x: 20px; y: 6px;
+                            width: parent.width - 40px; height: 1px;
+                            background: Theme.outline-variant;
+                        }
+                    }
+                    SheetActionButton {
+                        label: @tr("Rename playlist");
+                        glyph: "edit";
+                        clicked => { root.show-detail-menu = false; root.setting-changed("local", "rename"); }
+                    }
+                    SheetActionButton {
+                        label: @tr("Delete playlist");
+                        glyph: "trash";
+                        clicked => { root.show-detail-menu = false; root.setting-changed("local", "delete"); }
                     }
                 }
             }

@@ -175,6 +175,9 @@ msgstr "Добавить в плейлист"
 msgid "Add to a playlist"
 msgstr "Добавить в плейлист"
 
+msgid "Delete playlist"
+msgstr "Удалить плейлист"
+
 msgid "Delete this song from playlist"
 msgstr "Удалить этот трек из плейлиста"
 
@@ -1272,6 +1275,9 @@ msgstr "Убрать из плейлиста"
 
 msgid "Remove from queue"
 msgstr "Убрать из очереди"
+
+msgid "Rename playlist"
+msgstr "Переименовать плейлист"
 
 msgid "Repeat all"
 msgstr "Повтор плейлиста"
