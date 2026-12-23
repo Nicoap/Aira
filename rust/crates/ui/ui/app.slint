@@ -7455,10 +7455,11 @@ export component AppWindow inherits Window {
     // Dynamic Island expansion behavior (old Java Preferences islandExpandOnHover), edited in
     // Settings now instead of a pill on the island itself.
     in-out property <bool> island-expand-on-hover: true;
-    // Dynamic Island bottom-edge visualizer style ("stereo" | "mountain" | "mirror" | "wave" |
-    // "breathe"), persisted in settings and edited in Settings -> Theme -> Mini player. All
-    // five deform only the island's lower silhouette edge using real Aira audio.
-    in-out property <string> island-visualizer-style: "stereo";
+    // Dynamic Island bottom-edge visualizer style ("liquid" | "channels" | "mountain" |
+    // "mirror" | "wave" | "breathe"), persisted in settings and edited in Settings -> Theme ->
+    // Mini player. All six deform only the island's lower silhouette edge using real Aira audio;
+    // "liquid" is the default liquid-edge spectral equalizer (low left -> high right).
+    in-out property <string> island-visualizer-style: "liquid";
     // Real-audio visualizer sensitivity: global master multiplier (0.2x..3.0x) plus five
     // independent per-frequency-range multipliers selected by the Frequency band dropdown.
     in-out property <float> island-visualizer-sensitivity: 1.0;
@@ -11259,11 +11260,11 @@ export component AppWindow inherits Window {
                                     }
                                     SettingRow {
                                         title: @tr("Island visualizer");
-                                        subtitle: root.island-visualizer-style == "mountain" ? @tr("Mountain: bass, mids and highs rise as peaks on the bottom edge") : (root.island-visualizer-style == "mirror" ? @tr("Mirror: the waveform reflects symmetrically across the bottom edge") : (root.island-visualizer-style == "wave" ? @tr("Wave: the bottom edge flows with loudness, bass and spectrum") : (root.island-visualizer-style == "breathe" ? @tr("Breathe: the bottom edge swells and relaxes with bass and energy") : @tr("Stereo: left and right channels shape the bottom edge"))));
+                                        subtitle: root.island-visualizer-style == "liquid" ? @tr("Liquid: the bottom edge ripples like an equalizer, low frequencies left, high right") : (root.island-visualizer-style == "mountain" ? @tr("Mountain: bass, mids and highs rise as peaks on the bottom edge") : (root.island-visualizer-style == "mirror" ? @tr("Mirror: the waveform reflects symmetrically across the bottom edge") : (root.island-visualizer-style == "wave" ? @tr("Wave: the bottom edge flows with loudness, bass and spectrum") : (root.island-visualizer-style == "breathe" ? @tr("Breathe: the bottom edge swells and relaxes with bass and energy") : @tr("Stereo: left and right channels shape the bottom edge")))));
                                         clicked => {
     root.dlg-kind = "select"; root.dlg-section = "island-visualizer-style"; root.dlg-title = @tr("Island visualizer");
     root.dlg-message = ""; root.dlg-selected = root.island-visualizer-style; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Stereo"), value: "stereo" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
+    root.dlg-options = [{ label: @tr("Liquid"), value: "liquid" }, { label: @tr("Stereo"), value: "channels" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
 }
                                     }
                                     VerticalLayout {

@@ -7893,7 +7893,8 @@ impl AppState {
     }
 
     /// Selected island visualizer style from persisted settings (legacy Bars/Pulse/Off
-    /// settings migrate to Wave, unknown/empty values fall back to the default Stereo).
+    /// settings migrate to Wave, the previous default Stereo migrates to the new primary Liquid
+    /// equalizer, unknown/empty values fall back to Liquid).
     fn island_visualizer_style(&self) -> VisualizerStyle {
         VisualizerStyle::from_code(&self.settings.desktop.mini_player.island_visualizer_style)
     }
@@ -7907,8 +7908,8 @@ impl AppState {
         )
     }
 
-    /// Push the selected visualizer's geometry to the island: every style (Stereo, Mountain,
-    /// Mirror, Wave, Breathe) deforms only the lower silhouette edge (with the accent contour
+    /// Push the selected visualizer's geometry to the island: every style (Liquid, Stereo,
+    /// Mountain, Mirror, Wave, Breathe) deforms only the lower silhouette edge (with the accent contour
     /// following the same points). Paused, silent or trackless frames go exact flat.
     fn push_island_wave(&mut self, island: &IslandWindow, playing: bool, has_track: bool) {
         let style = self.island_visualizer_style();
@@ -19257,13 +19258,21 @@ mod tests {
     fn island_visualizer_is_real_audio_and_style_selectable() {
         let src = include_str!("../../../crates/ui/ui/app.slint");
         let main = include_str!("main.rs");
-        // Persisted style selector in Settings -> Theme -> Mini player: exactly the five
-        // bottom-edge methods, default Stereo (first menu entry).
-        assert!(src.contains("in-out property <string> island-visualizer-style: \"stereo\";"));
+        // Persisted style selector in Settings -> Theme -> Mini player: the six bottom-edge
+        // methods, default Liquid (first menu entry; reference-like spectral equalizer edge).
+        assert!(src.contains("in-out property <string> island-visualizer-style: \"liquid\";"));
         assert!(src.contains("title: @tr(\"Island visualizer\");"));
         assert!(src.contains("root.dlg-section = \"island-visualizer-style\";"));
         assert!(src.contains(
-            "root.dlg-options = [{ label: @tr(\"Stereo\"), value: \"stereo\" }, { label: @tr(\"Mountain\"), value: \"mountain\" }, { label: @tr(\"Mirror\"), value: \"mirror\" }, { label: @tr(\"Wave\"), value: \"wave\" }, { label: @tr(\"Breathe\"), value: \"breathe\" }];"
+            "root.dlg-options = [{ label: @tr(\"Liquid\"), value: \"liquid\" }, { label: @tr(\"Stereo\"), value: \"channels\" }, { label: @tr(\"Mountain\"), value: \"mountain\" }, { label: @tr(\"Mirror\"), value: \"mirror\" }, { label: @tr(\"Wave\"), value: \"wave\" }, { label: @tr(\"Breathe\"), value: \"breathe\" }];"
+        ));
+        assert!(src.contains(
+            "Liquid: the bottom edge ripples like an equalizer, low frequencies left, high right"
+        ));
+        let po = include_str!("../../../crates/ui/ui/translations/ru/LC_MESSAGES/aira-ui.po");
+        assert!(po.contains("msgid \"Liquid\""));
+        assert!(po.contains(
+            "msgid \"Liquid: the bottom edge ripples like an equalizer, low frequencies left, high right\""
         ));
         // Removed methods: no separate bars overlay, no pulse halo around the vinyl, no Off.
         for removed in [

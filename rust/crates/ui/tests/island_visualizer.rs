@@ -188,7 +188,7 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
     let mut compact_active: Vec<(VisualizerStyle, Vec<slint::Rgba8Pixel>)> = Vec::new();
     apply(
         &island,
-        VisualizerStyle::Stereo,
+        VisualizerStyle::Liquid,
         &VisualFrame::default(),
         true,
     );
@@ -253,7 +253,7 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
     expand(&island);
     apply(
         &island,
-        VisualizerStyle::Stereo,
+        VisualizerStyle::Liquid,
         &VisualFrame::default(),
         true,
     );
@@ -343,6 +343,34 @@ fn five_visualizer_styles_render_real_audio_on_the_bottom_edge() {
     assert!(
         region_diff(w, &left_shot, &right_shot, 30, 36, 234, 60) > 60,
         "left and right channel content must render different Stereo contours"
+    );
+
+    // ---- Liquid (default) is the reference "edge as equalizer": real low-frequency PCM makes
+    // downward spikes on the left side of the bottom edge, real high-frequency PCM on the right.
+    let low_tone = analyzed_frame((75.0, 0.6), (75.0, 0.6));
+    let high_tone = analyzed_frame((6_000.0, 0.6), (6_000.0, 0.6));
+    assert!(low_tone.level > 0.4 && high_tone.level > 0.4);
+    apply(&island, VisualizerStyle::Liquid, &low_tone, true);
+    settle(300);
+    let (w, _, low_shot) = snapshot(&island);
+    apply(&island, VisualizerStyle::Liquid, &high_tone, true);
+    settle(300);
+    let (_, _, high_shot) = snapshot(&island);
+    let low_left = opaque_count(w, &low_shot, 28, 37, 132, 60);
+    let low_right = opaque_count(w, &low_shot, 132, 37, 236, 60);
+    let high_left = opaque_count(w, &high_shot, 28, 37, 132, 60);
+    let high_right = opaque_count(w, &high_shot, 132, 37, 236, 60);
+    assert!(
+        low_left > low_right * 2 && low_left > 12,
+        "75 Hz PCM should hang spikes on the left of the Liquid edge: left={low_left} right={low_right}"
+    );
+    assert!(
+        high_right > high_left * 2 && high_right > 12,
+        "6 kHz PCM should hang spikes on the right of the Liquid edge: left={high_left} right={high_right}"
+    );
+    assert!(
+        region_diff(w, &low_shot, &high_shot, 28, 36, 236, 60) > 80,
+        "low and high frequency PCM must render different Liquid bottom edges"
     );
 
     // ---- Legacy style codes (bars/pulse/off) render exactly like Wave ----

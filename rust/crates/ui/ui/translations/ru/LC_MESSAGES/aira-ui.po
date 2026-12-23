@@ -1993,6 +1993,9 @@ msgstr "Громче"
 msgid "Island visualizer"
 msgstr "Визуализатор острова"
 
+msgid "Liquid"
+msgstr "Жидкий"
+
 msgid "Stereo"
 msgstr "Стерео"
 
@@ -2007,6 +2010,9 @@ msgstr "Волна"
 
 msgid "Breathe"
 msgstr "Дыхание"
+
+msgid "Liquid: the bottom edge ripples like an equalizer, low frequencies left, high right"
+msgstr "Жидкий: нижний край колышется как эквалайзер — низкие частоты слева, высокие справа"
 
 msgid "Stereo: left and right channels shape the bottom edge"
 msgstr "Стерео: левый и правый каналы формируют нижний край"

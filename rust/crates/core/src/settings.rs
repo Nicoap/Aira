@@ -1908,10 +1908,13 @@ pub struct MiniPlayerSettings {
     pub background_color: String,
     /// old `mini_player_accent_color` (default `auto`).
     pub accent_color: String,
-    /// Dynamic Island bottom-edge visualizer style: `stereo` (default), `mountain`, `mirror`,
-    /// `wave` or `breathe`. All five deform only the island's lower silhouette edge using real
-    /// Aira audio. Legacy `bars` / `pulse` / `off` values migrate to `wave`; unknown values
-    /// fall back to `stereo` (see `aira_ui::visualizer::VisualizerStyle::from_code`).
+    /// Dynamic Island bottom-edge visualizer style: `liquid` (default; smooth ferrofluid
+    /// spectral equalizer, low frequencies left -> high frequencies right), `channels` (preserved
+    /// left/right channel Stereo style), `mountain`, `mirror`, `wave` or `breathe`. All six
+    /// deform only the island's lower silhouette edge using real Aira audio. The previous
+    /// default `stereo` migrates to `liquid`; legacy `bars` / `pulse` / `off` values migrate to
+    /// `wave`; unknown values fall back to `liquid` (see
+    /// `aira_ui::visualizer::VisualizerStyle::from_code`).
     pub island_visualizer_style: String,
     /// Global Dynamic Island visualizer sensitivity multiplier (`0.2..=3.0`, default `1.0`).
     /// Scales overall real-audio response independently of the per-frequency band multipliers.
@@ -1933,7 +1936,7 @@ impl Default for MiniPlayerSettings {
             theme_enabled: false,
             background_color: "auto".to_string(),
             accent_color: "auto".to_string(),
-            island_visualizer_style: "stereo".to_string(),
+            island_visualizer_style: "liquid".to_string(),
             island_visualizer_sensitivity: ISLAND_SENSITIVITY_DEFAULT,
             island_visualizer_band_sensitivity: [ISLAND_SENSITIVITY_DEFAULT;
                 ISLAND_SENSITIVITY_BAND_COUNT],
@@ -2675,7 +2678,7 @@ mod tests {
         assert!(!s.desktop.window.maximized);
         assert!(!s.desktop.mini_player.open);
         assert!(s.desktop.mini_player.island_expand_on_hover);
-        assert_eq!(s.desktop.mini_player.island_visualizer_style, "stereo");
+        assert_eq!(s.desktop.mini_player.island_visualizer_style, "liquid");
         assert!(!s.desktop.mini_player.theme_enabled);
         assert_eq!(s.desktop.mini_player.background_color, "auto");
         assert_eq!(s.desktop.mini_player.accent_color, "auto");
@@ -3121,18 +3124,23 @@ mod tests {
     }
 
     #[test]
-    fn island_visualizer_style_defaults_to_stereo_and_persists_round_trip() {
+    fn island_visualizer_style_defaults_to_liquid_and_persists_round_trip() {
         let settings = AppSettings::default();
         assert_eq!(
             settings.desktop.mini_player.island_visualizer_style,
-            "stereo"
+            "liquid"
         );
-        // Older settings JSON without the field keeps the default stereo.
+        // Older settings JSON without the field keeps the default liquid.
         let legacy: AppSettings =
             serde_json::from_str(r#"{"desktop":{"mini_player":{"island_expand_on_hover":false}}}"#)
                 .expect("legacy settings parse");
-        assert_eq!(legacy.desktop.mini_player.island_visualizer_style, "stereo");
-        for style in ["stereo", "mountain", "mirror", "wave", "breathe"] {
+        assert_eq!(legacy.desktop.mini_player.island_visualizer_style, "liquid");
+        // Old persisted default `stereo` stays a valid legacy code at the settings layer and
+        // migrates to the new Liquid style in VisualizerStyle::from_code; the preserved channel
+        // Stereo style persists as `channels`.
+        for style in [
+            "liquid", "channels", "stereo", "mountain", "mirror", "wave", "breathe",
+        ] {
             let mut s = AppSettings::default();
             s.desktop.mini_player.island_visualizer_style = style.to_string();
             let json = serde_json::to_string(&s).expect("serialize");
@@ -3321,7 +3329,7 @@ mod tests {
         assert_eq!(saved.account.cookie, "SAPISID=secret");
         assert_eq!(saved.desktop.mini_player.background_color, "#102030");
         assert!(!saved.desktop.mini_player.island_expand_on_hover);
-        assert_eq!(saved.desktop.mini_player.island_visualizer_style, "stereo");
+        assert_eq!(saved.desktop.mini_player.island_visualizer_style, "liquid");
         assert_eq!(saved.scrobbling.last_fm.username, "listener");
         assert_eq!(saved.scrobbling.last_fm.session_key, "");
         let status = match &result.status {

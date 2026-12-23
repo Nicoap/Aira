@@ -16,6 +16,10 @@
 //! margin) and expanded (424x202 = 178 px content + margin) layouts.
 //!
 //! Visualizer methods offered to the user (`VisualizerStyle`):
+//! * `liquid`   – default primary style modelled on the "edge as an equaliser" reference:
+//!   a smooth continuous ferrofluid lower edge where every log spectrum band forms a rounded
+//!   downward spike / protrusion at its frequency position; low frequencies on the left,
+//!   high frequencies on the right;
 //! * `stereo`   – the left half follows Aira's left channel, the right half its right channel;
 //!   per-channel waveforms plus pan (`balance`) expose stereo width and panning;
 //! * `mountain` – jagged spectral ridge: one peak per log spectrum band with a valley between
@@ -155,9 +159,10 @@ impl VisualizerSensitivity {
     }
 }
 
-/// All visualizer methods in menu order (Stereo, Mountain, Mirror, Wave, Breathe).
+/// All visualizer methods in menu order (Liquid, Stereo, Mountain, Mirror, Wave, Breathe).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VisualizerStyle {
+    Liquid,
     Stereo,
     Mountain,
     Mirror,
@@ -166,7 +171,8 @@ pub enum VisualizerStyle {
 }
 
 impl VisualizerStyle {
-    pub const ALL: [VisualizerStyle; 5] = [
+    pub const ALL: [VisualizerStyle; 6] = [
+        VisualizerStyle::Liquid,
         VisualizerStyle::Stereo,
         VisualizerStyle::Mountain,
         VisualizerStyle::Mirror,
@@ -174,13 +180,17 @@ impl VisualizerStyle {
         VisualizerStyle::Breathe,
     ];
 
-    /// Default style for fresh installs (first entry in the menu).
-    pub const DEFAULT: VisualizerStyle = VisualizerStyle::Stereo;
+    /// Default style for fresh installs (first entry in the menu): the reference-like liquid
+    /// spectral equalizer edge (low frequencies left, high frequencies right).
+    pub const DEFAULT: VisualizerStyle = VisualizerStyle::Liquid;
 
-    /// Stable persisted setting value.
+    /// Stable persisted setting value. `Stereo` (the channel-waveform style) uses the explicit
+    /// `channels` code because the historical `stereo` code was the previous default and now
+    /// migrates existing configs to the new primary `liquid` mode.
     pub fn code(self) -> &'static str {
         match self {
-            VisualizerStyle::Stereo => "stereo",
+            VisualizerStyle::Liquid => "liquid",
+            VisualizerStyle::Stereo => "channels",
             VisualizerStyle::Mountain => "mountain",
             VisualizerStyle::Mirror => "mirror",
             VisualizerStyle::Wave => "wave",
@@ -188,12 +198,16 @@ impl VisualizerStyle {
         }
     }
 
-    /// Parse a persisted setting. Legacy values from the removed Bars / Pulse / Off methods
-    /// (`bars`, `spectrum`, `pulse`, `halo`, `ring`, `off`, `none`, `disabled`) migrate to
-    /// Wave; empty or unknown values fall back to the default Stereo.
+    /// Parse a persisted setting. The previous default `stereo` migrates to the new primary
+    /// `liquid` equalizer so existing installs adopt the reference behavior; the preserved
+    /// left/right channel Stereo style is selected with `channels`. Legacy values from the
+    /// removed Bars / Pulse / Off methods (`bars`, `spectrum`, `pulse`, `halo`, `ring`, `off`,
+    /// `none`, `disabled`) migrate to Wave; empty or unknown values fall back to the default
+    /// Liquid.
     pub fn from_code(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "stereo" => VisualizerStyle::Stereo,
+            "liquid" | "island" | "stereo" => VisualizerStyle::Liquid,
+            "channels" | "stereo_channels" => VisualizerStyle::Stereo,
             "mountain" => VisualizerStyle::Mountain,
             "mirror" => VisualizerStyle::Mirror,
             "wave" => VisualizerStyle::Wave,
@@ -975,11 +989,27 @@ const CORNER: f32 = 24.0;
 /// glow stroke. The island window heights include this margin (compact content 36 + 24 = 60,
 /// expanded content 178 + 24 = 202); content itself stays top-aligned and unchanged.
 pub const WAVE_MARGIN: f32 = 24.0;
-const STEPS: usize = 48;
+const STEPS: usize = 96;
 const KAPPA: f32 = 0.552_284_8;
 /// Maximum downward bend of the silhouette waveform at full drive (fits the 24 px margin
 /// together with the 5.5 px accent glow stroke). Normal music uses most of this 20 px range.
 pub const WAVE_BEND_MAX: f32 = 20.0;
+
+/// Horizontal inset (fraction of the straight span) of the first / last liquid equalizer band
+/// centre: keeps bass spikes clear of the rounded left corner and treble spikes clear of the
+/// rounded right corner while preserving the left -> right spectral order.
+const LIQUID_INSET: f32 = 0.05;
+/// Width (in log-band units) of each band's Gaussian liquid lobe. Wide enough for a smooth
+/// ferrofluid protrusion, narrow enough that one tone forms a distinct spike and adjacent
+/// bands keep visible peaks/valleys.
+const LIQUID_SIGMA: f32 = 0.50;
+/// Fraction of the straight span at each end over which the liquid spikes fade into the
+/// rounded corner arc (smoothstep, so the contour joins the capsule tangentially).
+const LIQUID_EDGE_FADE: f32 = 0.04;
+/// Contrast / loudness-shaping constants for the liquid equalizer edge.
+const LIQUID_POWER: f32 = 0.84;
+const LIQUID_BASS_BOOST: f32 = 0.20;
+const LIQUID_TRANSIENT_BOOST: f32 = 0.14;
 
 fn clean01(v: f32) -> f32 {
     if v.is_finite() {
@@ -1026,6 +1056,38 @@ fn band_avg(bands: &[f32; SPECTRUM_BANDS], range: std::ops::Range<usize>) -> f32
     } else {
         0.0
     }
+}
+
+/// Smooth continuous spectral field (0..1) for the liquid ferrofluid edge at horizontal
+/// fraction `s` (0 = left = low frequencies, 1 = right = high frequencies). The 24 log
+/// spectrum bands are mapped in order across the straight span (slightly inset from the
+/// rounded corners) and each band contributes a Gaussian lobe in log-band space; a normalized
+/// local average produces smooth rounded spikes/protrusions with shallow liquid valleys
+/// instead of separate bars or hard mountain teeth.
+fn liquid_spectrum(frame: &VisualFrame, s: f32) -> f32 {
+    let u = ((clean01(s) - LIQUID_INSET) / (1.0 - 2.0 * LIQUID_INSET)).clamp(0.0, 1.0);
+    let x = u * (SPECTRUM_BANDS - 1) as f32;
+    let inv = 1.0 / (2.0 * LIQUID_SIGMA * LIQUID_SIGMA);
+    let mut weighted = 0.0f32;
+    let mut weight_sum = 0.0f32;
+    for (b, value) in frame.bands.iter().enumerate() {
+        let d = x - b as f32;
+        let w = (-d * d * inv).exp();
+        if w > 1e-4 {
+            weighted += clean01(*value) * w;
+            weight_sum += w;
+        }
+    }
+    if weight_sum > 0.0 {
+        (weighted / weight_sum).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn smoothstep01(x: f32) -> f32 {
+    let t = clean01(x);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Mountain ridge height (0..1) at horizontal fraction `s`: each log spectrum band forms a
@@ -1089,6 +1151,29 @@ fn style_bend(style: VisualizerStyle, frame: &VisualFrame, s: f32, playing: bool
     let drive = drive_level(level);
     let bass = clean01(frame.bass);
     let bend = match style {
+        VisualizerStyle::Liquid => {
+            if level < 0.004 || frame.bands.iter().all(|v| clean01(*v) <= 0.0) {
+                return 0.0;
+            }
+            // Reference "edge as an equaliser": continuous liquid contour, low frequencies on
+            // the left, high frequencies on the right. Each active log band forms a rounded
+            // downward spike; bass and transients add a modest overall swell, while loudness
+            // and the track-adaptive analyzer output drive how deep the spikes hang.
+            let h = liquid_spectrum(frame, s);
+            let edge =
+                smoothstep01(s / LIQUID_EDGE_FADE) * smoothstep01((1.0 - s) / LIQUID_EDGE_FADE);
+            let boost = (1.0
+                + LIQUID_BASS_BOOST * bass
+                + LIQUID_TRANSIENT_BOOST * clean01(frame.transient))
+            .min(1.35);
+            let protrusion = h.powf(LIQUID_POWER);
+            WAVE_BEND_MAX
+                * edge
+                * drive
+                * boost
+                * (0.02 + 0.98 * protrusion)
+                * (0.45 + 0.55 * drive)
+        }
         VisualizerStyle::Stereo => {
             if level < 0.004 {
                 return 0.0;
@@ -1185,7 +1270,7 @@ pub fn island_silhouette(
 ) -> String {
     use std::fmt::Write as _;
     let (width, base, radius, span) = contour_geometry(width, height);
-    let mut out = String::with_capacity(1400);
+    let mut out = String::with_capacity(2600);
     let _ = write!(
         out,
         "M 0 0 L {width:.2} 0 L {width:.2} {:.2}",
@@ -1226,7 +1311,7 @@ pub fn island_edge(
 ) -> String {
     use std::fmt::Write as _;
     let (width, base, radius, span) = contour_geometry(width, height);
-    let mut out = String::with_capacity(1400);
+    let mut out = String::with_capacity(2600);
     let _ = write!(
         out,
         "M {width:.2} {:.2} C {width:.2} {:.2} {:.2} {base:.2} {:.2} {base:.2}",
@@ -1517,10 +1602,11 @@ mod tests {
     }
 
     #[test]
-    fn style_codes_round_trip_and_legacy_values_migrate_to_wave() {
+    fn style_codes_round_trip_and_legacy_values_migrate() {
         assert_eq!(
             VisualizerStyle::ALL,
             [
+                VisualizerStyle::Liquid,
                 VisualizerStyle::Stereo,
                 VisualizerStyle::Mountain,
                 VisualizerStyle::Mirror,
@@ -1542,11 +1628,29 @@ mod tests {
                 "legacy style {legacy:?} should migrate to Wave"
             );
         }
-        assert_eq!(VisualizerStyle::DEFAULT, VisualizerStyle::Stereo);
-        assert_eq!(VisualizerStyle::from_code(""), VisualizerStyle::Stereo);
+        // The historical default `stereo` migrates to the new primary Liquid equalizer so
+        // existing configs pick up the reference edge; the preserved channel style is `channels`.
+        assert_eq!(
+            VisualizerStyle::from_code("stereo"),
+            VisualizerStyle::Liquid
+        );
+        assert_eq!(
+            VisualizerStyle::from_code("channels"),
+            VisualizerStyle::Stereo
+        );
+        assert_eq!(
+            VisualizerStyle::from_code("island"),
+            VisualizerStyle::Liquid
+        );
+        assert_eq!(
+            VisualizerStyle::from_code("liquid"),
+            VisualizerStyle::Liquid
+        );
+        assert_eq!(VisualizerStyle::DEFAULT, VisualizerStyle::Liquid);
+        assert_eq!(VisualizerStyle::from_code(""), VisualizerStyle::Liquid);
         assert_eq!(
             VisualizerStyle::from_code("unknown"),
-            VisualizerStyle::Stereo
+            VisualizerStyle::Liquid
         );
     }
 
@@ -2147,6 +2251,292 @@ mod tests {
         assert!(low_bend[argmax(&low_bend)] > 1.5 && high_bend[argmax(&high_bend)] > 1.5);
     }
 
+    fn liquid_band_fraction(b: usize) -> f32 {
+        LIQUID_INSET + (1.0 - 2.0 * LIQUID_INSET) * b as f32 / (SPECTRUM_BANDS - 1) as f32
+    }
+
+    fn bend_argmax(values: &[f32]) -> usize {
+        values
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i)
+            .unwrap()
+    }
+
+    fn horizontal_fraction(index: usize, len: usize) -> f32 {
+        (index as f32 + 0.5) / len as f32
+    }
+
+    #[test]
+    fn liquid_style_is_a_smooth_ferrofluid_equalizer_low_left_high_right() {
+        let w = 264.0f32;
+        let h = 60.0f32;
+
+        // ---- Geometry from a single active band: one smooth rounded spike at that band's
+        // log-frequency position, shallow liquid valleys beside it, no jagged bar comb. ----
+        let mut single = VisualFrame::default();
+        single.level = 1.0;
+        single.bass = 0.3;
+        single.bands = [0.0; SPECTRUM_BANDS];
+        let target_band = 5usize;
+        single.bands[target_band] = 0.85;
+        let bend = bend_of(VisualizerStyle::Liquid, &single, w, h);
+        assert_eq!(bend.len(), STEPS - 1);
+        let peak_index = bend_argmax(&bend);
+        let peak = bend[peak_index];
+        let significant_peaks = (1..bend.len() - 1)
+            .filter(|&i| bend[i] > bend[i - 1] && bend[i] >= bend[i + 1] && bend[i] > peak * 0.25)
+            .count();
+        assert_eq!(
+            significant_peaks, 1,
+            "one band should form one spike: {bend:?}"
+        );
+        let expected = liquid_band_fraction(target_band);
+        let actual = horizontal_fraction(peak_index, bend.len());
+        assert!(
+            (actual - expected).abs() < 0.05,
+            "spike at {actual} should sit at band {target_band} position {expected}"
+        );
+        assert!(peak > 5.0, "single-band spike should be visible: {peak}px");
+        // Gaussian lobe is smooth: adjacent samples change gradually, no step/bar edges.
+        let mut max_step = 0.0f32;
+        let mut max_curvature = 0.0f32;
+        for i in 1..bend.len() {
+            max_step = max_step.max((bend[i] - bend[i - 1]).abs());
+        }
+        for i in 1..bend.len() - 1 {
+            max_curvature = max_curvature.max((bend[i - 1] - 2.0 * bend[i] + bend[i + 1]).abs());
+        }
+        assert!(
+            max_step < peak * 0.35,
+            "liquid contour must not jump like separate bars: step={max_step} peak={peak}"
+        );
+        assert!(
+            max_curvature < peak * 0.25,
+            "liquid contour should be rounded/smooth: curvature={max_curvature} peak={peak}"
+        );
+
+        // ---- A quiet/distant frequency band lights the left or right side independently. ----
+        let mut low_only = VisualFrame::default();
+        low_only.level = 0.9;
+        low_only.bands[2] = 0.9;
+        let mut high_only = VisualFrame::default();
+        high_only.level = 0.9;
+        high_only.bands[20] = 0.9;
+        let low_bend = bend_of(VisualizerStyle::Liquid, &low_only, w, h);
+        let high_bend = bend_of(VisualizerStyle::Liquid, &high_only, w, h);
+        let half = low_bend.len() / 2;
+        assert!(
+            bend_argmax(&low_bend) < half / 2,
+            "low band spike must be on the left"
+        );
+        assert!(
+            bend_argmax(&high_bend) > low_bend.len() - half / 2,
+            "high band spike must be on the right"
+        );
+        assert!(low_bend[half..].iter().sum::<f32>() < low_bend[..half].iter().sum::<f32>() * 0.5);
+        assert!(
+            high_bend[..half].iter().sum::<f32>() < high_bend[half..].iter().sum::<f32>() * 0.5
+        );
+
+        // ---- Real synthetic PCM through the actual analyzer + UI blend: a 75 Hz tone forms
+        // a spike on the left, a 6 kHz tone forms a spike on the right, and increasing tones
+        // march monotonically from left to right. This is the reference "edge as equalizer". ----
+        let sr = CAPTURE_SAMPLE_RATE;
+        let analyze_tone = |freq: f32| {
+            let pcm = sine_pcm(freq, 0.62, 0.8, sr);
+            let frame = blended_frame(sr, &pcm, 12);
+            assert!(frame.level > 0.4, "{freq}Hz level={}", frame.level);
+            let dom = dominant_band(&frame);
+            let bend = bend_of(VisualizerStyle::Liquid, &frame, w, h);
+            (dom, bend, frame)
+        };
+        let (low_dom, low_pcm_bend, low_frame) = analyze_tone(75.0);
+        let (high_dom, high_pcm_bend, high_frame) = analyze_tone(6_000.0);
+        assert!(low_dom <= 4, "75 Hz should be a bass band, got {low_dom}");
+        assert!(
+            high_dom >= 18,
+            "6 kHz should be a treble band, got {high_dom}"
+        );
+        let low_peak_index = bend_argmax(&low_pcm_bend);
+        let high_peak_index = bend_argmax(&high_pcm_bend);
+        let low_peak_s = horizontal_fraction(low_peak_index, low_pcm_bend.len());
+        let high_peak_s = horizontal_fraction(high_peak_index, high_pcm_bend.len());
+        let fmt_bend = |values: &[f32]| {
+            values
+                .iter()
+                .map(|v| format!("{v:.1}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        eprintln!(
+            "liquid_real_pcm_75hz: dom_band={low_dom} peak_s={low_peak_s:.3} left_sum={:.2} right_sum={:.2} profile_px=[{}]",
+            low_pcm_bend[..low_pcm_bend.len() / 2].iter().sum::<f32>(),
+            low_pcm_bend[low_pcm_bend.len() / 2..].iter().sum::<f32>(),
+            fmt_bend(&low_pcm_bend)
+        );
+        eprintln!(
+            "liquid_real_pcm_6khz: dom_band={high_dom} peak_s={high_peak_s:.3} left_sum={:.2} right_sum={:.2} profile_px=[{}]",
+            high_pcm_bend[..high_pcm_bend.len() / 2].iter().sum::<f32>(),
+            high_pcm_bend[high_pcm_bend.len() / 2..].iter().sum::<f32>(),
+            fmt_bend(&high_pcm_bend)
+        );
+        assert!(
+            low_peak_s < 0.28,
+            "75 Hz real PCM spike must be on the left (s={low_peak_s}, dom={low_dom}, bands={:?})",
+            low_frame.bands
+        );
+        assert!(
+            high_peak_s > 0.72,
+            "6 kHz real PCM spike must be on the right (s={high_peak_s}, dom={high_dom}, bands={:?})",
+            high_frame.bands
+        );
+        assert!(
+            (low_peak_s - liquid_band_fraction(low_dom)).abs() < 0.08,
+            "75 Hz spike s={low_peak_s} should follow dominant band {low_dom} at {}",
+            liquid_band_fraction(low_dom)
+        );
+        assert!(
+            (high_peak_s - liquid_band_fraction(high_dom)).abs() < 0.08,
+            "6 kHz spike s={high_peak_s} should follow dominant band {high_dom} at {}",
+            liquid_band_fraction(high_dom)
+        );
+        assert!(
+            low_pcm_bend[..low_pcm_bend.len() / 2].iter().sum::<f32>()
+                > low_pcm_bend[low_pcm_bend.len() / 2..].iter().sum::<f32>() * 1.8,
+            "75 Hz must dominate the left half of the bottom edge"
+        );
+        assert!(
+            high_pcm_bend[high_pcm_bend.len() / 2..].iter().sum::<f32>()
+                > high_pcm_bend[..high_pcm_bend.len() / 2].iter().sum::<f32>() * 1.8,
+            "6 kHz must dominate the right half of the bottom edge"
+        );
+        // Broad PCM range marches monotonically left -> right.
+        let mut last_peak = 0usize;
+        for freq in [70.0f32, 180.0, 520.0, 1_400.0, 4_000.0, 7_500.0] {
+            let (_, bend, _) = analyze_tone(freq);
+            let peak_index = bend_argmax(&bend);
+            let peak = bend[peak_index];
+            assert!(
+                peak > 4.0,
+                "{freq} Hz tone should form a clearly visible spike, got {peak}px"
+            );
+            assert!(
+                peak_index > last_peak,
+                "{freq} Hz spike index {peak_index} should be right of previous {last_peak}"
+            );
+            last_peak = peak_index;
+        }
+
+        // ---- Sensitivity: master scales the whole edge; Bass left / Treble right multipliers
+        // act on the matching side of the liquid spectrum. ----
+        let normal = VisualizerSensitivity::default();
+        let bass_boost = VisualizerSensitivity::new(1.0, [2.6, 1.0, 1.0, 1.0, 1.0]);
+        let treble_boost = VisualizerSensitivity::new(1.0, [1.0, 1.0, 1.0, 1.0, 2.8]);
+        let master_low = VisualizerSensitivity::new(0.35, [1.0; 5]);
+        let master_high = VisualizerSensitivity::new(1.8, [1.0; 5]);
+        let mix_pcm = music_pcm(0.30, 1.2, sr);
+        let mix_normal = blended_frame_with_sensitivity(sr, &mix_pcm, normal, 12);
+        let mix_bass = blended_frame_with_sensitivity(sr, &mix_pcm, bass_boost, 12);
+        let mix_treble = blended_frame_with_sensitivity(sr, &mix_pcm, treble_boost, 12);
+        let third_sums = |frame: &VisualFrame| {
+            let bend = bend_of(VisualizerStyle::Liquid, frame, w, h);
+            let n = bend.len();
+            let third = n / 3;
+            (
+                bend[..third].iter().sum::<f32>(),
+                bend[third..n - third].iter().sum::<f32>(),
+                bend[n - third..].iter().sum::<f32>(),
+            )
+        };
+        let (n_l, _, n_r) = third_sums(&mix_normal);
+        let (b_l, _, b_r) = third_sums(&mix_bass);
+        let (t_l, _, t_r) = third_sums(&mix_treble);
+        eprintln!(
+            "liquid_sensitivity_third_sums_px: normal=({n_l:.2},{n_r:.2}) bass_boost=({b_l:.2},{b_r:.2}) treble_boost=({t_l:.2},{t_r:.2})"
+        );
+        assert!(
+            b_l > n_l + 0.8 && b_l > b_r * 1.15,
+            "Bass sensitivity must deepen the left liquid spikes: normal_left={n_l} bass_left={b_l} bass_right={b_r}"
+        );
+        assert!(
+            t_r > n_r + 10.0 && t_l >= n_l - 1.0,
+            "Treble sensitivity must deepen only the right liquid spikes: normal_right={n_r} treble_right={t_r} normal_left={n_l} treble_left={t_l}"
+        );
+        assert!(
+            t_r / t_l > n_r / n_l + 0.02,
+            "Treble sensitivity must bias the liquid spectrum to the right: normal={n_l}/{n_r} treble={t_l}/{t_r}"
+        );
+        let (_, _, mix_high) = third_sums(&blended_frame_with_sensitivity(
+            sr,
+            &mix_pcm,
+            master_high,
+            12,
+        ));
+        let (_, _, mix_low) = third_sums(&blended_frame_with_sensitivity(
+            sr, &mix_pcm, master_low, 12,
+        ));
+        assert!(
+            mix_high > mix_low + 2.0,
+            "Master sensitivity must scale the whole liquid edge: low={mix_low} high={mix_high}"
+        );
+
+        // ---- Per-frame variation + smooth attack/release to exact flat. ----
+        let mut analyzer = AudioAnalyzer::new(sr);
+        let chunk = (sr / 30) as usize * 2;
+        let mut state = VisualFrame::default();
+        let mut paths = Vec::new();
+        let mut bends = Vec::new();
+        for part in mix_pcm.chunks(chunk) {
+            analyzer.push_interleaved_i16(part, 2);
+            let raw = analyzer.analyze();
+            state.blend(&raw, 0.033);
+            paths.push(island_silhouette(
+                VisualizerStyle::Liquid,
+                w,
+                h,
+                &state,
+                true,
+            ));
+            bends.push(bend_of(VisualizerStyle::Liquid, &state, w, h));
+        }
+        let unique = paths.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(
+            unique > paths.len() / 2,
+            "liquid edge should update every frame: unique={unique}/{}",
+            paths.len()
+        );
+        let mut max_delta = 0.0f32;
+        for pair in bends.windows(2) {
+            for (a, b) in pair[0].iter().zip(pair[1].iter()) {
+                max_delta = max_delta.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_delta > 1.0,
+            "liquid spikes should visibly move frame to frame: {max_delta}px"
+        );
+        let held = bends.last().unwrap();
+        let before = held.iter().copied().fold(0.0f32, f32::max);
+        state.blend(&VisualFrame::default(), 0.033);
+        let first_release = bend_of(VisualizerStyle::Liquid, &state, w, h)
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(
+            first_release < before && first_release > 0.0,
+            "release must ease down smoothly: before={before} after={first_release}"
+        );
+        for _ in 0..220 {
+            state.blend(&VisualFrame::default(), 0.033);
+        }
+        assert_eq!(
+            island_silhouette(VisualizerStyle::Liquid, w, h, &state, true),
+            island_flat_silhouette(w, h),
+            "silence must return the liquid edge to exact flat idle"
+        );
+    }
+
     #[test]
     fn mirror_style_is_symmetric_about_the_bottom_centre() {
         let w = 264.0f32;
@@ -2587,7 +2977,8 @@ mod tests {
         eprintln!("quiet_wave_peak_bend_px={quiet_peak:.2}");
 
         // Consecutive 33 ms analysis snapshots of a real modulated waveform produce different
-        // paths with multi-pixel changes (the edge actually animates with audio, live).
+        // paths with multi-pixel changes (the edge actually animates with audio, live). Use the
+        // default Liquid spectral equalizer edge.
         let mut analyzer = AudioAnalyzer::new(sr);
         let mut frames = Vec::new();
         let chunk = (sr / 30) as usize * 2;
@@ -2601,8 +2992,8 @@ mod tests {
         let mut bends = Vec::new();
         for raw in &frames {
             blended.blend(raw, 0.033);
-            let path = island_silhouette(VisualizerStyle::Stereo, 264.0, 60.0, &blended, true);
-            bends.push(bend_of(VisualizerStyle::Stereo, &blended, 264.0, 60.0));
+            let path = island_silhouette(VisualizerStyle::Liquid, 264.0, 60.0, &blended, true);
+            bends.push(bend_of(VisualizerStyle::Liquid, &blended, 264.0, 60.0));
             paths.push(path);
         }
         let unique_paths = paths.iter().collect::<std::collections::HashSet<_>>().len();
