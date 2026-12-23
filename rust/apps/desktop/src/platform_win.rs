@@ -72,6 +72,8 @@ pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_HOTKEY: u32 = 0x0312;
 pub const WM_APPCOMMAND: u32 = 0x0319;
+/// Shell file drag & drop notification (requires `DragAcceptFiles(hwnd, TRUE)`).
+pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_USER: u32 = 0x0400;
@@ -1322,6 +1324,8 @@ pub enum WindowEvent {
     CopyData(String),
     /// Browser-style mouse Back/Forward button (Windows XBUTTON1/2 or APPCOMMAND).
     MouseNav(MouseNavDirection),
+    /// Files dropped onto the main window from Explorer or a browser (`WM_DROPFILES`).
+    FilesDropped(Vec<String>),
     /// The message window was destroyed.
     Destroyed,
 }
@@ -2843,6 +2847,30 @@ fn mouse_nav_prev_procs() -> &'static Mutex<HashMap<Hwnd, isize>> {
 /// `APPCOMMAND_BROWSER_BACKWARD`/`FORWARD`. Winit only maps XBUTTON to a pointer event that
 /// Slint has no focused control for, so handling it at the native window proc gives reliable
 /// navigation from any hovered widget. Returns `false` when the window could not be subclassed.
+/// Enable shell file drag & drop (`WM_DROPFILES`) on the main window. Must be paired with
+/// [`install_mouse_navigation_hook`] on the same HWND, whose subclass proc forwards the dropped
+/// file paths as [`WindowEvent::FilesDropped`]. Browsers that drop cached image files on Windows
+/// (Chrome/Edge/Firefox) go through the same shell path.
+#[cfg(windows)]
+pub fn enable_file_drop(hwnd: Hwnd) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragAcceptFiles(hwnd: WinHwnd, accept: i32);
+    }
+    unsafe {
+        DragAcceptFiles(hwnd as WinHwnd, 1);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn enable_file_drop(_hwnd: Hwnd) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn install_mouse_navigation_hook<F>(hwnd: Hwnd, handler: F) -> bool
 where
@@ -2886,6 +2914,12 @@ unsafe extern "system" fn main_window_mouse_nav_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    if msg == WM_DROPFILES && wparam != 0 {
+        if let Some(files) = dropped_files_from_hdrop(wparam as *mut std::ffi::c_void) {
+            dispatch_window_event(hwnd, WindowEvent::FilesDropped(files));
+        }
+        return 0;
+    }
     let direction = match msg {
         WM_XBUTTONDOWN => parse_xbutton_navigation(msg, wparam),
         WM_XBUTTONUP => {
@@ -2912,6 +2946,39 @@ unsafe extern "system" fn main_window_mouse_nav_proc(
             prev_proc(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Read every dropped file path from a shell `HDROP` handle and release it (`DragFinish`).
+#[cfg(windows)]
+unsafe fn dropped_files_from_hdrop(hdrop: *mut std::ffi::c_void) -> Option<Vec<String>> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragQueryFileW(hdrop: *mut std::ffi::c_void, file: u32, buf: *mut u16, cch: u32) -> u32;
+        fn DragFinish(hdrop: *mut std::ffi::c_void);
+    }
+    if hdrop.is_null() {
+        return None;
+    }
+    let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+    let mut files = Vec::new();
+    for index in 0..count {
+        let len = DragQueryFileW(hdrop, index, std::ptr::null_mut(), 0);
+        if len == 0 || len > 32_768 {
+            continue;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = DragQueryFileW(hdrop, index, buf.as_mut_ptr(), len + 1);
+        if copied > 0 {
+            buf.truncate(copied as usize);
+            files.push(String::from_utf16_lossy(&buf));
+        }
+    }
+    DragFinish(hdrop);
+    if files.is_empty() {
+        None
+    } else {
+        Some(files)
     }
 }
 

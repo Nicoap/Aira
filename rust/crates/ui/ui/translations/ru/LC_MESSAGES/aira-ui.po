@@ -2322,3 +2322,54 @@ msgstr "Высокие средние 1,2–4 кГц"
 
 msgid "Treble 4–16 kHz"
 msgstr "Высокие 4–16 кГц"
+
+msgid "Add photo or GIF"
+msgstr "Добавить фото или GIF"
+
+msgid "Cancel wallpaper rename"
+msgstr "Отменить переименование"
+
+msgid "Delete this wallpaper from the library? The copied image stays on disk and backups keep it."
+msgstr "Удалить эти обои из библиотеки? Копия изображения останется на диске и в резервных копиях."
+
+msgid "Delete wallpaper"
+msgstr "Удалить обои"
+
+msgid "Deselect the active wallpaper and restore the solid theme background; the wallpaper stays in the library"
+msgstr "Снять выбор с активных обоев и вернуть сплошной фон темы; сами обои останутся в библиотеке"
+
+msgid "Drag to move · scroll to zoom · double-click to reset"
+msgstr "Перетащите, чтобы двигать · колесо — масштаб · двойной клик — сброс"
+
+msgid "No saved wallpapers yet. Add a photo or animated GIF, drop files here, or paste with Ctrl+V."
+msgstr "Сохранённых обоев пока нет. Добавьте фото или анимированный GIF, перетащите файлы сюда или вставьте через Ctrl+V."
+
+msgid "No wallpaper is active - theme colours are shown. Select a saved wallpaper above to use it."
+msgstr "Активные обои не выбраны — показаны цвета темы. Выберите сохранённые обои выше, чтобы использовать их."
+
+msgid "Or double-click the preview to reset"
+msgstr "Или дважды кликните по превью для сброса"
+
+msgid "Paste (Ctrl+V)"
+msgstr "Вставить (Ctrl+V)"
+
+msgid "Rename wallpaper"
+msgstr "Переименовать обои"
+
+msgid "Reset position and zoom"
+msgstr "Сбросить позицию и масштаб"
+
+msgid "Reset wallpaper position and zoom"
+msgstr "Сбросить позицию и масштаб обоев"
+
+msgid "Save wallpaper name"
+msgstr "Сохранить название обоев"
+
+msgid "Saved wallpapers are stored in the app library. Add photos or GIFs, drop files here from Explorer or a browser, or press Ctrl+V to paste a copied image or GIF file."
+msgstr "Сохранённые обои хранятся в библиотеке приложения. Добавьте фото или GIF, перетащите файлы из Проводника или браузера либо нажмите Ctrl+V, чтобы вставить скопированное изображение или GIF-файл."
+
+msgid "Wallpaper library"
+msgstr "Библиотека обоев"
+
+msgid "Wallpaper position preview. Drag to move, scroll to zoom, double-click to reset."
+msgstr "Превью положения обоев. Перетаскивайте для перемещения, колесо — масштаб, двойной клик — сброс."

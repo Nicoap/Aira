@@ -144,18 +144,34 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
     const MIRROR_Y: &[&str] = &["Mirror vertically", "Отразить по вертикали"];
     assert!(!ui.get_background_mirror_x());
     assert!(!ui.get_background_mirror_y());
-    let mirror_x_handle = find_label(&ui, MIRROR_X).expect("Mirror horizontally label must exist");
-    let row_center_y = mirror_x_handle.absolute_position().y + mirror_x_handle.size().height / 2.0;
-
-    // The 208x116 preview thumbnail (inside a 128 px block) sits above the fit selector
-    // (82 px) and the mirror row (44 px); the wallpaper column starts after the 80 px rail +
-    // 16 px column padding + 16 px thumbnail inset. Derive the preview window from the row
-    // position so the check follows the real layout.
-    let row_top = row_center_y - 22.0;
-    let preview_bottom = (row_top - 82.0 - 128.0 + 122.0).max(0.0) as u32;
-    let preview_top = preview_bottom.saturating_sub(112);
-    let preview_x0 = 80u32 + 16 + 16 + 8;
-    let preview_x1 = 80u32 + 16 + 16 + 204;
+    assert!(
+        find_label(&ui, MIRROR_X).is_some(),
+        "Mirror horizontally label must exist"
+    );
+    // The position editor canvas is located through its accessible label (the wallpaper tab
+    // also hosts the library strip, toolbar and sliders above/below it). The 1:1 sample photo is
+    // centered in the cover-fitted canvas, so scan the centered square inside the canvas.
+    let preview = ElementQuery::from_root(&ui)
+        .match_accessible_role(AccessibleRole::Button)
+        .match_predicate(|h| {
+            h.accessible_label()
+                .map(|l| {
+                    l.starts_with("Wallpaper position preview")
+                        || l.starts_with("Превью положения обоев")
+                })
+                .unwrap_or(false)
+        })
+        .find_first()
+        .expect("wallpaper position preview canvas exists");
+    let preview_pos = preview.absolute_position();
+    let preview_size = preview.size();
+    let side = preview_size.height.min(preview_size.width);
+    let center_x = preview_pos.x + preview_size.width / 2.0;
+    let center_y = preview_pos.y + preview_size.height / 2.0;
+    let preview_x0 = (center_x - side / 2.0 + 6.0).max(0.0) as u32;
+    let preview_x1 = (center_x + side / 2.0 - 6.0).max(0.0) as u32;
+    let preview_top = (center_y - side / 2.0 + 6.0).max(0.0) as u32;
+    let preview_bottom = (center_y + side / 2.0 - 6.0).max(0.0) as u32;
 
     // Preview shows the left-red / right-blue photo before mirroring (the full-window backdrop
     // also renders the same image behind the settings page, so only scan the preview box).

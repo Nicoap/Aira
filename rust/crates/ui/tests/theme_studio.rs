@@ -341,6 +341,12 @@ fn scenario_gallery_cards_show_preview_and_four_zone_strip() {
             outline: rgb(0x80, 0x80, 0x80),
             preview_wallpaper: Image::default(),
             has_wallpaper: false,
+            wallpaper_aspect: 16.0 / 9.0,
+            wallpaper_fit: "cover".into(),
+            wallpaper_scale: 1.0,
+            wallpaper_offset_x: 0.0,
+            wallpaper_offset_y: 0.0,
+            wallpaper_opacity: 0.85,
             dark: true,
         },
         ThemePresetCard {
@@ -362,6 +368,12 @@ fn scenario_gallery_cards_show_preview_and_four_zone_strip() {
             outline: rgb(0x5A, 0x7A, 0x90),
             preview_wallpaper: Image::default(),
             has_wallpaper: false,
+            wallpaper_aspect: 16.0 / 9.0,
+            wallpaper_fit: "cover".into(),
+            wallpaper_scale: 1.0,
+            wallpaper_offset_x: 0.0,
+            wallpaper_offset_y: 0.0,
+            wallpaper_opacity: 0.85,
             dark: true,
         },
     ];
@@ -516,6 +528,12 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
         outline: rgb(0xFF, 0xFF, 0xFF),
         preview_wallpaper: Image::default(),
         has_wallpaper: false,
+        wallpaper_aspect: 16.0 / 9.0,
+        wallpaper_fit: "cover".into(),
+        wallpaper_scale: 1.0,
+        wallpaper_offset_x: 0.0,
+        wallpaper_offset_y: 0.0,
+        wallpaper_opacity: 0.85,
         dark: true,
     }])));
     // Draft preview tokens: red background, green cards at 50%, blue dialog at 50%.

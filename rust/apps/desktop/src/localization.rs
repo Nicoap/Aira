@@ -119,6 +119,31 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Не удалось скопировать фоновое изображение в данные приложения",
     ),
     (
+        "wallpaper_added",
+        "Wallpaper added",
+        "Обои добавлены",
+    ),
+    (
+        "wallpaper_deleted",
+        "Wallpaper deleted from the library",
+        "Обои удалены из библиотеки",
+    ),
+    (
+        "wallpaper_rename_required",
+        "Enter a wallpaper name",
+        "Введите название обоев",
+    ),
+    (
+        "wallpaper_clip_empty",
+        "Clipboard has no image or GIF file. Copy an image or a GIF file and try again.",
+        "В буфере обмена нет изображения или GIF-файла. Скопируйте картинку или GIF-файл и повторите.",
+    ),
+    (
+        "wallpaper_clip_name",
+        "Clipboard wallpaper",
+        "Обои из буфера",
+    ),
+    (
         "explicit_skipped",
         "Explicit content is disabled in Settings",
         "Явный контент отключён в настройках",

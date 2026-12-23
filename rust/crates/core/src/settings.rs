@@ -223,6 +223,185 @@ str_enum! {
 }
 
 str_enum! {
+    /// Media kind of a saved wallpaper: a static `photo` or an animated `gif`.
+    pub enum WallpaperMediaKind {
+        default = Photo;
+        Photo = "photo",
+        Gif = "gif",
+    }
+}
+
+/// Bounds shared by the legacy single-background fields and every [`Wallpaper`] entry.
+pub const WALLPAPER_BRIGHTNESS_MIN: f32 = 0.25;
+pub const WALLPAPER_BRIGHTNESS_MAX: f32 = 1.75;
+pub const WALLPAPER_BLUR_MIN: f32 = 0.0;
+pub const WALLPAPER_BLUR_MAX: f32 = 40.0;
+pub const WALLPAPER_OPACITY_MIN: f32 = 0.0;
+pub const WALLPAPER_OPACITY_MAX: f32 = 1.0;
+pub const WALLPAPER_SCALE_MIN: f32 = 0.5;
+pub const WALLPAPER_SCALE_MAX: f32 = 3.0;
+pub const WALLPAPER_OFFSET_MIN: f32 = -1.0;
+pub const WALLPAPER_OFFSET_MAX: f32 = 1.0;
+
+/// One saved wallpaper in the app-wide wallpaper library (`AppearanceSettings.wallpapers`).
+///
+/// `file` points at the asset copied into `app_data/backgrounds/` (content-hash filename), or
+/// at the original path for entries migrated from the legacy single-background fields. Each
+/// entry carries its own composition/tone settings so switching wallpapers restores how that
+/// image was framed. The legacy `background_*` fields on [`AppearanceSettings`] always mirror
+/// the active entry for the renderer and older settings readers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wallpaper {
+    pub id: String,
+    pub name: String,
+    pub file: String,
+    pub media: WallpaperMediaKind,
+    pub fit: BackgroundFit,
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub mirror_x: bool,
+    pub mirror_y: bool,
+    /// Opacity `0.0..=1.0` (0-100%).
+    pub opacity: f32,
+    /// Brightness multiplier `0.25..=1.75`.
+    pub brightness: f32,
+    /// Blur radius `0..=40` logical px.
+    pub blur: f32,
+}
+
+impl Default for Wallpaper {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            file: String::new(),
+            media: WallpaperMediaKind::Photo,
+            fit: BackgroundFit::Cover,
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            mirror_x: false,
+            mirror_y: false,
+            opacity: 0.85,
+            brightness: 1.0,
+            blur: 0.0,
+        }
+    }
+}
+
+impl Wallpaper {
+    /// Trim/heal fields and clamp every numeric control into its supported range.
+    pub fn sanitize(&mut self) {
+        self.id = self.id.trim().chars().take(64).collect();
+        self.name = self.name.trim().chars().take(64).collect();
+        if self.name.is_empty() {
+            self.name = "Wallpaper".to_string();
+        }
+        self.file = self.file.trim().to_string();
+        if crate::settings::looks_like_gif_path(&self.file) {
+            self.media = WallpaperMediaKind::Gif;
+        }
+        if !self.brightness.is_finite() {
+            self.brightness = 1.0;
+        }
+        self.brightness = self
+            .brightness
+            .clamp(WALLPAPER_BRIGHTNESS_MIN, WALLPAPER_BRIGHTNESS_MAX);
+        if !self.blur.is_finite() {
+            self.blur = 0.0;
+        }
+        self.blur = self.blur.clamp(WALLPAPER_BLUR_MIN, WALLPAPER_BLUR_MAX);
+        if !self.opacity.is_finite() {
+            self.opacity = 0.85;
+        }
+        self.opacity = self
+            .opacity
+            .clamp(WALLPAPER_OPACITY_MIN, WALLPAPER_OPACITY_MAX);
+        if !self.scale.is_finite() {
+            self.scale = 1.0;
+        }
+        self.scale = self.scale.clamp(WALLPAPER_SCALE_MIN, WALLPAPER_SCALE_MAX);
+        if !self.offset_x.is_finite() {
+            self.offset_x = 0.0;
+        }
+        self.offset_x = self
+            .offset_x
+            .clamp(WALLPAPER_OFFSET_MIN, WALLPAPER_OFFSET_MAX);
+        if !self.offset_y.is_finite() {
+            self.offset_y = 0.0;
+        }
+        self.offset_y = self
+            .offset_y
+            .clamp(WALLPAPER_OFFSET_MIN, WALLPAPER_OFFSET_MAX);
+    }
+
+    /// Capture the legacy single-background controls as a wallpaper entry.
+    fn from_appearance(
+        a: &AppearanceSettings,
+        id: String,
+        name: String,
+        media: WallpaperMediaKind,
+    ) -> Self {
+        let mut w = Self {
+            id,
+            name,
+            file: a.background_image.trim().to_string(),
+            media,
+            fit: a.background_fit,
+            scale: a.background_scale,
+            offset_x: a.background_offset_x,
+            offset_y: a.background_offset_y,
+            mirror_x: a.background_mirror_x,
+            mirror_y: a.background_mirror_y,
+            opacity: a.background_opacity,
+            brightness: a.background_brightness,
+            blur: a.background_blur,
+        };
+        w.sanitize();
+        w
+    }
+
+    /// Mirror this entry into the legacy `background_*` fields used by the renderer.
+    pub fn write_to_legacy(&self, a: &mut AppearanceSettings) {
+        a.background_image = self.file.clone();
+        a.background_fit = self.fit;
+        a.background_scale = self.scale;
+        a.background_offset_x = self.offset_x;
+        a.background_offset_y = self.offset_y;
+        a.background_mirror_x = self.mirror_x;
+        a.background_mirror_y = self.mirror_y;
+        a.background_opacity = self.opacity;
+        a.background_brightness = self.brightness;
+        a.background_blur = self.blur;
+    }
+}
+
+/// True when a path/name carries a `.gif` extension (case-insensitive).
+pub fn looks_like_gif_path(path: &str) -> bool {
+    std::path::Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gif"))
+        .unwrap_or(false)
+}
+
+/// Human-friendly wallpaper name derived from a file path (file stem without extension).
+pub fn wallpaper_name_from_path(path: &str) -> String {
+    let stem = std::path::Path::new(path.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    if stem.is_empty() {
+        "Wallpaper".to_string()
+    } else {
+        stem.chars().take(64).collect()
+    }
+}
+
+str_enum! {
     /// Old key `lyrics_provider` = `lrclib` (default) / `better_lyrics` / `youtube`.
     /// Legacy `"wavora"` (removed provider) is mapped to `lrclib`, matching
     /// `DataStoreManagerImpl.lyricsProvider`.
@@ -470,7 +649,13 @@ pub struct CustomThemePreset {
     pub overrides: std::collections::BTreeMap<String, String>,
     pub opacities: ThemeOpacities,
     /// Wallpaper file path active when the preset was saved (empty = theme colour only).
+    /// Kept for settings/backup compatibility with builds that predate the wallpaper library.
     pub wallpaper: String,
+    /// Library id of the wallpaper referenced by this preset (empty = theme colour only).
+    pub wallpaper_id: String,
+    /// Snapshot of the referenced wallpaper's composition/tone settings at save time, so a card
+    /// preview and restoring the preset still work if the library entry is later removed.
+    pub wallpaper_settings: Option<Wallpaper>,
 }
 
 impl Default for CustomThemePreset {
@@ -488,6 +673,8 @@ impl Default for CustomThemePreset {
             overrides: std::collections::BTreeMap::new(),
             opacities: ThemeOpacities::default(),
             wallpaper: String::new(),
+            wallpaper_id: String::new(),
+            wallpaper_settings: None,
         }
     }
 }
@@ -535,6 +722,26 @@ impl CustomThemePreset {
             })
             .collect();
         self.opacities.clamp_in_place();
+        self.wallpaper = self.wallpaper.trim().to_string();
+        self.wallpaper_id = self.wallpaper_id.trim().chars().take(64).collect();
+        if let Some(snapshot) = self.wallpaper_settings.as_mut() {
+            snapshot.sanitize();
+            if snapshot.id.is_empty() {
+                snapshot.id = self.wallpaper_id.clone();
+            }
+            if self.wallpaper_id.is_empty() {
+                self.wallpaper_id = snapshot.id.clone();
+            }
+            if self.wallpaper.is_empty() {
+                self.wallpaper = snapshot.file.clone();
+            }
+            if snapshot.file.is_empty() && !self.wallpaper.is_empty() {
+                snapshot.file = self.wallpaper.clone();
+            }
+            if snapshot.file.is_empty() {
+                self.wallpaper_settings = None;
+            }
+        }
     }
 }
 
@@ -553,6 +760,10 @@ pub struct ThemeOverride {
     pub secondary_text_color: String,
     pub overrides: std::collections::BTreeMap<String, String>,
     pub opacities: ThemeOpacities,
+    /// Library id of the wallpaper referenced by this built-in override (empty = colours only).
+    pub wallpaper_id: String,
+    /// Snapshot of the referenced wallpaper's settings when the override was saved.
+    pub wallpaper_settings: Option<Wallpaper>,
 }
 
 impl Default for ThemeOverride {
@@ -567,6 +778,8 @@ impl Default for ThemeOverride {
             secondary_text_color: "auto".to_string(),
             overrides: std::collections::BTreeMap::new(),
             opacities: ThemeOpacities::default(),
+            wallpaper_id: String::new(),
+            wallpaper_settings: None,
         }
     }
 }
@@ -606,6 +819,19 @@ impl ThemeOverride {
             })
             .collect();
         self.opacities.clamp_in_place();
+        self.wallpaper_id = self.wallpaper_id.trim().chars().take(64).collect();
+        if let Some(snapshot) = self.wallpaper_settings.as_mut() {
+            snapshot.sanitize();
+            if snapshot.id.is_empty() {
+                snapshot.id = self.wallpaper_id.clone();
+            }
+            if self.wallpaper_id.is_empty() {
+                self.wallpaper_id = snapshot.id.clone();
+            }
+            if snapshot.file.is_empty() {
+                self.wallpaper_settings = None;
+            }
+        }
     }
 }
 
@@ -743,6 +969,11 @@ pub struct AppearanceSettings {
     /// Present only while a bound preset is displayed in place of the user's own theme; stores
     /// the user's theme so leaving/finishing the bound playback source restores it.
     pub theme_binding_default: Option<ThemeDefaultSnapshot>,
+    /// Saved wallpaper library (separate from theme presets; survives "Reset theme").
+    /// Legacy single-background settings are migrated into an entry on first load.
+    pub wallpapers: Vec<Wallpaper>,
+    /// Id of the selected wallpaper in [`Self::wallpapers`]; empty = theme colours only.
+    pub active_wallpaper_id: String,
 }
 
 /// Lowest selectable opacity for the translucent application panels (0% = fully transparent
@@ -789,6 +1020,8 @@ impl Default for AppearanceSettings {
             theme_recent_colors: Vec::new(),
             theme_bindings: std::collections::BTreeMap::new(),
             theme_binding_default: None,
+            wallpapers: Vec::new(),
+            active_wallpaper_id: String::new(),
         }
     }
 }
@@ -822,6 +1055,325 @@ impl AppearanceSettings {
         }
         self.background_offset_y = self.background_offset_y.clamp(-1.0, 1.0);
         self.clamp_panel_opacities_in_place();
+        self.reconcile_wallpapers_in_place();
+    }
+
+    /// Clear the legacy single-background fields back to "theme colours only" defaults.
+    fn clear_legacy_background(&mut self) {
+        let d = AppearanceSettings::default();
+        self.background_image.clear();
+        self.background_brightness = d.background_brightness;
+        self.background_blur = d.background_blur;
+        self.background_opacity = d.background_opacity;
+        self.background_fit = d.background_fit;
+        self.background_scale = d.background_scale;
+        self.background_offset_x = d.background_offset_x;
+        self.background_offset_y = d.background_offset_y;
+        self.background_mirror_x = d.background_mirror_x;
+        self.background_mirror_y = d.background_mirror_y;
+    }
+
+    /// Heal the wallpaper library and keep the legacy single-background fields mirrored from
+    /// the active entry. When the library is empty but a legacy `background_image` is set, the
+    /// old single background is migrated into a wallpaper entry without losing any setting.
+    pub fn reconcile_wallpapers_in_place(&mut self) {
+        let mut seen = BTreeSet::new();
+        self.wallpapers.retain_mut(|w| {
+            w.sanitize();
+            if w.id.is_empty() || w.file.is_empty() || !seen.insert(w.id.clone()) {
+                return false;
+            }
+            true
+        });
+        self.wallpapers.truncate(128);
+        self.active_wallpaper_id = self.active_wallpaper_id.trim().chars().take(64).collect();
+        let legacy_file = self.background_image.trim().to_string();
+        if self.wallpapers.is_empty() && !legacy_file.is_empty() {
+            let mut id = "wp-1".to_string();
+            let mut n = 1u32;
+            while self.wallpapers.iter().any(|w| w.id == id) {
+                n += 1;
+                id = format!("wp-{n}");
+            }
+            let media = if looks_like_gif_path(&legacy_file) {
+                WallpaperMediaKind::Gif
+            } else {
+                WallpaperMediaKind::Photo
+            };
+            let entry = Wallpaper::from_appearance(
+                self,
+                id.clone(),
+                wallpaper_name_from_path(&legacy_file),
+                media,
+            );
+            self.wallpapers.push(entry);
+            self.active_wallpaper_id = id;
+        }
+        if self.active_wallpaper_id.is_empty() && !legacy_file.is_empty() {
+            if let Some(w) = self.wallpapers.iter().find(|w| w.file == legacy_file) {
+                self.active_wallpaper_id = w.id.clone();
+            }
+        }
+        if self.active_wallpaper_id.is_empty() {
+            // Nothing selected: keep the already-clamped tone/framing values as they are (the
+            // legacy controls may still be edited without a wallpaper present). A stray legacy
+            // path that matches no library entry is dropped so the UI and library agree.
+            if !legacy_file.is_empty() {
+                self.background_image.clear();
+            }
+            return;
+        }
+        if let Some(active) = self
+            .wallpapers
+            .iter()
+            .find(|w| w.id == self.active_wallpaper_id)
+            .cloned()
+        {
+            active.write_to_legacy(self);
+        } else {
+            self.active_wallpaper_id.clear();
+            self.clear_legacy_background();
+        }
+    }
+
+    /// Clone of the wallpaper entry with the given id.
+    pub fn wallpaper(&self, id: &str) -> Option<&Wallpaper> {
+        self.wallpapers.iter().find(|w| w.id == id)
+    }
+
+    /// Clone of the currently selected wallpaper entry.
+    pub fn active_wallpaper(&self) -> Option<&Wallpaper> {
+        self.wallpaper(self.active_wallpaper_id.as_str())
+    }
+
+    fn next_wallpaper_id(&self) -> String {
+        for n in 1..=u32::MAX {
+            let candidate = format!("wp-{n}");
+            if !self.wallpapers.iter().any(|w| w.id == candidate) {
+                return candidate;
+            }
+        }
+        "wp-1".to_string()
+    }
+
+    /// Copy the edited legacy `background_*` controls (sliders, fit, mirror, ...) back into
+    /// the active wallpaper entry. Call this after mutating the legacy fields directly, then
+    /// [`Self::clamp_background_in_place`] / [`Self::commit_background_edits`].
+    pub fn sync_active_wallpaper_from_legacy(&mut self) {
+        let id = self.active_wallpaper_id.clone();
+        if id.is_empty() {
+            return;
+        }
+        let Some(entry) = self.wallpapers.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        entry.fit = self.background_fit;
+        entry.scale = self.background_scale;
+        entry.offset_x = self.background_offset_x;
+        entry.offset_y = self.background_offset_y;
+        entry.mirror_x = self.background_mirror_x;
+        entry.mirror_y = self.background_mirror_y;
+        entry.opacity = self.background_opacity;
+        entry.brightness = self.background_brightness;
+        entry.blur = self.background_blur;
+        entry.sanitize();
+    }
+
+    /// Commit direct legacy-field edits to the active wallpaper, then clamp and re-mirror.
+    pub fn commit_background_edits_in_place(&mut self) {
+        self.sync_active_wallpaper_from_legacy();
+        self.clamp_background_in_place();
+    }
+
+    /// Select a wallpaper from the library. An empty id deselects (theme colours only).
+    pub fn select_wallpaper(&mut self, id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() {
+            self.active_wallpaper_id.clear();
+            self.clear_legacy_background();
+            return true;
+        }
+        let Some(entry) = self.wallpaper(id).cloned() else {
+            return false;
+        };
+        self.active_wallpaper_id = entry.id.clone();
+        entry.write_to_legacy(self);
+        true
+    }
+
+    /// Append a wallpaper asset to the library and make it active. Returns its new id, or an
+    /// empty string when `file` is empty.
+    pub fn add_wallpaper(
+        &mut self,
+        file: String,
+        name: String,
+        media: WallpaperMediaKind,
+    ) -> String {
+        let file = file.trim().to_string();
+        if file.is_empty() {
+            return String::new();
+        }
+        let id = self.next_wallpaper_id();
+        let mut entry = Wallpaper {
+            id: id.clone(),
+            name: if name.trim().is_empty() {
+                wallpaper_name_from_path(&file)
+            } else {
+                name
+            },
+            file,
+            media,
+            fit: self.background_fit,
+            scale: self.background_scale,
+            offset_x: self.background_offset_x,
+            offset_y: self.background_offset_y,
+            mirror_x: self.background_mirror_x,
+            mirror_y: self.background_mirror_y,
+            opacity: self.background_opacity,
+            brightness: self.background_brightness,
+            blur: self.background_blur,
+        };
+        entry.sanitize();
+        self.wallpapers.push(entry);
+        self.active_wallpaper_id = id.clone();
+        let active = self.active_wallpaper().cloned();
+        if let Some(w) = active {
+            w.write_to_legacy(self);
+        }
+        id
+    }
+
+    /// Rename a wallpaper entry. Empty names are rejected.
+    pub fn rename_wallpaper(&mut self, id: &str, name: &str) -> bool {
+        let trimmed: String = name.trim().chars().take(64).collect();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.wallpapers.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        entry.name = trimmed;
+        true
+    }
+
+    /// Remove a wallpaper from the library. The copied asset file is intentionally kept on disk
+    /// (content-hash name) so delete is recoverable by re-adding the same image or restoring a
+    /// backup. When the active wallpaper is removed the next one is selected, or none if the
+    /// library is now empty.
+    pub fn remove_wallpaper(&mut self, id: &str) -> bool {
+        let Some(index) = self.wallpapers.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let was_active = self.active_wallpaper_id == id;
+        self.wallpapers.remove(index);
+        // Theme presets/overrides keep their own snapshot, so only drop the live reference.
+        for preset in &mut self.theme_presets {
+            if preset.wallpaper_id == id {
+                preset.wallpaper_id.clear();
+                preset.wallpaper.clear();
+            }
+        }
+        for entry in &mut self.theme_builtin_overrides {
+            if entry.wallpaper_id == id {
+                entry.wallpaper_id.clear();
+            }
+        }
+        if was_active {
+            let next = self
+                .wallpapers
+                .get(index.min(self.wallpapers.len().saturating_sub(1)))
+                .map(|w| w.id.clone());
+            if let Some(next_id) = next {
+                if let Some(entry) = self.wallpaper(&next_id).cloned() {
+                    self.active_wallpaper_id = next_id;
+                    entry.write_to_legacy(self);
+                    return true;
+                }
+            }
+            self.active_wallpaper_id.clear();
+            self.clear_legacy_background();
+        }
+        true
+    }
+
+    /// Snapshot of the active wallpaper (id + settings) for saving into a theme preset/override.
+    pub fn active_wallpaper_snapshot(&self) -> (String, Option<Wallpaper>, String) {
+        match self.active_wallpaper() {
+            Some(w) => (w.id.clone(), Some(w.clone()), w.file.clone()),
+            None => (String::new(), None, String::new()),
+        }
+    }
+
+    /// Apply a theme preset/override wallpaper reference: prefer a live library entry, fall
+    /// back to the saved snapshot (re-adding it to the library when its asset still exists),
+    /// and deselect when neither is present.
+    pub fn apply_theme_wallpaper_reference(
+        &mut self,
+        wallpaper_id: &str,
+        snapshot: Option<&Wallpaper>,
+        legacy_path: &str,
+    ) {
+        let id = wallpaper_id.trim();
+        if !id.is_empty() {
+            if self.wallpaper(id).is_some() {
+                let _ = self.select_wallpaper(id);
+                return;
+            }
+        }
+        if let Some(snap) = snapshot {
+            if !snap.file.trim().is_empty() {
+                if let Some(existing) = self
+                    .wallpapers
+                    .iter()
+                    .find(|w| w.file == snap.file)
+                    .cloned()
+                {
+                    let _ = self.select_wallpaper(&existing.id);
+                    return;
+                }
+                let mut entry = snap.clone();
+                entry.sanitize();
+                if entry.id.is_empty() || self.wallpaper(&entry.id).is_some() {
+                    entry.id = self.next_wallpaper_id();
+                }
+                let entry_id = entry.id.clone();
+                self.wallpapers.push(entry);
+                self.active_wallpaper_id = entry_id.clone();
+                if let Some(w) = self.wallpaper(&entry_id).cloned() {
+                    w.write_to_legacy(self);
+                }
+                return;
+            }
+        }
+        let legacy = legacy_path.trim();
+        if !legacy.is_empty() {
+            if let Some(existing) = self.wallpapers.iter().find(|w| w.file == legacy).cloned() {
+                let _ = self.select_wallpaper(&existing.id);
+                return;
+            }
+            if std::path::Path::new(legacy).exists() {
+                let media = if looks_like_gif_path(legacy) {
+                    WallpaperMediaKind::Gif
+                } else {
+                    WallpaperMediaKind::Photo
+                };
+                let mut entry = Wallpaper {
+                    name: wallpaper_name_from_path(legacy),
+                    file: legacy.to_string(),
+                    media,
+                    ..Wallpaper::default()
+                };
+                entry.id = self.next_wallpaper_id();
+                entry.sanitize();
+                let entry_id = entry.id.clone();
+                self.wallpapers.push(entry);
+                let _ = self.select_wallpaper(&entry_id);
+                return;
+            }
+        }
+        // Theme colours only.
+        self.active_wallpaper_id.clear();
+        self.clear_legacy_background();
     }
 
     /// Snapshot of the seven translucent element opacities.
@@ -1093,7 +1645,7 @@ impl AppearanceSettings {
             "offset-y" => self.background_offset_y = -1.0 + v * 2.0,
             _ => return false,
         }
-        self.clamp_background_in_place();
+        self.commit_background_edits_in_place();
         true
     }
 }
@@ -2635,6 +3187,9 @@ impl AppSettings {
         self.appearance.background_offset_y = defaults.background_offset_y;
         self.appearance.background_mirror_x = defaults.background_mirror_x;
         self.appearance.background_mirror_y = defaults.background_mirror_y;
+        // The saved wallpaper library survives "Reset theme"; only the active selection is
+        // cleared so the app returns to the solid theme background.
+        self.appearance.active_wallpaper_id.clear();
         self.appearance.navigation_rail_opacity = defaults.navigation_rail_opacity;
         self.appearance.mini_player_bar_opacity = defaults.mini_player_bar_opacity;
         self.appearance.now_playing_pane_opacity = defaults.now_playing_pane_opacity;
@@ -3687,6 +4242,9 @@ mod tests {
         assert_eq!(a.background_blur, 10.0);
         assert!(a.apply_background_slider("opacity", 0.5));
         assert_eq!(a.background_opacity, 0.5);
+        // Opacity spans 0-100%: 0 hides the wallpaper completely.
+        assert!(a.apply_background_slider("opacity", 0.0));
+        assert_eq!(a.background_opacity, 0.0);
 
         // Out-of-range normalized values clamp; NaN/infinity and unknown fields are ignored.
         assert!(a.apply_background_slider("scale", 7.0));
@@ -4017,5 +4575,208 @@ mod tests {
         assert!(!settings.appearance.restore_theme_binding_default_if_any());
         // Bindings survive restoring the default theme (they stay attached to their sources).
         assert_eq!(settings.appearance.theme_bindings.len(), 3);
+    }
+
+    #[test]
+    fn legacy_single_background_migrates_into_wallpaper_library_without_data_loss() {
+        let legacy = r##"{
+            "appearance": {
+                "background_image": "C:/pics/Sunset.GIF",
+                "background_brightness": 1.35,
+                "background_blur": 12.0,
+                "background_opacity": 0.6,
+                "background_fit": "tile",
+                "background_scale": 1.9,
+                "background_offset_x": -0.4,
+                "background_offset_y": 0.7,
+                "background_mirror_x": true,
+                "background_mirror_y": false
+            }
+        }"##;
+        let mut parsed = AppSettings::from_json(legacy).unwrap();
+        let a = &parsed.appearance;
+        assert_eq!(a.wallpapers.len(), 1);
+        let w = &a.wallpapers[0];
+        assert_eq!(a.active_wallpaper_id, w.id);
+        assert_eq!(w.name, "Sunset");
+        assert_eq!(w.file, "C:/pics/Sunset.GIF");
+        assert_eq!(w.media, WallpaperMediaKind::Gif);
+        assert_eq!(w.fit, BackgroundFit::Tile);
+        assert!((w.scale - 1.9).abs() < 1e-6);
+        assert!((w.offset_x + 0.4).abs() < 1e-6);
+        assert!((w.offset_y - 0.7).abs() < 1e-6);
+        assert!((w.opacity - 0.6).abs() < 1e-6);
+        assert!((w.brightness - 1.35).abs() < 1e-6);
+        assert!((w.blur - 12.0).abs() < 1e-6);
+        assert!(w.mirror_x && !w.mirror_y);
+        assert_eq!(a.background_image, "C:/pics/Sunset.GIF");
+        assert_eq!(a.background_fit, BackgroundFit::Tile);
+
+        // Migrating again is stable and the JSON roundtrip keeps the library.
+        let json = parsed.to_json().unwrap();
+        let back = AppSettings::from_json(&json).unwrap();
+        assert_eq!(back.appearance.wallpapers, parsed.appearance.wallpapers);
+        assert_eq!(
+            back.appearance.active_wallpaper_id,
+            parsed.appearance.active_wallpaper_id
+        );
+        parsed.clamp_in_place();
+        assert_eq!(parsed.appearance.wallpapers.len(), 1);
+    }
+
+    #[test]
+    fn wallpaper_library_add_select_rename_edit_delete_and_backup_fields() {
+        let mut s = AppSettings::default();
+        let a = &mut s.appearance;
+        let first = a.add_wallpaper(
+            "C:/data/bg-1.png".into(),
+            "Sunset".into(),
+            WallpaperMediaKind::Photo,
+        );
+        assert_eq!(first, "wp-1");
+        a.apply_background_slider("scale", 1.0); // 3.0
+        a.apply_background_slider("offset-x", 1.0); // +1.0
+        a.apply_background_slider("opacity", 0.5);
+        a.background_mirror_x = true;
+        a.commit_background_edits_in_place();
+        assert!((a.active_wallpaper().unwrap().scale - 3.0).abs() < 1e-6);
+        assert_eq!(a.active_wallpaper().unwrap().offset_x, 1.0);
+        assert!(a.active_wallpaper().unwrap().mirror_x);
+
+        let second = a.add_wallpaper(
+            "C:/data/bg-2.gif".into(),
+            "".into(),
+            WallpaperMediaKind::Photo,
+        );
+        assert_eq!(second, "wp-2");
+        let w2 = a.wallpaper(&second).unwrap();
+        assert_eq!(
+            w2.media,
+            WallpaperMediaKind::Gif,
+            ".gif is always treated as animated media"
+        );
+        assert_eq!(w2.name, "bg-2");
+        assert_eq!(a.active_wallpaper_id, second);
+        // Adding a second wallpaper keeps the legacy fields mirrored from the new active entry.
+        assert_eq!(a.background_image, "C:/data/bg-2.gif");
+
+        // Switching back restores the first wallpaper's own framing.
+        assert!(a.select_wallpaper(&first));
+        assert_eq!(a.background_image, "C:/data/bg-1.png");
+        assert!((a.background_scale - 3.0).abs() < 1e-6);
+        assert!(a.background_mirror_x);
+        assert!(!a.select_wallpaper("missing"));
+        assert_eq!(a.active_wallpaper_id, first);
+
+        assert!(a.rename_wallpaper(&first, "  Ocean  "));
+        assert_eq!(a.wallpaper(&first).unwrap().name, "Ocean");
+        assert!(!a.rename_wallpaper(&first, "   "));
+
+        // Removing the active wallpaper selects the remaining one; removing the last clears it.
+        assert!(a.remove_wallpaper(&first));
+        assert_eq!(a.active_wallpaper_id, second);
+        assert_eq!(a.background_image, "C:/data/bg-2.gif");
+        assert!(a.remove_wallpaper(&second));
+        assert!(a.wallpapers.is_empty());
+        assert_eq!(a.active_wallpaper_id, "");
+        assert_eq!(a.background_image, "");
+        assert!(!a.remove_wallpaper(&second));
+
+        // Deselecting explicitly keeps the library but returns to theme colours only.
+        let id = a.add_wallpaper(
+            "C:/data/bg-3.png".into(),
+            "Forest".into(),
+            WallpaperMediaKind::Photo,
+        );
+        assert!(a.select_wallpaper(""));
+        assert_eq!(a.active_wallpaper_id, "");
+        assert_eq!(a.background_image, "");
+        assert_eq!(a.wallpapers.len(), 1);
+        assert!(a.select_wallpaper(&id));
+
+        // JSON / backup roundtrip keeps wallpapers and the active id.
+        let mut restored = AppSettings::from_json(&s.to_json().unwrap()).unwrap();
+        assert_eq!(restored.appearance.wallpapers, s.appearance.wallpapers);
+        assert_eq!(restored.appearance.active_wallpaper_id, id);
+        restored.clamp_in_place();
+        assert_eq!(restored.appearance.active_wallpaper_id, id);
+    }
+
+    #[test]
+    fn theme_preset_and_override_reference_wallpaper_id_and_snapshot() {
+        let mut s = AppSettings::default();
+        let a = &mut s.appearance;
+        let id = a.add_wallpaper(
+            "C:/data/bg-1.png".into(),
+            "Sunset".into(),
+            WallpaperMediaKind::Photo,
+        );
+        a.apply_background_slider("scale", 1.0);
+        a.apply_background_slider("offset-y", 0.25);
+        let (wallpaper_id, snapshot, legacy) = a.active_wallpaper_snapshot();
+        assert_eq!(wallpaper_id, id);
+        let snap = snapshot.clone().unwrap();
+        assert!((snap.scale - 3.0).abs() < 1e-6);
+        let mut preset = CustomThemePreset {
+            id: "custom-1".into(),
+            name: "Ocean".into(),
+            wallpaper: legacy,
+            wallpaper_id,
+            wallpaper_settings: snapshot,
+            ..CustomThemePreset::default()
+        };
+        preset.sanitize();
+        assert_eq!(preset.wallpaper_id, id);
+        assert_eq!(preset.wallpaper_settings.as_ref().unwrap().id, id);
+        a.theme_presets = vec![preset.clone()];
+        a.theme_builtin_overrides = vec![ThemeOverride {
+            base: "nord".into(),
+            wallpaper_id: id.clone(),
+            wallpaper_settings: Some(snap.clone()),
+            ..ThemeOverride::default()
+        }];
+
+        // Roundtrip preserves the reference + snapshot.
+        let back = AppSettings::from_json(&s.to_json().unwrap()).unwrap();
+        let p = back.appearance.find_custom_preset("custom-1").unwrap();
+        assert_eq!(p.wallpaper_id, id);
+        assert_eq!(p.wallpaper_settings.as_ref().unwrap().scale, snap.scale);
+        let ov = back.appearance.find_builtin_override("nord").unwrap();
+        assert_eq!(ov.wallpaper_id, id);
+        assert!(ov.wallpaper_settings.is_some());
+
+        // Applying a preset whose library entry was deleted restores it from the snapshot.
+        let mut restored = s.clone();
+        restored.appearance.remove_wallpaper(&id);
+        let p = restored
+            .appearance
+            .find_custom_preset("custom-1")
+            .unwrap()
+            .clone();
+        restored.appearance.apply_theme_wallpaper_reference(
+            &p.wallpaper_id,
+            p.wallpaper_settings.as_ref(),
+            &p.wallpaper,
+        );
+        let active = restored.appearance.active_wallpaper().unwrap();
+        assert_eq!(active.file, "C:/data/bg-1.png");
+        assert!((restored.appearance.background_scale - 3.0).abs() < 1e-6);
+
+        // Applying a preset with no wallpaper returns to theme colours only.
+        restored
+            .appearance
+            .apply_theme_wallpaper_reference("", None, "");
+        assert_eq!(restored.appearance.active_wallpaper_id, "");
+        assert_eq!(restored.appearance.background_image, "");
+
+        // Reset theme keeps the wallpaper library but clears the active selection.
+        let mut reset = s.clone();
+        reset.reset_theme_to_defaults();
+        assert_eq!(reset.appearance.background_image, "");
+        assert_eq!(reset.appearance.active_wallpaper_id, "");
+        assert_eq!(reset.appearance.wallpapers.len(), 1);
+        reset.clamp_in_place();
+        assert_eq!(reset.appearance.wallpapers.len(), 1);
+        assert_eq!(reset.appearance.background_image, "");
     }
 }

@@ -32,7 +32,6 @@ pub const MAX_ANIMATED_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Largest accepted source file (bytes). Aira backgrounds are photos, not video.
 pub const MAX_BACKGROUND_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Supported file extensions (lower-case, without dot).
-#[cfg(test)]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 /// Raw decoded RGBA frame, before brightness/blur processing.
@@ -407,13 +406,86 @@ pub fn import_background_file(
         ));
     }
     let bytes = std::fs::read(source).map_err(|e| format!("cannot read file: {e}"))?;
-    let hash = fnv1a64(&bytes);
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| "img".to_string());
+        .unwrap_or_else(|| {
+            if is_gif_bytes(&bytes) {
+                "gif".to_string()
+            } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                "png".to_string()
+            } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "jpg".to_string()
+            } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                "webp".to_string()
+            } else if bytes.starts_with(b"BM") {
+                "bmp".to_string()
+            } else {
+                "img".to_string()
+            }
+        });
+    store_background_bytes(&bytes, &ext, dest_dir)
+}
+
+/// Copy raw image/GIF bytes (file picker, drag & drop, clipboard) into the app data
+/// `backgrounds` directory under a stable content hash name. Returns the copied asset path.
+pub fn import_background_bytes(
+    bytes: &[u8],
+    ext: &str,
+    dest_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("empty image data".to_string());
+    }
+    if bytes.len() as u64 > MAX_BACKGROUND_FILE_BYTES {
+        return Err(format!(
+            "image is too large ({:.1} MB, maximum {} MB)",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            MAX_BACKGROUND_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    // Trust the magic bytes over a missing/wrong extension so GIFs stay animated.
+    let ext = if is_gif_bytes(bytes) {
+        "gif".to_string()
+    } else {
+        let cleaned: String = ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        if cleaned.is_empty() {
+            "png".to_string()
+        } else {
+            cleaned
+        }
+    };
+    store_background_bytes(bytes, &ext, dest_dir)
+}
+
+pub fn is_gif_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a")
+}
+
+/// True when raw bytes look like a decodable image (PNG/JPEG/WebP/GIF/BMP magic).
+pub fn is_supported_image_bytes(bytes: &[u8]) -> bool {
+    is_gif_bytes(bytes)
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"BM")
+}
+
+fn store_background_bytes(
+    bytes: &[u8],
+    ext: &str,
+    dest_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let hash = fnv1a64(bytes);
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("cannot create background folder: {e}"))?;
     let dest = dest_dir.join(format!("bg-{hash:016x}.{ext}"));
@@ -421,12 +493,53 @@ pub fn import_background_file(
         return Ok(dest);
     }
     let tmp = dest.with_extension(format!("{ext}.tmp"));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot copy background: {e}"))?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot copy background: {e}"))?;
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot store background: {e}"));
     }
     Ok(dest)
+}
+
+/// Decode a small first-frame thumbnail (used for wallpaper library tiles) on the UI thread.
+/// Only the first GIF frame is decoded (lazy frame iterator) so animated wallpapers do not
+/// pay for their whole frame list just to draw a tile. Returns `None` for missing/undecodable
+/// files so the tile can show a placeholder.
+pub fn decode_wallpaper_thumbnail(path: &Path, max_edge: u32) -> Option<slint::Image> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BACKGROUND_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let (rgba, w, h): (Vec<u8>, u32, u32) = if is_gif_bytes(&bytes) {
+        let decoder = GifDecoder::new(std::io::Cursor::new(&bytes)).ok()?;
+        let first = decoder.into_frames().next()?.ok()?;
+        let buffer = first.into_buffer();
+        (buffer.as_raw().clone(), buffer.width(), buffer.height())
+    } else {
+        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        (img.as_raw().clone(), img.width(), img.height())
+    };
+    let w = w.max(1);
+    let h = h.max(1);
+    // Nearest-box downsample to the thumbnail bound without pulling in heavier processing.
+    let step = ((w.max(h) + max_edge - 1) / max_edge.max(1)).max(1);
+    if step <= 1 {
+        return Some(rgba_to_slint_image(&rgba, w, h));
+    }
+    let nw = (w / step).max(1);
+    let nh = (h / step).max(1);
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let sx = (x * step).min(w - 1);
+            let sy = (y * step).min(h - 1);
+            let si = ((sy * w + sx) * 4) as usize;
+            let di = ((y * nw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    Some(rgba_to_slint_image(&out, nw, nh))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -775,7 +888,6 @@ pub fn rgba_to_slint_image(rgba: &[u8], width: u32, height: u32) -> slint::Image
 }
 
 /// Validate an extension against [`SUPPORTED_EXTENSIONS`] (used by tests/settings UI).
-#[cfg(test)]
 pub fn is_supported_extension(path: &str) -> bool {
     Path::new(path)
         .extension()

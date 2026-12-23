@@ -11,6 +11,7 @@ mod playback_log;
 mod platform_win;
 mod remix;
 mod video_surface;
+mod wallpaper_clip;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,7 +46,7 @@ use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, Skip
 use aira_core::settings::{
     AudioQuality, AutoBackupFrequency, CustomThemePreset, LocalPlaylistFilter, LyricsProvider,
     PinnedLibraryItem, ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus,
-    ThemeOpacities, ThemeOverride, UpdateChannel, VideoQuality,
+    ThemeOpacities, ThemeOverride, UpdateChannel, VideoQuality, Wallpaper, WallpaperMediaKind,
 };
 use aira_core::theme::{
     builtin_preset_input, export_theme_preset_json, find_theme_preset, import_theme_preset_json,
@@ -64,7 +65,7 @@ use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
     AccountItem, AppWindow, CardItem, CheckOption, DialogOption, GenreChip, HomeRowItem, IslandWindow,
     LyricLineItem, LyricWordItem, PinnedItem, RecentColor, RemixEffectItem, ThemePresetCard,
-    ThemeTokenRow, TrayPopupWindow,
+    ThemeTokenRow, TrayPopupWindow, WallpaperItem,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -821,6 +822,134 @@ fn sync_background_to_ui(
         ui.set_background_image(Image::default());
     }
     ui.set_background_image_enabled(active);
+    sync_wallpaper_library_to_ui(ui, settings);
+}
+
+thread_local! {
+    /// Decoded library tile thumbnails keyed by content-hash asset path (UI thread only).
+    static WALLPAPER_THUMB_CACHE: RefCell<HashMap<String, Image>> = RefCell::new(HashMap::new());
+}
+
+/// Small cached preview for a wallpaper library tile. Missing files yield an empty image.
+fn wallpaper_thumbnail_for(path: &str) -> Image {
+    if path.trim().is_empty() {
+        return Image::default();
+    }
+    if let Some(hit) = WALLPAPER_THUMB_CACHE.with(|cache| cache.borrow().get(path).cloned()) {
+        return hit;
+    }
+    let decoded = background::decode_wallpaper_thumbnail(Path::new(path), 256).unwrap_or_default();
+    WALLPAPER_THUMB_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 96 {
+            map.clear();
+        }
+        map.insert(path.to_string(), decoded.clone());
+    });
+    decoded
+}
+
+/// Push the saved wallpaper library list + active wallpaper id into Theme Studio.
+fn sync_wallpaper_library_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    let a = &settings.appearance;
+    let items: Vec<WallpaperItem> = a
+        .wallpapers
+        .iter()
+        .map(|w| {
+            let preview = wallpaper_thumbnail_for(&w.file);
+            let has_preview = preview.size().width > 0 && preview.size().height > 0;
+            WallpaperItem {
+                id: w.id.clone().into(),
+                name: w.name.clone().into(),
+                path: w.file.clone().into(),
+                is_gif: w.media == WallpaperMediaKind::Gif,
+                active: w.id == a.active_wallpaper_id,
+                preview,
+                has_preview,
+            }
+        })
+        .collect();
+    ui.set_studio_wallpapers(ModelRc::new(VecModel::from(items)));
+    ui.set_studio_wallpaper_id(a.active_wallpaper_id.clone().into());
+    ui.set_studio_wallpaper_active_name(
+        a.active_wallpaper()
+            .map(|w| w.name.clone())
+            .unwrap_or_default()
+            .into(),
+    );
+}
+
+/// Snapshot of the wallpaper attached to a Theme Studio preset card preview.
+struct CardWallpaperPreview {
+    image: Image,
+    aspect: f32,
+    fit: &'static str,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    opacity: f32,
+}
+
+/// Resolve the wallpaper referenced by a theme preset/override (library entry id, saved
+/// snapshot, or legacy path). Returns the active live frame when the referenced wallpaper is
+/// currently selected (honouring mirror/brightness/blur processing), otherwise a decoded
+/// thumbnail of the first frame. `None` = no wallpaper, the card shows theme colours only.
+fn preset_card_wallpaper(
+    ui: &AppWindow,
+    a: &aira_core::settings::AppearanceSettings,
+    wallpaper_id: &str,
+    snapshot: Option<&Wallpaper>,
+    legacy_path: &str,
+) -> Option<CardWallpaperPreview> {
+    let library = if !wallpaper_id.trim().is_empty() {
+        a.wallpaper(wallpaper_id.trim()).cloned()
+    } else if !legacy_path.trim().is_empty() {
+        a.wallpapers
+            .iter()
+            .find(|w| w.file == legacy_path.trim())
+            .cloned()
+    } else {
+        None
+    };
+    let settings = library.clone().or_else(|| snapshot.cloned());
+    let file = settings
+        .as_ref()
+        .map(|w| w.file.clone())
+        .filter(|f| !f.is_empty())
+        .or_else(|| Some(legacy_path.trim().to_string()).filter(|f| !f.is_empty()))?;
+    let is_active = (!a.active_wallpaper_id.is_empty()
+        && (a.active_wallpaper_id == wallpaper_id.trim()
+            || library.as_ref().map(|w| w.id == a.active_wallpaper_id).unwrap_or(false)))
+        || a.background_image.trim() == file;
+    let active_image = ui.get_background_image();
+    let has_active =
+        active_image.size().width > 0 && active_image.size().height > 0 && a.background_image.trim() == file;
+    let (image, aspect) = if is_active && has_active {
+        (
+            active_image,
+            ui.get_background_image_aspect().max(0.01),
+        )
+    } else {
+        let thumb = wallpaper_thumbnail_for(&file);
+        let size = thumb.size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        (thumb, size.width as f32 / size.height.max(1) as f32)
+    };
+    let w = settings.unwrap_or_else(|| Wallpaper {
+        file,
+        ..Wallpaper::default()
+    });
+    Some(CardWallpaperPreview {
+        image,
+        aspect,
+        fit: w.fit.as_str(),
+        scale: w.scale,
+        offset_x: w.offset_x,
+        offset_y: w.offset_y,
+        opacity: w.opacity,
+    })
 }
 
 /// True unless this is a throwaway cargo/test build. Test binaries must never overwrite the
@@ -1746,6 +1875,8 @@ fn main() -> anyhow::Result<()> {
             let _ = nav_tx.send(UiEvent::Platform(event));
         }) {
             eprintln!("[platform] failed to install mouse back/forward hook");
+        } else if !platform_win::enable_file_drop(hwnd) {
+            eprintln!("[platform] failed to enable wallpaper file drop");
         }
     }
     {
@@ -2041,8 +2172,7 @@ fn theme_preset_card(
     active: bool,
     overridden: bool,
     theme: &Theme,
-    preview_wallpaper: Image,
-    has_wallpaper: bool,
+    wallpaper: Option<&CardWallpaperPreview>,
 ) -> ThemePresetCard {
     let c = &theme.colors;
     ThemePresetCard {
@@ -2062,8 +2192,19 @@ fn theme_preset_card(
         text: slint_color(c.on_surface),
         muted: slint_color(c.on_surface_variant),
         outline: slint_color(c.outline_variant),
-        preview_wallpaper,
-        has_wallpaper,
+        preview_wallpaper: wallpaper
+            .map(|w| w.image.clone())
+            .unwrap_or_default(),
+        has_wallpaper: wallpaper.is_some(),
+        wallpaper_aspect: wallpaper.map(|w| w.aspect).unwrap_or(16.0 / 9.0),
+        wallpaper_fit: wallpaper
+            .map(|w| w.fit.to_string())
+            .unwrap_or_else(|| "cover".to_string())
+            .into(),
+        wallpaper_scale: wallpaper.map(|w| w.scale).unwrap_or(1.0),
+        wallpaper_offset_x: wallpaper.map(|w| w.offset_x).unwrap_or(0.0),
+        wallpaper_offset_y: wallpaper.map(|w| w.offset_y).unwrap_or(0.0),
+        wallpaper_opacity: wallpaper.map(|w| w.opacity).unwrap_or(0.85),
         dark: theme.dark,
     }
 }
@@ -2123,15 +2264,17 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_studio_dropper_target_label(target_label.into());
 
     // ---- Gallery cards (filtered live by the preset search query) ----
+    // Each card previews the wallpaper referenced by its preset/override (library id, saved
+    // snapshot or legacy path) with that wallpaper's fit/scale/offset/opacity; presets without
+    // a wallpaper (or whose asset is missing) show the theme colours only.
     let preset_query = ui.get_studio_preset_query().trim().to_lowercase();
-    let wallpaper = ui.get_background_image();
-    let has_wallpaper_image = wallpaper.size().width > 0 && wallpaper.size().height > 0;
     let mut cards: Vec<ThemePresetCard> = Vec::new();
     for preset in WAVORA_THEME_PRESETS {
         if !preset_query.is_empty() && !preset.label.to_lowercase().contains(&preset_query) {
             continue;
         }
-        let (card_theme, card_overridden) = if let Some(ov) = a.find_builtin_override(preset.id) {
+        let override_entry = a.find_builtin_override(preset.id);
+        let (card_theme, card_overridden) = if let Some(ov) = override_entry {
             (
                 derived_theme(
                     ov.theme_mode,
@@ -2156,6 +2299,15 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
         } else {
             localization::host_text(lang, "studio_badge_builtin")
         };
+        let wallpaper = override_entry.and_then(|ov| {
+            preset_card_wallpaper(
+                ui,
+                a,
+                &ov.wallpaper_id,
+                ov.wallpaper_settings.as_ref(),
+                "",
+            )
+        });
         cards.push(theme_preset_card(
             id.clone(),
             preset.label.to_string(),
@@ -2164,8 +2316,7 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
             active == id,
             card_overridden,
             &card_theme,
-            Image::default(),
-            false,
+            wallpaper.as_ref(),
         ));
     }
     for preset in &a.theme_presets {
@@ -2182,9 +2333,13 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
             &preset.overrides,
         );
         let id = format!("custom:{}", preset.id);
-        let show_wallpaper = has_wallpaper_image
-            && !preset.wallpaper.is_empty()
-            && preset.wallpaper == a.background_image;
+        let wallpaper = preset_card_wallpaper(
+            ui,
+            a,
+            &preset.wallpaper_id,
+            preset.wallpaper_settings.as_ref(),
+            &preset.wallpaper,
+        );
         cards.push(theme_preset_card(
             id.clone(),
             preset.name.clone(),
@@ -2193,12 +2348,7 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
             active == id,
             false,
             &card_theme,
-            if show_wallpaper {
-                wallpaper.clone()
-            } else {
-                Image::default()
-            },
-            show_wallpaper,
+            wallpaper.as_ref(),
         ));
     }
     ui.set_studio_presets(ModelRc::new(VecModel::from(cards)));
@@ -2430,6 +2580,7 @@ fn restore_draft_token(settings: &mut AppSettings, token: &str) -> bool {
 
 fn custom_preset_from_draft(settings: &AppSettings, id: String, name: String) -> CustomThemePreset {
     let a = &settings.appearance;
+    let (wallpaper_id, wallpaper_settings, wallpaper) = a.active_wallpaper_snapshot();
     let mut preset = CustomThemePreset {
         id,
         name: name.trim().chars().take(64).collect(),
@@ -2442,7 +2593,9 @@ fn custom_preset_from_draft(settings: &AppSettings, id: String, name: String) ->
         secondary_text_color: a.secondary_text_color.clone(),
         overrides: a.theme_overrides.clone(),
         opacities: a.opacities(),
-        wallpaper: a.background_image.clone(),
+        wallpaper,
+        wallpaper_id,
+        wallpaper_settings,
     };
     preset.sanitize();
     preset
@@ -2472,8 +2625,10 @@ fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
         return;
     };
     let override_entry = settings.appearance.find_builtin_override(base).cloned();
-    let a = &mut settings.appearance;
     if let Some(ov) = override_entry {
+        let wallpaper_id = ov.wallpaper_id.clone();
+        let wallpaper_settings = ov.wallpaper_settings.clone();
+        let a = &mut settings.appearance;
         a.theme_mode = ov.theme_mode;
         a.background_color = ov.background_color;
         a.surface_color = ov.surface_color;
@@ -2482,8 +2637,14 @@ fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
         a.secondary_text_color = ov.secondary_text_color;
         a.theme_overrides = ov.overrides;
         a.set_opacities(ov.opacities);
+        a.apply_theme_wallpaper_reference(&wallpaper_id, wallpaper_settings.as_ref(), "");
+        a.custom_palette = pack_custom_palette(a);
+        a.theme_active_preset = format!("builtin:{}", preset.id);
     } else {
+        // Built-in presets without a saved override carry no wallpaper reference, so the
+        // preview/card shows theme colours only. The wallpaper library itself is untouched.
         let input = builtin_preset_input(preset.id).unwrap_or_default();
+        let a = &mut settings.appearance;
         a.theme_mode = input.mode;
         a.background_color = input.background;
         a.surface_color = input.surface;
@@ -2492,9 +2653,10 @@ fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
         a.secondary_text_color = input.secondary_text;
         a.theme_overrides.clear();
         a.set_opacities(ThemeOpacities::default());
+        a.apply_theme_wallpaper_reference("", None, "");
+        a.custom_palette = pack_custom_palette(a);
+        a.theme_active_preset = format!("builtin:{}", preset.id);
     }
-    a.custom_palette = pack_custom_palette(a);
-    a.theme_active_preset = format!("builtin:{}", preset.id);
 }
 
 fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
@@ -2510,6 +2672,11 @@ fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
     a.secondary_text_color = preset.secondary_text_color;
     a.theme_overrides = preset.overrides;
     a.set_opacities(preset.opacities);
+    a.apply_theme_wallpaper_reference(
+        &preset.wallpaper_id,
+        preset.wallpaper_settings.as_ref(),
+        &preset.wallpaper,
+    );
     a.custom_palette = pack_custom_palette(a);
     a.theme_active_preset = format!("custom:{id}");
     true
@@ -2859,6 +3026,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_cards_opacity(appearance.cards_opacity);
     ui.set_dialogs_opacity(appearance.dialogs_opacity);
     ui.set_panels_opacity(appearance.panels_opacity);
+    sync_wallpaper_library_to_ui(ui, settings);
     sync_studio_to_ui(ui, settings);
     let eq = &settings.equalizer;
     ui.set_eq_enabled(eq.enabled);
@@ -4832,6 +5000,88 @@ fn install_callbacks(
             s.background_save_at = Some(Instant::now() + Duration::from_millis(220));
         });
     }
+    // ---- Wallpaper library callbacks (Theme Studio > Wallpaper) ----
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_background_wallpaper_add(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let lang = s.settings.content.language.clone();
+            let title = localization::host_text(&lang, "background_pick_title");
+            if let Some(path) = platform_win::pick_image_file(&title, &lang) {
+                match s.add_wallpaper_from_file(&ui, std::path::Path::new(&path), None) {
+                    Ok(()) => {
+                        let status = localization::host_text(&lang, "wallpaper_added");
+                        ui.set_studio_status(status.into());
+                    }
+                    Err(e) => {
+                        let headline = localization::host_text(&lang, "wallpaper_copy_error");
+                        ui.set_studio_status(format!("{headline}: {e}").into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_background_wallpaper_paste(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            s.paste_wallpaper_from_clipboard(&ui);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_background_wallpaper_select(move |id| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            if !s.settings.appearance.select_wallpaper(id.as_str()) {
+                return;
+            }
+            s.settings.clamp_in_place();
+            let _ = s.settings.save(&s.store);
+            s.reload_background(&ui);
+            sync_studio_to_ui(&ui, &s.settings);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_background_wallpaper_rename(move |id, name| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let lang = s.settings.content.language.clone();
+            if !s.settings.appearance.rename_wallpaper(id.as_str(), name.as_str()) {
+                let status = localization::host_text(&lang, "wallpaper_rename_required");
+                ui.set_studio_status(status.into());
+                return;
+            }
+            let _ = s.settings.save(&s.store);
+            sync_wallpaper_library_to_ui(&ui, &s.settings);
+            sync_studio_to_ui(&ui, &s.settings);
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_background_wallpaper_delete(move |id| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            if !s.settings.appearance.remove_wallpaper(id.as_str()) {
+                return;
+            }
+            s.settings.clamp_in_place();
+            let _ = s.settings.save(&s.store);
+            s.reload_background(&ui);
+            sync_studio_to_ui(&ui, &s.settings);
+            let lang = s.settings.content.language.clone();
+            let status = localization::host_text(&lang, "wallpaper_deleted");
+            ui.set_studio_status(status.into());
+        });
+    }
     {
         let w = weak.clone();
         let st = state.clone();
@@ -5154,6 +5404,7 @@ fn install_callbacks(
             let _ = s.settings.save(&s.store);
             apply_theme_to_ui(&ui, &s.settings);
             sync_settings_to_ui(&ui, &s.settings);
+            s.reload_background(&ui);
             s.sync_island();
             s.note_manual_theme_change(&ui);
             ui.set_studio_status(localization::host_text(&lang, "studio_applied").into());
@@ -5186,6 +5437,7 @@ fn install_callbacks(
                 return;
             }
             let a = &s.settings.appearance;
+            let (wallpaper_id, wallpaper_settings, _) = a.active_wallpaper_snapshot();
             let entry = ThemeOverride {
                 base: base.clone(),
                 theme_mode: a.theme_mode,
@@ -5196,6 +5448,8 @@ fn install_callbacks(
                 secondary_text_color: a.secondary_text_color.clone(),
                 overrides: a.theme_overrides.clone(),
                 opacities: a.opacities(),
+                wallpaper_id,
+                wallpaper_settings,
             };
             let overrides = &mut s.settings.appearance.theme_builtin_overrides;
             if let Some(existing) = overrides.iter_mut().find(|o| o.base == base) {
@@ -9077,6 +9331,147 @@ impl AppState {
         }
     }
 
+    /// Import one photo/GIF file into `app_data/backgrounds/` (stable content-hash name) and
+    /// register it as the active wallpaper in the saved library.
+    fn add_wallpaper_from_file(
+        &mut self,
+        ui: &AppWindow,
+        source: &Path,
+        display_name: Option<String>,
+    ) -> Result<(), String> {
+        let dest_dir = app_data_dir().join("backgrounds");
+        let copied = background::import_background_file(source, &dest_dir)?;
+        let name = display_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| aira_core::settings::wallpaper_name_from_path(&source.to_string_lossy()));
+        self.register_wallpaper_asset(ui, copied, name);
+        Ok(())
+    }
+
+    /// Import raw image/GIF bytes (clipboard formats) into `app_data/backgrounds/` and make
+    /// the new library entry active. GIF magic bytes always keep the `.gif` extension so the
+    /// animation stays intact; static DIB fallbacks arrive as PNG.
+    fn add_wallpaper_from_bytes(
+        &mut self,
+        ui: &AppWindow,
+        bytes: &[u8],
+        ext: &str,
+        name: String,
+    ) -> Result<(), String> {
+        let dest_dir = app_data_dir().join("backgrounds");
+        let copied = background::import_background_bytes(bytes, ext, &dest_dir)?;
+        self.register_wallpaper_asset(ui, copied, name);
+        Ok(())
+    }
+
+    fn register_wallpaper_asset(&mut self, ui: &AppWindow, copied: PathBuf, name: String) {
+        let copied_str = copied.to_string_lossy().into_owned();
+        let is_gif = std::fs::read(&copied)
+            .map(|bytes| background::is_gif_bytes(&bytes[..bytes.len().min(6)]))
+            .unwrap_or(false);
+        let media = if is_gif {
+            WallpaperMediaKind::Gif
+        } else {
+            WallpaperMediaKind::Photo
+        };
+        self.settings.appearance.add_wallpaper(copied_str, name, media);
+        self.settings.clamp_in_place();
+        let _ = self.settings.save(&self.store);
+        self.reload_background(ui);
+        sync_studio_to_ui(ui, &self.settings);
+    }
+
+    /// Add every supported image/GIF path from a file picker/clipboard/Explorer drop.
+    /// Returns how many wallpapers were added; `Err` carries the last import error.
+    fn add_wallpapers_from_paths(&mut self, ui: &AppWindow, paths: &[String]) -> Result<usize, String> {
+        let mut added = 0usize;
+        let mut last_error: Option<String> = None;
+        for raw in paths {
+            let path = raw.trim();
+            if path.is_empty() {
+                continue;
+            }
+            // Browser drags often drop an extension-less cached temp image; sniff its magic
+            // bytes instead of rejecting it just because the name has no image extension.
+            let supported = background::is_supported_extension(path)
+                || (Path::new(path).extension().is_none()
+                    && std::fs::read(path)
+                        .map(|bytes| {
+                            background::is_supported_image_bytes(&bytes[..bytes.len().min(16)])
+                        })
+                        .unwrap_or(false));
+            if !supported {
+                continue;
+            }
+            match self.add_wallpaper_from_file(ui, Path::new(path), None) {
+                Ok(()) => added += 1,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if added == 0 {
+            Err(last_error.unwrap_or_else(|| "unsupported file type".to_string()))
+        } else {
+            Ok(added)
+        }
+    }
+
+    /// Explorer / browser file drop on the Wallpaper tab: import every dropped photo/GIF.
+    fn handle_wallpaper_files_dropped(&mut self, ui: &AppWindow, files: Vec<String>) {
+        let wallpaper_tab = ui.get_settings_page() == "theme" && ui.get_studio_tab() == "wallpaper";
+        if !wallpaper_tab || files.is_empty() {
+            return;
+        }
+        let lang = self.settings.content.language.clone();
+        match self.add_wallpapers_from_paths(ui, &files) {
+            Ok(_) => {
+                let status = localization::host_text(&lang, "wallpaper_added");
+                ui.set_studio_status(status.into());
+            }
+            Err(error) => {
+                let headline = localization::host_text(&lang, "wallpaper_copy_error");
+                ui.set_studio_status(format!("{headline}: {error}").into());
+            }
+        }
+    }
+
+    /// Ctrl+V / Paste button on the Wallpaper tab: read whatever image the Windows clipboard
+    /// exposes (files incl. GIF paths, raw PNG/GIF, HTML data URI, or DIB bitmap -> PNG).
+    fn paste_wallpaper_from_clipboard(&mut self, ui: &AppWindow) {
+        let lang = self.settings.content.language.clone();
+        match wallpaper_clip::read_clipboard_wallpaper() {
+            Ok(wallpaper_clip::ClipPayload::Files(paths)) => {
+                match self.add_wallpapers_from_paths(ui, &paths) {
+                    Ok(_) => {
+                        let status = localization::host_text(&lang, "wallpaper_added");
+                        ui.set_studio_status(status.into());
+                    }
+                    Err(error) => {
+                        let headline = localization::host_text(&lang, "wallpaper_copy_error");
+                        ui.set_studio_status(format!("{headline}: {error}").into());
+                    }
+                }
+            }
+            Ok(wallpaper_clip::ClipPayload::Image { bytes, ext, .. }) => {
+                let base = localization::host_text(&lang, "wallpaper_clip_name");
+                let name = format!("{base} {}", self.settings.appearance.wallpapers.len() + 1);
+                match self.add_wallpaper_from_bytes(ui, &bytes, ext, name) {
+                    Ok(()) => {
+                        let status = localization::host_text(&lang, "wallpaper_added");
+                        ui.set_studio_status(status.into());
+                    }
+                    Err(error) => {
+                        let headline = localization::host_text(&lang, "wallpaper_copy_error");
+                        ui.set_studio_status(format!("{headline}: {error}").into());
+                    }
+                }
+            }
+            Err(_) => {
+                let status = localization::host_text(&lang, "wallpaper_clip_empty");
+                ui.set_studio_status(status.into());
+            }
+        }
+    }
+
     fn handle_background_response(
         &mut self,
         ui: &AppWindow,
@@ -9109,6 +9504,9 @@ impl AppState {
                     processed.animated,
                 );
                 sync_background_to_ui(ui, &self.settings, &self.background);
+                // Refresh Theme Studio cards/preview so the active wallpaper card switches from
+                // its static thumbnail to the live processed GIF/photo frame.
+                sync_studio_to_ui(ui, &self.settings);
                 self.sync_background_timer(ui);
             }
             Err(error) => {
@@ -9769,7 +10167,14 @@ impl AppState {
             "background-fit" => {
                 self.settings.appearance.background_fit =
                     aira_core::settings::BackgroundFit::from_str_lossy(value);
-                ui.set_background_fit(self.settings.appearance.background_fit.as_str().into());
+                // Remember the fit on the active wallpaper library entry too.
+                self.settings.appearance.commit_background_edits_in_place();
+                let fit = self.settings.appearance.background_fit;
+                ui.set_background_fit(fit.as_str().into());
+                if let Some(active) = self.settings.appearance.active_wallpaper().cloned() {
+                    sync_background_to_ui(ui, &self.settings, &self.background);
+                    let _ = active;
+                }
             }
             "background-mirror-x" | "background-mirror-y" => {
                 let enabled = value.trim().eq_ignore_ascii_case("true");
@@ -9780,6 +10185,7 @@ impl AppState {
                     self.settings.appearance.background_mirror_y = enabled;
                     ui.set_background_mirror_y(enabled);
                 }
+                self.settings.appearance.commit_background_edits_in_place();
                 // Mirroring flips processed pixels on the background worker; the raw static
                 // photo stays cached there so toggling applies live without re-reading disk.
                 self.reload_background(ui);
@@ -9788,28 +10194,19 @@ impl AppState {
                 let lang = self.settings.content.language.clone();
                 let title = localization::host_text(&lang, "background_pick_title");
                 if let Some(path) = platform_win::pick_image_file(&title, &lang) {
-                    let dest_dir = app_data_dir().join("backgrounds");
-                    match background::import_background_file(
-                        std::path::Path::new(&path),
-                        &dest_dir,
-                    ) {
-                        Ok(copied) => {
-                            self.settings.appearance.background_image =
-                                copied.to_string_lossy().into_owned();
-                            self.settings.appearance.clamp_background_in_place();
-                            self.reload_background(ui);
-                        }
-                        Err(e) => {
-                            let headline =
-                                localization::host_text(&lang, "background_copy_error");
-                            ui.set_status_text(format!("{headline}: {e}").into());
-                        }
+                    if let Err(e) =
+                        self.add_wallpaper_from_file(ui, std::path::Path::new(&path), None)
+                    {
+                        let headline = localization::host_text(&lang, "background_copy_error");
+                        ui.set_status_text(format!("{headline}: {e}").into());
                     }
                 }
             }
             "background-clear" => {
-                self.settings.appearance.background_image.clear();
+                // Deselect (theme colours only); the wallpaper stays saved in the library.
+                self.settings.appearance.select_wallpaper("");
                 self.reload_background(ui);
+                sync_studio_to_ui(ui, &self.settings);
             }
             "blur-player-background" => {
                 self.settings.appearance.blur_player_background = bool_val;
@@ -16147,6 +16544,9 @@ impl AppState {
             platform_win::WindowEvent::CopyData(payload) => {
                 self.handle_forwarded_payload(ui, &payload)
             }
+            platform_win::WindowEvent::FilesDropped(files) => {
+                self.handle_wallpaper_files_dropped(ui, files)
+            }
             platform_win::WindowEvent::Destroyed => {}
         }
     }
@@ -22161,6 +22561,7 @@ mod tests {
                 secondary_text_color: a.secondary_text_color.clone(),
                 overrides: a.theme_overrides.clone(),
                 opacities: a.opacities(),
+                ..ThemeOverride::default()
             }
         };
         settings.appearance.theme_builtin_overrides.push(entry);

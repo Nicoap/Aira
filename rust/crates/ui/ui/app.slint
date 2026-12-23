@@ -94,7 +94,24 @@ export struct ThemePresetCard {
     outline: color,
     preview-wallpaper: image,
     has-wallpaper: bool,
+    wallpaper-aspect: float,
+    wallpaper-fit: string,
+    wallpaper-scale: float,
+    wallpaper-offset-x: float,
+    wallpaper-offset-y: float,
+    wallpaper-opacity: float,
     dark: bool,
+}
+
+// One saved wallpaper in the Theme Studio wallpaper library.
+export struct WallpaperItem {
+    id: string,
+    name: string,
+    path: string,
+    is-gif: bool,
+    active: bool,
+    preview: image,
+    has-preview: bool,
 }
 
 // One editable semantic token row in the Theme Studio editor.
@@ -1824,6 +1841,197 @@ component BackgroundFitOption inherits Rectangle {
         wrap: no-wrap;
     }
     ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Labelled action pill used by the Theme Studio wallpaper library toolbar / confirmations.
+component WallpaperActionButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> icon: "plus";
+    in property <string> tooltip: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 34px;
+    width: Math.max(96px, wp-action-text.preferred-width + 42px);
+    border-radius: 17px;
+    background: root.danger
+        ? Theme.error
+        : (root.primary ? Theme.primary : (wp-action-ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high));
+    border-width: root.danger || root.primary ? 0px : 1px;
+    border-color: Theme.outline-variant;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        x: 10px; y: 0; width: parent.width - 20px; height: 100%;
+        spacing: 6px; alignment: center; cross-axis-alignment: center;
+        Icon {
+            name: root.icon; icon-size: 16px;
+            tint: root.danger ? #FFFFFFFF : (root.primary ? Theme.on-primary : Theme.on-surface);
+        }
+        wp-action-text := Text {
+            text: root.label;
+            color: root.danger ? #FFFFFFFF : (root.primary ? Theme.on-primary : Theme.on-surface);
+            font-family: "Poppins"; font-size: 12px; font-weight: 600; vertical-alignment: center;
+        }
+    }
+    wp-action-ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        accessible-role: button; accessible-label: root.label; mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Tooltip {
+        Text {
+            text: root.tooltip == "" ? root.label : root.tooltip;
+            color: Theme.on-surface; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+        }
+    }
+}
+
+// Square icon-only button with an accessible name and hover tooltip (reset/rename/delete/cancel).
+component WallpaperIconButton inherits Rectangle {
+    in property <string> icon: "refresh";
+    in property <string> label: "";
+    in property <bool> danger: false;
+    in property <bool> on-photo: false;
+    callback clicked();
+
+    width: 34px; height: 34px; border-radius: 17px;
+    background: root.on-photo
+        ? (wp-icon-ta.has-hover ? Theme.primary : #00000099)
+        : (wp-icon-ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high);
+    border-width: root.on-photo ? 0px : 1px;
+    border-color: root.danger ? Theme.error : Theme.outline-variant;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    Icon {
+        x: 8px; y: 8px; name: root.icon; icon-size: 18px;
+        tint: root.on-photo
+            ? (wp-icon-ta.has-hover ? Theme.on-primary : #FFFFFFFF)
+            : (root.danger ? Theme.error : Theme.on-surface);
+    }
+    wp-icon-ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        accessible-role: button; accessible-label: root.label; mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Tooltip {
+        Text {
+            text: root.label;
+            color: Theme.on-surface; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+        }
+    }
+}
+
+// One saved wallpaper tile in the Theme Studio wallpaper library strip.
+component WallpaperTile inherits Rectangle {
+    in property <string> tile-id: "";
+    in property <string> tile-name: "";
+    in property <bool> is-gif: false;
+    in property <bool> active: false;
+    in property <image> preview;
+    in property <bool> has-preview: false;
+    callback selected(string);
+
+    width: 136px; height: 104px;
+    border-radius: 12px;
+    background: wp-tile-ta.has-hover ? Theme.surface-container : Theme.surface-container-low;
+    border-width: root.active ? 2px : 1px;
+    border-color: root.active ? Theme.primary : Theme.outline-variant;
+    clip: true;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    Rectangle {
+        x: 4px; y: 4px; width: parent.width - 8px; height: 68px;
+        border-radius: 8px; background: Theme.surface-container-high; clip: true;
+        if root.has-preview : Image { x: 0; y: 0; width: 100%; height: 100%; source: root.preview; image-fit: cover; }
+        if !root.has-preview : Icon {
+            x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2;
+            name: "sparkle"; icon-size: 22px; tint: Theme.on-surface-variant;
+        }
+        if root.is-gif : Rectangle {
+            x: parent.width - 38px; y: 4px; width: 34px; height: 16px; border-radius: 8px; background: #000000A6;
+            Text {
+                x: 0; y: 0; width: 100%; height: 100%; text: "GIF";
+                color: #FFFFFFFF; font-family: "Poppins"; font-size: 9px; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        if root.active : Rectangle {
+            x: 4px; y: 4px; width: 20px; height: 20px; border-radius: 10px; background: Theme.primary;
+            Icon { x: 2px; y: 2px; name: "check"; icon-size: 16px; tint: Theme.on-primary; }
+        }
+    }
+    Text {
+        x: 8px; y: 76px; width: parent.width - 16px; height: 20px;
+        text: root.tile-name; color: Theme.on-surface; font-family: "Poppins"; font-size: 11px; font-weight: 600;
+        horizontal-alignment: left; vertical-alignment: center; overflow: elide; wrap: no-wrap;
+    }
+    wp-tile-ta := TouchArea {
+        x: 0; y: 0; width: 100%; height: 100%;
+        mouse-cursor: pointer; accessible-role: button; accessible-label: root.tile-name;
+        clicked => { root.selected(root.tile-id); }
+    }
+    Tooltip {
+        Text {
+            text: root.tile-name;
+            color: Theme.on-surface; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+        }
+    }
+}
+
+// Label + slider + min/max hints + editable numeric value box for wallpaper controls.
+component WallpaperSliderRow inherits Rectangle {
+    in property <string> label: "";
+    in property <string> unit: "%";
+    in property <float> normalized: 0.0;
+    in property <string> display: "";
+    in property <string> min-label: "";
+    in property <string> max-label: "";
+    callback value-changed(float);
+    callback value-committed(float);
+
+    width: 100%; height: 40px; background: transparent;
+    HorizontalLayout {
+        x: 0; y: 0; width: 100%; height: 100%;
+        spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+        Text {
+            width: 164px; text: root.label; color: Theme.on-surface;
+            font-family: "Poppins"; font-size: 13px; font-weight: 500;
+            overflow: elide; wrap: no-wrap;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px;
+            spacing: 1px; alignment: center;
+            SeekBar {
+                width: 100%;
+                value: root.normalized;
+                changed(v) => { root.value-changed(v); }
+            }
+            HorizontalLayout {
+                width: 100%; height: 12px;
+                Text { text: root.min-label; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; horizontal-alignment: left; }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Text { text: root.max-label; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; horizontal-alignment: right; }
+            }
+        }
+        Rectangle {
+            width: 72px; height: 28px; border-radius: 8px;
+            background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+            wp-value-input := TextInput {
+                x: 6px; y: 0; width: parent.width - 12px; height: 100%;
+                text: root.display;
+                color: Theme.on-surface; font-family: "Poppins"; font-size: 12px; font-weight: 600;
+                horizontal-alignment: right; vertical-alignment: center;
+                single-line: true;
+                accepted => { root.value-committed(wp-value-input.text.to-float()); }
+            }
+        }
+        Text {
+            width: 22px; text: root.unit; color: Theme.on-surface-variant;
+            font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: left;
+        }
+    }
 }
 
 // ElevatedFilterChip replacement.
@@ -7227,6 +7435,12 @@ component ThemePresetCardView inherits Rectangle {
     in property <color> c-outline: #FFFFFF4D;
     in property <image> preview-wallpaper;
     in property <bool> has-wallpaper: false;
+    in property <float> wallpaper-aspect: 1.7777778;
+    in property <string> wallpaper-fit: "cover";
+    in property <float> wallpaper-scale: 1.0;
+    in property <float> wallpaper-offset-x: 0.0;
+    in property <float> wallpaper-offset-y: 0.0;
+    in property <float> wallpaper-opacity: 0.85;
     callback selected(string);
 
     width: 204px;
@@ -7246,14 +7460,19 @@ component ThemePresetCardView inherits Rectangle {
         background: root.c-bg;
         clip: true;
 
-        if root.has-wallpaper : Image {
+        // Wallpaper preview uses the referenced wallpaper's saved composition (fit / zoom /
+        // offset / opacity) over the preset's own background colour; no wallpaper = colours.
+        if root.has-wallpaper : BackgroundPhoto {
             x: 0; y: 0; width: 100%; height: 100%;
-            source: root.preview-wallpaper;
-            image-fit: cover;
-        }
-        if root.has-wallpaper : Rectangle {
-            x: 0; y: 0; width: 100%; height: 100%;
-            background: root.c-bg.with-alpha(0.35);
+            photo: root.preview-wallpaper;
+            photo-aspect: root.wallpaper-aspect;
+            fit: root.wallpaper-fit;
+            photo-scale: root.wallpaper-scale;
+            offset-x: root.wallpaper-offset-x;
+            offset-y: root.wallpaper-offset-y;
+            photo-opacity: root.wallpaper-opacity;
+            theme-background: root.c-bg;
+            scrim-alpha: 0.35;
         }
 
         // Sidebar rail.
@@ -7744,6 +7963,15 @@ export component AppWindow inherits Window {
     in-out property <float> dialogs-opacity: 1.0;
     in-out property <float> panels-opacity: 1.0;
     in-out property <float> background-image-aspect: 1.7777778;
+
+    // ---- Wallpaper library (Theme Studio > Wallpaper) ----
+    in-out property <[WallpaperItem]> studio-wallpapers;
+    in-out property <string> studio-wallpaper-id: "";
+    in-out property <string> studio-wallpaper-active-name: "";
+    in-out property <bool> studio-wallpaper-renaming: false;
+    in-out property <string> studio-wallpaper-rename-id: "";
+    in-out property <string> studio-wallpaper-rename-text: "";
+    in-out property <string> studio-wallpaper-confirm-delete: "";
 
     // ---- Theme Studio (dedicated page opened from Settings > Theme) ----
     in-out property <string> studio-tab: "themes";
@@ -8349,6 +8577,13 @@ export component AppWindow inherits Window {
     callback color-dialog-eyedropper();
     // Live background slider preview: ("brightness" | "blur" | "opacity" | "scale" | "offset-x" | "offset-y", normalized 0..1).
     callback background-setting-changed(string, float);
+    // Wallpaper library (Theme Studio > Wallpaper): picker, clipboard paste (Ctrl+V / button),
+    // select saved wallpaper, rename by id, delete by id (UI asks for confirmation first).
+    callback background-wallpaper-add();
+    callback background-wallpaper-paste();
+    callback background-wallpaper-select(string);
+    callback background-wallpaper-rename(string, string);
+    callback background-wallpaper-delete(string);
     // Live element opacity preview: ("navigation-rail" | "mini-player-bar" | "now-playing-pane" |
     // "chips" | "cards" | "dialogs" | "panels", normalized 0..1).
     callback panel-opacity-changed(string, float);
@@ -8456,6 +8691,18 @@ export component AppWindow inherits Window {
     // Returns from the Theme Studio (or any Settings sub-page) to the Settings main list.
     public function close-theme-studio() {
         root.settings-page = "";
+    }
+
+    // Resets the active wallpaper framing to the centred, unzoomed default (double-click on the
+    // position preview and the reset icon both call this). Emits the same normalized slider
+    // callbacks the host persists, so the saved wallpaper entry is updated too.
+    public function reset-wallpaper-view() {
+        root.background-scale = 1.0;
+        root.background-setting-changed("scale", 0.5);
+        root.background-offset-x = 0.0;
+        root.background-setting-changed("offset-x", 0.5);
+        root.background-offset-y = 0.0;
+        root.background-setting-changed("offset-y", 0.5);
     }
 
     // Opens the HSV/HEX colour picker for a theme section. The host resolves the initial draft
@@ -8758,6 +9005,15 @@ export component AppWindow inherits Window {
                     root.nav-forward();
                     return accept;
                 }
+            }
+            // Ctrl+V on Theme Studio > Wallpaper pastes a clipboard image/GIF into the wallpaper
+            // library (suppressed while the inline rename field is being edited).
+            if (root.settings-page == "theme" && root.studio-tab == "wallpaper"
+                && !root.studio-wallpaper-renaming
+                && event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && (event.text == "v" || event.text == "V" || event.text == "м" || event.text == "М")) {
+                root.background-wallpaper-paste();
+                return accept;
             }
             // Keyboard-layout independent letters: physical K/F map to Cyrillic л/а on RU layout.
             if (!root.show-onboarding && !root.show-login && !root.dlg-visible
@@ -11055,6 +11311,12 @@ export component AppWindow inherits Window {
                                                 c-outline: p.outline;
                                                 preview-wallpaper: p.preview-wallpaper;
                                                 has-wallpaper: p.has-wallpaper;
+                                                wallpaper-aspect: p.wallpaper-aspect;
+                                                wallpaper-fit: p.wallpaper-fit;
+                                                wallpaper-scale: p.wallpaper-scale;
+                                                wallpaper-offset-x: p.wallpaper-offset-x;
+                                                wallpaper-offset-y: p.wallpaper-offset-y;
+                                                wallpaper-opacity: p.wallpaper-opacity;
                                                 selected(id) => { root.studio-preset-selected(id); }
                                             }
                                         }
@@ -11391,198 +11653,487 @@ export component AppWindow inherits Window {
                             }
 
                             // ---- Theme Studio: Wallpaper tab ----
-                            if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView {
-                                x: 0; y: 100px;
-                                width: 100%; height: parent.height - 100px;
-                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                content-width: self.width;
-                                content-height: wallpaper-col.preferred-height;
-                                wallpaper-col := VerticalLayout {
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    padding-top: 8px;
-                                    padding-bottom: 24px;
-                                    spacing: 4px;
-                                    Text {
-                                        width: 100%;
-                                        text: @tr("Choose a photo or animated GIF as the app wallpaper. Fit, mirror and tone controls apply to the whole app.");
-                                        color: Theme.on-surface-variant;
-                                        font-family: "Poppins";
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        wrap: word-wrap;
-                                        horizontal-alignment: left;
-                                    }
-                                    SettingRow {
-                                        title: @tr("Background image or animated GIF");
-                                        subtitle: root.background-image-path == "" ? @tr("None - theme color only") : root.background-image-path;
-                                        small-subtitle: root.background-image-path != "";
-                                        glyph: "sparkle";
-                                        clicked => { root.setting-changed("background-pick", "pick"); }
-                                    }
-                                    if root.background-image-enabled : Rectangle {
-                                        background: transparent;
-                                        height: 128px;
-                                        // Preview thumbnail mirrors the full backdrop (theme background,
-                                        // fit, size, offsets, opacity and readability scrim).
-                                        Rectangle {
-                                            x: 16px; y: 4px;
-                                            width: 208px; height: 116px;
-                                            border-radius: 8px;
-                                            border-width: 1px;
-                                            border-color: Theme.outline-variant;
-                                            clip: true;
-                                            BackgroundPhoto {
-                                                x: 1px; y: 1px;
-                                                width: parent.width - 2px; height: parent.height - 2px;
-                                                photo: root.background-image;
-                                                photo-aspect: root.background-image-aspect;
-                                                fit: root.background-fit;
-                                                photo-scale: root.background-scale;
-                                                offset-x: root.background-offset-x;
-                                                offset-y: root.background-offset-y;
-                                                photo-opacity: root.background-image-opacity;
-                                                theme-background: root.theme-background;
-                                                scrim-alpha: root.theme-dark ? 0.50 : 0.38;
-                                            }
-                                        }
-                                    }
-                                    if root.background-image-enabled : Rectangle {
-                                        background: transparent;
-                                        height: 82px;
-                                        VerticalLayout {
-                                            x: 16px; y: 4px;
-                                            width: parent.width - 32px;
-                                            spacing: 8px;
-                                            alignment: start;
-                                            Text { width: 100%; text: @tr("Background fit"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
-                                            HorizontalLayout {
-                                                width: 100%; height: 36px;
-                                                spacing: 8px; alignment: stretch;
-                                                BackgroundFitOption {
-                                                    horizontal-stretch: 1;
-                                                    label: @tr("Cover");
-                                                    selected: root.background-fit == "cover";
-                                                    clicked => { root.background-fit = "cover"; root.setting-changed("background-fit", "cover"); }
-                                                }
-                                                BackgroundFitOption {
-                                                    horizontal-stretch: 1;
-                                                    label: @tr("Contain");
-                                                    selected: root.background-fit == "contain";
-                                                    clicked => { root.background-fit = "contain"; root.setting-changed("background-fit", "contain"); }
-                                                }
-                                                BackgroundFitOption {
-                                                    horizontal-stretch: 1;
-                                                    label: @tr("Tile");
-                                                    selected: root.background-fit == "tile";
-                                                    clicked => { root.background-fit = "tile"; root.setting-changed("background-fit", "tile"); }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if root.background-image-enabled : SettingRow {
-                                        title: @tr("Mirror horizontally");
-                                        show-switch: true;
-                                        checked <=> root.background-mirror-x;
-                                        toggled(v) => { root.setting-changed("background-mirror-x", v ? "true" : "false"); }
-                                    }
-                                    if root.background-image-enabled : SettingRow {
-                                        title: @tr("Mirror vertically");
-                                        show-switch: true;
-                                        checked <=> root.background-mirror-y;
-                                        toggled(v) => { root.setting-changed("background-mirror-y", v ? "true" : "false"); }
-                                    }
-                                    if root.background-image-enabled : SettingRow {
-                                        title: @tr("Remove background image");
-                                        subtitle: @tr("Restore the solid theme background");
-                                        clicked => { root.setting-changed("background-clear", "clear"); }
-                                    }
-                                    if root.background-image-enabled : Rectangle {
-                                        width: 100%;
-                                        background: transparent;
-                                        height: bg-sliders.preferred-height;
-                                        bg-sliders := VerticalLayout {
-                                            x: 0; y: 0;
-                                            width: 100%;
-                                            spacing: 8px;
-                                            padding-left: 16px;
-                                            padding-right: 16px;
-                                            padding-top: 4px;
-                                            padding-bottom: 4px;
-                                            NumericSliderRow {
-                                                label: @tr("Background brightness");
-                                                label-width: 184px;
-                                                value: root.background-brightness * 100.0;
-                                                min-value: 25.0; max-value: 175.0; decimals: 0; suffix: "%";
-                                                range-text: "25–175%";
-                                                changed(v) => {
-                                                    root.background-brightness = v / 100.0;
-                                                    root.background-setting-changed("brightness", (v / 100.0 - 0.25) / 1.5);
-                                                }
-                                            }
-                                            NumericSliderRow {
-                                                label: @tr("Background blur");
-                                                label-width: 184px;
-                                                value: root.background-blur;
-                                                min-value: 0.0; max-value: 40.0; decimals: 0; suffix: "px";
-                                                range-text: "0–40 px";
-                                                changed(v) => {
-                                                    root.background-blur = v;
-                                                    root.background-setting-changed("blur", v / 40.0);
-                                                }
-                                            }
-                                            NumericSliderRow {
-                                                label: @tr("Background opacity");
-                                                label-width: 184px;
-                                                value: root.background-opacity * 100.0;
-                                                min-value: 0.0; max-value: 100.0; decimals: 0; suffix: "%";
-                                                range-text: "0–100%";
-                                                changed(v) => {
-                                                    root.background-opacity = v / 100.0;
-                                                    root.background-image-opacity = v / 100.0;
-                                                    root.background-setting-changed("opacity", v / 100.0);
-                                                }
-                                            }
-                                            NumericSliderRow {
-                                                label: @tr("Background size");
-                                                label-width: 184px;
-                                                value: root.background-scale * 100.0;
-                                                min-value: 50.0; max-value: 300.0; decimals: 0; suffix: "%";
-                                                range-text: "50–300%";
-                                                changed(v) => {
-                                                    root.background-scale = v / 100.0;
-                                                    root.background-setting-changed("scale", (v / 100.0 - 0.5) / 2.5);
-                                                }
-                                            }
-                                            NumericSliderRow {
-                                                label: @tr("Background X offset");
-                                                label-width: 184px;
-                                                value: root.background-offset-x * 100.0;
-                                                min-value: -100.0; max-value: 100.0; decimals: 0; suffix: "%";
-                                                range-text: "-100–100%";
-                                                changed(v) => {
-                                                    root.background-offset-x = v / 100.0;
-                                                    root.background-setting-changed("offset-x", (v / 100.0 + 1.0) / 2.0);
-                                                }
-                                            }
-                                            NumericSliderRow {
-                                                label: @tr("Background Y offset");
-                                                label-width: 184px;
-                                                value: root.background-offset-y * 100.0;
-                                                min-value: -100.0; max-value: 100.0; decimals: 0; suffix: "%";
-                                                range-text: "-100–100%";
-                                                changed(v) => {
-                                                    root.background-offset-y = v / 100.0;
-                                                    root.background-setting-changed("offset-y", (v / 100.0 + 1.0) / 2.0);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView {
+    x: 0; y: 100px;
+    width: 100%; height: parent.height - 100px;
+    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+    content-width: self.width;
+    content-height: wallpaper-col.preferred-height;
+    wallpaper-col := VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 8px;
+        padding-bottom: 24px;
+        spacing: 10px;
 
-                            // ---- Theme Studio: Player & Island tab (moved appearance controls out of Settings) ----
+        Text {
+            width: 100%;
+            text: @tr("Saved wallpapers are stored in the app library. Add photos or GIFs, drop files here from Explorer or a browser, or press Ctrl+V to paste a copied image or GIF file.");
+            color: Theme.on-surface-variant;
+            font-family: "Poppins";
+            font-size: 12px;
+            font-weight: 500;
+            wrap: word-wrap;
+            horizontal-alignment: left;
+        }
+
+        // ---- Library toolbar: Add / Paste ----
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            alignment: start;
+            cross-axis-alignment: center;
+            Text {
+                text: @tr("Wallpaper library");
+                color: Theme.on-surface;
+                font-family: "Poppins";
+                font-size: 14px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; height: 1px; }
+            WallpaperActionButton {
+                label: @tr("Add photo or GIF");
+                icon: "plus";
+                primary: true;
+                clicked => { root.background-wallpaper-add(); }
+            }
+            WallpaperActionButton {
+                label: @tr("Paste (Ctrl+V)");
+                icon: "download";
+                clicked => { root.background-wallpaper-paste(); }
+            }
+        }
+
+        // ---- Saved wallpapers strip ----
+        if root.studio-wallpapers.length == 0 : Rectangle {
+            width: 100%; height: 76px; border-radius: 12px;
+            background: Theme.surface-container-low;
+            border-width: 1px; border-color: Theme.outline-variant;
+            Text {
+                x: 16px; y: 0; width: parent.width - 32px; height: 100%;
+                text: @tr("No saved wallpapers yet. Add a photo or animated GIF, drop files here, or paste with Ctrl+V.");
+                color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                wrap: word-wrap; vertical-alignment: center; horizontal-alignment: left;
+            }
+        }
+        if root.studio-wallpapers.length > 0 : ScrollView {
+            width: 100%; height: 112px;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            content-width: max(self.width, library-strip.preferred-width);
+            content-height: 108px;
+            library-strip := HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                cross-axis-alignment: start;
+                for w in root.studio-wallpapers : WallpaperTile {
+                    tile-id: w.id;
+                    tile-name: w.name;
+                    is-gif: w.is-gif;
+                    active: w.active;
+                    preview: w.preview;
+                    has-preview: w.has-preview;
+                    selected(id) => {
+                        root.studio-wallpaper-confirm-delete = "";
+                        root.studio-wallpaper-renaming = false;
+                        root.background-wallpaper-select(id);
+                    }
+                }
+                Rectangle { width: 1px; height: 1px; background: transparent; }
+            }
+        }
+
+        // ---- Rename selected wallpaper (inline editor) ----
+        if root.studio-wallpaper-renaming : Rectangle {
+            width: 100%; height: 48px; border-radius: 12px;
+            background: Theme.surface-container-low; border-width: 1px; border-color: Theme.outline-variant;
+            HorizontalLayout {
+                x: 10px; y: 6px; width: parent.width - 20px; height: 36px;
+                spacing: 8px; cross-axis-alignment: center;
+                Rectangle {
+                    horizontal-stretch: 1; height: 34px; border-radius: 10px;
+                    background: Theme.surface-container-high; border-width: 1px; border-color: Theme.primary;
+                    wp-rename-input := TextInput {
+                        x: 10px; y: 0; width: parent.width - 20px; height: 100%;
+                        text: root.studio-wallpaper-rename-text;
+                        edited => { root.studio-wallpaper-rename-text = wp-rename-input.text; }
+                        accepted => {
+                            root.studio-wallpaper-rename-text = wp-rename-input.text;
+                            root.background-wallpaper-rename(root.studio-wallpaper-rename-id, wp-rename-input.text);
+                            root.studio-wallpaper-renaming = false;
+                        }
+                        color: Theme.on-surface; font-family: "Poppins"; font-size: 12px; font-weight: 600;
+                        vertical-alignment: center; single-line: true;
+                    }
+                }
+                WallpaperIconButton {
+                    icon: "check"; label: @tr("Save wallpaper name");
+                    clicked => {
+                        root.background-wallpaper-rename(root.studio-wallpaper-rename-id, root.studio-wallpaper-rename-text);
+                        root.studio-wallpaper-renaming = false;
+                    }
+                }
+                WallpaperIconButton {
+                    icon: "close"; label: @tr("Cancel wallpaper rename");
+                    clicked => { root.studio-wallpaper-renaming = false; }
+                }
+            }
+        }
+
+        // ---- Confirm wallpaper delete ----
+        if root.studio-wallpaper-confirm-delete != "" : Rectangle {
+            width: 100%; height: 56px; border-radius: 12px;
+            background: Theme.surface-container-low; border-width: 1px; border-color: Theme.error;
+            HorizontalLayout {
+                x: 12px; y: 6px; width: parent.width - 24px; height: 44px;
+                spacing: 8px; cross-axis-alignment: center;
+                Text {
+                    horizontal-stretch: 1;
+                    text: @tr("Delete this wallpaper from the library? The copied image stays on disk and backups keep it.");
+                    color: Theme.on-surface; font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                    wrap: word-wrap; vertical-alignment: center; horizontal-alignment: left;
+                }
+                WallpaperActionButton {
+                    label: @tr("Cancel"); icon: "close";
+                    clicked => { root.studio-wallpaper-confirm-delete = ""; }
+                }
+                WallpaperActionButton {
+                    label: @tr("Delete"); icon: "trash"; danger: true;
+                    clicked => {
+                        root.background-wallpaper-delete(root.studio-wallpaper-confirm-delete);
+                        root.studio-wallpaper-confirm-delete = "";
+                    }
+                }
+            }
+        }
+
+        // ---- Active wallpaper actions (rename / delete icons with tooltips via accessible labels) ----
+        if root.studio-wallpaper-id != "" : HorizontalLayout {
+            width: 100%; spacing: 8px; cross-axis-alignment: center;
+            Text {
+                horizontal-stretch: 1;
+                text: @tr("Background image or animated GIF");
+                color: Theme.on-surface; font-family: "Poppins"; font-size: 14px; font-weight: 700;
+                overflow: elide; wrap: no-wrap; vertical-alignment: center;
+            }
+            Text {
+                text: root.studio-wallpaper-active-name;
+                color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                width: 220px; overflow: elide; wrap: no-wrap; vertical-alignment: center;
+            }
+            WallpaperIconButton {
+                icon: "edit"; label: @tr("Rename wallpaper");
+                clicked => {
+                    root.studio-wallpaper-rename-id = root.studio-wallpaper-id;
+                    root.studio-wallpaper-rename-text = root.studio-wallpaper-active-name;
+                    root.studio-wallpaper-renaming = true;
+                    root.studio-wallpaper-confirm-delete = "";
+                }
+            }
+            WallpaperIconButton {
+                icon: "trash"; label: @tr("Delete wallpaper"); danger: true;
+                clicked => {
+                    root.studio-wallpaper-confirm-delete = root.studio-wallpaper-id;
+                    root.studio-wallpaper-renaming = false;
+                }
+            }
+        }
+
+        // ---- Position editor canvas: drag pans, wheel zooms, double-click/reset resets ----
+        if root.background-image-enabled : Rectangle {
+            width: 100%; height: 236px;
+            background: transparent;
+            wp-canvas := Rectangle {
+                x: 0; y: 0; width: parent.width; height: parent.height;
+                border-radius: 14px;
+                border-width: 1px; border-color: Theme.outline-variant;
+                clip: true;
+                background: root.theme-background;
+                property <float> pv-safe-aspect: root.background-image-aspect > 0.01 ? root.background-image-aspect : 1.7777778;
+                property <bool> pv-wide: wp-canvas.width > wp-canvas.height * self.pv-safe-aspect;
+                property <length> pv-cover-w: self.pv-wide ? wp-canvas.width : wp-canvas.height * self.pv-safe-aspect;
+                property <length> pv-contain-w: self.pv-wide ? wp-canvas.height * self.pv-safe-aspect : wp-canvas.width;
+                property <length> pv-base-w: (root.background-fit == "contain" || root.background-fit == "tile") ? self.pv-contain-w : self.pv-cover-w;
+                property <length> pv-photo-w: self.pv-base-w * root.background-scale;
+                property <length> pv-photo-h: self.pv-photo-w / self.pv-safe-aspect;
+                property <float> pv-drag-last-x: 0.0;
+                property <float> pv-drag-last-y: 0.0;
+                property <bool> pv-dragging: false;
+
+                BackgroundPhoto {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                    photo: root.background-image;
+                    photo-aspect: root.background-image-aspect;
+                    fit: root.background-fit;
+                    photo-scale: root.background-scale;
+                    offset-x: root.background-offset-x;
+                    offset-y: root.background-offset-y;
+                    photo-opacity: root.background-image-opacity;
+                    theme-background: root.theme-background;
+                    scrim-alpha: root.theme-dark ? 0.50 : 0.38;
+                }
+                wp-drag := TouchArea {
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    mouse-cursor: grab;
+                    accessible-role: button;
+                    accessible-label: @tr("Wallpaper position preview. Drag to move, scroll to zoom, double-click to reset.");
+                    changed pressed => { if (!self.pressed) { wp-canvas.pv-dragging = false; } }
+                    moved => {
+                        let mx = self.mouse-x / 1px;
+                        let my = self.mouse-y / 1px;
+                        if (self.pressed) {
+                            if (!wp-canvas.pv-dragging) {
+                                wp-canvas.pv-dragging = true;
+                                wp-canvas.pv-drag-last-x = mx;
+                                wp-canvas.pv-drag-last-y = my;
+                            }
+                            let dx = mx - wp-canvas.pv-drag-last-x;
+                            let dy = my - wp-canvas.pv-drag-last-y;
+                            wp-canvas.pv-drag-last-x = mx;
+                            wp-canvas.pv-drag-last-y = my;
+                            let denom-x = (wp-canvas.pv-photo-w - wp-canvas.width) / 1px;
+                            let denom-y = (wp-canvas.pv-photo-h - wp-canvas.height) / 1px;
+                            if (Math.abs(denom-x) > 1.0 && dx != 0.0) {
+                                let next-x = clamp(root.background-offset-x + 2.0 * dx / denom-x, -1.0, 1.0);
+                                root.background-offset-x = next-x;
+                                root.background-setting-changed("offset-x", (next-x + 1.0) / 2.0);
+                            }
+                            if (Math.abs(denom-y) > 1.0 && dy != 0.0) {
+                                let next-y = clamp(root.background-offset-y + 2.0 * dy / denom-y, -1.0, 1.0);
+                                root.background-offset-y = next-y;
+                                root.background-setting-changed("offset-y", (next-y + 1.0) / 2.0);
+                            }
+                        } else {
+                            wp-canvas.pv-dragging = false;
+                        }
+                    }
+                    scroll-event(ev) => {
+                        let dy = ev.delta-y / 1px;
+                        if (dy != 0.0) {
+                            let steps = dy / 80.0;
+                            let next = clamp(root.background-scale * (1.0 - 0.1 * steps), 0.5, 3.0);
+                            if (next != root.background-scale) {
+                                root.background-scale = next;
+                                root.background-setting-changed("scale", (next - 0.5) / 2.5);
+                            }
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    double-clicked => { root.reset-wallpaper-view(); }
+                }
+                Rectangle {
+                    x: 10px; y: parent.height - 32px; width: wp-hint.preferred-width + 20px; height: 22px; border-radius: 11px; background: #00000099;
+                    wp-hint := Text {
+                        x: 10px; y: 0; height: 100%;
+                        text: @tr("Drag to move · scroll to zoom · double-click to reset");
+                        color: #FFFFFFFF; font-family: "Poppins"; font-size: 10px; font-weight: 500; vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    x: parent.width - 44px; y: 10px; width: 34px; height: 34px; border-radius: 17px;
+                    background: wp-reset-ta.has-hover ? Theme.primary : #00000099;
+                    Icon { x: 8px; y: 8px; name: "refresh"; icon-size: 18px; tint: wp-reset-ta.has-hover ? Theme.on-primary : #FFFFFFFF; }
+                    wp-reset-ta := TouchArea {
+                        x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer;
+                        accessible-role: button; accessible-label: @tr("Reset wallpaper position and zoom");
+                        clicked => { root.reset-wallpaper-view(); }
+                    }
+                }
+            }
+        }
+
+        // ---- Fit selector ----
+        if root.background-image-enabled : Rectangle {
+            background: transparent;
+            height: 66px;
+            VerticalLayout {
+                x: 0; y: 0;
+                width: 100%;
+                spacing: 8px;
+                alignment: start;
+                Text { width: 100%; text: @tr("Background fit"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; horizontal-alignment: left; }
+                HorizontalLayout {
+                    width: 100%; height: 36px;
+                    spacing: 8px; alignment: stretch;
+                    BackgroundFitOption {
+                        horizontal-stretch: 1;
+                        label: @tr("Cover");
+                        selected: root.background-fit == "cover";
+                        clicked => { root.background-fit = "cover"; root.setting-changed("background-fit", "cover"); }
+                    }
+                    BackgroundFitOption {
+                        horizontal-stretch: 1;
+                        label: @tr("Contain");
+                        selected: root.background-fit == "contain";
+                        clicked => { root.background-fit = "contain"; root.setting-changed("background-fit", "contain"); }
+                    }
+                    BackgroundFitOption {
+                        horizontal-stretch: 1;
+                        label: @tr("Tile");
+                        selected: root.background-fit == "tile";
+                        clicked => { root.background-fit = "tile"; root.setting-changed("background-fit", "tile"); }
+                    }
+                }
+            }
+        }
+
+        // ---- Tone and position sliders with editable numeric boxes ----
+        if root.background-image-enabled : VerticalLayout {
+            width: 100%;
+            spacing: 2px;
+            WallpaperSliderRow {
+                label: @tr("Background brightness");
+                unit: "%";
+                normalized: (root.background-brightness - 0.25) / 1.5;
+                display: "" + Math.round(root.background-brightness * 100);
+                min-label: "25%";
+                max-label: "175%";
+                value-changed(v) => {
+                    root.background-brightness = 0.25 + v * 1.5;
+                    root.background-setting-changed("brightness", v);
+                }
+                value-committed(val) => {
+                    let nv = clamp(val / 100.0, 0.25, 1.75);
+                    root.background-brightness = nv;
+                    root.background-setting-changed("brightness", (nv - 0.25) / 1.5);
+                }
+            }
+            WallpaperSliderRow {
+                label: @tr("Background blur");
+                unit: "px";
+                normalized: root.background-blur / 40.0;
+                display: "" + Math.round(root.background-blur);
+                min-label: "0";
+                max-label: "40";
+                value-changed(v) => {
+                    root.background-blur = v * 40.0;
+                    root.background-setting-changed("blur", v);
+                }
+                value-committed(val) => {
+                    let nv = clamp(val, 0.0, 40.0);
+                    root.background-blur = nv;
+                    root.background-setting-changed("blur", nv / 40.0);
+                }
+            }
+            WallpaperSliderRow {
+                label: @tr("Background opacity");
+                unit: "%";
+                normalized: root.background-opacity;
+                display: "" + Math.round(root.background-opacity * 100);
+                min-label: "0%";
+                max-label: "100%";
+                value-changed(v) => {
+                    root.background-opacity = v;
+                    root.background-image-opacity = v;
+                    root.background-setting-changed("opacity", v);
+                }
+                value-committed(val) => {
+                    let nv = clamp(val / 100.0, 0.0, 1.0);
+                    root.background-opacity = nv;
+                    root.background-image-opacity = nv;
+                    root.background-setting-changed("opacity", nv);
+                }
+            }
+            WallpaperSliderRow {
+                label: @tr("Background size");
+                unit: "%";
+                normalized: (root.background-scale - 0.5) / 2.5;
+                display: "" + Math.round(root.background-scale * 100);
+                min-label: "50%";
+                max-label: "300%";
+                value-changed(v) => {
+                    root.background-scale = 0.5 + v * 2.5;
+                    root.background-setting-changed("scale", v);
+                }
+                value-committed(val) => {
+                    let nv = clamp(val / 100.0, 0.5, 3.0);
+                    root.background-scale = nv;
+                    root.background-setting-changed("scale", (nv - 0.5) / 2.5);
+                }
+            }
+            WallpaperSliderRow {
+                label: @tr("Background X offset");
+                unit: "%";
+                normalized: (root.background-offset-x + 1.0) / 2.0;
+                display: "" + Math.round(root.background-offset-x * 100);
+                min-label: "-100%";
+                max-label: "100%";
+                value-changed(v) => {
+                    root.background-offset-x = -1.0 + v * 2.0;
+                    root.background-setting-changed("offset-x", v);
+                }
+                value-committed(val) => {
+                    let nv = clamp(val / 100.0, -1.0, 1.0);
+                    root.background-offset-x = nv;
+                    root.background-setting-changed("offset-x", (nv + 1.0) / 2.0);
+                }
+            }
+            WallpaperSliderRow {
+                label: @tr("Background Y offset");
+                unit: "%";
+                normalized: (root.background-offset-y + 1.0) / 2.0;
+                display: "" + Math.round(root.background-offset-y * 100);
+                min-label: "-100%";
+                max-label: "100%";
+                value-changed(v) => {
+                    root.background-offset-y = -1.0 + v * 2.0;
+                    root.background-setting-changed("offset-y", v);
+                }
+                value-committed(val) => {
+                    let nv = clamp(val / 100.0, -1.0, 1.0);
+                    root.background-offset-y = nv;
+                    root.background-setting-changed("offset-y", (nv + 1.0) / 2.0);
+                }
+            }
+            HorizontalLayout {
+                width: 100%; height: 38px; spacing: 8px; cross-axis-alignment: center;
+                alignment: start;
+                WallpaperActionButton {
+                    label: @tr("Reset position and zoom");
+                    icon: "refresh";
+                    clicked => { root.reset-wallpaper-view(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: @tr("Or double-click the preview to reset");
+                    color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500;
+                    vertical-alignment: center; overflow: elide; wrap: no-wrap;
+                }
+            }
+        }
+
+        // ---- Mirror switches (persisted per wallpaper) ----
+        if root.background-image-enabled : SettingRow {
+            title: @tr("Mirror horizontally");
+            show-switch: true;
+            checked <=> root.background-mirror-x;
+            toggled(v) => { root.setting-changed("background-mirror-x", v ? "true" : "false"); }
+        }
+        if root.background-image-enabled : SettingRow {
+            title: @tr("Mirror vertically");
+            show-switch: true;
+            checked <=> root.background-mirror-y;
+            toggled(v) => { root.setting-changed("background-mirror-y", v ? "true" : "false"); }
+        }
+        if root.background-image-enabled : SettingRow {
+            title: @tr("Remove background image");
+            subtitle: @tr("Deselect the active wallpaper and restore the solid theme background; the wallpaper stays in the library");
+            small-subtitle: true;
+            clicked => { root.setting-changed("background-clear", "clear"); }
+        }
+        if root.studio-wallpaper-id == "" && root.studio-wallpapers.length > 0 : Text {
+            width: 100%;
+            text: @tr("No wallpaper is active - theme colours are shown. Select a saved wallpaper above to use it.");
+            color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 12px; font-weight: 500;
+            wrap: word-wrap; horizontal-alignment: left;
+        }
+    }
+}
+
+// ---- Theme Studio: Player & Island tab (moved appearance controls out of Settings) ----
                             if root.settings-page == "theme" && root.studio-tab == "player" : ScrollView {
                                 x: 0; y: 100px;
                                 width: 100%; height: parent.height - 100px;
