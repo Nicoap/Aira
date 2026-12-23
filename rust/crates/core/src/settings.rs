@@ -358,7 +358,7 @@ pub struct GeneralSettings {
     pub open_app_time: u32,
 }
 
-/// Per-element translucent background opacities (30%..=100%). Only the element background
+/// Per-element translucent background opacities (0%..=100%). Only the element background
 /// fades; text, icons and controls stay opaque. Stored per preset/override and applied live
 /// as semantic theme surface colours with alpha.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -429,7 +429,7 @@ impl ThemeOpacities {
         }
     }
 
-    /// Sets one element from its 0..=1 slider value (0 = 30%, 1 = 100%).
+    /// Sets one element from its 0..=1 slider value (0 = 0%, 1 = 100%).
     pub fn set_normalized(&mut self, element: &str, normalized: f32) -> bool {
         if !normalized.is_finite() {
             return false;
@@ -659,20 +659,20 @@ pub struct AppearanceSettings {
     pub background_mirror_x: bool,
     /// Mirror the background image top-to-bottom (default `false`).
     pub background_mirror_y: bool,
-    /// Left navigation rail background opacity (`0.30..=1.0`, default `1.0`).
-    /// Rust desktop extension: panel backgrounds stay readable at the minimum while letting the
-    /// theme background or custom photo/GIF show through.
+    /// Left navigation rail background opacity (`0.0..=1.0`, default `1.0`).
+    /// Rust desktop extension: `0` hides only the panel background while the theme background
+    /// or custom photo/GIF shows through and content/controls remain opaque.
     pub navigation_rail_opacity: f32,
-    /// Bottom MiniPlayerBar background opacity (`0.30..=1.0`, default `1.0`).
+    /// Bottom MiniPlayerBar background opacity (`0.0..=1.0`, default `1.0`).
     pub mini_player_bar_opacity: f32,
     /// Right Lyrics/Queue/Description side pane background opacity in maximized Now Playing
-    /// (`0.30..=1.0`, default `1.0`).
+    /// (`0.0..=1.0`, default `1.0`).
     pub now_playing_pane_opacity: f32,
-    /// Chips (genre/mood/remix filter chips) background opacity (`0.30..=1.0`, default `1.0`).
+    /// Chips (genre/mood/remix filter chips) background opacity (`0.0..=1.0`, default `1.0`).
     pub chips_opacity: f32,
-    /// Cards and list rows background opacity (`0.30..=1.0`, default `1.0`).
+    /// Cards and list rows background opacity (`0.0..=1.0`, default `1.0`).
     pub cards_opacity: f32,
-    /// Dialog / sheet panel background opacity (`0.30..=1.0`, default `1.0`).
+    /// Dialog / sheet panel background opacity (`0.0..=1.0`, default `1.0`).
     pub dialogs_opacity: f32,
     /// Generic panels (search field, popovers, overlays) background opacity (`0.30..=1.0`).
     pub panels_opacity: f32,
@@ -692,8 +692,9 @@ pub struct AppearanceSettings {
     pub theme_recent_colors: Vec<String>,
 }
 
-/// Lowest selectable opacity for the translucent application panels (30%).
-pub const PANEL_OPACITY_MIN: f32 = 0.30;
+/// Lowest selectable opacity for the translucent application panels (0% = fully transparent
+/// foreground panel background, while content and controls stay opaque).
+pub const PANEL_OPACITY_MIN: f32 = 0.0;
 /// Default opacity for every panel before the user tunes it (100%).
 pub const PANEL_OPACITY_DEFAULT: f32 = 1.0;
 
@@ -794,7 +795,7 @@ impl AppearanceSettings {
         self.panels_opacity = opacities.panels_opacity;
     }
 
-    /// Heal and clamp the translucent element opacity values (30%..100%).
+    /// Heal and clamp the translucent element opacity values (0%..100%).
     pub fn clamp_panel_opacities_in_place(&mut self) {
         for value in [
             &mut self.navigation_rail_opacity,
@@ -3512,14 +3513,14 @@ mod tests {
         assert_eq!(old_parsed.appearance.mini_player_bar_opacity, 1.0);
         assert_eq!(old_parsed.appearance.now_playing_pane_opacity, 1.0);
 
-        // Slider mapping: normalized 0 -> 30%, 1 -> 100%, 0.5 -> 65%.
+        // Slider mapping: normalized 0 -> 0%, 1 -> 100%, 0.5 -> 50%.
         let mut a = AppearanceSettings::default();
         assert!(a.apply_panel_opacity_slider("navigation-rail", 0.0));
         assert_eq!(a.navigation_rail_opacity, PANEL_OPACITY_MIN);
         assert!(a.apply_panel_opacity_slider("mini-player-bar", 1.0));
         assert_eq!(a.mini_player_bar_opacity, 1.0);
         assert!(a.apply_panel_opacity_slider("now-playing-pane", 0.5));
-        assert!((a.now_playing_pane_opacity - 0.65).abs() < 1e-6);
+        assert!((a.now_playing_pane_opacity - 0.5).abs() < 1e-6);
         // Out-of-range values clamp; non-finite and unknown controls are rejected.
         assert!(a.apply_panel_opacity_slider("navigation-rail", 7.0));
         assert_eq!(a.navigation_rail_opacity, 1.0);
@@ -3529,9 +3530,9 @@ mod tests {
         assert!(!a.apply_panel_opacity_slider("now-playing-pane", f32::INFINITY));
         assert!(!a.apply_panel_opacity_slider("unknown", 0.5));
 
-        // Hand-edited JSON values heal to the supported 30%..100% range.
+        // Hand-edited JSON values heal to the supported 0%..100% range.
         let mut s = AppSettings::default();
-        s.appearance.navigation_rail_opacity = 0.02;
+        s.appearance.navigation_rail_opacity = -0.5;
         s.appearance.mini_player_bar_opacity = 9.0;
         s.appearance.now_playing_pane_opacity = f32::NAN;
         let json = s.to_json().unwrap();
@@ -3639,10 +3640,10 @@ mod tests {
         a.apply_panel_opacity_slider("cards", 0.5);
         a.apply_panel_opacity_slider("dialogs", 1.0);
         a.apply_panel_opacity_slider("panels", 0.25);
-        assert!((a.chips_opacity - 0.30).abs() < 1e-6);
-        assert!((a.cards_opacity - 0.65).abs() < 1e-6);
+        assert!((a.chips_opacity - 0.0).abs() < 1e-6);
+        assert!((a.cards_opacity - 0.5).abs() < 1e-6);
         assert!((a.dialogs_opacity - 1.0).abs() < 1e-6);
-        assert!((a.panels_opacity - 0.475).abs() < 1e-6);
+        assert!((a.panels_opacity - 0.25).abs() < 1e-6);
         assert!(a.apply_panel_opacity_slider("navigation-rail", f32::NAN) == false);
         assert!(a.apply_panel_opacity_slider("unknown", 0.5) == false);
 
@@ -3660,7 +3661,7 @@ mod tests {
             ..CustomThemePreset::default()
         };
         preset.overrides.insert("surface".into(), "#000000".into());
-        preset.opacities.mini_player_bar_opacity = 0.05;
+        preset.opacities.mini_player_bar_opacity = -0.05;
         let mut override_entry = ThemeOverride {
             base: "nord".into(),
             primary_color: "#ffcc00".into(),
@@ -3688,7 +3689,7 @@ mod tests {
         assert_eq!(p.background_color, "#0B1D2A");
         assert_eq!(p.primary_color, "#FDC5E2");
         assert!(p.overrides.is_empty());
-        assert!((p.opacities.mini_player_bar_opacity - 0.30).abs() < 1e-6);
+        assert!((p.opacities.mini_player_bar_opacity - 0.0).abs() < 1e-6);
         let o = &a.theme_builtin_overrides[0];
         assert_eq!(o.primary_color, "#FFCC00");
         assert!((o.opacities.now_playing_pane_opacity - 1.0).abs() < 1e-6);

@@ -116,19 +116,32 @@ pub fn generate_local_mix(store: &Store, seed: u64, limit: usize) -> Vec<Track> 
         return Vec::new();
     }
 
+    // Disliked tracks never enter an automatically generated mix: drop them before the
+    // candidate count/weights are computed and from the recent-only fallback as well.
     let mut candidates: Vec<(Track, i64)> = store
         .top_tracks(LOCAL_MIX_FETCH_LIMIT, Some(LOCAL_MIX_PRIMARY_DAYS))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(track, _)| !store.is_disliked(&track.id))
+        .collect();
 
     if candidates.len() < LOCAL_MIX_MIN_ENTRIES {
         candidates = store
             .top_tracks(LOCAL_MIX_FETCH_LIMIT, Some(LOCAL_MIX_WIDENED_DAYS))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(track, _)| !store.is_disliked(&track.id))
+            .collect();
     }
 
     let (tracks, weights) = if candidates.is_empty() {
         let fetch_limit = clamp_to_i64(limit.max(DEFAULT_MIX_LIMIT));
-        let mut recent = store.recent_tracks(fetch_limit).unwrap_or_default();
+        let mut recent: Vec<Track> = store
+            .recent_tracks(fetch_limit)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|track| !store.is_disliked(&track.id))
+            .collect();
         recent.sort_by(|a, b| a.id.cmp(&b.id));
         let weights = vec![1.0; recent.len()];
         (recent, weights)
@@ -306,7 +319,7 @@ fn clamp_to_i64(value: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Card, GenreSection};
+    use crate::models::{Card, GenreSection, LikeStatus};
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -446,6 +459,45 @@ mod tests {
         let ids: HashSet<&str> = recent.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids.len(), 3);
         assert!(ids.iter().all(|id| id.starts_with('r')));
+    }
+
+    #[test]
+    fn local_mix_excludes_disliked_tracks_from_history_and_recent_fallback() {
+        let db = TempDb::new("local-disliked");
+        let store = db.open();
+
+        let disliked_history = make_track("h-disliked", "Artist H", None);
+        let kept_history = make_track("h-kept", "Artist H", None);
+        for _ in 0..4 {
+            store.record_play(&disliked_history, 60_000).unwrap();
+            store.record_play(&kept_history, 60_000).unwrap();
+        }
+        store
+            .set_rating(&disliked_history, LikeStatus::Dislike)
+            .unwrap();
+        let history_mix = generate_local_mix(&store, 5, 25);
+        assert!(history_mix.iter().any(|t| t.id == "h-kept"));
+        assert!(
+            history_mix.iter().all(|t| t.id != "h-disliked"),
+            "disliked history track must not enter the local mix: {history_mix:?}"
+        );
+
+        // Recent-only fallback (fresh store with no play history) also drops disliked tracks.
+        let recent_db = TempDb::new("local-recent-disliked");
+        let recent_store = recent_db.open();
+        let disliked_recent = make_track("r-disliked", "Artist R", None);
+        let kept_recent = make_track("r-kept", "Artist R", None);
+        recent_store.add_recent(&disliked_recent).unwrap();
+        recent_store.add_recent(&kept_recent).unwrap();
+        recent_store
+            .set_rating(&disliked_recent, LikeStatus::Dislike)
+            .unwrap();
+        let recent_mix = generate_local_mix(&recent_store, 9, 25);
+        assert!(recent_mix.iter().any(|t| t.id == "r-kept"));
+        assert!(
+            recent_mix.iter().all(|t| t.id != "r-disliked"),
+            "disliked recent fallback track must not enter the local mix: {recent_mix:?}"
+        );
     }
 
     #[test]

@@ -240,7 +240,7 @@ fn suggested_tracks_for_playlist(
             if out.len() >= limit {
                 break;
             }
-            if seen.insert(track.id.clone()) {
+            if !store.is_disliked(&track.id) && seen.insert(track.id.clone()) {
                 out.push(track);
             }
         }
@@ -1023,7 +1023,24 @@ fn main() -> anyhow::Result<()> {
         for track in &mut saved.queue {
             store.hydrate_track_album(track);
         }
+        // Queues persisted by older builds (or before a track was disliked) must not keep
+        // disliked tracks in an automatic queue; explicit playlist/single queues are exempt.
+        if saved_queue_access(saved) == QueueAccess::Auto {
+            let mut shuffle_order = Vec::new();
+            let mut shuffle_cursor = 0usize;
+            prune_disliked_from_auto_queue(
+                &mut saved.queue,
+                &mut saved.index,
+                &mut shuffle_order,
+                &mut shuffle_cursor,
+                |id| store.is_disliked(id),
+            );
+        }
     }
+    let initial_queue_access = saved_queue
+        .as_ref()
+        .map(saved_queue_access)
+        .unwrap_or_default();
     let restored_track = saved_queue
         .as_ref()
         .and_then(|q| q.index.and_then(|i| q.queue.get(i).cloned()));
@@ -1240,6 +1257,7 @@ fn main() -> anyhow::Result<()> {
         queue_playlist_id: saved_queue.as_ref().and_then(|q| q.playlist_id.clone()),
         queue_continuation: saved_queue.as_ref().and_then(|q| q.continuation.clone()),
         queue_local_source: false,
+        queue_access: initial_queue_access,
         queue_loading_more: false,
         queue_more_seq: 0,
         pending_queue_advance: false,
@@ -6851,6 +6869,25 @@ impl CardList {
     }
 }
 
+/// How the current queue was started. Only an explicit playlist or a deliberately played
+/// single track may keep disliked tracks; automatic/recommendation queues exclude them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum QueueAccess {
+    /// Autoplay / recommendation / mix / search / list-context queue.
+    #[default]
+    Auto,
+    /// One deliberately played track.
+    SingleTrack,
+    /// Explicit remote or local playlist.
+    Playlist,
+}
+
+impl QueueAccess {
+    fn allows_disliked(self) -> bool {
+        !matches!(self, QueueAccess::Auto)
+    }
+}
+
 #[derive(Clone, Debug)]
 enum QueueSource {
     RemotePlaylist {
@@ -6858,7 +6895,121 @@ enum QueueSource {
         continuation: Option<String>,
     },
     LocalPlaylist,
+    SingleTrack,
     Other,
+}
+
+impl QueueSource {
+    fn access(&self) -> QueueAccess {
+        match self {
+            QueueSource::RemotePlaylist { .. } | QueueSource::LocalPlaylist => QueueAccess::Playlist,
+            QueueSource::SingleTrack => QueueAccess::SingleTrack,
+            QueueSource::Other => QueueAccess::Auto,
+        }
+    }
+}
+
+/// Remove every disliked track from an automatically built queue. The explicitly clicked
+/// entry at `current_index` is always kept (even when disliked) so a deliberate single-track
+/// play still works; the returned index points at it in the filtered queue.
+fn filter_auto_queue_tracks(
+    tracks: Vec<Track>,
+    current_index: usize,
+    is_disliked: impl Fn(&str) -> bool,
+) -> (Vec<Track>, usize) {
+    let mut kept = Vec::with_capacity(tracks.len());
+    let mut new_index = 0usize;
+    for (index, track) in tracks.into_iter().enumerate() {
+        if index == current_index || !is_disliked(&track.id) {
+            if index == current_index {
+                new_index = kept.len();
+            }
+            kept.push(track);
+        }
+    }
+    if current_index >= kept.len() && !kept.is_empty() {
+        new_index = new_index.min(kept.len() - 1);
+    }
+    (kept, new_index)
+}
+
+/// Drop all disliked tracks from an automatic track source (radio, mixes, suggestions).
+fn filter_disliked_tracks(
+    tracks: Vec<Track>,
+    is_disliked: impl Fn(&str) -> bool,
+) -> Vec<Track> {
+    tracks
+        .into_iter()
+        .filter(|track| !is_disliked(&track.id))
+        .collect()
+}
+
+/// Remove disliked tracks from an automatic queue while keeping the currently playing entry.
+/// Remaps `queue_index`, the shuffle permutation (source indices) and `shuffle_cursor` so the
+/// current track and playback order stay valid. Returns `true` when anything was removed.
+fn prune_disliked_from_auto_queue(
+    queue: &mut Vec<Track>,
+    queue_index: &mut Option<usize>,
+    shuffle_order: &mut Vec<usize>,
+    shuffle_cursor: &mut usize,
+    is_disliked: impl Fn(&str) -> bool,
+) -> bool {
+    let old_len = queue.len();
+    if old_len == 0 {
+        return false;
+    }
+    let old_current = queue_index.filter(|&index| index < old_len);
+    let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(old_len);
+    let mut kept: Vec<Track> = Vec::with_capacity(old_len);
+    let mut removed = false;
+    for (index, track) in queue.drain(..).enumerate() {
+        if Some(index) == old_current || !is_disliked(&track.id) {
+            old_to_new.push(Some(kept.len()));
+            kept.push(track);
+        } else {
+            old_to_new.push(None);
+            removed = true;
+        }
+    }
+    *queue = kept;
+    if !removed {
+        return false;
+    }
+    *queue_index = match old_current {
+        Some(current) => old_to_new
+            .get(current)
+            .copied()
+            .flatten()
+            .or_else(|| (!queue.is_empty()).then_some(0)),
+        None => queue_index.filter(|&current| current < queue.len()),
+    };
+    if shuffle_order.len() == old_len {
+        *shuffle_order = shuffle_order
+            .iter()
+            .filter_map(|&old| old_to_new.get(old).copied().flatten())
+            .collect();
+        *shuffle_cursor = queue_index
+            .and_then(|current| shuffle_order.iter().position(|&index| index == current))
+            .unwrap_or(0);
+    } else {
+        shuffle_order.clear();
+        *shuffle_cursor = 0;
+    }
+    true
+}
+
+fn should_prune_disliked_queue(access: QueueAccess) -> bool {
+    matches!(access, QueueAccess::Auto)
+}
+
+fn saved_queue_access(queue: &PlaybackQueueState) -> QueueAccess {
+    if queue.playlist_id.is_some() {
+        QueueAccess::Playlist
+    } else if queue.allow_disliked {
+        QueueAccess::SingleTrack
+    } else {
+        QueueAccess::Auto
+    }
 }
 
 /// Start fetching the next playlist page when this many (or fewer) entries remain
@@ -7176,6 +7327,8 @@ struct AppState {
     queue_playlist_id: Option<String>,
     queue_continuation: Option<String>,
     queue_local_source: bool,
+    /// Source class of the live queue; drives disliked-track queue maintenance.
+    queue_access: QueueAccess,
     queue_loading_more: bool,
     queue_more_seq: u64,
     pending_queue_advance: bool,
@@ -10465,6 +10618,11 @@ impl AppState {
         }
         self.sync_island();
         self.refresh_detail_liked(ui);
+        // Disliking a track removes other disliked tracks from an automatic queue; the
+        // current track (even when it was the one disliked) stays until playback moves on.
+        if rating == LikeStatus::Dislike {
+            self.prune_disliked_queue_if_auto(ui);
+        }
         if changed && self.account_has_cookie() {
             let action = RemoteAction::from_like_status(rating);
             let _ = self
@@ -11969,6 +12127,7 @@ impl AppState {
                 repeat_mode: self.repeat_mode.clone(),
                 playlist_id: self.queue_playlist_id.clone(),
                 continuation: self.queue_continuation.clone(),
+                allow_disliked: self.queue_access.allows_disliked(),
             })
         }
     }
@@ -12953,6 +13112,7 @@ impl AppState {
                 self.refresh_all_rating_marks();
                 self.refresh_library(ui);
                 self.refresh_queue(ui);
+                self.prune_disliked_queue_if_auto(ui);
                 if let Some(id) = self.current_track.as_ref().map(|t| t.id.clone()) {
                     ui.set_liked(self.store.is_liked(&id));
                     ui.set_disliked(self.store.is_disliked(&id));
@@ -12994,6 +13154,9 @@ impl AppState {
                             self.refresh_all_rating_marks();
                             self.refresh_library(ui);
                             self.refresh_queue(ui);
+                            if status == LikeStatus::Dislike {
+                                self.prune_disliked_queue_if_auto(ui);
+                            }
                             if self
                                 .current_track
                                 .as_ref()
@@ -13146,6 +13309,8 @@ impl AppState {
                 }
                 match result {
                     Ok(tracks) => {
+                        let store = &self.store;
+                        let tracks = filter_disliked_tracks(tracks, |id| store.is_disliked(id));
                         if let Some(first) = tracks.first().cloned() {
                             self.play_track(ui, first, tracks, 0);
                         } else {
@@ -13336,7 +13501,13 @@ impl AppState {
             }
             UiEvent::SharedTrack(result) => match result {
                 Ok(track) => {
-                    self.play_track(ui, track.clone(), vec![track], 0);
+                    self.play_track_with_source(
+                        ui,
+                        track.clone(),
+                        vec![track],
+                        0,
+                        Some(QueueSource::SingleTrack),
+                    );
                 }
                 Err(e) => {
                     ui.set_status_text(format!("{}: {e}", self.tr("error_open_link")).into());
@@ -13381,7 +13552,9 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok(tracks) if !tracks.is_empty() => {
+                    Ok(tracks) => {
+                        let store = &self.store;
+                        let tracks = filter_disliked_tracks(tracks, |id| store.is_disliked(id));
                         if let Some(first) = tracks.first().cloned() {
                             self.play_track_with_source(
                                 ui,
@@ -13391,10 +13564,9 @@ impl AppState {
                                 Some(QueueSource::Other),
                             );
                             ui.set_np_tab("queue".into());
+                        } else {
+                            ui.set_status_text(self.tr("radio_not_found").into());
                         }
-                    }
-                    Ok(_) => {
-                        ui.set_status_text(self.tr("radio_not_found").into());
                     }
                     Err(_) => {
                         ui.set_status_text(self.tr("radio_start_failed").into());
@@ -14914,12 +15086,14 @@ impl AppState {
         self.queue_playlist_id = None;
         self.queue_continuation = None;
         self.queue_local_source = false;
+        self.queue_access = QueueAccess::Auto;
         self.queue_loading_more = false;
         self.pending_queue_advance = false;
         self.queue_more_seq = self.queue_more_seq.wrapping_add(1);
     }
 
     fn apply_queue_source(&mut self, source: QueueSource) {
+        self.queue_access = source.access();
         self.queue_playlist_id = None;
         self.queue_continuation = None;
         self.queue_local_source = false;
@@ -14938,8 +15112,30 @@ impl AppState {
                 }
             }
             QueueSource::LocalPlaylist => self.queue_local_source = true,
-            QueueSource::Other => {}
+            QueueSource::SingleTrack | QueueSource::Other => {}
         }
+    }
+
+    /// Automatically built queues must never contain disliked tracks. Keeps the currently
+    /// playing entry and remaps `queue_index`/shuffle state; explicit playlist and single-track
+    /// queues are left untouched. Refreshes the queue UI and persisted snapshot when pruned.
+    fn prune_disliked_queue_if_auto(&mut self, ui: &AppWindow) -> bool {
+        if self.queue.is_empty() || !should_prune_disliked_queue(self.queue_access) {
+            return false;
+        }
+        let store = &self.store;
+        let removed = prune_disliked_from_auto_queue(
+            &mut self.queue,
+            &mut self.queue_index,
+            &mut self.shuffle_order,
+            &mut self.shuffle_cursor,
+            |id| store.is_disliked(id),
+        );
+        if removed {
+            self.refresh_queue(ui);
+            self.persist_queue_state();
+        }
+        removed
     }
 
     fn queue_has_pending_continuation(&self) -> bool {
@@ -15058,6 +15254,19 @@ impl AppState {
         self.stream_retry_count = 0;
         let queue_changed = self.queue.len() != queue.len()
             || self.queue.iter().zip(&queue).any(|(a, b)| a.id != b.id);
+        let effective_access = match source.as_ref() {
+            Some(source) => source.access(),
+            None if queue_changed => QueueAccess::Auto,
+            None => self.queue_access,
+        };
+        // Automatic/recommendation queues exclude disliked tracks, except the explicitly
+        // clicked current entry (a deliberate single-track play is always allowed).
+        let (queue, index) = if effective_access == QueueAccess::Auto {
+            let store = &self.store;
+            filter_auto_queue_tracks(queue, index, |id| store.is_disliked(id))
+        } else {
+            (queue, index)
+        };
         if queue_changed {
             self.clear_queue_source();
         }
@@ -15519,6 +15728,7 @@ impl AppState {
             repeat_mode: self.repeat_mode.clone(),
             playlist_id: self.queue_playlist_id.clone(),
             continuation: self.queue_continuation.clone(),
+            allow_disliked: self.queue_access.allows_disliked(),
         };
         if let Ok(json) = serde_json::to_string(&state) {
             let _ = self.store.set_setting("saved_playback_queue_json", &json);
@@ -16151,6 +16361,7 @@ impl AppState {
                 self.skip_tracker.reset();
 
                 if let Some(queue) = summary.queue {
+                    let restored_access = saved_queue_access(&queue);
                     self.queue = queue.queue;
                     self.queue_index = queue
                         .index
@@ -16162,6 +16373,19 @@ impl AppState {
                         .clone()
                         .filter(|token| !token.trim().is_empty());
                     self.queue_local_source = false;
+                    self.queue_access = restored_access;
+                    if restored_access == QueueAccess::Auto {
+                        let store = &self.store;
+                        let mut restore_shuffle = Vec::new();
+                        let mut restore_cursor = 0usize;
+                        prune_disliked_from_auto_queue(
+                            &mut self.queue,
+                            &mut self.queue_index,
+                            &mut restore_shuffle,
+                            &mut restore_cursor,
+                            |id| store.is_disliked(id),
+                        );
+                    }
                     self.queue_loading_more = false;
                     self.pending_queue_advance = false;
                     self.queue_more_seq = self.queue_more_seq.wrapping_add(1);
@@ -18225,6 +18449,189 @@ mod tests {
     }
 
     #[test]
+    fn disliked_tracks_are_excluded_from_auto_queues_but_playlist_and_single_are_allowed() {
+        let (store, dir) = temp_store("disliked-auto-queue");
+        let a = track("auto-a");
+        let b = track("auto-b");
+        let c = track("auto-c");
+        let d = track("auto-d");
+        for t in [&a, &b, &c, &d] {
+            store.set_rating(t, LikeStatus::None).unwrap();
+        }
+        store.set_rating(&b, LikeStatus::Dislike).unwrap();
+        store.set_rating(&d, LikeStatus::Dislike).unwrap();
+        let is_disliked = |id: &str| store.is_disliked(id);
+
+        // Auto queue built around clicked c drops disliked b/d and remaps the current index.
+        let queue = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+        let (filtered, index) = filter_auto_queue_tracks(queue.clone(), 2, is_disliked);
+        assert_eq!(
+            filtered.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["auto-a", "auto-c"]
+        );
+        assert_eq!(index, 1);
+        assert_eq!(filtered[index].id, "auto-c");
+
+        // Explicitly clicking a disliked track keeps just that clicked entry in an auto queue;
+        // every other disliked track is still excluded.
+        let (clicked, index) = filter_auto_queue_tracks(queue.clone(), 1, is_disliked);
+        assert_eq!(
+            clicked.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["auto-a", "auto-b", "auto-c"]
+        );
+        assert_eq!(index, 1);
+        assert_eq!(clicked[index].id, "auto-b");
+
+        // Radio/mix style source filtering drops every disliked track.
+        let radio = filter_disliked_tracks(queue.clone(), is_disliked);
+        assert_eq!(
+            radio.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["auto-a", "auto-c"]
+        );
+
+        // Source classification: only explicit remote/local playlists and single-track plays
+        // are allowed to keep disliked tracks; autoplay/recommendation queues are not.
+        assert!(!QueueAccess::Auto.allows_disliked());
+        assert!(QueueAccess::SingleTrack.allows_disliked());
+        assert!(QueueAccess::Playlist.allows_disliked());
+        assert_eq!(
+            QueueSource::RemotePlaylist {
+                playlist_id: "PL1".into(),
+                continuation: None,
+            }
+            .access(),
+            QueueAccess::Playlist
+        );
+        assert_eq!(QueueSource::LocalPlaylist.access(), QueueAccess::Playlist);
+        assert_eq!(QueueSource::SingleTrack.access(), QueueAccess::SingleTrack);
+        assert_eq!(QueueSource::Other.access(), QueueAccess::Auto);
+        assert!(should_prune_disliked_queue(QueueAccess::Auto));
+        assert!(!should_prune_disliked_queue(QueueAccess::Playlist));
+        assert!(!should_prune_disliked_queue(QueueAccess::SingleTrack));
+
+        // Persisted snapshot keeps the explicit-queue bit; older JSON defaults to auto.
+        let saved = PlaybackQueueState {
+            queue: queue.clone(),
+            index: Some(2),
+            playlist_id: None,
+            allow_disliked: true,
+            ..Default::default()
+        };
+        assert_eq!(saved_queue_access(&saved), QueueAccess::SingleTrack);
+        let legacy = PlaybackQueueState {
+            queue,
+            index: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(saved_queue_access(&legacy), QueueAccess::Auto);
+        let round: PlaybackQueueState =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert!(round.allow_disliked);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dislike_action_prunes_noncurrent_disliked_items_and_remaps_queue_shuffle_indices() {
+        let (store, dir) = temp_store("disliked-prune");
+        let tracks: Vec<Track> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|id| track(id))
+            .collect();
+        for t in &tracks {
+            store.set_rating(t, LikeStatus::None).unwrap();
+        }
+        // b and d are disliked; c is currently playing.
+        store.set_rating(&tracks[1], LikeStatus::Dislike).unwrap();
+        store.set_rating(&tracks[3], LikeStatus::Dislike).unwrap();
+        let mut queue = tracks.clone();
+        let mut current = Some(2usize);
+        let mut shuffle = vec![4usize, 1, 2, 0, 3];
+        let mut cursor = 2usize;
+        assert_eq!(shuffle[cursor], 2);
+        let removed = prune_disliked_from_auto_queue(
+            &mut queue,
+            &mut current,
+            &mut shuffle,
+            &mut cursor,
+            |id| store.is_disliked(id),
+        );
+        assert!(removed);
+        assert_eq!(
+            queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "e"]
+        );
+        assert_eq!(current, Some(1));
+        assert_eq!(queue[current.unwrap()].id, "c");
+        // Shuffle source indices are remapped: [e(4), c(2), a(0)] -> [2, 1, 0].
+        assert_eq!(shuffle, vec![2, 1, 0]);
+        assert_eq!(cursor, 1);
+        assert_eq!(shuffle[cursor], current.unwrap());
+        assert_eq!(queue[shuffle[cursor]].id, "c");
+
+        // Disliking the playing track keeps it in the queue until playback moves on, while
+        // other disliked tracks are still pruned.
+        store.set_rating(&tracks[0], LikeStatus::Dislike).unwrap();
+        store.set_rating(&tracks[4], LikeStatus::Dislike).unwrap();
+        let mut queue = tracks.clone();
+        let mut current = Some(2usize); // c, not disliked
+        let mut shuffle = vec![2usize, 0, 1, 3, 4];
+        let mut cursor = 0usize;
+        let removed = prune_disliked_from_auto_queue(
+            &mut queue,
+            &mut current,
+            &mut shuffle,
+            &mut cursor,
+            |id| store.is_disliked(id),
+        );
+        assert!(removed);
+        assert_eq!(
+            queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        assert_eq!(current, Some(0));
+        assert_eq!(shuffle, vec![0]);
+        assert_eq!(cursor, 0);
+
+        // Even when the current playing track is itself disliked it remains selected.
+        let mut queue = tracks.clone();
+        let mut current = Some(1usize); // b is disliked and playing
+        let mut shuffle = vec![1usize, 0, 2, 3, 4];
+        let mut cursor = 0usize;
+        let removed = prune_disliked_from_auto_queue(
+            &mut queue,
+            &mut current,
+            &mut shuffle,
+            &mut cursor,
+            |id| store.is_disliked(id),
+        );
+        assert!(removed);
+        assert_eq!(
+            queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "c"]
+        );
+        assert_eq!(current, Some(0));
+        assert_eq!(queue[current.unwrap()].id, "b");
+        assert_eq!(shuffle, vec![0, 1]);
+        assert_eq!(cursor, 0);
+
+        // A queue with no disliked tracks is untouched (no spurious UI refresh).
+        let mut clean = vec![tracks[2].clone()];
+        let mut clean_current = Some(0usize);
+        let mut clean_shuffle = vec![0usize];
+        let mut clean_cursor = 0usize;
+        assert!(!prune_disliked_from_auto_queue(
+            &mut clean,
+            &mut clean_current,
+            &mut clean_shuffle,
+            &mut clean_cursor,
+            |id| store.is_disliked(id),
+        ));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn restored_playback_state_respects_save_playback_state() {
         assert_eq!(
             restored_playback_state(true, true, SettingsRepeatMode::All),
@@ -19648,13 +20055,13 @@ mod tests {
             preset.overrides.get("surface_container_high").map(String::as_str),
             Some("#112233")
         );
-        assert!((preset.opacities.chips_opacity - 0.65).abs() < 1e-6);
+        assert!((preset.opacities.chips_opacity - 0.5).abs() < 1e-6);
         // Export -> import round-trip through the versioned JSON format.
         let json = export_theme_preset_json(&preset).unwrap();
         let imported = import_theme_preset_json(&json).unwrap();
         assert_eq!(imported.name, "My Theme");
         assert_eq!(imported.primary_color, "#4C8DFF");
-        assert!((imported.opacities.chips_opacity - 0.65).abs() < 1e-6);
+        assert!((imported.opacities.chips_opacity - 0.5).abs() < 1e-6);
         assert!(import_theme_preset_json(&json.replace("\"version\": 1", "\"version\": 2")).is_err());
 
         // Apply builtin -> apply custom round-trip restores colours, overrides and opacities.
@@ -19668,7 +20075,7 @@ mod tests {
         assert!(load_custom_preset_into_draft(&mut settings, "p1"));
         assert_eq!(settings.appearance.theme_active_preset, "custom:p1");
         assert_eq!(settings.appearance.primary_color, "#4C8DFF");
-        assert!((settings.appearance.chips_opacity - 0.65).abs() < 1e-6);
+        assert!((settings.appearance.chips_opacity - 0.5).abs() < 1e-6);
 
         // Per-token Restore: removes an override / resets a core colour to the base preset.
         assert!(restore_draft_token(&mut settings, "surface_container_high"));
@@ -19707,18 +20114,18 @@ mod tests {
             settings.appearance.theme_overrides.get("outline").map(String::as_str),
             Some("#AA0000")
         );
-        assert!((settings.appearance.cards_opacity - 0.30).abs() < 1e-6);
+        assert!((settings.appearance.cards_opacity - 0.0).abs() < 1e-6);
 
         // Recent colours: dedupe through the helper.
         remember_recent_color(&mut settings, "#4c8dff");
         remember_recent_color(&mut settings, "#4C8DFF");
         assert_eq!(settings.appearance.theme_recent_colors, vec!["#4C8DFF".to_string()]);
 
-        // Opacity sliders for the four new elements map 0..1 -> 30%..100%.
+        // Opacity sliders for the seven elements map 0..1 -> 0%..100%.
         settings.appearance.apply_panel_opacity_slider("dialogs", 0.5);
-        assert!((settings.appearance.dialogs_opacity - 0.65).abs() < 1e-6);
+        assert!((settings.appearance.dialogs_opacity - 0.5).abs() < 1e-6);
         settings.appearance.apply_panel_opacity_slider("panels", 0.0);
-        assert!((settings.appearance.panels_opacity - 0.30).abs() < 1e-6);
+        assert!((settings.appearance.panels_opacity - 0.0).abs() < 1e-6);
 
         // Contrast validation surfaces an override that makes text unreadable.
         apply_draft_token_color(&mut settings, "on_background", "#262626");

@@ -1,5 +1,5 @@
 //! Headless checks for the granular translucent panel backgrounds:
-//! * Settings exposes labeled, accessible 30%..100% sliders for the left navigation rail, the
+//! * Theme Studio exposes labeled, accessible 0%..100% sliders for the left navigation rail, the
 //!   bottom MiniPlayerBar and the maximized right Now Playing side pane, wired to
 //!   `panel-opacity-changed` (host persists in AppSettings.appearance);
 //! * pixel proof that only those panel backgrounds fade (semantic Theme colours with alpha)
@@ -175,8 +175,8 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         let weak = ui.as_weak();
         ui.on_panel_opacity_changed(move |panel, value| {
             if let Some(ui) = weak.upgrade() {
-                // Same mapping the desktop host uses.
-                let opacity = 0.3 + value.clamp(0.0, 1.0) * 0.7;
+                // Same mapping the desktop host uses (0..1 normalized maps directly to 0%..100%).
+                let opacity = value.clamp(0.0, 1.0);
                 match panel.as_str() {
                     "navigation-rail" => ui.set_navigation_rail_opacity(opacity),
                     "mini-player-bar" => ui.set_mini_player_bar_opacity(opacity),
@@ -212,9 +212,9 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
             panic!("settings slider {label:?} must expose accessible role slider + label")
         });
         assert!(w > 120.0, "slider {label:?} spans the row: width={w}");
-        // Click at the 0% end -> normalized 0 -> 30% panel opacity.
+        // Click at the 0% end -> normalized 0 -> 0% panel opacity (fully transparent background).
         click(&ui, x + 1.0, y);
-        // Click at the midpoint -> normalized ~0.5 -> ~65% panel opacity.
+        // Click at the midpoint -> normalized ~0.5 -> ~50% panel opacity.
         click(&ui, x + w * 0.5, y);
         // Click at the 100% end -> normalized 1 -> 100% panel opacity.
         click(&ui, x + w - 1.0, y);
@@ -261,16 +261,22 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         "right pane reaches ~100% at the right end, got {}",
         ui.get_now_playing_pane_opacity()
     );
-    // Sliding to the middle gives the 65% midpoint.
+    // Sliding to the left end gives 0% (fully transparent foreground panel background); the
+    // midpoint gives 50%.
     let (x, y, w) = slider_center(&ui, labels[0]).expect("left slider");
     click(&ui, x + w * 0.5, y);
     assert!(
-        (ui.get_navigation_rail_opacity() - 0.65).abs() < 0.03,
+        (ui.get_navigation_rail_opacity() - 0.5).abs() < 0.03,
         "left rail opacity follows slider midpoint, got {}",
         ui.get_navigation_rail_opacity()
     );
-
-    // The bundled Russian catalog localizes the new labels (PO LF entries).
+    click(&ui, x + 1.0, y);
+    assert!(
+        ui.get_navigation_rail_opacity() < 0.02,
+        "left rail reaches 0% at the left end, got {}",
+        ui.get_navigation_rail_opacity()
+    );
+    // The bundled Russian catalog localizes the labels (PO LF entries).
     let ru_active = slint::select_bundled_translation("ru").is_ok()
         || slider_center(&ui, &["Прозрачность левой панели"]).is_some();
     assert!(
@@ -430,23 +436,38 @@ fn scenario_panel_backgrounds_blend_while_content_stays_opaque() {
         "panel opacity must not make the whole window transparent"
     );
 
-    // Minimize / restore semantics: 30% still keeps readable icons and a tinted background.
-    ui.set_navigation_rail_opacity(0.3);
-    ui.set_mini_player_bar_opacity(0.3);
+    // 0% hides the foreground panel background completely while content/controls stay opaque.
+    ui.set_navigation_rail_opacity(0.0);
+    ui.set_mini_player_bar_opacity(0.0);
     settle();
-    let low = shot(&ui);
-    let expected_low = blend_over(SURFACE, BG, 0.3);
+    let zero = shot(&ui);
     assert!(
-        close_rgb(low.at(10, 250), expected_low, 4),
-        "rail at 30% stays tinted over the theme background: {:?} vs {:?}",
-        low.at(10, 250),
-        expected_low
+        close_rgb(zero.at(10, 250), BG, 4),
+        "rail at 0% shows the theme background through: {:?} vs {:?}",
+        zero.at(10, 250),
+        BG
     );
     assert!(
-        close_rgb(low.at(8, bar_y + 42), expected_low, 4),
-        "MiniPlayerBar at 30% stays tinted over the theme background: {:?} vs {:?}",
-        low.at(8, bar_y + 42),
-        expected_low
+        close_rgb(zero.at(8, bar_y + 42), BG, 4),
+        "MiniPlayerBar at 0% shows the theme background through: {:?} vs {:?}",
+        zero.at(8, bar_y + 42),
+        BG
+    );
+    let logo_zero = count_color(&zero, 16, 16, 64, 64, (0xFD, 0xC5, 0xE2), 26);
+    assert!(
+        logo_zero > 80 && logo_zero >= logo_before - 5,
+        "rail icons/text stay opaque at 0%: {logo_before} -> {logo_zero}"
+    );
+    assert!(
+        close_rgb(zero.at(play_px.0, play_px.1), play_colour_before, 1),
+        "MiniPlayerBar play control stays opaque at 0%: {:?} -> {:?}",
+        play_colour_before,
+        zero.at(play_px.0, play_px.1)
+    );
+    let zero_snap = ui.window().take_snapshot().expect("snapshot");
+    assert!(
+        zero_snap.as_slice().iter().all(|p| p.a == 255),
+        "0% panel opacity must not make the window translucent"
     );
 
     // ---- 3. Maximized Now Playing right side pane ----

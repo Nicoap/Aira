@@ -1032,12 +1032,13 @@ mod tests {
         let dir = TestDir::new("panel-opacity");
         let source = Store::open(&dir.join("source.db")).unwrap();
         let mut settings = crate::settings::AppSettings::default();
-        settings.appearance.navigation_rail_opacity = 0.42;
+        // 0% and 100% are both valid panel opacities and must survive backup/restore.
+        settings.appearance.navigation_rail_opacity = 0.0;
         settings.appearance.mini_player_bar_opacity = 0.58;
         settings.appearance.now_playing_pane_opacity = 0.76;
         settings.appearance.chips_opacity = 0.55;
         settings.appearance.cards_opacity = 0.6;
-        settings.appearance.dialogs_opacity = 0.7;
+        settings.appearance.dialogs_opacity = 1.0;
         settings.appearance.panels_opacity = 0.45;
         settings
             .appearance
@@ -1078,12 +1079,12 @@ mod tests {
             .get_setting(crate::settings::SETTINGS_JSON_KEY)
             .expect("restored settings_json");
         let restored = crate::settings::AppSettings::from_json(&raw).unwrap();
-        assert!((restored.appearance.navigation_rail_opacity - 0.42).abs() < 1e-6);
+        assert_eq!(restored.appearance.navigation_rail_opacity, 0.0);
         assert!((restored.appearance.mini_player_bar_opacity - 0.58).abs() < 1e-6);
         assert!((restored.appearance.now_playing_pane_opacity - 0.76).abs() < 1e-6);
         assert!((restored.appearance.chips_opacity - 0.55).abs() < 1e-6);
         assert!((restored.appearance.cards_opacity - 0.6).abs() < 1e-6);
-        assert!((restored.appearance.dialogs_opacity - 0.7).abs() < 1e-6);
+        assert_eq!(restored.appearance.dialogs_opacity, 1.0);
         assert!((restored.appearance.panels_opacity - 0.45).abs() < 1e-6);
         // Theme Studio data survives backup/restore: custom preset, override map, built-in
         // override, active preset pointer and recent dropper colours.

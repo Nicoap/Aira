@@ -1004,7 +1004,7 @@ pub fn import_theme_preset_json(raw: &str) -> Result<CustomThemePreset, String> 
             let Some(number) = value.as_f64() else {
                 return Err(format!("Invalid opacity for {key}"));
             };
-            if !number.is_finite() || !(0.30..=1.0).contains(&number) {
+            if !number.is_finite() || !(0.0..=1.0).contains(&number) {
                 return Err(format!("Opacity out of range for {key}: {number}"));
             }
         }
@@ -1536,6 +1536,9 @@ mod tests {
         reject(&json.replace("#0B1D2A", "#ZZZZZZ"), "background");
         reject(&json.replace("#1B3A4D", "#12345"), "surface_container_high");
         reject(&json.replace("0.62", "1.5"), "out of range");
+        reject(&json.replace("0.62", "-0.01"), "out of range");
+        let zero = import_theme_preset_json(&json.replace("0.62", "0.0")).unwrap();
+        assert_eq!(zero.opacities.navigation_rail_opacity, 0.0);
         reject(&json.replace("\"Ocean Dusk\"", "\"\""), "name");
     }
 

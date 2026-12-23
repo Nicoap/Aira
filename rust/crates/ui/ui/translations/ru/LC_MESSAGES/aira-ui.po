@@ -2262,3 +2262,18 @@ msgstr "Выберите фото или анимированный GIF как �
 
 msgid "Now Playing"
 msgstr "Сейчас играет"
+
+msgid "Downloads & Storage"
+msgstr "Загрузки и хранилище"
+
+msgid "Integrations"
+msgstr "Интеграции"
+
+msgid "Network"
+msgstr "Сеть"
+
+msgid "Player & Island"
+msgstr "Плеер и остров"
+
+msgid "Updates & About"
+msgstr "Обновления и о программе"

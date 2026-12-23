@@ -443,6 +443,11 @@ pub struct PlaybackQueueState {
     /// Continuation token for the next page of the source playlist.
     #[serde(default)]
     pub continuation: Option<String>,
+    /// True when the queue came from an explicit playlist or a deliberately played single
+    /// track, so disliked tracks are allowed to stay queued. Autoplay/recommendation queues
+    /// leave this `false` and exclude disliked tracks.
+    #[serde(default)]
+    pub allow_disliked: bool,
 }
 
 impl Default for PlaybackQueueState {
@@ -455,6 +460,7 @@ impl Default for PlaybackQueueState {
             repeat_mode: "off".into(),
             playlist_id: None,
             continuation: None,
+            allow_disliked: false,
         }
     }
 }

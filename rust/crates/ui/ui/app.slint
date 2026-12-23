@@ -3371,6 +3371,24 @@ component SectionHeader inherits Rectangle {
     }
 }
 
+// Secondary group title inside Settings (e.g. Discord integration / SponsorBlock under
+// Integrations). Fixed height so it always reserves space in scrolling layouts.
+component SubSectionHeader inherits Rectangle {
+    in property <string> label: "";
+    width: 100%;
+    height: 32px;
+    background: transparent;
+    Text {
+        x: 0; y: 8px;
+        text: root.label;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins";
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: left;
+    }
+}
+
 component ThemeOptionRow inherits Rectangle {
     in property <string> label: "";
     in property <string> subtitle: "";
@@ -4950,7 +4968,7 @@ component NowPlayingPanel inherits Rectangle {
     in-out property <bool> volume-popover-open: false;
     // Maximized right SidePane (Lyrics / Queue / Description) collapse state (two-way with host).
     in-out property <bool> side-collapsed: false;
-    // Background opacity of the maximized right SidePane (30%..100%, default 100%).
+    // Background opacity of the maximized right SidePane (0%..100%, default 100%).
     in property <float> pane-opacity: 1.0;
     in property <string> lyrics-text: "";
     in property <bool> lyrics-loading: false;
@@ -5963,7 +5981,7 @@ component MiniPlayerBar inherits Rectangle {
     in property <string> subtitle: "";
     in property <image> cover;
     in property <color> bar-bg: Theme.surface;
-    // Background-only opacity (30%..100%); artwork, text, wave progress and controls stay opaque.
+    // Background-only opacity (0%..100%); artwork, text, wave progress and controls stay opaque.
     in property <float> bar-opacity: 1.0;
     in property <color> accent: Theme.primary;
 
@@ -7048,7 +7066,7 @@ component ThemePresetCardView inherits Rectangle {
     }
 }
 
-// One 30%..100% element opacity slider row in the editor's Opacity group (and covered by the
+// One 0%..100% element opacity slider row in the editor's Opacity group (and covered by the
 // existing panel-opacity-changed callback so the host persists per preset/override).
 component StudioSliderRow inherits Rectangle {
     in property <string> label: "";
@@ -7076,7 +7094,7 @@ component StudioSliderRow inherits Rectangle {
         SeekBar {
             horizontal-stretch: 1;
             label: root.label;
-            value: (root.value - 0.3) / 0.7;
+            value: root.value;
             changed(v) => { root.changed(v); }
         }
         Text {
@@ -7394,7 +7412,7 @@ export component AppWindow inherits Window {
     // before upload; BackgroundPhoto layout/preview then shows the mirrored frame unchanged).
     in-out property <bool> background-mirror-x: false;
     in-out property <bool> background-mirror-y: false;
-    // Granular panel background opacities (0.30..=1.0, default 1.0). Only the panel backgrounds
+    // Granular panel background opacities (0.0..=1.0, default 1.0). Only the panel backgrounds
     // are translucent; text, icons and controls stay opaque. Persisted by the host in
     // AppSettings.appearance.
     in-out property <float> navigation-rail-opacity: 1.0;
@@ -10508,6 +10526,13 @@ export component AppWindow inherits Window {
                                         Text { x: 0; y: 0; width: 100%; height: 100%; text: @tr("Wallpaper"); color: root.studio-tab == "wallpaper" ? Theme.on-primary : Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                                         TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; accessible-role: button; accessible-label: @tr("Wallpaper"); clicked => { root.studio-tab = "wallpaper"; } }
                                     }
+                                    Rectangle {
+                                        width: 156px; height: 32px;
+                                        border-radius: 16px;
+                                        background: root.studio-tab == "player" ? Theme.primary : Theme.surface-container;
+                                        Text { x: 0; y: 0; width: 100%; height: 100%; text: @tr("Player & Island"); color: root.studio-tab == "player" ? Theme.on-primary : Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; accessible-role: button; accessible-label: @tr("Player & Island"); clicked => { root.studio-tab = "player"; } }
+                                    }
                                     Rectangle { horizontal-stretch: 1; }
                                     Text { text: root.studio-active-name; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; vertical-alignment: center; overflow: elide; }
                                 }
@@ -10796,37 +10821,37 @@ export component AppWindow inherits Window {
                                                 StudioSliderRow {
                                                     label: @tr("Left panel opacity");
                                                     value: root.navigation-rail-opacity;
-                                                    changed(v) => { root.navigation-rail-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("navigation-rail", v); }
+                                                    changed(v) => { root.navigation-rail-opacity = v; root.panel-opacity-changed("navigation-rail", v); }
                                                 }
                                                 StudioSliderRow {
                                                     label: @tr("Bottom player bar opacity");
                                                     value: root.mini-player-bar-opacity;
-                                                    changed(v) => { root.mini-player-bar-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("mini-player-bar", v); }
+                                                    changed(v) => { root.mini-player-bar-opacity = v; root.panel-opacity-changed("mini-player-bar", v); }
                                                 }
                                                 StudioSliderRow {
                                                     label: @tr("Right panel opacity (full player)");
                                                     value: root.now-playing-pane-opacity;
-                                                    changed(v) => { root.now-playing-pane-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("now-playing-pane", v); }
+                                                    changed(v) => { root.now-playing-pane-opacity = v; root.panel-opacity-changed("now-playing-pane", v); }
                                                 }
                                                 StudioSliderRow {
                                                     label: @tr("Chips opacity");
                                                     value: root.chips-opacity;
-                                                    changed(v) => { root.chips-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("chips", v); }
+                                                    changed(v) => { root.chips-opacity = v; root.panel-opacity-changed("chips", v); }
                                                 }
                                                 StudioSliderRow {
                                                     label: @tr("Cards opacity");
                                                     value: root.cards-opacity;
-                                                    changed(v) => { root.cards-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("cards", v); }
+                                                    changed(v) => { root.cards-opacity = v; root.panel-opacity-changed("cards", v); }
                                                 }
                                                 StudioSliderRow {
                                                     label: @tr("Dialogs opacity");
                                                     value: root.dialogs-opacity;
-                                                    changed(v) => { root.dialogs-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("dialogs", v); }
+                                                    changed(v) => { root.dialogs-opacity = v; root.panel-opacity-changed("dialogs", v); }
                                                 }
                                                 StudioSliderRow {
                                                     label: @tr("Panels opacity");
                                                     value: root.panels-opacity;
-                                                    changed(v) => { root.panels-opacity = 0.3 + v * 0.7; root.panel-opacity-changed("panels", v); }
+                                                    changed(v) => { root.panels-opacity = v; root.panel-opacity-changed("panels", v); }
                                                 }
                                             }
                                             if root.studio-group != "opacity" : VerticalLayout {
@@ -10988,7 +11013,7 @@ export component AppWindow inherits Window {
                                     padding-right: 16px;
                                     padding-top: 8px;
                                     padding-bottom: 24px;
-                                    spacing: 0px;
+                                    spacing: 4px;
                                     Text {
                                         width: 100%;
                                         text: @tr("Choose a photo or animated GIF as the app wallpaper. Fit, mirror and tone controls apply to the whole app.");
@@ -11083,14 +11108,19 @@ export component AppWindow inherits Window {
                                         subtitle: @tr("Restore the solid theme background");
                                         clicked => { root.setting-changed("background-clear", "clear"); }
                                     }
-                                    if root.background-image-enabled : VerticalLayout {
+                                    if root.background-image-enabled : Rectangle {
                                         width: 100%;
-                                        spacing: 8px;
-                                        padding-left: 16px;
-                                        padding-right: 16px;
-                                        padding-top: 4px;
-                                        padding-bottom: 4px;
-                                        HorizontalLayout {
+                                        background: transparent;
+                                        height: bg-sliders.preferred-height;
+                                        bg-sliders := VerticalLayout {
+                                            x: 0; y: 0;
+                                            width: 100%;
+                                            spacing: 8px;
+                                            padding-left: 16px;
+                                            padding-right: 16px;
+                                            padding-top: 4px;
+                                            padding-bottom: 4px;
+                                            HorizontalLayout {
                                             width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
                                             Text { width: 184px; text: @tr("Background brightness"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                             SeekBar {
@@ -11179,43 +11209,27 @@ export component AppWindow inherits Window {
                                             }
                                             Text { width: 52px; text: "" + Math.round(root.background-offset-y * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                         }
+                                    
+                                        }
                                     }
                                 }
                             }
 
-                            // ---- Settings main list ----
-                            if root.settings-page == "" : ScrollView {
-                                x: 0; y: 56px;
-                                width: 100%; height: parent.height - 56px;
+                            // ---- Theme Studio: Player & Island tab (moved appearance controls out of Settings) ----
+                            if root.settings-page == "theme" && root.studio-tab == "player" : ScrollView {
+                                x: 0; y: 100px;
+                                width: 100%; height: parent.height - 100px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
-                                content-height: settings-col.preferred-height;
-                                settings-col := VerticalLayout {
+                                content-height: player-col.preferred-height;
+                                player-col := VerticalLayout {
                                     padding-left: 16px;
                                     padding-right: 16px;
-                                    padding-top: 4px;
+                                    padding-top: 8px;
                                     padding-bottom: 24px;
-                                    spacing: 0px;
+                                    spacing: 8px;
 
-                                    // --- Interface ---
-                                    SectionHeader { label: @tr("Interface"); }
-                                    SettingRow {
-                                        title: @tr("Language");
-                                        subtitle: root.app-language;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
-    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
-}
-                                    SettingRow {
-                                        title: @tr("Theme");
-                                        subtitle: root.studio-active-name;
-                                        glyph: "chevron-right";
-                                        clicked => {
-                                            root.open-theme-studio();
-                                        }
-                                    }
                                     SettingRow {
                                         title: @tr("Blur player background");
                                         subtitle: @tr("Show a blurred cover backdrop behind Now Playing");
@@ -11267,22 +11281,41 @@ export component AppWindow inherits Window {
     root.dlg-options = [{ label: @tr("Liquid"), value: "liquid" }, { label: @tr("Stereo"), value: "channels" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
 }
                                     }
-                                    VerticalLayout {
+                                    Rectangle {
+    width: 100%;
+    background: transparent;
+    height: island-sensitivity-master.preferred-height;
+    island-sensitivity-master := VerticalLayout {
                                         width: 100%;
                                         spacing: 8px;
                                         padding-left: 16px;
                                         padding-right: 16px;
                                         padding-top: 6px;
                                         padding-bottom: 4px;
-                                        Text {
-                                            width: 100%;
-                                            text: @tr("Island visualizer sensitivity");
-                                            color: Theme.on-surface;
-                                            font-family: "Poppins";
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                            horizontal-alignment: left;
-                                        }
+                                        HorizontalLayout {
+    width: 100%; height: 32px;
+    spacing: 8px;
+    alignment: stretch;
+    cross-axis-alignment: center;
+    Text {
+        horizontal-stretch: 1;
+        text: @tr("Island visualizer sensitivity");
+        color: Theme.on-surface;
+        font-family: "Poppins";
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+    }
+    IconButton {
+        glyph: "refresh";
+        btn-size: 32px;
+        glyph-size: 18px;
+        fg: Theme.on-surface-variant;
+        label: @tr("Reset sensitivity");
+        clicked => { root.setting-changed("island-visualizer-sensitivity-reset", "yes"); }
+    }
+}
                                         HorizontalLayout {
                                             width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
                                             Text { width: 260px; text: @tr("Overall sensitivity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
@@ -11298,7 +11331,9 @@ export component AppWindow inherits Window {
                                             }
                                             Text { width: 52px; text: "" + Math.round(root.island-visualizer-sensitivity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                         }
-                                    }
+                                    
+    }
+}
                                     SettingRow {
                                         title: @tr("Frequency band");
                                         subtitle: root.island-sensitivity-selected-label;
@@ -11309,7 +11344,11 @@ export component AppWindow inherits Window {
     root.dlg-options = [{ label: @tr("Bass 20-120 Hz"), value: "bass" }, { label: @tr("Low-mid 120-400 Hz"), value: "low_mid" }, { label: @tr("Mid 400 Hz-1.2 kHz"), value: "mid" }, { label: @tr("High-mid 1.2-4 kHz"), value: "high_mid" }, { label: @tr("Treble 4-16 kHz"), value: "treble" }]; root.dlg-visible = true;
 }
                                     }
-                                    VerticalLayout {
+                                    Rectangle {
+    width: 100%;
+    background: transparent;
+    height: island-sensitivity-band.preferred-height;
+    island-sensitivity-band := VerticalLayout {
                                         width: 100%;
                                         spacing: 8px;
                                         padding-left: 16px;
@@ -11335,13 +11374,44 @@ export component AppWindow inherits Window {
                                             }
                                             Text { width: 52px; text: "" + Math.round(root.island-sensitivity-selected * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
                                         }
-                                        HorizontalLayout {
-                                            width: 100%; alignment: end;
-                                            TextButton {
-                                                label: @tr("Reset sensitivity");
-                                                small: true;
-                                                clicked => { root.setting-changed("island-visualizer-sensitivity-reset", "yes"); }
-                                            }
+                                    
+    }
+}
+                                }
+                            }
+
+                            // ---- Settings main list ----
+                            if root.settings-page == "" : ScrollView {
+                                x: 0; y: 56px;
+                                width: 100%; height: parent.height - 56px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-width: self.width;
+                                content-height: settings-col.preferred-height;
+                                settings-col := VerticalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 8px;
+                                    padding-bottom: 24px;
+                                    spacing: 4px;
+
+                                    // --- Interface ---
+                                    SectionHeader { label: @tr("Interface"); }
+                                    SettingRow {
+                                        title: @tr("Language");
+                                        subtitle: root.app-language;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
+    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("Theme");
+                                        subtitle: root.studio-active-name;
+                                        glyph: "chevron-right";
+                                        clicked => {
+                                            root.open-theme-studio();
                                         }
                                     }
                                     // --- Content ---
@@ -11357,7 +11427,6 @@ export component AppWindow inherits Window {
     root.show-account-dialog = true;
 }
                                     }
-                                    }
                                     SettingRow {
                                         title: @tr("Content country");
                                         subtitle: root.content-country;
@@ -11368,22 +11437,52 @@ export component AppWindow inherits Window {
 }
                                     }
                                     SettingRow {
+                                        title: @tr("Play explicit content");
+                                        subtitle: @tr("Allow explicit content to be played (off skips tracks with explicit markers in title/album)");
+                                        show-switch: true;
+                                        checked <=> root.explicit-enabled;
+                                        toggled(v) => { root.setting-changed("explicit-enabled", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Keep your YouTube playlist offline");
+                                        subtitle: root.offline-playlist-status != "" ? root.offline-playlist-status : @tr("Automatically download tracks from your saved YouTube playlists for offline listening");
+                                        small-subtitle: true;
+                                        show-switch: true;
+                                        checked <=> root.keep-playlist-offline;
+                                        toggled(v) => { root.setting-changed("keep-playlist-offline", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Combine local and YouTube likes");
+                                        subtitle: @tr("Keep local likes alongside YouTube liked songs when syncing. Turn off to replace local likes with YouTube liked songs.");
+                                        small-subtitle: true;
+                                        show-switch: true;
+                                        checked <=> root.combine-local-youtube-liked;
+                                        toggled(v) => { root.setting-changed("combine-local-youtube-liked", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Local tracking");
+                                        subtitle: @tr("Track your listening history locally for statistics and local mix");
+                                        show-switch: true;
+                                        checked <=> root.local-tracking;
+                                        toggled(v) => { root.setting-changed("local-tracking", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Send listening data to Google");
+                                        subtitle: @tr("Not available: YouTube Music does not provide a history-upload API; history is only recorded by the official YouTube player. Local listening history and statistics still work.");
+                                        small-subtitle: true;
+                                        enabled: false;
+                                        show-switch: true;
+                                        checked <=> root.send-listening-data;
+                                    }
+                                    // --- Playback & audio ---
+                                    SectionHeader { label: @tr("Playback"); }
+                                    SettingRow {
                                         title: @tr("Quality");
                                         subtitle: root.audio-quality == "high" ? @tr("High - 256kps (YT Premium)") : (root.audio-quality == "low" ? @tr("Low - 66kps") : @tr("Medium - 129kps"));
                                         small-subtitle: true;
                                         clicked => {
     root.dlg-kind = "select"; root.dlg-section = "quality"; root.dlg-title = @tr("Quality");
     root.dlg-message = ""; root.dlg-selected = root.audio-quality == "high" ? "High - 256kps (YT Premium)" : (root.audio-quality == "low" ? "Low - 66kps" : "Medium - 129kps"); root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Low - 66kps"), value: "Low - 66kps" }, { label: @tr("Medium - 129kps"), value: "Medium - 129kps" }, { label: @tr("High - 256kps (YT Premium)"), value: "High - 256kps (YT Premium)" }]; root.dlg-visible = true;
-}
-                                    }
-                                    SettingRow {
-                                        title: @tr("Download quality");
-                                        subtitle: root.download-quality == "Low - 66kps" ? @tr("Low - 66kps") : (root.download-quality == "Medium - 129kps" ? @tr("Medium - 129kps") : @tr("High - 256kps (YT Premium)"));
-                                        small-subtitle: true;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "download-quality"; root.dlg-title = @tr("Download quality");
-    root.dlg-message = ""; root.dlg-selected = root.download-quality; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
     root.dlg-options = [{ label: @tr("Low - 66kps"), value: "Low - 66kps" }, { label: @tr("Medium - 129kps"), value: "Medium - 129kps" }, { label: @tr("High - 256kps (YT Premium)"), value: "High - 256kps (YT Premium)" }]; root.dlg-visible = true;
 }
                                     }
@@ -11402,6 +11501,146 @@ export component AppWindow inherits Window {
     root.dlg-kind = "select"; root.dlg-section = "video-quality"; root.dlg-title = @tr("Video quality");
     root.dlg-message = ""; root.dlg-selected = root.video-quality; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
     root.dlg-options = [{ label: @tr("1080p"), value: "1080p" }, { label: @tr("720p"), value: "720p" }, { label: @tr("360p"), value: "360p" }]; root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("Save playback state");
+                                        subtitle: @tr("Save shuffle and repeat mode");
+                                        show-switch: true;
+                                        checked <=> root.save-playback-state;
+                                        toggled(v) => { root.setting-changed("save-playback-state", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Save last played");
+                                        subtitle: @tr("Save last played track and queue");
+                                        show-switch: true;
+                                        checked <=> root.save-last-played;
+                                        toggled(v) => { root.setting-changed("save-last-played", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Direct stream");
+                                        subtitle: root.direct-stream ? @tr("Connect directly to the stream URL (no local proxy)") : @tr("Route streams through the local chunk/range proxy");
+                                        show-switch: true;
+                                        checked <=> root.direct-stream;
+                                        toggled(v) => { root.setting-changed("direct-stream", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Launch at startup");
+                                        subtitle: @tr("Launch Aira automatically when you sign in to your computer");
+                                        show-switch: true;
+                                        checked <=> root.launch-at-startup;
+                                        toggled(v) => { root.setting-changed("launch-at-startup", v ? "true" : "false"); }
+                                    }
+                                    if root.launch-at-startup : SettingRow {
+                                        title: @tr("Silent startup");
+                                        subtitle: @tr("Start minimized to tray");
+                                        show-switch: true;
+                                        checked <=> root.silent-startup;
+                                        toggled(v) => { root.setting-changed("silent-startup", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Tracks to preload");
+                                        subtitle: @tr("Prepare upcoming queue tracks in advance. Set to 0 to disable.");
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "preload-count"; root.dlg-title = @tr("Tracks to preload");
+    root.dlg-message = ""; root.dlg-selected = root.preload-count; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("0"), value: "0" }, { label: @tr("1"), value: "1" }, { label: @tr("2"), value: "2" }, { label: @tr("3"), value: "3" }, { label: @tr("4"), value: "4" }, { label: @tr("5"), value: "5" }]; root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("Volume normalization");
+                                        subtitle: @tr("Even out loudness between quiet and loud tracks");
+                                        show-switch: true;
+                                        checked <=> root.normalize-volume;
+                                        toggled(v) => { root.setting-changed("normalize-volume", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Skip silent parts");
+                                        subtitle: @tr("Trim leading and in-track silence");
+                                        show-switch: true;
+                                        checked <=> root.skip-silent;
+                                        toggled(v) => { root.setting-changed("skip-silent", v ? "true" : "false"); }
+                                    }
+                                    // --- Crossfade ---
+                                    SettingRow {
+                                        title: @tr("Crossfade (BETA)");
+                                        subtitle: @tr("Smoothly transition between songs by fading out the current track while fading in the next one.");
+                                        small-subtitle: true;
+                                        show-switch: true;
+                                        checked <=> root.crossfade-enabled;
+                                        toggled(v) => { root.setting-changed("crossfade-enabled", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("AutoMix");
+                                        subtitle: @tr("Pick the crossfade length automatically (BPM-aware when metadata is available)");
+                                        small-subtitle: true;
+                                        show-switch: true;
+                                        checked <=> root.automix-enabled;
+                                        toggled(v) => { root.setting-changed("automix-enabled", v ? "true" : "false"); }
+                                    }
+                                    if root.crossfade-enabled || root.automix-enabled : SettingRow {
+                                        title: @tr("Crossfade duration");
+                                        subtitle: root.crossfade-duration == "Auto" ? @tr("Auto") : root.crossfade-duration;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "crossfade-duration"; root.dlg-title = @tr("Crossfade duration");
+    root.dlg-message = ""; root.dlg-selected = root.crossfade-duration; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Auto"), value: "Auto" }, { label: @tr("1s"), value: "1s" }, { label: @tr("2s"), value: "2s" }, { label: @tr("3s"), value: "3s" }, { label: @tr("5s"), value: "5s" }, { label: @tr("8s"), value: "8s" }, { label: @tr("10s"), value: "10s" }, { label: @tr("12s"), value: "12s" }, { label: @tr("15s"), value: "15s" }, { label: @tr("20s"), value: "20s" }, { label: @tr("30s"), value: "30s" }]; root.dlg-visible = true;
+}
+                                    }
+                                    if root.crossfade-enabled || root.automix-enabled : SettingRow {
+                                        title: @tr("DJ mode crossfade");
+                                        subtitle: @tr("Sweep a low-pass/high-pass filter during the crossfade");
+                                        small-subtitle: true;
+                                        show-switch: true;
+                                        checked <=> root.crossfade-dj-mode;
+                                        toggled(v) => { root.setting-changed("crossfade-dj-mode", v ? "true" : "false"); }
+                                    }
+                                    // --- Lyrics ---
+                                    SectionHeader { label: @tr("Lyrics"); }
+                                    SettingRow {
+                                        title: @tr("Main lyrics provider");
+                                        subtitle: root.lyrics-provider == "YouTube transcript" ? @tr("YouTube transcript") : root.lyrics-provider;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "lyrics-provider"; root.dlg-title = @tr("Main lyrics provider");
+    root.dlg-message = ""; root.dlg-selected = root.lyrics-provider; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("LRCLIB"), value: "LRCLIB" }, { label: @tr("YouTube transcript"), value: "YouTube transcript" }, { label: @tr("BetterLyrics"), value: "BetterLyrics" }]; root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("YouTube subtitle translation language");
+                                        subtitle: root.subtitle-language;
+                                        clicked => {
+    root.dlg-kind = "text"; root.dlg-section = "subtitle-language"; root.dlg-title = @tr("YouTube subtitle language");
+    root.dlg-message = @tr("Enter a 2-letter language code (e.g. en). Preferred translation language for YouTube subtitles."); root.dlg-input = root.subtitle-language; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("Translate YouTube subtitles");
+                                        subtitle: @tr("Use YouTube timedtext machine translation for captions");
+                                        show-switch: true;
+                                        checked <=> root.translation-enabled;
+                                        toggled(v) => { root.setting-changed("translation-enabled", v ? "true" : "false"); }
+                                    }
+                                    if root.translation-enabled : SettingRow {
+                                        title: @tr("Translation language");
+                                        subtitle: root.translation-language == "" ? "Not set" : root.translation-language;
+                                        clicked => {
+    root.dlg-kind = "text"; root.dlg-section = "translation-language"; root.dlg-title = @tr("Translation language");
+    root.dlg-message = @tr("Enter a 2-letter target language code (e.g. en, ru, de)."); root.dlg-input = root.translation-language; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-visible = true;
+}
+                                    }
+                                    // --- Downloads & storage ---
+                                    SectionHeader { label: @tr("Downloads & Storage"); }
+                                    SettingRow {
+                                        title: @tr("Download quality");
+                                        subtitle: root.download-quality == "Low - 66kps" ? @tr("Low - 66kps") : (root.download-quality == "Medium - 129kps" ? @tr("Medium - 129kps") : @tr("High - 256kps (YT Premium)"));
+                                        small-subtitle: true;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "download-quality"; root.dlg-title = @tr("Download quality");
+    root.dlg-message = ""; root.dlg-selected = root.download-quality; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Low - 66kps"), value: "Low - 66kps" }, { label: @tr("Medium - 129kps"), value: "Medium - 129kps" }, { label: @tr("High - 256kps (YT Premium)"), value: "High - 256kps (YT Premium)" }]; root.dlg-visible = true;
 }
                                     }
                                     SettingRow {
@@ -11444,44 +11683,28 @@ export component AppWindow inherits Window {
                                         small-subtitle: true;
                                         clicked => { root.setting-changed("download-folder", "reset"); }
                                     }
+                                    Rectangle { width: 100%; height: 4px; background: transparent; }
                                     SettingRow {
-                                        title: @tr("Send listening data to Google");
-                                        subtitle: @tr("Not available: YouTube Music does not provide a history-upload API; history is only recorded by the official YouTube player. Local listening history and statistics still work.");
-                                        small-subtitle: true;
-                                        enabled: false;
-                                        show-switch: true;
-                                        checked <=> root.send-listening-data;
+                                        title: @tr("Cached data");
+                                        subtitle: root.cache-size-label;
+                                        clickable: false;
                                     }
                                     SettingRow {
-                                        title: @tr("Play explicit content");
-                                        subtitle: @tr("Allow explicit content to be played (off skips tracks with explicit markers in title/album)");
-                                        show-switch: true;
-                                        checked <=> root.explicit-enabled;
-                                        toggled(v) => { root.setting-changed("explicit-enabled", v ? "true" : "false"); }
+                                        title: @tr("Clear cache");
+                                        subtitle: @tr("Remove cached lyrics and artwork");
+                                        clicked => { root.setting-changed("storage", "clear-cache"); }
                                     }
                                     SettingRow {
-                                        title: @tr("Keep your YouTube playlist offline");
-                                        subtitle: root.offline-playlist-status != "" ? root.offline-playlist-status : @tr("Automatically download tracks from your saved YouTube playlists for offline listening");
-                                        small-subtitle: true;
-                                        show-switch: true;
-                                        checked <=> root.keep-playlist-offline;
-                                        toggled(v) => { root.setting-changed("keep-playlist-offline", v ? "true" : "false"); }
+                                        title: @tr("Cache size limit");
+                                        subtitle: root.cache-limit-label;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "cache-limit"; root.dlg-title = @tr("Cache size limit");
+    root.dlg-message = @tr("Maximum size of the local lyrics and artwork cache."); root.dlg-selected = root.cache-limit-label; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Unlimited"), value: "Unlimited" }, { label: @tr("64 MB"), value: "64 MB" }, { label: @tr("128 MB"), value: "128 MB" }, { label: @tr("256 MB"), value: "256 MB" }, { label: @tr("512 MB"), value: "512 MB" }, { label: @tr("1024 MB"), value: "1024 MB" }]; root.dlg-visible = true;
+}
                                     }
-                                    SettingRow {
-                                        title: @tr("Combine local and YouTube likes");
-                                        subtitle: @tr("Keep local likes alongside YouTube liked songs when syncing. Turn off to replace local likes with YouTube liked songs.");
-                                        small-subtitle: true;
-                                        show-switch: true;
-                                        checked <=> root.combine-local-youtube-liked;
-                                        toggled(v) => { root.setting-changed("combine-local-youtube-liked", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Local tracking");
-                                        subtitle: @tr("Track your listening history locally for statistics and local mix");
-                                        show-switch: true;
-                                        checked <=> root.local-tracking;
-                                        toggled(v) => { root.setting-changed("local-tracking", v ? "true" : "false"); }
-                                    }
+                                    // --- Network ---
+                                    SectionHeader { label: @tr("Network"); }
                                     SettingRow {
                                         title: @tr("Proxy");
                                         subtitle: @tr("Use a proxy for network requests");
@@ -11534,142 +11757,9 @@ export component AppWindow inherits Window {
     root.dlg-visible = true;
 }
                                     }
-
-                                    // --- Playback ---
-                                    SectionHeader { label: @tr("Playback"); }
-                                    SettingRow {
-                                        title: @tr("Save playback state");
-                                        subtitle: @tr("Save shuffle and repeat mode");
-                                        show-switch: true;
-                                        checked <=> root.save-playback-state;
-                                        toggled(v) => { root.setting-changed("save-playback-state", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Save last played");
-                                        subtitle: @tr("Save last played track and queue");
-                                        show-switch: true;
-                                        checked <=> root.save-last-played;
-                                        toggled(v) => { root.setting-changed("save-last-played", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Direct stream");
-                                        subtitle: root.direct-stream ? @tr("Connect directly to the stream URL (no local proxy)") : @tr("Route streams through the local chunk/range proxy");
-                                        show-switch: true;
-                                        checked <=> root.direct-stream;
-                                        toggled(v) => { root.setting-changed("direct-stream", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Launch at startup");
-                                        subtitle: @tr("Launch Aira automatically when you sign in to your computer");
-                                        show-switch: true;
-                                        checked <=> root.launch-at-startup;
-                                        toggled(v) => { root.setting-changed("launch-at-startup", v ? "true" : "false"); }
-                                    }
-                                    if root.launch-at-startup : SettingRow {
-                                        title: @tr("Silent startup");
-                                        subtitle: @tr("Start minimized to tray");
-                                        show-switch: true;
-                                        checked <=> root.silent-startup;
-                                        toggled(v) => { root.setting-changed("silent-startup", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Tracks to preload");
-                                        subtitle: @tr("Prepare upcoming queue tracks in advance. Set to 0 to disable.");
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "preload-count"; root.dlg-title = @tr("Tracks to preload");
-    root.dlg-message = ""; root.dlg-selected = root.preload-count; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("0"), value: "0" }, { label: @tr("1"), value: "1" }, { label: @tr("2"), value: "2" }, { label: @tr("3"), value: "3" }, { label: @tr("4"), value: "4" }, { label: @tr("5"), value: "5" }]; root.dlg-visible = true;
-}
-                                    }
-
-                                    SettingRow {
-                                        title: @tr("Volume normalization");
-                                        subtitle: @tr("Even out loudness between quiet and loud tracks");
-                                        show-switch: true;
-                                        checked <=> root.normalize-volume;
-                                        toggled(v) => { root.setting-changed("normalize-volume", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Skip silent parts");
-                                        subtitle: @tr("Trim leading and in-track silence");
-                                        show-switch: true;
-                                        checked <=> root.skip-silent;
-                                        toggled(v) => { root.setting-changed("skip-silent", v ? "true" : "false"); }
-                                    }
-                                    // --- Crossfade ---
-                                    SettingRow {
-                                        title: @tr("Crossfade (BETA)");
-                                        subtitle: @tr("Smoothly transition between songs by fading out the current track while fading in the next one.");
-                                        small-subtitle: true;
-                                        show-switch: true;
-                                        checked <=> root.crossfade-enabled;
-                                        toggled(v) => { root.setting-changed("crossfade-enabled", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("AutoMix");
-                                        subtitle: @tr("Pick the crossfade length automatically (BPM-aware when metadata is available)");
-                                        small-subtitle: true;
-                                        show-switch: true;
-                                        checked <=> root.automix-enabled;
-                                        toggled(v) => { root.setting-changed("automix-enabled", v ? "true" : "false"); }
-                                    }
-                                    if root.crossfade-enabled || root.automix-enabled : SettingRow {
-                                        title: @tr("Crossfade duration");
-                                        subtitle: root.crossfade-duration == "Auto" ? @tr("Auto") : root.crossfade-duration;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "crossfade-duration"; root.dlg-title = @tr("Crossfade duration");
-    root.dlg-message = ""; root.dlg-selected = root.crossfade-duration; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Auto"), value: "Auto" }, { label: @tr("1s"), value: "1s" }, { label: @tr("2s"), value: "2s" }, { label: @tr("3s"), value: "3s" }, { label: @tr("5s"), value: "5s" }, { label: @tr("8s"), value: "8s" }, { label: @tr("10s"), value: "10s" }, { label: @tr("12s"), value: "12s" }, { label: @tr("15s"), value: "15s" }, { label: @tr("20s"), value: "20s" }, { label: @tr("30s"), value: "30s" }]; root.dlg-visible = true;
-}
-                                    }
-                                    if root.crossfade-enabled || root.automix-enabled : SettingRow {
-                                        title: @tr("DJ mode crossfade");
-                                        subtitle: @tr("Sweep a low-pass/high-pass filter during the crossfade");
-                                        small-subtitle: true;
-                                        show-switch: true;
-                                        checked <=> root.crossfade-dj-mode;
-                                        toggled(v) => { root.setting-changed("crossfade-dj-mode", v ? "true" : "false"); }
-                                    }
-
-                                    // --- Lyrics ---
-                                    SectionHeader { label: @tr("Lyrics"); }
-                                    SettingRow {
-                                        title: @tr("Main lyrics provider");
-                                        subtitle: root.lyrics-provider == "YouTube transcript" ? @tr("YouTube transcript") : root.lyrics-provider;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "lyrics-provider"; root.dlg-title = @tr("Main lyrics provider");
-    root.dlg-message = ""; root.dlg-selected = root.lyrics-provider; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("LRCLIB"), value: "LRCLIB" }, { label: @tr("YouTube transcript"), value: "YouTube transcript" }, { label: @tr("BetterLyrics"), value: "BetterLyrics" }]; root.dlg-visible = true;
-}
-                                    }
-                                    SettingRow {
-                                        title: @tr("YouTube subtitle translation language");
-                                        subtitle: root.subtitle-language;
-                                        clicked => {
-    root.dlg-kind = "text"; root.dlg-section = "subtitle-language"; root.dlg-title = @tr("YouTube subtitle language");
-    root.dlg-message = @tr("Enter a 2-letter language code (e.g. en). Preferred translation language for YouTube subtitles."); root.dlg-input = root.subtitle-language; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
-                                    }
-                                    SettingRow {
-                                        title: @tr("Translate YouTube subtitles");
-                                        subtitle: @tr("Use YouTube timedtext machine translation for captions");
-                                        show-switch: true;
-                                        checked <=> root.translation-enabled;
-                                        toggled(v) => { root.setting-changed("translation-enabled", v ? "true" : "false"); }
-                                    }
-                                    if root.translation-enabled : SettingRow {
-                                        title: @tr("Translation language");
-                                        subtitle: root.translation-language == "" ? "Not set" : root.translation-language;
-                                        clicked => {
-    root.dlg-kind = "text"; root.dlg-section = "translation-language"; root.dlg-title = @tr("Translation language");
-    root.dlg-message = @tr("Enter a 2-letter target language code (e.g. en, ru, de)."); root.dlg-input = root.translation-language; root.dlg-confirm-label = @tr("Save"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-visible = true;
-}
-                                    }
-
-                                    // --- Discord ---
-                                    SectionHeader { label: @tr("Discord integration"); }
+                                    // --- Integrations ---
+                                    SectionHeader { label: @tr("Integrations"); }
+                                    SubSectionHeader { label: @tr("Discord integration"); }
                                     SettingRow {
                                         title: @tr("Enable rich presence");
                                         subtitle: @tr("Show what you're listening to on your Discord profile");
@@ -11677,7 +11767,11 @@ export component AppWindow inherits Window {
                                         checked <=> root.discord-enabled;
                                         toggled(v) => { root.setting-changed("discord-enabled", v ? "true" : "false"); }
                                     }
-                                    if root.discord-enabled : HorizontalLayout {
+                                    if root.discord-enabled : Rectangle {
+    width: 100%;
+    background: transparent;
+    height: discord-note.preferred-height;
+    discord-note := HorizontalLayout {
                                         width: 100%;
                                         padding-left: 24px; padding-right: 24px; padding-top: 4px; padding-bottom: 8px;
                                         Text {
@@ -11692,7 +11786,9 @@ export component AppWindow inherits Window {
                                             wrap: word-wrap;
                                             horizontal-alignment: left;
                                         }
-                                    }
+                                    
+    }
+}
                                     if root.discord-enabled : SettingRow {
                                         title: @tr("Discord RPC button 1 label");
                                         subtitle: root.discord-button-1-label;
@@ -11738,9 +11834,7 @@ export component AppWindow inherits Window {
     root.dlg-visible = true;
 }
                                     }
-
-                                    // --- SponsorBlock ---
-                                    SectionHeader { label: @tr("SponsorBlock"); }
+                                    SubSectionHeader { label: @tr("SponsorBlock"); }
                                     SettingRow {
                                         title: @tr("Enable SponsorBlock");
                                         subtitle: @tr("Skip sponsor parts of video");
@@ -11760,7 +11854,11 @@ export component AppWindow inherits Window {
                                             root.dlg-visible = true;
                                         }
                                     }
-                                    HorizontalLayout {
+                                    Rectangle {
+    width: 100%;
+    background: transparent;
+    height: sponsor-note.preferred-height;
+    sponsor-note := HorizontalLayout {
                                         width: 100%;
                                         padding-left: 24px; padding-right: 24px; padding-top: 2px; padding-bottom: 10px;
                                         Text {
@@ -11775,30 +11873,16 @@ export component AppWindow inherits Window {
                                             wrap: word-wrap;
                                             horizontal-alignment: left;
                                         }
-                                    }
-
-                                    // --- Storage ---
-                                    SectionHeader { label: @tr("Storage"); }
-                                    SettingRow {
-                                        title: @tr("Cached data");
-                                        subtitle: root.cache-size-label;
-                                        clickable: false;
-                                    }
-                                    SettingRow {
-                                        title: @tr("Clear cache");
-                                        subtitle: @tr("Remove cached lyrics and artwork");
-                                        clicked => { root.setting-changed("storage", "clear-cache"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Cache size limit");
-                                        subtitle: root.cache-limit-label;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "cache-limit"; root.dlg-title = @tr("Cache size limit");
-    root.dlg-message = @tr("Maximum size of the local lyrics and artwork cache."); root.dlg-selected = root.cache-limit-label; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Unlimited"), value: "Unlimited" }, { label: @tr("64 MB"), value: "64 MB" }, { label: @tr("128 MB"), value: "128 MB" }, { label: @tr("256 MB"), value: "256 MB" }, { label: @tr("512 MB"), value: "512 MB" }, { label: @tr("1024 MB"), value: "1024 MB" }]; root.dlg-visible = true;
+                                    
+    }
 }
+                                    Rectangle { width: 100%; height: 4px; background: transparent; }
+                                    // --- Scrobbling ---
+                                    SettingRow {
+                                        title: @tr("Scrobbling");
+                                        subtitle: @tr("Last.fm / ListenBrainz");
+                                        clicked => { root.settings-page = "scrobbling"; }
                                     }
-
                                     // --- Backup ---
                                     SectionHeader { label: @tr("Backup"); }
                                     SettingRow {
@@ -11848,16 +11932,8 @@ export component AppWindow inherits Window {
                                         subtitle: @tr("Restore your saved data from a backup file");
                                         clicked => { root.setting-changed("backup", "restore"); }
                                     }
-
-                                    // --- Scrobbling ---
-                                    SettingRow {
-                                        title: @tr("Scrobbling");
-                                        subtitle: @tr("Last.fm / ListenBrainz");
-                                        clicked => { root.settings-page = "scrobbling"; }
-                                    }
-
-                                    // --- About us ---
-                                    SectionHeader { label: @tr("About us"); }
+                                    // --- Updates & about ---
+                                    SectionHeader { label: @tr("Updates & About"); }
                                     SettingRow {
                                         title: @tr("Version");
                                         subtitle: @tr("Version 1.0.5");
@@ -11915,7 +11991,7 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: center;
                                         }
                                     }
-                                }
+}
                             }
 
                             // ---- Scrobbling sub-page ----
