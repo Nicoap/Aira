@@ -2462,7 +2462,29 @@ impl Catalog {
                 // VISIONOS returns unsigned direct adaptive URLs; probe both streams like the
                 // old Kotlin client (`isProgressiveUsable`) so a dead/truncated video URL falls
                 // through to WEB_REMIX/TV muxed (itag 18) instead of showing a black video frame.
-                let audio_ok = match yt_media::probe_media_url(&self.http, &media.audio_url).await {
+                // Probe audio and video URLs concurrently: both are independent network
+                // round trips, and serializing them doubled video-track startup latency.
+                let wants_video_probe = include_video && media.is_video_track;
+                let video_to_probe = if wants_video_probe {
+                    media.video_url.clone()
+                } else {
+                    None
+                };
+                let video_len = media.video_content_length;
+                let (audio_probe, video_probe) = match video_to_probe.as_deref() {
+                    Some(video_url) => {
+                        let (audio, video) = tokio::join!(
+                            yt_media::probe_media_url(&self.http, &media.audio_url),
+                            yt_media::probe_media_url_full(&self.http, video_url, video_len)
+                        );
+                        (audio, Some(video))
+                    }
+                    None => (
+                        yt_media::probe_media_url(&self.http, &media.audio_url).await,
+                        None,
+                    ),
+                };
+                let audio_ok = match audio_probe {
                     Ok(()) => true,
                     Err(e) => {
                         errors.push(format!("VISIONOS URL rejected: {e}"));
@@ -2471,22 +2493,15 @@ impl Catalog {
                 };
                 if audio_ok {
                     let mut video_ok = true;
-                    if include_video && media.is_video_track {
-                        match media.video_url.clone() {
-                            Some(video_url) => {
-                                if let Err(e) = yt_media::probe_media_url_full(
-                                    &self.http,
-                                    &video_url,
-                                    media.video_content_length,
-                                )
-                                .await
-                                {
-                                    errors.push(format!("VISIONOS video URL rejected: {e}"));
-                                    media.video_url = None;
-                                    video_ok = false;
-                                }
+                    if wants_video_probe {
+                        match (video_to_probe, video_probe) {
+                            (Some(_), Some(Ok(()))) => {}
+                            (Some(_), Some(Err(e))) => {
+                                errors.push(format!("VISIONOS video URL rejected: {e}"));
+                                media.video_url = None;
+                                video_ok = false;
                             }
-                            None => video_ok = false,
+                            _ => video_ok = false,
                         }
                     }
                     if video_ok {

@@ -467,14 +467,21 @@ pub async fn probe_media_url_full(
     url: &str,
     content_length: Option<u64>,
 ) -> Result<()> {
-    probe_media_url(http, url).await?;
-    if let Some(total) = content_length.filter(|t| *t > 4096) {
-        let start = total.saturating_sub(2048);
-        let end = total - 1;
-        probe_media_url_range(http, url, start, end)
-            .await
-            .context("stream is truncated before the end of the file")?;
-    }
+    // Start and tail range probes are independent; issue them concurrently so video
+    // startup does not pay two sequential network round trips.
+    let tail = async {
+        if let Some(total) = content_length.filter(|t| *t > 4096) {
+            let start = total.saturating_sub(2048);
+            let end = total - 1;
+            probe_media_url_range(http, url, start, end)
+                .await
+                .context("stream is truncated before the end of the file")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let (head, tail) = tokio::join!(probe_media_url(http, url), tail);
+    head?;
+    tail?;
     Ok(())
 }
 

@@ -7,6 +7,7 @@ mod eyedropper;
 mod localization;
 mod media_session;
 mod playback_effects;
+mod playback_log;
 mod platform_win;
 mod remix;
 mod video_surface;
@@ -347,6 +348,97 @@ fn should_retry_initial_load_stall(
     paused: bool,
 ) -> bool {
     !playback_started && load_elapsed > 8.0 && idle && time <= 0.5 && !paused
+}
+
+/// Bounded mid-track recovery: how many fresh resolves/reloads before surfacing an error.
+const VIDEO_RECOVERY_MAX_ATTEMPTS: u32 = 3;
+/// An EOF/idle stop while at least this much of a known-duration track is still ahead is
+/// treated as a premature interruption, not as the real end of the track.
+const PREMATURE_EOF_MIN_REMAINING_SECS: f64 = 3.0;
+/// Grace period after a recovery reload before an idle mpv is treated as a failed reload.
+const VIDEO_RECOVERY_LOAD_GRACE_SECS: f64 = 8.0;
+/// Upper bound for one fresh stream resolve during recovery so a hung CDN cannot stall resume.
+const VIDEO_RECOVERY_RESOLVE_TIMEOUT_SECS: u64 = 14;
+/// Prefetched media older than this is discarded instead of used, because provisional stream
+/// URLs can expire or become stale while queued. A miss simply resolves fresh.
+const PRELOADED_STREAM_MAX_AGE: Duration = Duration::from_secs(8 * 60);
+
+/// Backoff before recovery attempt `attempt` (0-based): 250 ms, 800 ms, 2 s.
+fn video_recovery_backoff_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 => 250,
+        1 => 800,
+        _ => 2_000,
+    }
+}
+
+/// First recovery attempt re-requests the video stream; later attempts fall back to the
+/// audio-only stream so the same track keeps playing at the same position.
+fn video_recovery_include_video(attempt: u32, originally_wants_video: bool) -> bool {
+    originally_wants_video && attempt == 0
+}
+
+/// Detect an abrupt mid-track stop: mpv reports EOF or goes idle while the known duration
+/// still has a substantial tail remaining (expired stream URL / HTTP 403 / HLS segment
+/// failure / decoder error often surfaces as early EOF with time reset to 0).
+/// Returns the playback position (seconds) to resume from, or `None` for a true track end.
+fn video_playback_ended_prematurely(
+    video_playback: bool,
+    playback_started: bool,
+    paused: bool,
+    eof_or_idle: bool,
+    last_playing_secs: f64,
+    reported_time_secs: f64,
+    duration_secs: f64,
+) -> Option<f64> {
+    if !video_playback || !playback_started || paused || !eof_or_idle {
+        return None;
+    }
+    if !duration_secs.is_finite() || duration_secs <= PREMATURE_EOF_MIN_REMAINING_SECS {
+        return None;
+    }
+    let last = if last_playing_secs.is_finite() {
+        last_playing_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let reported = if reported_time_secs.is_finite() {
+        reported_time_secs.max(0.0)
+    } else {
+        0.0
+    };
+    // Normal playback reports the current position; a load/network error resets time-pos to
+    // 0 before mpv goes idle, so fall back to the last position observed while playing.
+    let position = if reported >= 0.5 { reported } else { last }.min(duration_secs);
+    if position < 0.5 || duration_secs - position < PREMATURE_EOF_MIN_REMAINING_SECS {
+        return None;
+    }
+    Some(position)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoRecoveryPhase {
+    /// Backoff timer running before the next fresh resolve.
+    WaitingToResolve,
+    /// Fresh URL resolve is in flight for `attempt`.
+    Resolving,
+    /// Fresh media was loaded into mpv; waiting for playback to reach the resume position.
+    Reloading,
+}
+
+/// Mid-track recovery state. While active the UI keeps the track loaded and playing; only a
+/// real error after all attempts surfaces as `playback_failed`.
+#[derive(Clone, Debug)]
+struct VideoRecoveryState {
+    track_id: String,
+    title: String,
+    position_secs: f64,
+    attempt: u32,
+    phase: VideoRecoveryPhase,
+    next_action_at: Instant,
+    reloaded_at: Option<Instant>,
+    audio_only_fallback: bool,
+    video_requested: bool,
 }
 
 /// Non-destructive stream resolution / failure tracking for the current playback
@@ -1327,6 +1419,12 @@ fn main() -> anyhow::Result<()> {
         last_queue_save: Instant::now(),
         lastfm_password: String::new(),
         stream_retry_count: 0,
+        last_playing_pos: restored_time,
+        video_recovery: None,
+        current_stream_video_mode: false,
+        resolve_started_at: None,
+        last_position_log_at: None,
+        last_player_state_log: String::new(),
         all_genres: Vec::new(),
         home_chip_pending: Vec::new(),
         island: None,
@@ -6072,6 +6170,13 @@ enum UiEvent {
         track: Track,
         result: Result<ResolvedMedia, String>,
     },
+    StreamRecovered {
+        seq: u64,
+        track_id: String,
+        attempt: u32,
+        audio_only_fallback: bool,
+        result: Result<ResolvedMedia, String>,
+    },
     SkipSegments {
         seq: u64,
         result: Result<Vec<SkipSegment>, String>,
@@ -7344,7 +7449,7 @@ struct AppState {
     fade_stage: playback_effects::FadeStage,
     fade_in_started: Option<Instant>,
     last_filter_signature: String,
-    preloaded_streams: Arc<Mutex<HashMap<String, ResolvedMedia>>>,
+    preloaded_streams: Arc<Mutex<HashMap<String, (Instant, ResolvedMedia)>>>,
     muted: bool,
     catalog: Arc<Catalog>,
     catalog_locale: (String, String),
@@ -7492,6 +7597,20 @@ struct AppState {
     last_queue_save: Instant,
     lastfm_password: String,
     stream_retry_count: u32,
+    /// Last position observed while mpv was actually playing; used to resume after a
+    /// premature EOF/error resets time-pos to zero.
+    last_playing_pos: f64,
+    /// Active mid-track stream recovery (fresh URL + reload + seek back), if any.
+    video_recovery: Option<VideoRecoveryState>,
+    /// True when the current track was started with a video stream (even if the player later
+    /// fell back to audio-only), so mid-track interruptions stay guarded.
+    current_stream_video_mode: bool,
+    /// Start of the latest online resolve, for latency logging.
+    resolve_started_at: Option<Instant>,
+    /// Throttles periodic position entries in the playback log.
+    last_position_log_at: Option<Instant>,
+    /// Last logged mpv state tuple so only transitions are written.
+    last_player_state_log: String,
     all_genres: Vec<GenreItem>,
     home_chip_pending: Vec<String>,
     island: Option<Rc<IslandWindow>>,
@@ -13070,7 +13189,484 @@ impl AppState {
     ///
     /// The current track, queue and now-playing metadata stay intact so the bottom mini-player
     /// bar remains visible with an error status; play/pause retries resolving the same track.
+    /// Start mid-track recovery after mpv stopped unexpectedly far from the known end.
+    /// The track stays current and the UI stays in the playing state until recovery either
+    /// resumes at `position_secs` or exhausts all attempts.
+    fn begin_video_recovery(&mut self, ui: &AppWindow, position_secs: f64, reason: &str) {
+        if self.video_recovery.is_some() {
+            return;
+        }
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        let max_pos = if self.duration > 0.5 { self.duration } else { f64::MAX };
+        let target = position_secs.clamp(0.0, max_pos);
+        let now = Instant::now();
+        playback_log::log(
+            "recovery.begin",
+            &format!(
+                "track_id={} title={:?} reason={} position_ms={} duration_ms={} video_mode={} attempt=0",
+                track.id,
+                playback_log::sanitize_text(&track.title),
+                reason,
+                (target * 1000.0) as u64,
+                (self.duration.max(0.0) * 1000.0) as u64,
+                self.player_video_mode
+            ),
+        );
+        self.video_recovery = Some(VideoRecoveryState {
+            track_id: track.id,
+            title: track.title,
+            position_secs: target,
+            attempt: 0,
+            phase: VideoRecoveryPhase::WaitingToResolve,
+            next_action_at: now + Duration::from_millis(video_recovery_backoff_ms(0)),
+            reloaded_at: None,
+            audio_only_fallback: false,
+            video_requested: self.settings.playback.watch_video_instead_of_playing_audio,
+        });
+        self.ended = false;
+        self.stalled_since = None;
+        self.playback_started = true;
+        self.current_time = target;
+        self.last_playing_pos = target;
+        self.pending_seek_secs = Some(target);
+        self.seek_hold_until = now + Duration::from_millis(1400);
+        self.wave_clock.seek(target, now);
+        // Keep the visible playing state; do not clear the current track.
+        self.last_is_playing = true;
+        ui.set_is_playing(true);
+        ui.set_is_loading(false);
+    }
+
+    /// Advance to the next bounded recovery attempt, or surface a real error when exhausted.
+    fn advance_video_recovery(&mut self, ui: &AppWindow, reason: &str) {
+        let Some(rec) = self.video_recovery.as_ref() else {
+            return;
+        };
+        let next_attempt = rec.attempt + 1;
+        if next_attempt >= VIDEO_RECOVERY_MAX_ATTEMPTS {
+            playback_log::log(
+                "recovery.exhausted",
+                &format!(
+                    "track_id={} title={:?} attempts={} position_ms={} reason={} final=playback_failed",
+                    rec.track_id,
+                    playback_log::sanitize_text(&rec.title),
+                    next_attempt,
+                    (rec.position_secs * 1000.0) as u64,
+                    reason
+                ),
+            );
+            self.finish_video_recovery_failure(ui);
+            return;
+        }
+        let now = Instant::now();
+        let backoff_ms = video_recovery_backoff_ms(next_attempt);
+        let audio_only_fallback = !video_recovery_include_video(next_attempt, rec.video_requested);
+        playback_log::log(
+            "recovery.retry_scheduled",
+            &format!(
+                "track_id={} attempt={} backoff_ms={} audio_only_fallback={} reason={} position_ms={}",
+                rec.track_id,
+                next_attempt,
+                backoff_ms,
+                audio_only_fallback,
+                reason,
+                (rec.position_secs * 1000.0) as u64
+            ),
+        );
+        if let Some(rec) = self.video_recovery.as_mut() {
+            rec.attempt = next_attempt;
+            rec.phase = VideoRecoveryPhase::WaitingToResolve;
+            rec.next_action_at = now + Duration::from_millis(backoff_ms);
+            rec.reloaded_at = None;
+            rec.audio_only_fallback = audio_only_fallback;
+        }
+    }
+
+    /// All recovery attempts failed: only now surface the playback error, keeping the track
+    /// visible/retryable like other playback failures.
+    fn finish_video_recovery_failure(&mut self, ui: &AppWindow) {
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.player = None;
+        self.player_video_mode = false;
+        self.player_video_embedded = false;
+        self.video_recovery = None;
+        self.ended = true;
+        self.loaded_at = None;
+        self.playback_started = false;
+        self.stalled_since = None;
+        self.pending_seek_secs = None;
+        self.last_is_playing = false;
+        self.playback_attempt.failed("playback_failed");
+        ui.set_is_playing(false);
+        ui.set_is_loading(false);
+        ui.set_status_text(self.tr("playback_failed").into());
+    }
+
+    /// Request a fresh stream URL for the same track during recovery. Preloaded entries are
+    /// intentionally NOT reused (their URLs may be the ones that just expired).
+    fn spawn_video_recovery_resolve(&mut self, attempt: u32, audio_only_fallback: bool) {
+        let Some(track_id) = self.current_track.as_ref().map(|t| t.id.clone()) else {
+            return;
+        };
+        if let Some(rec) = self.video_recovery.as_mut() {
+            if rec.phase != VideoRecoveryPhase::WaitingToResolve || rec.attempt != attempt {
+                return;
+            }
+            rec.phase = VideoRecoveryPhase::Resolving;
+        } else {
+            return;
+        }
+        let seq = self.play_seq;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        let quality = self.audio_quality.clone();
+        let video_quality = self.settings.playback.video_quality.as_str().to_string();
+        let include_video =
+            !audio_only_fallback && self.settings.playback.watch_video_instead_of_playing_audio;
+        self.resolve_started_at = Some(Instant::now());
+        playback_log::log(
+            "recovery.resolve_start",
+            &format!(
+                "track_id={} attempt={} include_video={} audio_only_fallback={}",
+                track_id, attempt, include_video, audio_only_fallback
+            ),
+        );
+        self.runtime.spawn(async move {
+            let result = match tokio::time::timeout(
+                Duration::from_secs(VIDEO_RECOVERY_RESOLVE_TIMEOUT_SECS),
+                catalog.resolve_media(&track_id, &quality, &video_quality, include_video),
+            )
+            .await
+            {
+                Ok(Ok(media)) => Ok(media),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(_) => Err(format!(
+                    "resolve timed out after {VIDEO_RECOVERY_RESOLVE_TIMEOUT_SECS}s"
+                )),
+            };
+            let _ = tx.send(UiEvent::StreamRecovered {
+                seq,
+                track_id,
+                attempt,
+                audio_only_fallback,
+                result,
+            });
+        });
+    }
+
+    /// Load a freshly resolved stream into the player and resume at the recorded position.
+    /// Reuses the current player when its mode still fits, otherwise recreates it; if video
+    /// loading fails it falls back to the audio-only stream for the same track/position.
+    fn apply_recovered_media(
+        &mut self,
+        ui: &AppWindow,
+        media: &ResolvedMedia,
+        audio_only_fallback: bool,
+    ) {
+        let Some(rec) = self.video_recovery.clone() else {
+            return;
+        };
+        let include_video =
+            !audio_only_fallback && self.settings.playback.watch_video_instead_of_playing_audio;
+        let (video_url, video_muxed) = if include_video && media.is_video_track {
+            match (media.video_url.clone(), &media.hls_url) {
+                (Some(v), _) if media.video_muxed => (Some(v), true),
+                (Some(v), _) => (Some(v), false),
+                (None, Some(hls)) => (Some(hls.clone()), true),
+                (None, None) => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        let want_video_window = video_url.is_some();
+        self.current_stream_video_mode = want_video_window || rec.video_requested;
+        if self.player.is_none() || self.player_video_mode != want_video_window {
+            if let Some(p) = &self.player {
+                let _ = p.stop();
+            }
+            self.player = None;
+            self.player_video_mode = false;
+            self.player_video_embedded = false;
+            let created = if want_video_window {
+                match MpvPlayer::new_video_rendered() {
+                    Ok(p) => {
+                        self.player_video_embedded = true;
+                        Ok(p)
+                    }
+                    Err(e) => {
+                        playback_log::log(
+                            "recovery.video_init_failed",
+                            &format!(
+                                "track_id={} attempt={} error={} fallback=audio_only",
+                                rec.track_id,
+                                rec.attempt,
+                                playback_log::sanitize_text(&format!("{e:#}"))
+                            ),
+                        );
+                        self.player_video_embedded = false;
+                        MpvPlayer::new()
+                    }
+                }
+            } else {
+                MpvPlayer::new()
+            };
+            match created {
+                Ok(p) => {
+                    self.player = Some(p);
+                    self.player_video_mode = want_video_window && self.player_video_embedded;
+                    self.apply_playback_processing();
+                }
+                Err(e) => {
+                    playback_log::log(
+                        "recovery.player_init_failed",
+                        &format!(
+                            "track_id={} attempt={} error={}",
+                            rec.track_id,
+                            rec.attempt,
+                            playback_log::sanitize_text(&format!("{e:#}"))
+                        ),
+                    );
+                    self.advance_video_recovery(ui, "player_init_failed");
+                    return;
+                }
+            }
+        }
+        let resume = rec.position_secs.max(0.0);
+        let mut load_result = if let Some(player) = &self.player {
+            if self.player_video_mode {
+                if let Some(vu) = video_url.as_deref() {
+                    if video_muxed {
+                        player.load_with_audio_range_from(vu, None, None, None, Some(resume))
+                    } else {
+                        player.load_with_audio_range_from(
+                            vu,
+                            None,
+                            Some(&media.audio_url),
+                            None,
+                            Some(resume),
+                        )
+                    }
+                } else {
+                    player.load_with_audio_range_from(&media.audio_url, None, None, None, Some(resume))
+                }
+            } else {
+                player.load_with_audio_range_from(&media.audio_url, None, None, None, Some(resume))
+            }
+        } else {
+            return;
+        };
+        let mut fallback_used = !self.player_video_mode;
+        if load_result.is_err() && self.player_video_mode {
+            playback_log::log(
+                "recovery.load_error_fallback_audio",
+                &format!(
+                    "track_id={} attempt={} position_ms={} error={:?}",
+                    rec.track_id,
+                    rec.attempt,
+                    (resume * 1000.0) as u64,
+                    load_result.as_ref().err().map(|e| playback_log::sanitize_text(&e.to_string()))
+                ),
+            );
+            if let Some(player) = &self.player {
+                let _ = player.stop();
+            }
+            self.player = None;
+            self.player_video_mode = false;
+            self.player_video_embedded = false;
+            match MpvPlayer::new() {
+                Ok(p) => {
+                    self.player = Some(p);
+                    self.apply_playback_processing();
+                    if let Some(player) = &self.player {
+                        load_result = player.load_with_audio_range_from(
+                            &media.audio_url,
+                            None,
+                            None,
+                            None,
+                            Some(resume),
+                        );
+                    }
+                    fallback_used = true;
+                }
+                Err(e) => {
+                    playback_log::log(
+                        "recovery.audio_fallback_init_failed",
+                        &format!(
+                            "track_id={} attempt={} error={}",
+                            rec.track_id,
+                            rec.attempt,
+                            playback_log::sanitize_text(&format!("{e:#}"))
+                        ),
+                    );
+                    self.advance_video_recovery(ui, "audio_fallback_init_failed");
+                    return;
+                }
+            }
+        }
+        let load_mode = if self.player_video_mode {
+            if video_url.is_some() {
+                if video_muxed { "video_muxed" } else { "video_adaptive" }
+            } else {
+                "audio_fallback"
+            }
+        } else {
+            "audio"
+        };
+        playback_log::log(
+            "recovery.reload",
+            &format!(
+                "track_id={} title={:?} attempt={} mode={} audio_host={} video_host={} resume_ms={} result={} error={:?} fallback_audio_only={}",
+                rec.track_id,
+                playback_log::sanitize_text(&rec.title),
+                rec.attempt,
+                load_mode,
+                playback_log::url_host(&media.audio_url),
+                video_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                (resume * 1000.0) as u64,
+                if load_result.is_ok() { "ok" } else { "err" },
+                load_result.as_ref().err().map(|e| playback_log::sanitize_text(&e.to_string())),
+                fallback_used || audio_only_fallback
+            ),
+        );
+        if let Err(_e) = load_result {
+            if let Some(player) = &self.player {
+                let _ = player.stop();
+            }
+            self.advance_video_recovery(ui, "reload_load_error");
+            return;
+        }
+        let now = Instant::now();
+        if let Some(player) = &self.player {
+            let _ = player.set_paused(false);
+        }
+        if fallback_used {
+            // Audio-only fallback: clear the stale video frame/caption surface but keep the
+            // same track, queue position and resumed playback position.
+            self.video_frame_live = false;
+            ui.set_video_frame(Image::default());
+            if !self.video_subtitle_line.is_empty() {
+                self.video_subtitle_line.clear();
+                ui.set_video_caption("".into());
+            }
+        }
+        self.fade_stage = playback_effects::FadeStage::None;
+        self.fade_in_started = None;
+        self.loaded_at = Some(now);
+        self.playback_started = true;
+        self.ended = false;
+        self.stalled_since = None;
+        self.pending_seek_secs = Some(resume);
+        self.seek_hold_until = now + Duration::from_millis(1400);
+        self.current_time = resume;
+        self.last_playing_pos = resume;
+        self.wave_clock.seek(resume, now);
+        if let Some(rec) = self.video_recovery.as_mut() {
+            rec.phase = VideoRecoveryPhase::Reloading;
+            rec.reloaded_at = Some(now);
+            rec.audio_only_fallback = fallback_used || audio_only_fallback;
+        }
+        self.playback_attempt.resolved_playing();
+        self.sync_video_surface(ui);
+        self.last_is_playing = true;
+        ui.set_is_playing(true);
+        ui.set_is_loading(false);
+    }
+
+    /// Drive the active recovery state machine from the 100 ms player poll.
+    fn tick_video_recovery(&mut self, ui: &AppWindow, ps: &aira_player::PlaybackState) {
+        let Some(rec) = self.video_recovery.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let playing = !ps.paused && !ps.idle && !ps.eof;
+        match rec.phase {
+            VideoRecoveryPhase::WaitingToResolve => {
+                if now >= rec.next_action_at {
+                    self.spawn_video_recovery_resolve(rec.attempt, rec.audio_only_fallback);
+                }
+            }
+            VideoRecoveryPhase::Resolving => {}
+            VideoRecoveryPhase::Reloading => {
+                let elapsed = rec
+                    .reloaded_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                if playing
+                    && rec.position_secs >= 1.0
+                    && ps.time + 2.5 < rec.position_secs
+                    && elapsed >= 1.0
+                {
+                    // `start=`/pending seek did not take effect: seek explicitly instead of
+                    // letting the track continue from zero.
+                    if let Some(player) = &self.player {
+                        let _ = player.seek_absolute(rec.position_secs);
+                    }
+                    self.pending_seek_secs = None;
+                    self.seek_hold_until = now + Duration::from_millis(1400);
+                    self.current_time = rec.position_secs;
+                    self.wave_clock.seek(rec.position_secs, now);
+                } else if playing
+                    && (ps.time + 2.5 >= rec.position_secs || rec.position_secs < 1.0)
+                {
+                    playback_log::log(
+                        "recovery.resumed",
+                        &format!(
+                            "track_id={} title={:?} attempt={} position_ms={} mpv_time_ms={} audio_only_fallback={}",
+                            rec.track_id,
+                            playback_log::sanitize_text(&rec.title),
+                            rec.attempt,
+                            (rec.position_secs * 1000.0) as u64,
+                            (ps.time.max(0.0) * 1000.0) as u64,
+                            rec.audio_only_fallback
+                        ),
+                    );
+                    self.video_recovery = None;
+                    self.playback_started = true;
+                    self.stalled_since = None;
+                    self.ended = false;
+                    self.last_playing_pos = ps.time.max(rec.position_secs - 0.5).max(0.0);
+                    self.playback_attempt.resolved_playing();
+                    self.last_is_playing = true;
+                    ui.set_is_playing(true);
+                    ui.set_is_loading(false);
+                } else if elapsed >= VIDEO_RECOVERY_LOAD_GRACE_SECS && !playing && ps.time <= 0.5
+                {
+                    playback_log::log(
+                        "recovery.reload_timeout",
+                        &format!(
+                            "track_id={} attempt={} position_ms={} elapsed_ms={}",
+                            rec.track_id,
+                            rec.attempt,
+                            (rec.position_secs * 1000.0) as u64,
+                            (elapsed * 1000.0) as u64
+                        ),
+                    );
+                    if let Some(player) = &self.player {
+                        let _ = player.stop();
+                    }
+                    self.advance_video_recovery(ui, "load_timeout");
+                }
+            }
+        }
+    }
+
     fn fail_playback(&mut self, ui: &AppWindow, message_key: &str) {
+        playback_log::log(
+            "playback.failed",
+            &format!(
+                "track_id={} title={:?} reason={} position_ms={} duration_ms={} video_mode={}",
+                self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                self.current_track.as_ref().map(|t| playback_log::sanitize_text(&t.title)).unwrap_or_default(),
+                message_key,
+                (self.current_time.max(0.0) * 1000.0) as u64,
+                (self.duration.max(0.0) * 1000.0) as u64,
+                self.player_video_mode
+            ),
+        );
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
@@ -13081,6 +13677,10 @@ impl AppState {
         self.loaded_at = None;
         self.playback_started = false;
         self.stream_retry_count = 0;
+        self.video_recovery = None;
+        self.current_stream_video_mode = false;
+        self.last_playing_pos = 0.0;
+        self.resolve_started_at = None;
         self.ended = false;
         self.last_is_playing = false;
         self.playback_attempt.failed(message_key);
@@ -13958,9 +14558,34 @@ impl AppState {
                 if seq != self.play_seq {
                     return;
                 }
+                let resolve_elapsed_ms = self
+                    .resolve_started_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.resolve_started_at = None;
+                self.video_recovery = None;
                 ui.set_is_loading(false);
                 match result {
                     Ok(media) => {
+                        playback_log::log(
+                            "resolve.done",
+                            &format!(
+                                "track_id={} title={:?} source={} style={} audio_itag={} audio_ext={} audio_host={} video_itag={:?} video_height={:?} video_host={} hls_host={} video_requested={} elapsed_ms={}",
+                                track.id,
+                                playback_log::sanitize_text(&track.title),
+                                media.source,
+                                if self.settings.playback.watch_video_instead_of_playing_audio { "video" } else { "audio" },
+                                media.audio_itag,
+                                media.audio_extension(),
+                                playback_log::url_host(&media.audio_url),
+                                media.video_itag,
+                                media.video_height,
+                                media.video_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                                media.hls_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                                media.is_video_track && self.settings.playback.watch_video_instead_of_playing_audio,
+                                resolve_elapsed_ms
+                            ),
+                        );
                         let want_video = self.settings.playback.watch_video_instead_of_playing_audio
                             && media.is_video_track
                             && (media.video_url.is_some() || media.hls_url.is_some());
@@ -13975,6 +14600,7 @@ impl AppState {
                             (None, false)
                         };
                         let want_video_window = video_url.is_some();
+                        self.current_stream_video_mode = want_video_window;
                         // A new stream invalidates the previous decoded frame/caption immediately,
                         // even when the same rendered player instance is reused for the next track.
                         if self.video_frame_live {
@@ -14073,6 +14699,28 @@ impl AppState {
                                 }
                             }
                         }
+                        let load_mode = if self.player_video_mode {
+                            if video_url.is_some() {
+                                if video_muxed { "video_muxed" } else { "video_adaptive" }
+                            } else {
+                                "audio_fallback"
+                            }
+                        } else {
+                            "audio"
+                        };
+                        playback_log::log(
+                            "mpv.load",
+                            &format!(
+                                "track_id={} title={:?} mode={} audio_host={} video_host={} result={} error={:?}",
+                                track.id,
+                                playback_log::sanitize_text(&track.title),
+                                load_mode,
+                                playback_log::url_host(&media.audio_url),
+                                video_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                                if load_result.is_ok() { "ok" } else { "err" },
+                                load_result.as_ref().err().map(|e| playback_log::sanitize_text(&e.to_string()))
+                            ),
+                        );
                         if let Err(e) = load_result {
                             if let Some(player) = &self.player {
                                 let _ = player.stop();
@@ -14106,6 +14754,7 @@ impl AppState {
                         self.on_play_recorded(ui);
                         self.loaded_at = Some(Instant::now());
                         self.playback_started = false;
+                        self.last_playing_pos = self.pending_seek_secs.unwrap_or(0.0).max(0.0);
                         self.stalled_since = None;
                         self.ended = false;
                         let had_playback_error = self.playback_attempt.error_key.is_some();
@@ -14125,6 +14774,16 @@ impl AppState {
                         }
                     }
                     Err(e) => {
+                        playback_log::log(
+                            "resolve.error",
+                            &format!(
+                                "track_id={} title={:?} elapsed_ms={} error={}",
+                                track.id,
+                                playback_log::sanitize_text(&track.title),
+                                resolve_elapsed_ms,
+                                playback_log::sanitize_text(&e)
+                            ),
+                        );
                         if let Some(player) = &self.player {
                             let _ = player.stop();
                         }
@@ -14133,6 +14792,69 @@ impl AppState {
                         self.player_video_embedded = false;
                         self.fail_playback(ui, "stream_resolve_failed");
                         eprintln!("[stream] {e}");
+                    }
+                }
+            }
+            UiEvent::StreamRecovered {
+                seq,
+                track_id,
+                attempt,
+                audio_only_fallback,
+                result,
+            } => {
+                if seq != self.play_seq {
+                    playback_log::log(
+                        "recovery.stale",
+                        &format!("track_id={track_id} attempt={attempt} reason=play_seq_changed"),
+                    );
+                    return;
+                }
+                let matches_recovery = self
+                    .video_recovery
+                    .as_ref()
+                    .map(|r| {
+                        r.track_id == track_id
+                            && r.attempt == attempt
+                            && r.phase == VideoRecoveryPhase::Resolving
+                    })
+                    .unwrap_or(false);
+                if !matches_recovery {
+                    playback_log::log(
+                        "recovery.stale",
+                        &format!("track_id={track_id} attempt={attempt} reason=no_matching_recovery"),
+                    );
+                    return;
+                }
+                match result {
+                    Ok(media) => {
+                        playback_log::log(
+                            "recovery.resolved",
+                            &format!(
+                                "track_id={} attempt={} source={} audio_itag={} audio_host={} video_itag={:?} video_host={} hls_host={} fallback_audio_only={}",
+                                track_id,
+                                attempt,
+                                media.source,
+                                media.audio_itag,
+                                playback_log::url_host(&media.audio_url),
+                                media.video_itag,
+                                media.video_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                                media.hls_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                                audio_only_fallback
+                            ),
+                        );
+                        self.apply_recovered_media(ui, &media, audio_only_fallback);
+                    }
+                    Err(e) => {
+                        playback_log::log(
+                            "recovery.resolve_error",
+                            &format!(
+                                "track_id={} attempt={} error={}",
+                                track_id,
+                                attempt,
+                                playback_log::sanitize_text(&e)
+                            ),
+                        );
+                        self.advance_video_recovery(ui, "resolve_error");
                     }
                 }
             }
@@ -15022,6 +15744,25 @@ impl AppState {
     fn toggle_play_pause(&mut self, ui: &AppWindow) {
         if let Some(player) = &self.player {
             let ps = player.state();
+            if self.video_recovery.is_some() {
+                // Explicit user pause/play during recovery cancels the automatic recovery so
+                // the user's intent wins; the track and position stay intact.
+                let pause = !ps.paused;
+                let _ = player.set_paused(pause);
+                playback_log::log(
+                    "recovery.cancelled_by_user",
+                    &format!(
+                        "track_id={} paused={} position_ms={}",
+                        self.video_recovery.as_ref().map(|r| r.track_id.as_str()).unwrap_or(""),
+                        pause,
+                        (self.current_time.max(0.0) * 1000.0) as u64
+                    ),
+                );
+                self.video_recovery = None;
+                self.last_is_playing = !pause;
+                ui.set_is_playing(!pause);
+                return;
+            }
             // `core-idle` is also true while mpv is paused, so a paused player
             // must still be toggled instead of being recreated.
             if !ps.eof && (!ps.idle || ps.paused) {
@@ -15360,6 +16101,11 @@ impl AppState {
         self.duration = 0.0;
         self.position_frac = 0.0;
         self.pending_seek_secs = None;
+        self.video_recovery = None;
+        self.current_stream_video_mode = false;
+        self.last_playing_pos = 0.0;
+        self.resolve_started_at = None;
+        playback_log::log("stop", "reason=media_session_stop");
         self.playback_attempt.reset();
         self.fade_stage = playback_effects::FadeStage::None;
         self.fade_in_started = None;
@@ -15696,6 +16442,12 @@ impl AppState {
         self.fade_stage = playback_effects::FadeStage::None;
         self.fade_in_started = None;
         self.stream_retry_count = 0;
+        self.video_recovery = None;
+        self.current_stream_video_mode = false;
+        self.last_playing_pos = 0.0;
+        self.resolve_started_at = None;
+        self.last_position_log_at = None;
+        self.last_player_state_log.clear();
         let queue_changed = self.queue.len() != queue.len()
             || self.queue.iter().zip(&queue).any(|(a, b)| a.id != b.id);
         let effective_access = match source.as_ref() {
@@ -15730,6 +16482,23 @@ impl AppState {
             self.shuffle_cursor = 0;
         }
         self.current_track = Some(track.clone());
+        playback_log::log(
+            "play",
+            &format!(
+                "track_id={} title={:?} artists={:?} duration_secs={:?} quality={} video_quality={} include_video={} direct_stream={} queue_index={}/{} access={:?}",
+                track.id,
+                playback_log::sanitize_text(&track.title),
+                playback_log::sanitize_text(&track.artists),
+                track.duration_secs,
+                self.audio_quality,
+                self.settings.playback.video_quality.as_str(),
+                self.settings.playback.watch_video_instead_of_playing_audio,
+                self.settings.network.direct_stream_enabled,
+                index,
+                self.queue.len(),
+                effective_access
+            ),
+        );
         self.play_seq += 1;
         self.playback_attempt.begin_resolve();
         let seq = self.play_seq;
@@ -15894,8 +16663,19 @@ impl AppState {
             .preloaded_streams
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&preload_key));
-        if let Some(media) = preloaded {
+            .and_then(|mut map| map.remove(&preload_key))
+            .filter(|(at, _)| at.elapsed() <= PRELOADED_STREAM_MAX_AGE);
+        if let Some((_, media)) = preloaded {
+            playback_log::log(
+                "preload.hit",
+                &format!(
+                    "track_id={} source={} audio_host={} video_host={}",
+                    media.video_id,
+                    media.source,
+                    playback_log::url_host(&media.audio_url),
+                    media.video_url.as_deref().map(playback_log::url_host).unwrap_or_default()
+                ),
+            );
             let _ = self.event_tx.send(UiEvent::StreamResolved {
                 seq,
                 track,
@@ -15944,7 +16724,11 @@ impl AppState {
                 let already = self
                     .preloaded_streams
                     .lock()
-                    .map(|m| m.contains_key(&key))
+                    .map(|m| {
+                        m.get(&key)
+                            .map(|(at, _)| at.elapsed() <= PRELOADED_STREAM_MAX_AGE)
+                            .unwrap_or(false)
+                    })
                     .unwrap_or(false);
                 if already {
                     continue;
@@ -15955,20 +16739,63 @@ impl AppState {
                 let pid = candidate.id.clone();
                 let pmap = self.preloaded_streams.clone();
                 self.runtime.spawn(async move {
-                    if let Ok(media) = pcatalog
+                    let started = Instant::now();
+                    playback_log::log(
+                        "prefetch.start",
+                        &format!("track_id={} include_video={}", pid, include_video),
+                    );
+                    match pcatalog
                         .resolve_media(&pid, &pquality, &pvideo_quality, include_video)
                         .await
                     {
-                        if let Ok(mut map) = pmap.lock() {
-                            if map.len() > 8 {
-                                map.clear();
+                        Ok(media) => {
+                            playback_log::log(
+                                "prefetch.done",
+                                &format!(
+                                    "track_id={} source={} audio_host={} video_host={} elapsed_ms={}",
+                                    pid,
+                                    media.source,
+                                    playback_log::url_host(&media.audio_url),
+                                    media.video_url.as_deref().map(playback_log::url_host).unwrap_or_default(),
+                                    started.elapsed().as_millis() as u64
+                                ),
+                            );
+                            if let Ok(mut map) = pmap.lock() {
+                                map.retain(|_, (at, _)| at.elapsed() <= PRELOADED_STREAM_MAX_AGE);
+                                if map.len() > 8 {
+                                    map.clear();
+                                }
+                                map.insert(key, (Instant::now(), media));
                             }
-                            map.insert(key, media);
+                        }
+                        Err(e) => {
+                            playback_log::log(
+                                "prefetch.error",
+                                &format!(
+                                    "track_id={} elapsed_ms={} error={}",
+                                    pid,
+                                    started.elapsed().as_millis() as u64,
+                                    playback_log::sanitize_text(&format!("{e:#}"))
+                                ),
+                            );
                         }
                     }
                 });
             }
         }
+        self.resolve_started_at = Some(Instant::now());
+        playback_log::log(
+            "resolve.start",
+            &format!(
+                "track_id={} title={:?} quality={} video_quality={} include_video={} direct_stream={}",
+                track_id,
+                playback_log::sanitize_text(&track.title),
+                quality,
+                video_quality,
+                include_video,
+                self.settings.network.direct_stream_enabled
+            ),
+        );
         self.runtime.spawn(async move {
             let result = catalog
                 .resolve_media(&track_id, &quality, &video_quality, include_video)
@@ -17060,7 +17887,7 @@ impl AppState {
     }
 
     fn poll_player(&mut self, ui: &AppWindow) {
-        let Some(player) = &self.player else {
+        let Some(ps) = self.player.as_ref().map(|p| p.state()) else {
             if self.last_is_playing {
                 self.last_is_playing = false;
                 ui.set_is_playing(false);
@@ -17077,7 +17904,6 @@ impl AppState {
             }
             return;
         };
-        let ps = player.state();
         if std::env::var_os("AIRA_PLAYER_DEBUG").is_some() {
             eprintln!(
                 "[player] time={:.2} dur={:.2} paused={} idle={} eof={} vol={:.1}",
@@ -17088,9 +17914,31 @@ impl AppState {
             self.duration = ps.duration;
         }
         let playing = !ps.paused && !ps.idle && !ps.eof;
-        if playing != self.last_is_playing {
-            self.last_is_playing = playing;
-            ui.set_is_playing(playing);
+        let recovery_active = self.video_recovery.is_some();
+        // While recovering mid-track keep the UI in the playing state instead of flipping to
+        // paused/loading between the interruption and the resumed playback.
+        let ui_playing = playing || (recovery_active && !ps.paused && !self.ended);
+        if ui_playing != self.last_is_playing {
+            self.last_is_playing = ui_playing;
+            ui.set_is_playing(ui_playing);
+        }
+        let state_key = format!(
+            "playing={} paused={} idle={} eof={} recovering={}",
+            playing, ps.paused, ps.idle, ps.eof, recovery_active
+        );
+        if state_key != self.last_player_state_log {
+            self.last_player_state_log = state_key.clone();
+            playback_log::log(
+                "mpv.state",
+                &format!(
+                    "track_id={} {} time_ms={} duration_ms={} video_mode={}",
+                    self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                    state_key,
+                    (ps.time.max(0.0) * 1000.0) as u64,
+                    (ps.duration.max(0.0) * 1000.0) as u64,
+                    self.player_video_mode
+                ),
+            );
         }
         if playing {
             self.ended = false;
@@ -17103,7 +17951,9 @@ impl AppState {
         if let Some(target) = self.pending_seek_secs {
             let ready = self.loaded_at.map(|t| t.elapsed() >= Duration::from_millis(120)).unwrap_or(false);
             if ready && ps.duration > 0.5 {
-                let _ = player.seek_absolute(target);
+                if let Some(player) = &self.player {
+                    let _ = player.seek_absolute(target);
+                }
                 self.pending_seek_secs = None;
                 self.seek_hold_until = Instant::now() + Duration::from_millis(1400);
                 time = target;
@@ -17111,13 +17961,49 @@ impl AppState {
                 time = self.current_time;
             }
         }
+        // Hold the resume position in the UI while a recovery reload is still starting.
+        if let Some(rec) = &self.video_recovery {
+            if !playing && rec.phase != VideoRecoveryPhase::Resolving && rec.phase != VideoRecoveryPhase::WaitingToResolve {
+                time = rec.position_secs;
+            } else if !playing && self.pending_seek_secs.is_some() {
+                time = rec.position_secs;
+            }
+        }
+        let recovery_reloading_early = self
+            .video_recovery
+            .as_ref()
+            .map(|r| r.phase == VideoRecoveryPhase::Reloading && ps.time + 2.5 < r.position_secs)
+            .unwrap_or(false);
+        if playing && !ps.eof && !recovery_reloading_early {
+            self.last_playing_pos = time;
+        }
         self.current_time = time;
+        if playing {
+            let should_log = self
+                .last_position_log_at
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+            if should_log {
+                self.last_position_log_at = Some(Instant::now());
+                playback_log::log(
+                    "mpv.position",
+                    &format!(
+                        "track_id={} position_ms={} duration_ms={} video_mode={} recovering={}",
+                        self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                        (time.max(0.0) * 1000.0) as u64,
+                        (self.duration.max(0.0) * 1000.0) as u64,
+                        self.player_video_mode,
+                        recovery_active
+                    ),
+                );
+            }
+        }
         // Wave progress clock: mpv time is authoritative; between these 100 ms polls the clock
         // interpolates using the effective playback rate (manual speed + active remix presets).
         let wave_now = Instant::now();
         self.wave_clock.sync(
             time,
-            playing,
+            ui_playing,
             playback_effects::effective_speed(&self.settings.playback),
             self.duration,
             wave_now,
@@ -17149,26 +18035,30 @@ impl AppState {
             let stage = playback_effects::fade_stage(time, dur, xf_ms, fade_in);
             if stage != self.fade_stage {
                 self.fade_stage = stage;
+                if let Some(player) = self.player.as_ref() {
+                    apply_player_audio(
+                        player,
+                        &self.settings,
+                        self.volume,
+                        self.muted,
+                        stage,
+                        &mut self.last_filter_signature,
+                    );
+                }
+            }
+        } else if self.fade_stage != playback_effects::FadeStage::None || self.fade_in_started.is_some() {
+            self.fade_stage = playback_effects::FadeStage::None;
+            self.fade_in_started = None;
+            if let Some(player) = self.player.as_ref() {
                 apply_player_audio(
                     player,
                     &self.settings,
                     self.volume,
                     self.muted,
-                    stage,
+                    playback_effects::FadeStage::None,
                     &mut self.last_filter_signature,
                 );
             }
-        } else if self.fade_stage != playback_effects::FadeStage::None || self.fade_in_started.is_some() {
-            self.fade_stage = playback_effects::FadeStage::None;
-            self.fade_in_started = None;
-            apply_player_audio(
-                player,
-                &self.settings,
-                self.volume,
-                self.muted,
-                playback_effects::FadeStage::None,
-                &mut self.last_filter_signature,
-            );
         }
         let frac = if dur > 0.5 {
             (time / dur).clamp(0.0, 1.0) as f32
@@ -17235,6 +18125,49 @@ impl AppState {
             .loaded_at
             .map(|t| t.elapsed().as_secs_f64())
             .unwrap_or(0.0);
+        // Mid-track recovery owns the player state until it resumes or exhausts attempts.
+        if self.video_recovery.is_some() {
+            self.tick_video_recovery(ui, &ps);
+            return;
+        }
+        let video_playback = self.player_video_mode || self.current_stream_video_mode;
+        if !self.ended && ps.eof {
+            if let Some(pos) = video_playback_ended_prematurely(
+                video_playback,
+                self.playback_started,
+                ps.paused,
+                ps.eof,
+                self.last_playing_pos,
+                time,
+                self.duration,
+            ) {
+                playback_log::log(
+                    "mpv.eof",
+                    &format!(
+                        "track_id={} position_ms={} duration_ms={} mpv_time_ms={} classification=premature resuming_at_ms={}",
+                        self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                        (self.last_playing_pos.max(0.0) * 1000.0) as u64,
+                        (self.duration.max(0.0) * 1000.0) as u64,
+                        (time.max(0.0) * 1000.0) as u64,
+                        (pos * 1000.0) as u64
+                    ),
+                );
+                self.begin_video_recovery(ui, pos, "premature_eof");
+                self.tick_video_recovery(ui, &ps);
+                return;
+            }
+            if video_playback {
+                playback_log::log(
+                    "mpv.eof",
+                    &format!(
+                        "track_id={} position_ms={} duration_ms={} classification=true_end",
+                        self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                        (time.max(0.0) * 1000.0) as u64,
+                        (self.duration.max(0.0) * 1000.0) as u64
+                    ),
+                );
+            }
+        }
         if !self.ended
             && should_retry_initial_load_stall(
                 self.playback_started,
@@ -17244,6 +18177,15 @@ impl AppState {
                 ps.paused,
             )
         {
+            playback_log::log(
+                "mpv.load_stall",
+                &format!(
+                    "track_id={} elapsed_ms={} attempt={}",
+                    self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                    (load_elapsed * 1000.0) as u64,
+                    self.stream_retry_count + 1
+                ),
+            );
             if self.stream_retry_count < 2 {
                 self.stream_retry_count += 1;
                 let retry = self.stream_retry_count;
@@ -17267,18 +18209,43 @@ impl AppState {
         let loaded_long_enough = load_elapsed >= 1.5;
         let dur = self.duration;
         let near_end = dur <= 0.5 || time >= dur - 2.0;
+        // mpv error state sometimes goes idle without eof-reached and resets time-pos to 0;
+        // remember the last real position so a video track can still resume mid-track.
+        let lost_position_idle = video_playback
+            && self.playback_started
+            && !self.ended
+            && dur > PREMATURE_EOF_MIN_REMAINING_SECS
+            && time <= 0.5
+            && self.last_playing_pos >= 0.5
+            && dur - self.last_playing_pos >= PREMATURE_EOF_MIN_REMAINING_SECS;
         let stalled_mid_stream = !self.ended
             && loaded_long_enough
             && ps.idle
             && !ps.paused
             && !ps.eof
             && dur > 0.5
-            && time > 0.5
-            && !near_end;
+            && ((time > 0.5 && !near_end) || lost_position_idle);
         if stalled_mid_stream {
             let since = *self.stalled_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_millis(1200) {
                 self.stalled_since = None;
+                if video_playback {
+                    let resume_pos = if time > 0.5 { time } else { self.last_playing_pos };
+                    playback_log::log(
+                        "mpv.stalled",
+                        &format!(
+                            "track_id={} classification=mid_stream_interruption mpv_time_ms={} last_position_ms={} duration_ms={} resuming_at_ms={}",
+                            self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                            (time.max(0.0) * 1000.0) as u64,
+                            (self.last_playing_pos.max(0.0) * 1000.0) as u64,
+                            (dur.max(0.0) * 1000.0) as u64,
+                            (resume_pos.max(0.0) * 1000.0) as u64
+                        ),
+                    );
+                    self.begin_video_recovery(ui, resume_pos, "stalled_mid_stream");
+                    self.tick_video_recovery(ui, &ps);
+                    return;
+                }
                 if self.stream_retry_count < 2 {
                     self.stream_retry_count += 1;
                     let retry = self.stream_retry_count;
@@ -17326,7 +18293,9 @@ impl AppState {
                 self.settings.playback.sleep_timer_deadline_epoch = None;
                 self.settings.playback.sleep_timer_end_of_track = false;
                 let _ = self.settings.save(&self.store);
-                let _ = player.set_paused(true);
+                if let Some(player) = &self.player {
+                    let _ = player.set_paused(true);
+                }
                 self.fade_stage = playback_effects::FadeStage::None;
                 self.fade_in_started = None;
                 self.last_is_playing = false;
@@ -18708,6 +19677,76 @@ mod tests {
         // Paused idle or not enough elapsed time is not a load stall.
         assert!(!should_retry_initial_load_stall(false, 8.5, true, 0.0, true));
         assert!(!should_retry_initial_load_stall(false, 7.9, true, 0.0, false));
+    }
+
+    #[test]
+    fn premature_video_eof_is_detected_far_from_known_end() {
+        // Video track interrupted at 42s of a 180s track: resume from 42s.
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 42.0, 42.0, 180.0),
+            Some(42.0)
+        );
+        // Network/load error resets mpv time-pos to 0 and goes idle: resume from last playing pos.
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 42.0, 0.0, 180.0),
+            Some(42.0)
+        );
+        // Real track end (EOF at/near duration) is not premature.
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 180.0, 180.0, 180.0),
+            None
+        );
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 178.5, 178.5, 180.0),
+            None
+        );
+        // Last 3 seconds are allowed to finish normally.
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 177.2, 177.2, 180.0),
+            None
+        );
+        // Audio-only playback, paused player, never-started playback and unknown duration keep
+        // the existing behaviour (no premature recovery).
+        assert_eq!(
+            video_playback_ended_prematurely(false, true, false, true, 42.0, 0.0, 180.0),
+            None
+        );
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, true, true, 42.0, 0.0, 180.0),
+            None
+        );
+        assert_eq!(
+            video_playback_ended_prematurely(true, false, false, true, 42.0, 0.0, 180.0),
+            None
+        );
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 42.0, 0.0, 0.0),
+            None
+        );
+        // Not idle/eof yet: nothing to recover.
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, false, 42.0, 42.0, 180.0),
+            None
+        );
+        // Degenerate position at the very start is ignored.
+        assert_eq!(
+            video_playback_ended_prematurely(true, true, false, true, 0.2, 0.0, 180.0),
+            None
+        );
+    }
+
+    #[test]
+    fn video_recovery_backoff_is_bounded_and_falls_back_to_audio() {
+        assert_eq!(video_recovery_backoff_ms(0), 250);
+        assert_eq!(video_recovery_backoff_ms(1), 800);
+        assert_eq!(video_recovery_backoff_ms(2), 2_000);
+        assert_eq!(VIDEO_RECOVERY_MAX_ATTEMPTS, 3);
+        assert!(VIDEO_RECOVERY_MAX_ATTEMPTS <= 5, "retries must stay bounded");
+        // First attempt keeps video; later attempts use audio-only fallback.
+        assert!(video_recovery_include_video(0, true));
+        assert!(!video_recovery_include_video(1, true));
+        assert!(!video_recovery_include_video(2, true));
+        assert!(!video_recovery_include_video(0, false));
     }
 
     #[test]

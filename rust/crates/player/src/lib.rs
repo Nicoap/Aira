@@ -35,6 +35,18 @@ const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
 const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 const MAX_VIDEO_FRAME_DIM: u32 = 1280;
 
+/// ffmpeg/libavformat HTTP keep-alive/reconnect options passed through mpv's
+/// `stream-lavf-o`. Transient connection resets, EOF before the expected size and
+/// retryable HTTP statuses are retried internally instead of surfacing as an abrupt
+/// mid-playback stop. `reconnect_at_eof` is intentionally NOT set: it would fight the
+/// normal end-of-file handling for finite tracks. Unknown options are ignored by
+/// ffmpeg/mpv, so this is safe on older builds.
+const LAVF_RECONNECT_OPTIONS: &str =
+    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,reconnect_on_network_error=1,reconnect_on_http_error=403,408,429,500,502,503,504";
+
+/// Lower than mpv's 60s default so dead connections fail over to the recovery path promptly.
+const NETWORK_TIMEOUT_SECS: &str = "15";
+
 #[repr(C)]
 struct MpvRenderParam {
     kind: c_int,
@@ -381,26 +393,37 @@ impl MpvPlayer {
         audio_url: Option<&str>,
         audio_range_end: Option<u64>,
     ) -> Result<()> {
-        let external_audio = audio_url.filter(|a| !a.is_empty() && *a != video_url);
-        let range_end = match (video_range_end, audio_range_end) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let mut options: Vec<String> = Vec::new();
-        if let Some(end) = range_end {
-            options.push(format!("http-header-fields=Range: bytes=0-{end}"));
+        self.load_with_audio_range_from(
+            video_url,
+            video_range_end,
+            audio_url,
+            audio_range_end,
+            None,
+        )
+    }
+
+    /// Like [`MpvPlayer::load_with_audio_range`], optionally starting playback at `start_secs`.
+    /// Used by mid-track recovery so a reloaded stream resumes at the last known position
+    /// instead of flashing/restarting from zero. The `Range` header and external audio file
+    /// are preserved unchanged.
+    pub fn load_with_audio_range_from(
+        &self,
+        video_url: &str,
+        video_range_end: Option<u64>,
+        audio_url: Option<&str>,
+        audio_range_end: Option<u64>,
+        start_secs: Option<f64>,
+    ) -> Result<()> {
+        match loadfile_option_string(
+            video_url,
+            video_range_end,
+            audio_url,
+            audio_range_end,
+            start_secs,
+        ) {
+            Some(joined) => self.command(&["loadfile", video_url, "replace", "-1", &joined]),
+            None => self.load(video_url),
         }
-        if let Some(audio) = external_audio {
-            let escaped = audio.replace('\\', "\\\\").replace(',', "\\,");
-            options.push(format!("audio-file={escaped}"));
-        }
-        if options.is_empty() {
-            return self.load(video_url);
-        }
-        let joined = options.join(",");
-        self.command(&["loadfile", video_url, "replace", "-1", &joined])
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -603,6 +626,39 @@ impl Drop for MpvPlayer {
     }
 }
 
+/// Build the per-file `loadfile` option string (range header, external audio, start offset).
+fn loadfile_option_string(
+    video_url: &str,
+    video_range_end: Option<u64>,
+    audio_url: Option<&str>,
+    audio_range_end: Option<u64>,
+    start_secs: Option<f64>,
+) -> Option<String> {
+    let external_audio = audio_url.filter(|a| !a.is_empty() && *a != video_url);
+    let range_end = match (video_range_end, audio_range_end) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let mut options: Vec<String> = Vec::new();
+    if let Some(end) = range_end {
+        options.push(format!("http-header-fields=Range: bytes=0-{end}"));
+    }
+    if let Some(audio) = external_audio {
+        let escaped = audio.replace('\\', "\\\\").replace(',', "\\,");
+        options.push(format!("audio-file={escaped}"));
+    }
+    if let Some(start) = start_secs.filter(|s| s.is_finite() && *s >= 0.0) {
+        options.push(format!("start={start:.3}"));
+    }
+    if options.is_empty() {
+        None
+    } else {
+        Some(options.join(","))
+    }
+}
+
 /// libmpv options for one player instance. Split out so option wiring (wid/audio-only/video
 /// OSD) can be unit-tested without loading the DLL.
 fn player_options(
@@ -627,6 +683,8 @@ fn player_options(
         ("demuxer-max-back-bytes", "8MiB"),
         ("audio-client-name", "Aira"),
         ("hwdec", "no"),
+        ("stream-lavf-o", LAVF_RECONNECT_OPTIONS),
+        ("network-timeout", NETWORK_TIMEOUT_SECS),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -697,6 +755,8 @@ fn player_options_rendered(log_path: Option<String>) -> Vec<(String, String)> {
         ("demuxer-max-back-bytes", "8MiB"),
         ("audio-client-name", "Aira"),
         ("hwdec", "no"),
+        ("stream-lavf-o", LAVF_RECONNECT_OPTIONS),
+        ("network-timeout", NETWORK_TIMEOUT_SECS),
         ("vo", "libmpv"),
         ("vid", "auto"),
         ("sws-fast", "yes"),
@@ -822,5 +882,58 @@ mod tests {
         assert_eq!(scaled_frame_size(1000, 500, 1280), (1000, 500));
         assert_eq!(scaled_frame_size(0, 500, 1280), (0, 0));
         assert_eq!(scaled_frame_size(500, 500, 0), (0, 0));
+    }
+
+    #[test]
+    fn streaming_options_enable_http_reconnect_for_audio_and_video_players() {
+        let audio = player_options(false, None, None);
+        assert_eq!(option(&audio, "stream-lavf-o"), Some(LAVF_RECONNECT_OPTIONS));
+        assert_eq!(option(&audio, "network-timeout"), Some(NETWORK_TIMEOUT_SECS));
+        let video = player_options(true, None, None);
+        assert_eq!(option(&video, "stream-lavf-o"), Some(LAVF_RECONNECT_OPTIONS));
+        let rendered = player_options_rendered(None);
+        assert_eq!(option(&rendered, "stream-lavf-o"), Some(LAVF_RECONNECT_OPTIONS));
+        assert_eq!(
+            option(&rendered, "network-timeout"),
+            Some(NETWORK_TIMEOUT_SECS)
+        );
+        assert!(LAVF_RECONNECT_OPTIONS.contains("reconnect=1"));
+        assert!(LAVF_RECONNECT_OPTIONS.contains("reconnect_streamed=1"));
+        assert!(
+            !LAVF_RECONNECT_OPTIONS.contains("reconnect_at_eof"),
+            "reconnect_at_eof would replay completed finite tracks"
+        );
+    }
+
+    #[test]
+    fn loadfile_options_keep_range_audio_and_add_resume_start() {
+        let opts = loadfile_option_string(
+            "https://x/video",
+            Some(1000),
+            Some("https://x/audio?a=1,b=2"),
+            None,
+            Some(42.5),
+        )
+        .expect("options present");
+        assert!(opts.contains("http-header-fields=Range: bytes=0-1000"), "{opts}");
+        assert!(opts.contains("audio-file=https://x/audio?a=1\\,b=2"), "{opts}");
+        assert!(opts.contains("start=42.500"), "{opts}");
+
+        let resume_only =
+            loadfile_option_string("https://x/audio", None, None, None, Some(12.0)).unwrap();
+        assert_eq!(resume_only, "start=12.000");
+
+        assert_eq!(
+            loadfile_option_string("https://x/audio", None, Some("https://x/audio"), None, None),
+            None
+        );
+        assert_eq!(
+            loadfile_option_string("https://x/audio", None, None, None, Some(f64::NAN)),
+            None
+        );
+        assert_eq!(
+            loadfile_option_string("https://x/audio", None, None, None, Some(-1.0)),
+            None
+        );
     }
 }
