@@ -9266,40 +9266,47 @@ export component AppWindow inherits Window {
                             content-height: root.pinned-items.length * 64px;
                             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                             vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
-                            for item[idx] in root.pinned-items : Rectangle {
-                                width: 100%; height: 64px;
-                                background: pin-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
-                                border-radius: 8px;
-                                Rectangle {
-                                    x: (parent.width - 38px) / 2; y: 4px;
-                                    width: 38px; height: 38px;
-                                    border-radius: item.kind == "album" ? 6px : 19px;
-                                    clip: true;
-                                    background: Theme.surface-variant;
-                                    Icon { name: item.kind == "album" ? "library" : "queue"; icon-size: 18px; tint: Theme.on-surface-variant; x: 10px; y: 10px; }
-                                    Image { source: item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
-                                }
-                                Text {
-                                    x: 5px; y: 45px;
-                                    width: parent.width - 10px; height: 14px;
-                                    text: item.title;
-                                    color: Theme.on-surface;
-                                    font-family: "Poppins";
-                                    font-size: 10px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    wrap: no-wrap;
-                                }
-                                pin-ta := TouchArea { clicked => { root.open-pinned(idx); } }
-                                if pin-ta.has-hover : Rectangle {
-                                    x: parent.width - 17px; y: 2px;
-                                    width: 15px; height: 15px;
+                            Rectangle {
+                                x: 0; y: 0;
+                                width: parent.width;
+                                height: root.pinned-items.length * 64px;
+                                background: transparent;
+                                for item[idx] in root.pinned-items : Rectangle {
+                                    x: 0; y: idx * 64px;
+                                    width: parent.width; height: 64px;
+                                    background: pin-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
                                     border-radius: 8px;
-                                    background: Theme.surface-container-highest;
-                                    Icon { name: "close"; icon-size: 9px; tint: Theme.on-surface; x: 3px; y: 3px; }
-                                    pin-unpin-ta := TouchArea { clicked => { root.unpin-item(idx); } }
+                                    Rectangle {
+                                        x: (parent.width - 38px) / 2; y: 4px;
+                                        width: 38px; height: 38px;
+                                        border-radius: item.kind == "album" ? 6px : 19px;
+                                        clip: true;
+                                        background: Theme.surface-variant;
+                                        Icon { name: item.kind == "album" ? "library" : "queue"; icon-size: 18px; tint: Theme.on-surface-variant; x: 10px; y: 10px; }
+                                        Image { source: item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                                    }
+                                    Text {
+                                        x: 5px; y: 45px;
+                                        width: parent.width - 10px; height: 14px;
+                                        text: item.title;
+                                        color: Theme.on-surface;
+                                        font-family: "Poppins";
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        wrap: no-wrap;
+                                    }
+                                    pin-ta := TouchArea { clicked => { root.open-pinned(idx); } }
+                                    if pin-ta.has-hover : Rectangle {
+                                        x: parent.width - 17px; y: 2px;
+                                        width: 15px; height: 15px;
+                                        border-radius: 8px;
+                                        background: Theme.surface-container-highest;
+                                        Icon { name: "close"; icon-size: 9px; tint: Theme.on-surface; x: 3px; y: 3px; }
+                                        pin-unpin-ta := TouchArea { clicked => { root.unpin-item(idx); } }
+                                    }
                                 }
                             }
                         }
