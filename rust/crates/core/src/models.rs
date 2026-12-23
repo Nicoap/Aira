@@ -200,6 +200,43 @@ impl RemoteAction {
     }
 }
 
+/// Mapping of a local playlist to a YouTube Music playlist owned by the
+/// signed-in account, plus the last title/description acknowledged remotely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPlaylistRemoteLink {
+    pub local_playlist_id: i64,
+    pub remote_playlist_id: String,
+    pub synced_name: String,
+    pub synced_description: String,
+}
+
+/// Durable playlist synchronization task (`playlist_sync_outbox`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistSyncTask {
+    pub local_playlist_id: i64,
+    /// `create` (no remote id yet), `sync` (linked) or `delete` (remote delete).
+    pub kind: String,
+    pub remote_playlist_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub track_ids: Vec<String>,
+    pub revision: i64,
+    pub created_at: i64,
+    pub attempts: i64,
+    pub next_attempt_at: i64,
+    pub last_error: Option<String>,
+}
+
+/// Sync state shown on the local playlist detail page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalPlaylistSyncState {
+    pub remote_playlist_id: Option<String>,
+    pub pending: bool,
+    pub pending_kind: Option<String>,
+    pub last_error: Option<String>,
+    pub attempts: i64,
+}
+
 /// Durable local -> remote write waiting to be acknowledged by YouTube Music.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteOutboxEntry {

@@ -1874,6 +1874,247 @@ impl Catalog {
         .await
     }
 
+    async fn send_music_web_json(
+        &self,
+        url: &str,
+        cookie: &str,
+        scope: &SessionScope,
+        body: &serde_json::Value,
+        label: &str,
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .music_web_request(url, cookie, scope, body)?
+            .send()
+            .await
+            .map_err(|e| anyhow!("YouTube Music {label} request failed: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        if let Some(value) = &parsed {
+            if let Some(message) = ratings::parse_error_message(value) {
+                return Err(anyhow!(
+                    "YouTube Music refused the {label} (HTTP {status}): {message}"
+                ));
+            }
+        }
+        if !status.is_success() {
+            let preview: String = text.chars().take(180).collect();
+            return Err(anyhow!(
+                "YouTube Music {label} request returned HTTP {status}: {preview}"
+            ));
+        }
+        parsed.ok_or_else(|| anyhow!("YouTube Music {label} response was not JSON"))
+    }
+
+    /// Create a private playlist owned by the signed-in YouTube Music account.
+    /// Returns the canonical remote playlist id (`VL` prefix stripped).
+    pub async fn create_remote_playlist(
+        &self,
+        title: &str,
+        description: Option<&str>,
+    ) -> Result<String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(anyhow!("Cannot create a YouTube playlist without a title"));
+        }
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to save playlists")
+            .await?;
+        let body = crate::ytmusic_playlists::build_create_playlist_body(
+            &self.hl,
+            &self.gl,
+            &scope,
+            title,
+            description,
+        );
+        let value = self
+            .send_music_web_json(
+                &crate::ytmusic_playlists::create_playlist_url(),
+                &cookie,
+                &scope,
+                &body,
+                "playlist create",
+            )
+            .await?;
+        crate::ytmusic_playlists::parse_created_playlist_id(&value)
+            .ok_or_else(|| anyhow!("YouTube Music playlist create response had no playlistId"))
+    }
+
+    /// Apply `browse/edit_playlist` actions (rename, description, add/remove/move).
+    pub async fn edit_remote_playlist(
+        &self,
+        playlist_id: &str,
+        actions: &[crate::ytmusic_playlists::PlaylistEditAction],
+    ) -> Result<()> {
+        let playlist_id = ratings::normalize_playlist_id(playlist_id);
+        if playlist_id.is_empty() {
+            return Err(anyhow!("Cannot edit an empty playlist id"));
+        }
+        if actions.is_empty() {
+            return Ok(());
+        }
+        crate::ytmusic_playlists::validate_set_video_ids(actions)
+            .map_err(|e| anyhow!("YouTube Music playlist edit: {e}"))?;
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to edit playlists")
+            .await?;
+        let body = crate::ytmusic_playlists::build_edit_playlist_body(
+            &self.hl,
+            &self.gl,
+            &scope,
+            &playlist_id,
+            actions,
+        );
+        self.send_music_web_json(
+            &crate::ytmusic_playlists::edit_playlist_url(),
+            &cookie,
+            &scope,
+            &body,
+            "playlist edit",
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a playlist owned by the signed-in account (`playlist/delete`).
+    /// A playlist that is already gone (HTTP 404) counts as deleted.
+    pub async fn delete_remote_playlist(&self, playlist_id: &str) -> Result<()> {
+        let playlist_id = ratings::normalize_playlist_id(playlist_id);
+        if playlist_id.is_empty() {
+            return Err(anyhow!("Cannot delete an empty playlist id"));
+        }
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to delete playlists")
+            .await?;
+        let body = crate::ytmusic_playlists::build_delete_playlist_body(
+            &self.hl,
+            &self.gl,
+            &scope,
+            &playlist_id,
+        );
+        match self
+            .send_music_web_json(
+                &crate::ytmusic_playlists::delete_playlist_url(),
+                &cookie,
+                &scope,
+                &body,
+                "playlist delete",
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if format!("{e:#}").contains("HTTP 404") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read the complete remote track order (video ids + `setVideoId`s) of a
+    /// playlist owned by the signed-in account, following continuations.
+    pub async fn remote_playlist_tracks(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<crate::ytmusic_playlists::RemotePlaylistTrack>> {
+        use crate::ytmusic_playlists as yp;
+        let playlist_id = ratings::normalize_playlist_id(playlist_id);
+        if playlist_id.is_empty() {
+            return Err(anyhow!("Cannot read an empty playlist id"));
+        }
+        let (cookie, scope) = self
+            .ensure_write_scope("Sign in to YouTube Music to read your playlist")
+            .await?;
+        let url = yp::browse_playlist_url();
+        let mut tracks = Vec::new();
+        let mut continuation: Option<String> = None;
+        for page in 0..yp::REMOTE_PLAYLIST_MAX_PAGES {
+            let body = match continuation.as_deref() {
+                Some(token) => yp::build_browse_playlist_continuation_body(
+                    &self.hl, &self.gl, &scope, token,
+                ),
+                None => yp::build_browse_playlist_body(&self.hl, &self.gl, &scope, &playlist_id),
+            };
+            let value = self
+                .send_music_web_json(&url, &cookie, &scope, &body, "playlist browse")
+                .await?;
+            let (page_tracks, next) = yp::parse_remote_playlist_tracks_page(&value);
+            tracks.extend(page_tracks);
+            if page + 1 >= yp::REMOTE_PLAYLIST_MAX_PAGES {
+                if next.is_some() {
+                    return Err(anyhow!(
+                        "YouTube Music playlist {playlist_id} exceeded {} pages",
+                        yp::REMOTE_PLAYLIST_MAX_PAGES
+                    ));
+                }
+                break;
+            }
+            match next {
+                Some(token) if !token.is_empty() => continuation = Some(token),
+                _ => break,
+            }
+        }
+        Ok(tracks)
+    }
+
+    /// Synchronize an existing remote playlist to the desired local state:
+    /// optional rename/description, add/remove phase, then move phase.
+    /// Idempotent: a remote playlist already matching the desired tracks,
+    /// title and description produces no write request.
+    pub async fn sync_remote_playlist(
+        &self,
+        playlist_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        desired_video_ids: &[String],
+    ) -> Result<crate::ytmusic_playlists::RemotePlaylistSyncReport> {
+        use crate::ytmusic_playlists as yp;
+        let playlist_id = ratings::normalize_playlist_id(playlist_id);
+        if playlist_id.is_empty() {
+            return Err(anyhow!("Cannot sync an empty playlist id"));
+        }
+        let desired = yp::normalize_desired_video_ids(desired_video_ids);
+        let mut report = yp::RemotePlaylistSyncReport::default();
+        let remote = self.remote_playlist_tracks(&playlist_id).await?;
+        let mut actions: Vec<yp::PlaylistEditAction> = Vec::new();
+        if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            actions.push(yp::PlaylistEditAction::SetTitle(title.to_string()));
+            report.title_updated = true;
+        }
+        if let Some(description) = description {
+            actions.push(yp::PlaylistEditAction::SetDescription(
+                description.to_string(),
+            ));
+            report.description_updated = true;
+        }
+        let membership = yp::plan_add_remove(&remote, &desired);
+        yp::validate_set_video_ids(&membership)
+            .map_err(|e| anyhow!("YouTube Music playlist sync: {e}"))?;
+        for action in &membership {
+            match action {
+                yp::PlaylistEditAction::AddVideo { .. } => report.added += 1,
+                yp::PlaylistEditAction::RemoveVideo { .. } => report.removed += 1,
+                _ => {}
+            }
+        }
+        let membership_changed = !membership.is_empty();
+        actions.extend(membership);
+        if !actions.is_empty() {
+            self.edit_remote_playlist(&playlist_id, &actions).await?;
+        }
+        let remote_after = if membership_changed {
+            self.remote_playlist_tracks(&playlist_id).await?
+        } else {
+            remote
+        };
+        let moves = yp::plan_moves(&remote_after, &desired)
+            .map_err(|e| anyhow!("YouTube Music playlist sync: {e}"))?;
+        yp::validate_set_video_ids(&moves)
+            .map_err(|e| anyhow!("YouTube Music playlist sync: {e}"))?;
+        report.moved = moves.len();
+        if !moves.is_empty() {
+            self.edit_remote_playlist(&playlist_id, &moves).await?;
+        }
+        Ok(report)
+    }
+
     /// Read the signed-in account's current rating for a video through `/next`.
     pub async fn rating_status(&self, video_id: &str) -> Result<LikeStatus> {
         let video_id = video_id.trim();

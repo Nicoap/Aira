@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::{
     offline_retry_backoff_secs, outbox_backoff_secs, Card, CardKind, DownloadRecord,
-    FollowedArtist, GoogleAccount, LikeStatus, LocalPlaylistSummary, OfflinePlaylistProgress,
-    OfflinePlaylistTrack, RemoteAction, RemoteOutboxEntry, RemoteTargetKind, TopAlbum, TopArtist,
-    Track,
+    FollowedArtist, GoogleAccount, LikeStatus, LocalPlaylistRemoteLink, LocalPlaylistSummary,
+    LocalPlaylistSyncState, OfflinePlaylistProgress, OfflinePlaylistTrack, PlaylistSyncTask,
+    RemoteAction, RemoteOutboxEntry, RemoteTargetKind, TopAlbum, TopArtist, Track,
 };
 
 pub struct Store {
@@ -196,6 +196,28 @@ impl Store {
                 ON play_history(video_id);
             CREATE INDEX IF NOT EXISTS idx_rating_outbox_due
                 ON rating_outbox(next_attempt_at);
+            CREATE TABLE IF NOT EXISTS local_playlist_remote (
+                local_playlist_id INTEGER PRIMARY KEY,
+                remote_playlist_id TEXT NOT NULL,
+                synced_name TEXT NOT NULL DEFAULT '',
+                synced_description TEXT NOT NULL DEFAULT '',
+                linked_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS playlist_sync_outbox (
+                local_playlist_id INTEGER PRIMARY KEY,
+                task_kind TEXT NOT NULL,
+                remote_playlist_id TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                track_ids TEXT NOT NULL DEFAULT '[]',
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_playlist_sync_due
+                ON playlist_sync_outbox(next_attempt_at);
             ",
         )?;
         // Older databases only had the boolean `liked` table. Add the rating
@@ -1110,6 +1132,408 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    // ---- Durable local playlist -> YouTube Music remote mapping/outbox ----
+
+    pub fn local_playlist_remote_link(&self, local_id: i64) -> Option<LocalPlaylistRemoteLink> {
+        self.conn
+            .query_row(
+                "SELECT local_playlist_id, remote_playlist_id, synced_name, synced_description
+                 FROM local_playlist_remote WHERE local_playlist_id = ?1",
+                params![local_id],
+                |row| {
+                    Ok(LocalPlaylistRemoteLink {
+                        local_playlist_id: row.get(0)?,
+                        remote_playlist_id: row.get(1)?,
+                        synced_name: row.get(2)?,
+                        synced_description: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn local_playlist_remote_id(&self, local_id: i64) -> Option<String> {
+        self.local_playlist_remote_link(local_id)
+            .map(|link| link.remote_playlist_id)
+    }
+
+    pub fn local_playlist_exists(&self, local_id: i64) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM local_playlists WHERE id = ?1",
+                params![local_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Persist the local -> remote playlist mapping immediately after the remote
+    /// playlist exists. Idempotent: never overwrites an existing different remote id
+    /// unless `replace` semantics are intended; callers check the link first.
+    pub fn link_local_playlist_remote(
+        &self,
+        local_id: i64,
+        remote_id: &str,
+        synced_name: &str,
+        synced_description: Option<&str>,
+    ) -> Result<()> {
+        let remote_id = normalize_playlist_target_id(remote_id);
+        if remote_id.is_empty() {
+            return Err(anyhow!("Cannot link an empty remote playlist id"));
+        }
+        self.conn.execute(
+            "INSERT INTO local_playlist_remote
+                (local_playlist_id, remote_playlist_id, synced_name, synced_description, linked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(local_playlist_id) DO UPDATE SET
+                remote_playlist_id = excluded.remote_playlist_id,
+                synced_name = excluded.synced_name,
+                synced_description = excluded.synced_description,
+                linked_at = excluded.linked_at",
+            params![
+                local_id,
+                remote_id,
+                synced_name,
+                synced_description.unwrap_or(""),
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove the mapping and cancel any pending sync task without touching the
+    /// remote playlist (local playlist stays and can be saved again later).
+    pub fn unlink_local_playlist_remote(&self, local_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM local_playlist_remote WHERE local_playlist_id = ?1",
+            params![local_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM playlist_sync_outbox WHERE local_playlist_id = ?1",
+            params![local_id],
+        )?;
+        Ok(())
+    }
+
+    /// Clear every mapping and pending playlist task (logout / account switch).
+    pub fn clear_playlist_sync_data(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM playlist_sync_outbox", [])?;
+        self.conn.execute("DELETE FROM local_playlist_remote", [])?;
+        Ok(())
+    }
+
+    fn row_to_playlist_sync_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistSyncTask> {
+        let track_ids_raw: String = row.get(5)?;
+        let track_ids: Vec<String> = serde_json::from_str(&track_ids_raw).unwrap_or_default();
+        Ok(PlaylistSyncTask {
+            local_playlist_id: row.get(0)?,
+            kind: row.get(1)?,
+            remote_playlist_id: row.get(2)?,
+            title: row.get(3)?,
+            description: row.get(4)?,
+            track_ids,
+            revision: row.get(6)?,
+            created_at: row.get(7)?,
+            attempts: row.get(8)?,
+            next_attempt_at: row.get(9)?,
+            last_error: row.get(10)?,
+        })
+    }
+
+    fn enqueue_playlist_sync_task(
+        &self,
+        local_id: i64,
+        kind: &str,
+        remote_id: Option<&str>,
+        title: &str,
+        description: &str,
+        track_ids: &[String],
+        created_at: i64,
+    ) -> Result<i64> {
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT revision FROM playlist_sync_outbox WHERE local_playlist_id = ?1",
+                params![local_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let revision = existing.unwrap_or(0).saturating_add(1);
+        let track_ids_json = serde_json::to_string(track_ids).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO playlist_sync_outbox
+                (local_playlist_id, task_kind, remote_playlist_id, title, description,
+                 track_ids, revision, created_at, attempts, next_attempt_at, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?8, NULL)
+             ON CONFLICT(local_playlist_id) DO UPDATE SET
+                task_kind = excluded.task_kind,
+                remote_playlist_id = excluded.remote_playlist_id,
+                title = excluded.title,
+                description = excluded.description,
+                track_ids = excluded.track_ids,
+                revision = excluded.revision,
+                created_at = excluded.created_at,
+                attempts = 0,
+                next_attempt_at = excluded.next_attempt_at,
+                last_error = NULL",
+            params![
+                local_id,
+                kind,
+                remote_id,
+                title,
+                description,
+                track_ids_json,
+                revision,
+                created_at
+            ],
+        )?;
+        Ok(revision)
+    }
+
+    /// Snapshot a local playlist (name + ordered track ids) into the durable sync
+    /// outbox. Creates a `create` task when not linked to YouTube yet and a `sync`
+    /// task when linked. Returns the new task revision, or `None` if the local
+    /// playlist no longer exists.
+    pub fn enqueue_local_playlist_sync(&self, local_id: i64) -> Result<Option<i64>> {
+        let title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM local_playlists WHERE id = ?1",
+                params![local_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(title) = title else {
+            return Ok(None);
+        };
+        let track_ids: Vec<String> = self
+            .local_playlist_tracks(local_id)?
+            .into_iter()
+            .map(|track| track.id)
+            .collect();
+        let link = self.local_playlist_remote_link(local_id);
+        let (kind, remote_id) = match link {
+            Some(link) => ("sync", Some(link.remote_playlist_id)),
+            None => ("create", None),
+        };
+        let description = String::new();
+        let revision = self.enqueue_playlist_sync_task(
+            local_id,
+            kind,
+            remote_id.as_deref(),
+            &title,
+            &description,
+            &track_ids,
+            now(),
+        )?;
+        Ok(Some(revision))
+    }
+
+    /// Auto-sync hook for a mutation of a local playlist: only enqueues when the
+    /// playlist is already linked or a create/sync task is pending. Plain local
+    /// playlists are never uploaded implicitly.
+    pub fn mark_local_playlist_dirty(&self, local_id: i64) -> Result<Option<i64>> {
+        let link = self.local_playlist_remote_link(local_id);
+        let pending_kind: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT task_kind FROM playlist_sync_outbox WHERE local_playlist_id = ?1",
+                params![local_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let tracked =
+            link.is_some() || matches!(pending_kind.as_deref(), Some("create") | Some("sync"));
+        if !tracked {
+            return Ok(None);
+        }
+        self.enqueue_local_playlist_sync(local_id)
+    }
+
+    /// Delete a local playlist while keeping remote sync consistent: a linked
+    /// playlist queues a remote `delete` task; an unlinked playlist with a pending
+    /// `create` task cancels that task. Returns the delete task revision, if any.
+    pub fn delete_local_playlist_with_sync_cleanup(&self, local_id: i64) -> Result<Option<i64>> {
+        let link = self.local_playlist_remote_link(local_id);
+        let revision = match link {
+            Some(link) => {
+                self.conn.execute(
+                    "DELETE FROM local_playlist_remote WHERE local_playlist_id = ?1",
+                    params![local_id],
+                )?;
+                Some(self.enqueue_playlist_sync_task(
+                    local_id,
+                    "delete",
+                    Some(&link.remote_playlist_id),
+                    "",
+                    "",
+                    &[],
+                    now(),
+                )?)
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM playlist_sync_outbox WHERE local_playlist_id = ?1",
+                    params![local_id],
+                )?;
+                None
+            }
+        };
+        self.delete_playlist(local_id)?;
+        Ok(revision)
+    }
+
+    pub fn local_playlist_sync_task(&self, local_id: i64) -> Option<PlaylistSyncTask> {
+        self.conn
+            .query_row(
+                "SELECT local_playlist_id, task_kind, remote_playlist_id, title, description,
+                        track_ids, revision, created_at, attempts, next_attempt_at, last_error
+                 FROM playlist_sync_outbox WHERE local_playlist_id = ?1",
+                params![local_id],
+                Self::row_to_playlist_sync_task,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn local_playlist_sync_state(&self, local_id: i64) -> LocalPlaylistSyncState {
+        let link = self.local_playlist_remote_link(local_id);
+        let task = self.local_playlist_sync_task(local_id);
+        LocalPlaylistSyncState {
+            remote_playlist_id: link
+                .as_ref()
+                .map(|l| l.remote_playlist_id.clone())
+                .or_else(|| {
+                    task.as_ref().and_then(|t| {
+                        if t.kind == "create" {
+                            None
+                        } else {
+                            t.remote_playlist_id.clone()
+                        }
+                    })
+                }),
+            pending: task.is_some(),
+            pending_kind: task.as_ref().map(|t| t.kind.clone()),
+            last_error: task.as_ref().and_then(|t| t.last_error.clone()),
+            attempts: task.as_ref().map(|t| t.attempts).unwrap_or(0),
+        }
+    }
+
+    pub fn due_playlist_sync_tasks(
+        &self,
+        now_ts: i64,
+        limit: i64,
+    ) -> Result<Vec<PlaylistSyncTask>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_playlist_id, task_kind, remote_playlist_id, title, description,
+                    track_ids, revision, created_at, attempts, next_attempt_at, last_error
+             FROM playlist_sync_outbox
+             WHERE next_attempt_at <= ?1
+             ORDER BY created_at ASC, local_playlist_id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now_ts, limit], Self::row_to_playlist_sync_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn next_playlist_sync_due_at(&self) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT MIN(next_attempt_at) FROM playlist_sync_outbox",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    /// Delete an acknowledged playlist sync task only when its revision still
+    /// matches (newer local edits bump the revision and must stay queued).
+    pub fn ack_playlist_sync(&self, local_id: i64, revision: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM playlist_sync_outbox WHERE local_playlist_id = ?1 AND revision = ?2",
+            params![local_id, revision],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Acknowledge a successful create/sync: record the remote title (and optional
+    /// description) that is now in sync and drop the matching task revision.
+    pub fn complete_local_playlist_sync(
+        &self,
+        local_id: i64,
+        revision: i64,
+        synced_title: &str,
+        synced_description: Option<&str>,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = self.conn.execute(
+            "DELETE FROM playlist_sync_outbox WHERE local_playlist_id = ?1 AND revision = ?2",
+            params![local_id, revision],
+        )?;
+        if changed > 0 {
+            if let Some(description) = synced_description {
+                self.conn.execute(
+                    "UPDATE local_playlist_remote
+                     SET synced_name = ?1, synced_description = ?2
+                     WHERE local_playlist_id = ?3",
+                    params![synced_title, description, local_id],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE local_playlist_remote SET synced_name = ?1
+                     WHERE local_playlist_id = ?2",
+                    params![synced_title, local_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Record a failed playlist sync attempt and schedule exponential backoff.
+    /// A stale revision (newer edit already queued) is left untouched.
+    pub fn fail_playlist_sync(
+        &self,
+        local_id: i64,
+        revision: i64,
+        error: &str,
+        now_ts: i64,
+    ) -> Result<bool> {
+        let attempts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT attempts FROM playlist_sync_outbox WHERE local_playlist_id = ?1 AND revision = ?2",
+                params![local_id, revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(attempts) = attempts else {
+            return Ok(false);
+        };
+        let next_attempts = attempts.saturating_add(1);
+        let next_attempt_at = now_ts.saturating_add(outbox_backoff_secs(next_attempts));
+        let message: String = error.chars().take(300).collect();
+        let changed = self.conn.execute(
+            "UPDATE playlist_sync_outbox
+             SET attempts = ?1, next_attempt_at = ?2, last_error = ?3
+             WHERE local_playlist_id = ?4 AND revision = ?5",
+            params![next_attempts, next_attempt_at, message, local_id, revision],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn add_recent(&self, track: &Track) -> Result<()> {
@@ -2839,6 +3263,146 @@ mod tests {
             .unwrap()
             .iter()
             .any(|t| t.track.id == "v1"));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn playlist_sync_outbox_persists_snapshot_mapping_retries_and_revisions() {
+        let path = temp_db_path("playlist-sync");
+        let store = Store::open(&path).unwrap();
+        let id = store.create_playlist("Road trip").unwrap();
+        store.add_track_to_playlist(id, &track("a")).unwrap();
+        store.add_track_to_playlist(id, &track("b")).unwrap();
+
+        // Unlinked local mutations do not enqueue anything.
+        assert_eq!(store.mark_local_playlist_dirty(id).unwrap(), None);
+        assert!(store.local_playlist_sync_task(id).is_none());
+
+        // Explicit save snapshots the local playlist as a create task.
+        let rev1 = store.enqueue_local_playlist_sync(id).unwrap().unwrap();
+        assert_eq!(rev1, 1);
+        let task = store.local_playlist_sync_task(id).unwrap();
+        assert_eq!(task.kind, "create");
+        assert_eq!(task.title, "Road trip");
+        assert_eq!(task.track_ids, vec!["a".to_string(), "b".to_string()]);
+        assert!(store.local_playlist_sync_state(id).pending);
+        assert!(store
+            .local_playlist_sync_state(id)
+            .remote_playlist_id
+            .is_none());
+
+        // Local edits before the flush bump revision and refresh the snapshot.
+        store.remove_track_from_playlist(id, "a").unwrap();
+        store.rename_playlist(id, "Renamed").unwrap();
+        let rev2 = store.mark_local_playlist_dirty(id).unwrap().unwrap();
+        assert_eq!(rev2, 2);
+        let task = store.local_playlist_sync_task(id).unwrap();
+        assert_eq!(task.kind, "create");
+        assert_eq!(task.title, "Renamed");
+        assert_eq!(task.track_ids, vec!["b".to_string()]);
+
+        // Stale revision failure/ack must not touch the newer task.
+        store
+            .fail_playlist_sync(id, rev1, "old failure", 100)
+            .unwrap();
+        assert!(store
+            .local_playlist_sync_task(id)
+            .unwrap()
+            .last_error
+            .is_none());
+        assert!(!store.ack_playlist_sync(id, rev1).unwrap());
+
+        // Create succeeds: persist mapping immediately, then finish the task.
+        store
+            .link_local_playlist_remote(id, "VLPLremote", "Renamed", Some(""))
+            .unwrap();
+        assert_eq!(
+            store.local_playlist_remote_id(id).as_deref(),
+            Some("PLremote")
+        );
+        assert!(store
+            .complete_local_playlist_sync(id, rev2, "Renamed", None)
+            .unwrap());
+        assert!(store.local_playlist_sync_task(id).is_none());
+        let state = store.local_playlist_sync_state(id);
+        assert_eq!(state.remote_playlist_id.as_deref(), Some("PLremote"));
+        assert!(!state.pending);
+
+        // Linked mutations auto-enqueue a sync task carrying the remote id.
+        store.add_track_to_playlist(id, &track("c")).unwrap();
+        let rev3 = store.mark_local_playlist_dirty(id).unwrap().unwrap();
+        let task = store.local_playlist_sync_task(id).unwrap();
+        assert_eq!(task.kind, "sync");
+        assert_eq!(task.remote_playlist_id.as_deref(), Some("PLremote"));
+        assert_eq!(task.track_ids, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(
+            store.next_playlist_sync_due_at(),
+            Some(task.next_attempt_at)
+        );
+        let due = store.due_playlist_sync_tasks(i64::MAX, 10).unwrap();
+        assert_eq!(due.len(), 1);
+
+        // Failure increments attempts, records error and backs off.
+        store.fail_playlist_sync(id, rev3, "offline", 1000).unwrap();
+        let failed = store.local_playlist_sync_task(id).unwrap();
+        assert_eq!(failed.attempts, 1);
+        assert_eq!(failed.last_error.as_deref(), Some("offline"));
+        assert!(failed.next_attempt_at > 1000);
+        assert!(store.due_playlist_sync_tasks(1000, 10).unwrap().is_empty());
+        // A fresh local edit resets attempts/backoff so it retries immediately.
+        let _rev4 = store.mark_local_playlist_dirty(id).unwrap().unwrap();
+        let fresh = store.local_playlist_sync_task(id).unwrap();
+        assert_eq!(fresh.attempts, 0);
+        assert!(fresh.last_error.is_none());
+        assert!(fresh.next_attempt_at <= now());
+
+        // Unlink cancels pending work and keeps the local playlist.
+        store.unlink_local_playlist_remote(id).unwrap();
+        assert!(store.local_playlist_remote_id(id).is_none());
+        assert!(store.local_playlist_sync_task(id).is_none());
+        assert!(store.local_playlist_exists(id));
+
+        // Re-link and delete: local row is removed immediately, a remote delete
+        // task keeps the remote id until acknowledged.
+        store
+            .link_local_playlist_remote(id, "PLremote", "Renamed", None)
+            .unwrap();
+        store.add_track_to_playlist(id, &track("d")).unwrap();
+        store.mark_local_playlist_dirty(id).unwrap();
+        let del_rev = store
+            .delete_local_playlist_with_sync_cleanup(id)
+            .unwrap()
+            .unwrap();
+        assert!(!store.local_playlist_exists(id));
+        assert!(store.local_playlist_remote_id(id).is_none());
+        let task = store.local_playlist_sync_task(id).unwrap();
+        assert_eq!(task.kind, "delete");
+        assert_eq!(task.remote_playlist_id.as_deref(), Some("PLremote"));
+        assert!(task.track_ids.is_empty());
+        assert_eq!(task.revision, del_rev);
+        assert!(store.ack_playlist_sync(id, del_rev).unwrap());
+        assert!(store.local_playlist_sync_task(id).is_none());
+
+        // Deleting an unlinked playlist with a pending create cancels the task.
+        let id2 = store.create_playlist("Local only").unwrap();
+        store.enqueue_local_playlist_sync(id2).unwrap();
+        assert!(store.local_playlist_sync_task(id2).is_some());
+        assert!(store
+            .delete_local_playlist_with_sync_cleanup(id2)
+            .unwrap()
+            .is_none());
+        assert!(store.local_playlist_sync_task(id2).is_none());
+
+        // Logout/account switch clears mappings and pending tasks.
+        store.link_local_playlist_remote(id2, "PLx", "x", None).ok();
+        store.clear_playlist_sync_data().unwrap();
+        assert!(store.local_playlist_remote_link(id2).is_none());
+        assert!(store
+            .due_playlist_sync_tasks(i64::MAX, 10)
+            .unwrap()
+            .is_empty());
+
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

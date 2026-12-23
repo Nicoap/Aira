@@ -366,6 +366,56 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "YouTube Music rating sync failed",
         "Не удалось синхронизировать оценку с YouTube Music",
     ),
+    (
+        "error_playlist_sync",
+        "YouTube playlist sync failed",
+        "Не удалось синхронизировать плейлист с YouTube",
+    ),
+    (
+        "local_sync_need_sign_in",
+        "Sign in to YouTube Music to save playlists",
+        "Войдите в YouTube Music, чтобы сохранять плейлисты",
+    ),
+    (
+        "local_sync_enqueued_save",
+        "Saving playlist to YouTube...",
+        "Сохранение плейлиста в YouTube...",
+    ),
+    (
+        "local_sync_enqueued_sync",
+        "Syncing playlist to YouTube...",
+        "Синхронизация плейлиста с YouTube...",
+    ),
+    (
+        "local_sync_unlinked",
+        "Unlinked from YouTube",
+        "Плейлист отвязан от YouTube",
+    ),
+    (
+        "local_sync_done",
+        "Playlist synced to YouTube",
+        "Плейлист синхронизирован с YouTube",
+    ),
+    (
+        "local_sync_status_synced",
+        "Synced to YouTube · {0}",
+        "Синхронизировано с YouTube · {0}",
+    ),
+    (
+        "local_sync_status_syncing",
+        "Syncing to YouTube...",
+        "Синхронизация с YouTube...",
+    ),
+    (
+        "local_sync_status_saving",
+        "Saving to YouTube...",
+        "Сохранение в YouTube...",
+    ),
+    (
+        "local_sync_status_error",
+        "YouTube sync failed: {0}",
+        "Ошибка синхронизации с YouTube: {0}",
+    ),
     ("error_genre", "Genre error", "Ошибка жанра"),
     ("open_failed", "Could not open", "Не удалось открыть"),
     (

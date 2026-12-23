@@ -8189,6 +8189,10 @@ export component AppWindow inherits Window {
     in-out property <bool> detail-is-playing: false;
     in-out property <bool> detail-liked: false;
     in-out property <bool> detail-followed: false;
+    // Local playlist -> YouTube Music sync state ("", "pending", "synced", "error").
+    in property <string> local-sync-state: "";
+    in property <string> local-sync-status: "";
+    in property <bool> local-sync-linked: false;
     in-out property <bool> detail-desc-expanded: false;
     in property <image> detail-cover;
     in property <[CardItem]> detail-tracks;
@@ -8611,6 +8615,7 @@ export component AppWindow inherits Window {
     callback play-genre-mix();
     callback detail-download();
     callback detail-toggle-like();
+    callback local-sync-action();
     callback detail-start-radio();
     callback open-theme-bind();
     callback detail-toggle-shuffle();
@@ -10924,6 +10929,18 @@ export component AppWindow inherits Window {
                                             fg: Theme.primary;
                                             clicked => { root.setting-changed("local", "suggest"); }
                                         }
+                                        if root.detail-kind == "local" : TextButton {
+                                            label: root.local-sync-state == "pending"
+                                                ? (root.local-sync-linked ? @tr("Syncing...") : @tr("Saving..."))
+                                                : root.local-sync-state == "error"
+                                                    ? (root.local-sync-linked ? @tr("Retry sync") : @tr("Retry save"))
+                                                    : (root.local-sync-linked ? @tr("Sync to YouTube") : @tr("Save to YouTube"));
+                                            primary: root.local-sync-state == "" || root.local-sync-state == "error";
+                                            small: true;
+                                            enabled: root.local-sync-state != "pending";
+                                            base-width: 148px;
+                                            clicked => { root.local-sync-action(); }
+                                        }
                                         if root.detail-kind != "artist" && root.detail-kind != "local" && root.detail-kind != "genre" : IconButton {
                                             glyph: "sensors"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
@@ -10964,6 +10981,21 @@ export component AppWindow inherits Window {
                                         small: true;
                                         base-width: 112px;
                                         clicked => { root.detail-desc-expanded = !root.detail-desc-expanded; }
+                                    }
+                                    if root.detail-kind == "local" && root.local-sync-status != "" : Rectangle {
+                                        width: 100%;
+                                        height: local-sync-ta.preferred-height;
+                                        background: transparent;
+                                        local-sync-ta := Text {
+                                            width: 100%;
+                                            text: root.local-sync-status;
+                                            color: root.local-sync-state == "error" ? Theme.error : (root.local-sync-state == "synced" ? Theme.primary : Theme.on-surface-variant);
+                                            font-family: "Poppins";
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            horizontal-alignment: left;
+                                            wrap: word-wrap;
+                                        }
                                     }
                                     Rectangle { height: 8px; }
                                     if (root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local") && root.detail-tracks.length > 0 : Text {
@@ -14330,6 +14362,19 @@ fullscreen => { root.enter-fullscreen(); }
                         label: root.detail-pinned ? @tr("Unpin from rail") : @tr("Pin to rail");
                         glyph: root.detail-pinned ? "pin" : "pin-o";
                         clicked => { root.show-detail-menu = false; root.pin-detail(); }
+                    }
+                    if root.detail-kind == "local" && root.local-sync-state != "pending" : SheetActionButton {
+                        label: root.local-sync-state == "error"
+                            ? (root.local-sync-linked ? @tr("Retry sync") : @tr("Retry save"))
+                            : (root.local-sync-linked ? @tr("Sync to YouTube") : @tr("Save to YouTube"));
+                        glyph: "arrow-outward";
+                        accent: root.local-sync-state == "" || root.local-sync-state == "error";
+                        clicked => { root.show-detail-menu = false; root.local-sync-action(); }
+                    }
+                    if root.detail-kind == "local" && root.local-sync-linked : SheetActionButton {
+                        label: @tr("Unlink from YouTube");
+                        glyph: "close";
+                        clicked => { root.show-detail-menu = false; root.setting-changed("local", "unlink"); }
                     }
                     if root.detail-kind == "local" : SheetActionButton {
                         label: @tr("Rename playlist");

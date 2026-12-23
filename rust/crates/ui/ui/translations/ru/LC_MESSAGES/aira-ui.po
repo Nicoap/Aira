@@ -2391,3 +2391,24 @@ msgstr "Все уведомления прочитаны"
 
 msgid "Announcements, downloads, updates and sync issues will appear here."
 msgstr "Здесь появятся объявления, загрузки, обновления и ошибки синхронизации."
+
+msgid "Save to YouTube"
+msgstr "Сохранить в YouTube"
+
+msgid "Sync to YouTube"
+msgstr "Синхронизировать с YouTube"
+
+msgid "Saving..."
+msgstr "Сохранение..."
+
+msgid "Syncing..."
+msgstr "Синхронизация..."
+
+msgid "Retry sync"
+msgstr "Повторить синхронизацию"
+
+msgid "Retry save"
+msgstr "Повторить сохранение"
+
+msgid "Unlink from YouTube"
+msgstr "Отвязать от YouTube"

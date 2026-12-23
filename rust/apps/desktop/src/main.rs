@@ -1349,6 +1349,8 @@ fn main() -> anyhow::Result<()> {
         library_refresh_at: None,
         outbox_flushing: false,
         pending_sync_after_outbox: false,
+        playlist_sync_flushing: false,
+        playlist_sync_pending: false,
         last_outbox_check: None,
         remote_sync_in_flight: false,
         remote_sync_pending: false,
@@ -3809,6 +3811,7 @@ fn install_callbacks(
                         let _ = s.store.remove_track_from_playlist(id, &track.id);
                         s.apply_local_detail(&ui, id);
                         s.refresh_local_playlists(&ui);
+                        s.mark_local_playlist_dirty(&ui, id);
                         ui.set_status_text(localization::host_text(&s.settings.content.language, "removed_from_playlist").into());
                     }
                 }
@@ -4612,16 +4615,21 @@ fn install_callbacks(
                     .playlist_picker_track
                     .take()
                     .or_else(|| s.current_track.clone());
+                let mut synced_ids: Vec<i64> = Vec::new();
                 if let (Some(card), Some(track)) = (card, track) {
                     if let Ok(id) = card.id.parse::<i64>() {
-                        if s.store.add_track_to_playlist(id, &track).is_ok() {
+                        if matches!(s.store.add_track_to_playlist(id, &track), Ok(true)) {
                             s.refresh_local_playlists(&ui);
                             if s.detail_local_id == Some(id) {
                                 s.apply_local_detail(&ui, id);
                             }
+                            synced_ids.push(id);
                         }
                     }
                 } else {
+                }
+                for id in synced_ids {
+                    s.mark_local_playlist_dirty(&ui, id);
                 }
                 ui.set_show_playlist_picker(false);
             }
@@ -4634,11 +4642,25 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 if let (Some(id), Some(track)) = (s.detail_local_id, s.current_track.clone()) {
-                    if s.store.add_track_to_playlist(id, &track).is_ok() {
+                    if matches!(s.store.add_track_to_playlist(id, &track), Ok(true)) {
                         s.apply_local_detail(&ui, id);
                         s.refresh_local_playlists(&ui);
+                        s.mark_local_playlist_dirty(&ui, id);
                     }
                 } else {
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_local_sync_action(move || {
+            if let Some(ui) = w.upgrade() {
+                let id = st.borrow().detail_local_id;
+                if let Some(id) = id {
+                    let mut s = st.borrow_mut();
+                    s.sync_local_playlist_action(&ui, id);
                 }
             }
         });
@@ -6657,6 +6679,9 @@ enum UiEvent {
         results: Vec<OutboxAttemptResult>,
         then_sync: bool,
     },
+    PlaylistSyncFinished {
+        outcomes: Vec<PlaylistSyncOutcome>,
+    },
     SongInfo {
         seq: u64,
         track_id: String,
@@ -6671,6 +6696,17 @@ enum UiEvent {
 struct OutboxAttemptResult {
     id: i64,
     action: RemoteAction,
+    result: Result<(), String>,
+}
+
+#[derive(Clone, Debug)]
+struct PlaylistSyncOutcome {
+    local_playlist_id: i64,
+    revision: i64,
+    kind: String,
+    title: String,
+    description_updated: Option<String>,
+    remote_playlist_id: Option<String>,
     result: Result<(), String>,
 }
 
@@ -8118,6 +8154,8 @@ struct AppState {
     library_refresh_at: Option<Instant>,
     outbox_flushing: bool,
     pending_sync_after_outbox: bool,
+    playlist_sync_flushing: bool,
+    playlist_sync_pending: bool,
     last_outbox_check: Option<Instant>,
     remote_sync_in_flight: bool,
     remote_sync_pending: bool,
@@ -10458,6 +10496,13 @@ impl AppState {
                     }
                 }
                 "suggest" => self.suggest_for_local_playlist(ui),
+                "unlink" => {
+                    if let Some(id) = self.detail_local_id {
+                        let _ = self.store.unlink_local_playlist_remote(id);
+                        self.refresh_local_sync_ui(ui, id);
+                        ui.set_status_text(self.tr("local_sync_unlinked").into());
+                    }
+                }
                 _ => {}
             },
             "local-rename" => {
@@ -10467,6 +10512,7 @@ impl AppState {
                         if self.store.rename_playlist(id, name).is_ok() {
                             ui.set_detail_title(name.to_string().into());
                             self.refresh_local_playlists(ui);
+                            self.mark_local_playlist_dirty(ui, id);
                             ui.set_status_text(self.tr("playlist_renamed").into());
                         }
                     }
@@ -10474,7 +10520,12 @@ impl AppState {
             }
             "local-delete-confirm" => {
                 if let Some(id) = self.detail_local_id.take() {
-                    let _ = self.store.delete_playlist(id);
+                    let remote_delete = self
+                        .store
+                        .delete_local_playlist_with_sync_cleanup(id)
+                        .ok()
+                        .flatten()
+                        .is_some();
                     ui.set_show_track_menu(false);
                     self.refresh_local_playlists(ui);
                     self.forward_stack.clear();
@@ -10482,6 +10533,9 @@ impl AppState {
                     ui.set_library_tab("local".into());
                     ui.set_active_page("library".into());
                     ui.set_status_text(self.tr("playlist_deleted").into());
+                    if remote_delete {
+                        self.spawn_playlist_sync_flush();
+                    }
                 }
             }
             "detail-download" => {
@@ -11810,6 +11864,154 @@ impl AppState {
         });
     }
 
+    /// Flush due durable local playlist -> YouTube Music tasks. Each task carries
+    /// a snapshot of the local playlist; create tasks persist the remote playlist
+    /// id immediately after creation (idempotency guard against duplicate remote
+    /// playlists on retry). Failures keep the task for backoff retry without
+    /// touching local playlist data.
+    fn spawn_playlist_sync_flush(&mut self) {
+        if !self.account_has_cookie() {
+            return;
+        }
+        if self.playlist_sync_flushing {
+            self.playlist_sync_pending = true;
+            return;
+        }
+        let entries = self
+            .store
+            .due_playlist_sync_tasks(unix_now(), 10)
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        self.playlist_sync_flushing = true;
+        let catalog = self.catalog.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let db_path = app_data_dir().join("music.db");
+            let mut outcomes = Vec::with_capacity(entries.len());
+            for task in entries {
+                let local_id = task.local_playlist_id;
+                let mut kind = task.kind.clone();
+                let mut remote_id = task.remote_playlist_id.clone();
+                let mut description_updated: Option<String> = None;
+                let result: Result<(), String> = async {
+                    if kind == "delete" {
+                        let Some(rid) = remote_id.clone() else {
+                            return Ok(());
+                        };
+                        catalog
+                            .delete_remote_playlist(&rid)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                        return Ok(());
+                    }
+                    if kind == "create" {
+                        // Idempotency guard: a previous attempt may have created the
+                        // remote playlist and persisted the mapping before failing
+                        // during the track sync. In that case never create again.
+                        let existing_link = Store::open(&db_path)
+                            .ok()
+                            .and_then(|store| store.local_playlist_remote_link(local_id));
+                        if let Some(link) = existing_link {
+                            remote_id = Some(link.remote_playlist_id);
+                            kind = "sync".into();
+                        } else {
+                            let description = if task.description.trim().is_empty() {
+                                None
+                            } else {
+                                Some(task.description.as_str())
+                            };
+                            let created = catalog
+                                .create_remote_playlist(&task.title, description)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            // Persist the mapping immediately using a short-lived SQLite
+                            // connection so a crash/retry can never create a second remote
+                            // playlist for the same local playlist.
+                            let link_ok = Store::open(&db_path)
+                                .and_then(|store| {
+                                    if !store.local_playlist_exists(local_id) {
+                                        return Ok(false);
+                                    }
+                                    store
+                                        .link_local_playlist_remote(
+                                            local_id,
+                                            &created,
+                                            &task.title,
+                                            description,
+                                        )
+                                        .map(|_| true)
+                                })
+                                .unwrap_or(false);
+                            if !link_ok {
+                                // Local playlist vanished (or mapping could not be saved):
+                                // remove the freshly created remote playlist to avoid an
+                                // orphan/duplicate on the next attempt.
+                                let _ = catalog.delete_remote_playlist(&created).await;
+                                return Ok(());
+                            }
+                            remote_id = Some(created);
+                            description_updated = description.map(str::to_string);
+                            kind = "sync".into();
+                        }
+                    }
+                    // Sync task: read the current mapping (it may have been unlinked
+                    // while the task was queued).
+                    let link = Store::open(&db_path)
+                        .ok()
+                        .and_then(|store| store.local_playlist_remote_link(local_id));
+                    let Some(link) = link else {
+                        return Ok(());
+                    };
+                    remote_id = Some(link.remote_playlist_id.clone());
+                    let title_change = if link.synced_name != task.title {
+                        Some(task.title.as_str())
+                    } else {
+                        None
+                    };
+                    let description_change = if !task.description.trim().is_empty()
+                        && link.synced_description != task.description
+                    {
+                        description_updated = Some(task.description.clone());
+                        Some(task.description.as_str())
+                    } else {
+                        None
+                    };
+                    let report = catalog
+                        .sync_remote_playlist(
+                            &link.remote_playlist_id,
+                            title_change,
+                            description_change,
+                            &task.track_ids,
+                        )
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    eprintln!(
+                        "[playlist-sync] synced {} for local {} (+{} -{} ~{})",
+                        link.remote_playlist_id,
+                        local_id,
+                        report.added,
+                        report.removed,
+                        report.moved
+                    );
+                    Ok(())
+                }
+                .await;
+                outcomes.push(PlaylistSyncOutcome {
+                    local_playlist_id: local_id,
+                    revision: task.revision,
+                    kind,
+                    title: task.title.clone(),
+                    description_updated,
+                    remote_playlist_id: remote_id,
+                    result,
+                });
+            }
+            let _ = tx.send(UiEvent::PlaylistSyncFinished { outcomes });
+        });
+    }
+
     fn spawn_remote_library_fetch(&mut self) {
         if !self.account_has_cookie() {
             return;
@@ -12100,6 +12302,7 @@ impl AppState {
         if added > 0 {
             self.apply_local_detail(ui, id);
             self.refresh_local_playlists(ui);
+            self.mark_local_playlist_dirty(ui, id);
             ui.set_status_text(self.trf("suggestions_added", &[&added.to_string()]).into());
         } else {
             ui.set_status_text(self.tr("no_suggestions").into());
@@ -13321,8 +13524,11 @@ impl AppState {
         let _ = self.store.set_used_google_account(Some(&acc.email));
         // Pending writes belong to the previous account and must never leak into the new one.
         let _ = self.store.clear_remote_writes(None);
+        let _ = self.store.clear_playlist_sync_data();
         self.outbox_flushing = false;
         self.pending_sync_after_outbox = false;
+        self.playlist_sync_flushing = false;
+        self.playlist_sync_pending = false;
         self.settings.account.logged_in = true;
         self.settings.account.cookie = acc.cookie.clone();
         self.settings.account.page_id = acc.page_id.clone();
@@ -13351,8 +13557,11 @@ impl AppState {
         self.profile_seq = self.profile_seq.wrapping_add(1);
         let _ = self.store.set_used_google_account(None);
         let _ = self.store.clear_remote_writes(None);
+        let _ = self.store.clear_playlist_sync_data();
         self.outbox_flushing = false;
         self.pending_sync_after_outbox = false;
+        self.playlist_sync_flushing = false;
+        self.playlist_sync_pending = false;
         self.settings.account.logged_in = false;
         self.settings.account.cookie.clear();
         self.settings.account.page_id.clear();
@@ -13613,6 +13822,9 @@ impl AppState {
             }
         }
         self.detail_local_id = None;
+        ui.set_local_sync_state("".into());
+        ui.set_local_sync_linked(false);
+        ui.set_local_sync_status("".into());
         self.detail_artist_id = if kind == CardKind::Artist {
             Some(id.clone())
         } else {
@@ -13899,6 +14111,86 @@ impl AppState {
         });
     }
 
+    fn refresh_local_sync_ui(&self, ui: &AppWindow, local_id: i64) {
+        let state = self.store.local_playlist_sync_state(local_id);
+        let lang = &self.settings.content.language;
+        let linked = state.remote_playlist_id.is_some();
+        let error = state
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        let (state_name, status) = if let Some(err) = error {
+            (
+                "error",
+                localization::host_format(lang, "local_sync_status_error", &[err]),
+            )
+        } else if state.pending {
+            if linked || state.pending_kind.as_deref() == Some("sync") {
+                (
+                    "pending",
+                    localization::host_text(lang, "local_sync_status_syncing"),
+                )
+            } else {
+                (
+                    "pending",
+                    localization::host_text(lang, "local_sync_status_saving"),
+                )
+            }
+        } else if let Some(remote) = state.remote_playlist_id.as_deref() {
+            (
+                "synced",
+                localization::host_format(lang, "local_sync_status_synced", &[remote]),
+            )
+        } else {
+            ("", String::new())
+        };
+        ui.set_local_sync_state(state_name.into());
+        ui.set_local_sync_linked(linked);
+        ui.set_local_sync_status(status.into());
+    }
+
+    /// Explicit "Save to YouTube" / "Sync to YouTube" action from the local
+    /// playlist detail page. Keeps the local playlist untouched when offline or
+    /// signed out; only signed-in sessions enqueue a durable remote sync task.
+    fn sync_local_playlist_action(&mut self, ui: &AppWindow, local_id: i64) {
+        if !self.account_has_cookie() {
+            ui.set_status_text(self.tr("local_sync_need_sign_in").into());
+            return;
+        }
+        let unlinked = self.store.local_playlist_remote_id(local_id).is_none();
+        match self.store.enqueue_local_playlist_sync(local_id) {
+            Ok(Some(_)) => {
+                self.refresh_local_sync_ui(ui, local_id);
+                let key = if unlinked {
+                    "local_sync_enqueued_save"
+                } else {
+                    "local_sync_enqueued_sync"
+                };
+                ui.set_status_text(self.tr(key).into());
+                self.spawn_playlist_sync_flush();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                ui.set_status_text(
+                    format!("{}: {e:#}", self.tr("error_playlist_sync")).into(),
+                );
+            }
+        }
+    }
+
+    /// Auto-sync hook after a local playlist mutation. No-op for playlists that
+    /// were never saved to YouTube; linked/tracked playlists queue the latest
+    /// snapshot and flush in the background.
+    fn mark_local_playlist_dirty(&mut self, ui: &AppWindow, local_id: i64) {
+        if let Ok(Some(_)) = self.store.mark_local_playlist_dirty(local_id) {
+            if self.detail_local_id == Some(local_id) {
+                self.refresh_local_sync_ui(ui, local_id);
+            }
+            self.spawn_playlist_sync_flush();
+        }
+    }
+
     fn apply_local_detail(&mut self, ui: &AppWindow, id: i64) -> bool {
         let Some(summary) = self
             .store
@@ -13971,6 +14263,7 @@ impl AppState {
         self.refresh_detail_liked(ui);
         self.refresh_detail_pinned(ui);
         self.sync_detail_theme_badge(ui);
+        self.refresh_local_sync_ui(ui, id);
         true
     }
 
@@ -13996,6 +14289,7 @@ impl AppState {
         }
         self.apply_local_detail(ui, id);
         self.refresh_local_playlists(ui);
+        self.mark_local_playlist_dirty(ui, id);
         true
     }
 
@@ -14868,8 +15162,11 @@ impl AppState {
                 *self.current_playback_tracking.borrow_mut() = None;
                 let _ = self.store.clear_google_accounts();
                 let _ = self.store.clear_remote_writes(None);
+                let _ = self.store.clear_playlist_sync_data();
                 self.outbox_flushing = false;
                 self.pending_sync_after_outbox = false;
+                self.playlist_sync_flushing = false;
+                self.playlist_sync_pending = false;
                 let _ = self.settings.save(&self.store);
                 self.catalog.prime_auth_cookie("");
                 self.catalog.set_page_id_override("");
@@ -15131,6 +15428,81 @@ impl AppState {
                     } else {
                         self.spawn_remote_library_fetch();
                     }
+                }
+            }
+            UiEvent::PlaylistSyncFinished { outcomes } => {
+                self.playlist_sync_flushing = false;
+                let now = unix_now();
+                let mut first_error: Option<String> = None;
+                let mut any_success = false;
+                let mut touched: Vec<i64> = Vec::new();
+                for outcome in outcomes {
+                    let local_id = outcome.local_playlist_id;
+                    if !touched.contains(&local_id) {
+                        touched.push(local_id);
+                    }
+                    match outcome.result {
+                        Ok(()) => {
+                            any_success = true;
+                            if outcome.kind == "delete" {
+                                let _ = self.store.ack_playlist_sync(local_id, outcome.revision);
+                            } else {
+                                let description = outcome
+                                    .description_updated
+                                    .as_deref()
+                                    .filter(|d| !d.trim().is_empty());
+                                let _ = self.store.complete_local_playlist_sync(
+                                    local_id,
+                                    outcome.revision,
+                                    &outcome.title,
+                                    description,
+                                );
+                            }
+                            if let Some(remote_id) = outcome.remote_playlist_id.as_deref() {
+                                eprintln!(
+                                    "[playlist-sync] local {} -> {} ok ({})",
+                                    local_id, remote_id, outcome.kind
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ = self.store.fail_playlist_sync(
+                                local_id,
+                                outcome.revision,
+                                &e,
+                                now,
+                            );
+                            eprintln!("[playlist-sync] local {local_id} failed: {e}");
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_error {
+                    ui.set_status_text(
+                        format!("{}: {err}", self.tr("error_playlist_sync")).into(),
+                    );
+                } else if any_success {
+                    ui.set_status_text(self.tr("local_sync_done").into());
+                }
+                if let Some(id) = self.detail_local_id {
+                    if touched.contains(&id) {
+                        self.apply_local_detail(ui, id);
+                    }
+                }
+                self.refresh_local_playlists(ui);
+                if self.playlist_sync_pending {
+                    self.playlist_sync_pending = false;
+                    self.spawn_playlist_sync_flush();
+                } else if self.account_has_cookie()
+                    && self
+                        .store
+                        .next_playlist_sync_due_at()
+                        .map(|due| due <= unix_now())
+                        .unwrap_or(false)
+                {
+                    self.spawn_playlist_sync_flush();
                 }
             }
             UiEvent::SongInfo {
@@ -16499,6 +16871,13 @@ impl AppState {
                         // After a scheduled outbox flush, refresh the remote library
                         // snapshot so acknowledged writes reconcile with YouTube Music.
                         self.spawn_outbox_flush(true);
+                    }
+                }
+                if !self.playlist_sync_flushing {
+                    if let Some(due) = self.store.next_playlist_sync_due_at() {
+                        if due <= unix_now() {
+                            self.spawn_playlist_sync_flush();
+                        }
                     }
                 }
             }

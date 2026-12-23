@@ -21,6 +21,7 @@ pub mod watch_tracking;
 pub mod yt_media;
 pub mod yt_tv;
 pub mod ytmusic_account;
+pub mod ytmusic_playlists;
 
 pub use backup::{
     create_backup, create_backup_with_queue, create_backup_with_queue_and_downloads,
