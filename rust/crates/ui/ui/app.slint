@@ -2082,6 +2082,74 @@ component FxSlider inherits Rectangle {
     }
 }
 
+// Compact editable numeric field shown next to sliders: Enter or losing focus commits a
+// finite value clamped to [min-value, max-value]; non-numeric input reverts to the current value.
+// Declared before the first consumer (EqFader); properties avoid shadowing built-in min/max.
+component NumericField inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <float> min-value: 0.0;
+    in property <float> max-value: 100.0;
+    in property <int> decimals: 0;
+    in property <string> suffix: "";
+    in property <bool> enabled: true;
+    in property <string> label: "";
+    in property <length> field-width: 66px;
+    in property <length> font-size: 11px;
+    callback committed(float);
+
+    property <string> draft: root.fmt(root.value);
+
+    function fmt(v: float) -> string {
+        if (root.decimals <= 0) { return "" + Math.round(v); }
+        if (root.decimals == 1) { return "" + (Math.round(v * 10.0) / 10.0); }
+        return "" + (Math.round(v * 100.0) / 100.0);
+    }
+    function commit() {
+        if (root.draft.is-float()) {
+            let v = max(root.min-value, min(root.max-value, root.draft.to-float()));
+            root.draft = root.fmt(v);
+            root.committed(v);
+        } else {
+            root.draft = root.fmt(root.value);
+        }
+    }
+    changed value => { root.draft = root.fmt(root.value); }
+    changed enabled => { if (!root.enabled) { root.draft = root.fmt(root.value); } }
+
+    width: root.field-width;
+    height: 28px;
+    border-radius: 8px;
+    background: Theme.surface-container;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.primary : Theme.outline-variant;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    field := TextInput {
+        x: 6px; y: 0;
+        width: parent.width - 10px - (root.suffix == "" ? 0px : 15px);
+        height: 100%;
+        text <=> root.draft;
+        enabled: root.enabled;
+        color: Theme.on-surface;
+        font-family: "Poppins";
+        font-size: root.font-size;
+        font-weight: 600;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        single-line: true;
+        accepted => { root.commit(); }
+        changed has-focus => { if (!self.has-focus) { root.commit(); } }
+    }
+    if root.suffix != "" : Text {
+        x: parent.width - 19px; y: 0; width: 16px; height: 100%;
+        text: root.suffix;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins"; font-size: 9px; font-weight: 600;
+        horizontal-alignment: left; vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 // Classic vertical graphic-EQ fader: dB badge, 14 px recessed well with 5 ticks and centre 0 dB
 // notch, gradient fill from the centre to a pill handle, frequency label. Value is 0..1
 // (-20 dB..+20 dB, 0.5 = 0 dB) matching the existing `eq-bandN` properties.
@@ -2095,16 +2163,23 @@ component EqFader inherits Rectangle {
     background: transparent;
     property <float> v: max(0.0, min(1.0, root.value));
     property <float> db: root.value * 40.0 - 20.0;
-    property <length> track-top: 22px;
-    property <length> track-h: max(1px, root.height - 44px);
+    property <length> track-top: 28px;
+    property <length> track-h: max(1px, root.height - 52px);
     property <length> thumb-y: root.track-top + (1.0 - root.v) * root.track-h;
 
-    Text {
-        x: 0; y: 0; width: parent.width; height: 18px;
-        text: (root.db >= 0.05 ? "+" : "") + Math.round(root.db * 10) / 10;
-        color: !root.enabled ? Theme.on-surface-variant.with-alpha(0.55) : (Math.abs(root.db) > 0.05 ? Theme.primary : Theme.on-surface-variant);
-        font-family: "Poppins"; font-size: 10px; font-weight: 600;
-        horizontal-alignment: center; vertical-alignment: center;
+    NumericField {
+        x: max(0px, (parent.width - 58px) / 2); y: 0;
+        width: 58px; height: 24px;
+        field-width: 58px;
+        font-size: 10px;
+        value: root.db;
+        min-value: -20.0;
+        max-value: 20.0;
+        decimals: 1;
+        suffix: "dB";
+        enabled: root.enabled;
+        label: root.freq + " dB";
+        committed(v) => { root.changed((v + 20.0) / 40.0); }
     }
     Rectangle {
         x: (parent.width - 14px) / 2; y: root.track-top;
@@ -6840,35 +6915,117 @@ component SearchInput inherits EditTextInput {
     changed focus-tick => { self.focus(); }
 }
 
-// Gradient-track slider from the old ColorPickerDialog (`GradientSlider`): label + readout,
-// 10 px rounded gradient track, draggable themed thumb. Value is normalized 0..1.
-component ColorGradientSlider inherits Rectangle {
-    in property <float> value: 0.0;
-    in property <brush> track: transparent;
+// Full-width labelled slider row: label, SeekBar, explicit min..max range hint and editable
+// numeric field (actual min..max value, units preserved). Shared by wallpaper controls,
+// visualizer sensitivity and the Theme Studio opacity sliders.
+component NumericSliderRow inherits Rectangle {
     in property <string> label: "";
-    in property <string> readout: "";
+    in property <float> value: 0.0;
+    in property <float> min-value: 0.0;
+    in property <float> max-value: 100.0;
+    in property <int> decimals: 0;
+    in property <string> suffix: "";
+    in property <string> range-text: "";
+    in property <length> label-width: 176px;
+    in property <float> step: 0.0;
     callback changed(float);
 
+    property <float> norm: max(0.0, min(1.0, (root.value - root.min-value) / max(0.0001, root.max-value - root.min-value)));
+    function clamp-step(v: float) -> float {
+        if (root.step <= 0.0) { return v; }
+        return max(root.min-value, min(root.max-value, root.min-value + Math.round((v - root.min-value) / root.step) * root.step));
+    }
+
+    width: 100%;
     height: 46px;
     background: transparent;
-    property <float> v: max(0.0, min(1.0, root.value));
+    HorizontalLayout {
+        x: 0; y: 0; width: 100%; height: 100%;
+        spacing: 10px;
+        alignment: stretch;
+        cross-axis-alignment: center;
+        Text {
+            width: root.label-width;
+            text: root.label;
+            color: Theme.on-surface;
+            font-family: "Poppins";
+            font-size: 12px;
+            font-weight: 500;
+            overflow: elide;
+            wrap: no-wrap;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 0px;
+            alignment: center;
+            SeekBar {
+                width: 100%; height: 20px;
+                label: root.label;
+                value: root.norm;
+                changed(v) => { root.changed(root.clamp-step(root.min-value + v * (root.max-value - root.min-value))); }
+            }
+            Text {
+                width: 100%; height: 13px;
+                text: root.range-text;
+                color: Theme.on-surface-variant;
+                font-family: "Poppins"; font-size: 9px; font-weight: 500;
+                horizontal-alignment: left; vertical-alignment: center;
+                overflow: elide; wrap: no-wrap;
+            }
+        }
+        NumericField {
+            width: 68px; height: 28px;
+            value: root.value;
+            min-value: root.min-value;
+            max-value: root.max-value;
+            decimals: root.decimals;
+            suffix: root.suffix;
+            label: root.label;
+            committed(v) => { root.changed(root.clamp-step(v)); }
+        }
+    }
+}
+
+// Gradient-track slider from the old ColorPickerDialog (`GradientSlider`): label + editable
+// numeric field + min..max range hint, 10 px rounded gradient track, draggable themed thumb.
+// Value is the actual range value (min..max) so numeric input keeps real units.
+component ColorGradientSlider inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <float> min-value: 0.0;
+    in property <float> max-value: 100.0;
+    in property <int> decimals: 0;
+    in property <string> suffix: "";
+    in property <string> range-text: "";
+    in property <brush> track: transparent;
+    in property <string> label: "";
+    callback changed(float);
+
+    height: 58px;
+    background: transparent;
+    property <float> v: max(0.0, min(1.0, (root.value - root.min-value) / max(0.0001, root.max-value - root.min-value)));
 
     Text {
-        x: 0; y: 0; width: 100%; height: 18px;
+        x: 0; y: 0; width: parent.width - 84px; height: 24px;
         text: root.label;
         color: Theme.on-surface-variant;
         font-family: "Poppins"; font-size: 12px; font-weight: 600;
         horizontal-alignment: left; vertical-alignment: center;
+        overflow: elide; wrap: no-wrap;
     }
-    Text {
-        x: 0; y: 0; width: 100%; height: 18px;
-        text: root.readout;
-        color: Theme.on-surface-variant;
-        font-family: "Poppins"; font-size: 11px; font-weight: 500;
-        horizontal-alignment: right; vertical-alignment: center;
+    NumericField {
+        x: parent.width - 74px; y: 0;
+        width: 74px; height: 26px;
+        value: root.value;
+        min-value: root.min-value;
+        max-value: root.max-value;
+        decimals: root.decimals;
+        suffix: root.suffix;
+        label: root.label;
+        committed(v) => { root.changed(v); }
     }
     Rectangle {
-        x: 0; y: 24px; width: 100%; height: 10px;
+        x: 0; y: 32px; width: 100%; height: 10px;
         border-radius: 5px;
         background: root.track;
         border-width: 1px;
@@ -6876,7 +7033,7 @@ component ColorGradientSlider inherits Rectangle {
     }
     Rectangle {
         x: max(0px, min(parent.width - 20px, parent.width * root.v - 10px));
-        y: 19px;
+        y: 27px;
         width: 20px; height: 20px;
         border-radius: 10px;
         background: Theme.primary;
@@ -6886,19 +7043,29 @@ component ColorGradientSlider inherits Rectangle {
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #00000066;
     }
+    Text {
+        x: 0; y: 46px; width: 100%; height: 12px;
+        text: root.range-text;
+        color: Theme.on-surface-variant;
+        font-family: "Poppins"; font-size: 9px; font-weight: 500;
+        horizontal-alignment: left; vertical-alignment: center;
+        overflow: elide; wrap: no-wrap;
+    }
     ta := TouchArea {
-        x: 0; y: 14px; width: 100%; height: 30px;
+        x: 0; y: 22px; width: 100%; height: 30px;
         mouse-cursor: pointer;
         accessible-role: slider;
         accessible-label: root.label;
-        accessible-value: root.readout;
+        accessible-value: root.value;
+        accessible-value-minimum: root.min-value;
+        accessible-value-maximum: root.max-value;
         moved => {
             if (ta.pressed) {
-                root.changed(max(0.0, min(1.0, ta.mouse-x / max(1px, ta.width))));
+                root.changed(root.min-value + max(0.0, min(1.0, ta.mouse-x / max(1px, ta.width))) * (root.max-value - root.min-value));
             }
         }
         clicked => {
-            root.changed(max(0.0, min(1.0, ta.mouse-x / max(1px, ta.width))));
+            root.changed(root.min-value + max(0.0, min(1.0, ta.mouse-x / max(1px, ta.width))) * (root.max-value - root.min-value));
         }
     }
 }
@@ -7005,10 +7172,12 @@ component ThemeTokenRowView inherits Rectangle {
             clicked => { root.eyedropper(root.token-id); }
         }
 
-        TextButton {
+        IconButton {
+            glyph: "refresh";
+            btn-size: 30px;
+            glyph-size: 16px;
             label: @tr("Restore");
-            small: true;
-            base-width: 74px;
+            fg: Theme.on-surface-variant;
             clicked => { root.restore(root.token-id); }
         }
     }
@@ -7192,10 +7361,12 @@ component ThemePresetCardView inherits Rectangle {
 component StudioSliderRow inherits Rectangle {
     in property <string> label: "";
     in property <float> value: 1.0;
+    in property <string> panel: "";
     callback changed(float);
+    callback panel-changed(string, float);
 
     width: 100%;
-    height: 36px;
+    height: 46px;
     background: transparent;
     HorizontalLayout {
         x: 0; y: 0; width: 100%; height: 100%;
@@ -7203,7 +7374,7 @@ component StudioSliderRow inherits Rectangle {
         alignment: stretch;
         cross-axis-alignment: center;
         Text {
-            width: 176px;
+            width: 164px;
             text: root.label;
             color: Theme.on-surface;
             font-family: "Poppins";
@@ -7211,21 +7382,36 @@ component StudioSliderRow inherits Rectangle {
             font-weight: 500;
             overflow: elide;
             wrap: no-wrap;
+            vertical-alignment: center;
         }
-        SeekBar {
+        VerticalLayout {
             horizontal-stretch: 1;
-            label: root.label;
-            value: root.value;
-            changed(v) => { root.changed(v); }
+            spacing: 0px;
+            alignment: center;
+            SeekBar {
+                width: 100%; height: 20px;
+                label: root.label;
+                value: root.value;
+                changed(v) => { root.changed(v); root.panel-changed(root.panel, v); }
+            }
+            Text {
+                width: 100%; height: 13px;
+                text: "0–100%";
+                color: Theme.on-surface-variant;
+                font-family: "Poppins"; font-size: 9px; font-weight: 500;
+                horizontal-alignment: left; vertical-alignment: center;
+                overflow: elide; wrap: no-wrap;
+            }
         }
-        Text {
-            width: 44px;
-            text: "" + Math.round(root.value * 100) + "%";
-            color: Theme.on-surface-variant;
-            font-family: "Poppins";
-            font-size: 11px;
-            font-weight: 500;
-            horizontal-alignment: right;
+        NumericField {
+            width: 68px; height: 28px;
+            value: root.value * 100.0;
+            min-value: 0.0;
+            max-value: 100.0;
+            decimals: 0;
+            suffix: "%";
+            label: root.label;
+            committed(v) => { root.changed(v / 100.0); root.panel-changed(root.panel, v / 100.0); }
         }
     }
 }
@@ -7559,6 +7745,10 @@ export component AppWindow inherits Window {
     in-out property <string> studio-dropper-target: "primary";
     in-out property <string> studio-dropper-target-label: "Accent";
     in-out property <string> studio-status: "";
+    // Live search filter for the preset gallery (host rebuilds studio-presets filtered).
+    in-out property <string> studio-preset-query: "";
+    // Token awaiting the Restore confirmation dialog.
+    in-out property <string> studio-pending-token: "";
     // Non-empty = contrast validation warning for the current draft (localized by the host).
     in-out property <string> studio-contrast: "";
     in-out property <string> studio-active-color-note: "";
@@ -7600,16 +7790,13 @@ export component AppWindow inherits Window {
     // "liquid" is the default liquid-edge spectral equalizer (low left -> high right).
     in-out property <string> island-visualizer-style: "liquid";
     // Real-audio visualizer sensitivity: global master multiplier (0.2x..3.0x) plus five
-    // independent per-frequency-range multipliers selected by the Frequency band dropdown.
+    // independent per-frequency-range multipliers, all shown as separate sliders.
     in-out property <float> island-visualizer-sensitivity: 1.0;
-    in-out property <string> island-sensitivity-band: "bass";
     in-out property <float> island-sensitivity-bass: 1.0;
     in-out property <float> island-sensitivity-low-mid: 1.0;
     in-out property <float> island-sensitivity-mid: 1.0;
     in-out property <float> island-sensitivity-high-mid: 1.0;
     in-out property <float> island-sensitivity-treble: 1.0;
-    out property <float> island-sensitivity-selected: root.island-sensitivity-band == "low_mid" ? root.island-sensitivity-low-mid : (root.island-sensitivity-band == "mid" ? root.island-sensitivity-mid : (root.island-sensitivity-band == "high_mid" ? root.island-sensitivity-high-mid : (root.island-sensitivity-band == "treble" ? root.island-sensitivity-treble : root.island-sensitivity-bass)));
-    property <string> island-sensitivity-selected-label: root.island-sensitivity-band == "low_mid" ? @tr("Low-mid 120-400 Hz") : (root.island-sensitivity-band == "mid" ? @tr("Mid 400 Hz-1.2 kHz") : (root.island-sensitivity-band == "high_mid" ? @tr("High-mid 1.2-4 kHz") : (root.island-sensitivity-band == "treble" ? @tr("Treble 4-16 kHz") : @tr("Bass 20-120 Hz"))));
 
     // ---- Existing host API ----
     in-out property <string> search-text;
@@ -8163,8 +8350,7 @@ export component AppWindow inherits Window {
     callback studio-token-restore(string);
     callback studio-restore-group(string);
     callback studio-group-changed(string);
-    callback studio-dropper-toolbar();
-    callback studio-recent-clicked(string);
+    callback studio-preset-query-changed(string);
     // Live island visualizer sensitivity: ("master" | "bass" | "low_mid" | "mid" | "high_mid" | "treble", 0.2..3.0).
     callback island-sensitivity-changed(string, float);
     callback speed-step(float);
@@ -8270,6 +8456,23 @@ export component AppWindow inherits Window {
         root.color-dialog-init(section);
     }
 
+    // Theme Studio groups that show element-opacity sliders (the full Opacity group plus the
+    // matching contextual group: Sidebar, Mini-player, Now Playing, Cards & Lists, Dialogs,
+    // Panels).
+    function group-has-opacity(group: string) -> bool {
+        return group == "opacity" || group == "sidebar" || group == "mini" || group == "nowplaying" || group == "cards" || group == "dialogs" || group == "panels";
+    }
+    function apply-panel-opacity(panel: string, v: float) {
+        if (panel == "navigation-rail") { root.navigation-rail-opacity = v; }
+        else if (panel == "mini-player-bar") { root.mini-player-bar-opacity = v; }
+        else if (panel == "now-playing-pane") { root.now-playing-pane-opacity = v; }
+        else if (panel == "chips") { root.chips-opacity = v; }
+        else if (panel == "cards") { root.cards-opacity = v; }
+        else if (panel == "dialogs") { root.dialogs-opacity = v; }
+        else if (panel == "panels") { root.panels-opacity = v; }
+        root.panel-opacity-changed(panel, v);
+    }
+
     // Localized current "Local playlist order" value for the Library > Local playlists header
     // control (host still persists the canonical English setting value).
     function local-playlist-order-label(value: string) -> string {
@@ -8306,7 +8509,7 @@ export component AppWindow inherits Window {
     property <color> dlg-sat-from: Colors.hsv(root.dlg-color-h, 0.0, root.dlg-color-v, 1.0);
     property <color> dlg-sat-to: Colors.hsv(root.dlg-color-h, 1.0, root.dlg-color-v, 1.0);
     property <color> dlg-val-to: Colors.hsv(root.dlg-color-h, root.dlg-color-s, 1.0, 1.0);
-    property <length> dlg-height: root.dlg-kind == "select" ? min(root.height - 100px, 132px + min(root.dlg-options.length, 7) * 48px + 64px) : root.dlg-kind == "multi" ? min(root.height - 100px, 600px) : root.dlg-kind == "chips" ? min(root.height - 100px, 560px) : root.dlg-kind == "color" ? min(root.height - 32px, 420px) : (root.dlg-kind == "text" ? 232px : 224px);
+    property <length> dlg-height: root.dlg-kind == "select" ? min(root.height - 100px, 132px + min(root.dlg-options.length, 7) * 48px + 64px) : root.dlg-kind == "multi" ? min(root.height - 100px, 600px) : root.dlg-kind == "chips" ? min(root.height - 100px, 560px) : root.dlg-kind == "color" ? min(root.height - 32px, 580px) : (root.dlg-kind == "text" ? 232px : 224px);
     property <bool> compact-panel: root.now-visible && !root.now-maximized;
     // Bottom-sheet geometry: sheets float above the 84 dp MiniPlayerBar (never behind it),
     // stay out of the 80 dp left navigation rail and keep equal left/right margins.
@@ -10777,13 +10980,61 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Preset gallery: built-in + custom cards (horizontal scroll).
-                                    ScrollView {
-                                        width: 100%; height: 160px;
-                                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                    // Search presets by name (built-in + custom cards filter live).
+                                    Rectangle {
+                                        width: 100%; height: 34px;
+                                        border-radius: 10px;
+                                        background: Theme.surface-container;
+                                        border-width: 1px;
+                                        border-color: preset-search.has-focus ? Theme.primary : Theme.outline-variant;
+                                        Icon {
+                                            x: 10px; y: 8px;
+                                            name: "search"; icon-size: 16px; tint: Theme.on-surface-variant;
+                                        }
+                                        preset-search := EditTextInput {
+                                            x: 34px; y: 0;
+                                            width: parent.width - (root.studio-preset-query == "" ? 42px : 74px);
+                                            height: 100%;
+                                            text <=> root.studio-preset-query;
+                                            color: Theme.on-surface;
+                                            font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            edited => { root.studio-preset-query-changed(root.studio-preset-query); }
+                                        }
+                                        if root.studio-preset-query == "" : Text {
+                                            x: 34px; y: 0; height: 100%;
+                                            text: @tr("Search themes");
+                                            color: Theme.on-surface-variant;
+                                            font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.studio-preset-query != "" : IconButton {
+                                            x: parent.width - 34px; y: 1px;
+                                            glyph: "close"; btn-size: 32px; glyph-size: 14px;
+                                            label: @tr("Clear");
+                                            fg: Theme.on-surface-variant;
+                                            clicked => {
+                                                root.studio-preset-query = "";
+                                                root.studio-preset-query-changed("");
+                                            }
+                                        }
+                                    }
+
+                                    // Preset gallery: built-in + custom cards (scrollable horizontally).
+                                    if root.studio-presets.length == 0 : Text {
+                                        width: 100%; height: 40px;
+                                        text: @tr("No themes found");
+                                        color: Theme.on-surface-variant;
+                                        font-family: "Poppins"; font-size: 12px; font-weight: 500;
+                                        horizontal-alignment: left; vertical-alignment: center;
+                                    }
+                                    if root.studio-presets.length > 0 : ScrollView {
+                                        width: 100%; height: 174px;
+                                        horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
                                         vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                         content-width: max(self.width, root.studio-presets.length * 212px);
-                                        content-height: 154px;
+                                        content-height: 164px;
                                         HorizontalLayout {
                                             x: 0; y: 0;
                                             height: 154px;
@@ -10846,7 +11097,7 @@ export component AppWindow inherits Window {
 
                                     Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
 
-                                    // Global editor actions.
+                                    // Global editor actions: one Apply (Tune Theme) + Save buttons, icon reset.
                                     HorizontalLayout {
                                         width: 100%; height: 38px;
                                         spacing: 6px;
@@ -10862,12 +11113,15 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: left;
                                             vertical-alignment: center;
                                             overflow: elide;
+                                            wrap: no-wrap;
                                         }
-                                        TextButton { label: @tr("Tune Theme"); small: true; primary: true; base-width: 102px; clicked => { root.studio-tune-theme(); } }
-                                        TextButton {
+                                        TextButton { label: @tr("Tune Theme"); small: true; primary: true; base-width: 96px; clicked => { root.studio-tune-theme(); } }
+                                        IconButton {
+                                            glyph: "refresh";
+                                            btn-size: 34px;
+                                            glyph-size: 18px;
                                             label: @tr("Reset Theme");
-                                            small: true;
-                                            base-width: 104px;
+                                            fg: Theme.on-surface-variant;
                                             clicked => {
                                                 root.dlg-kind = "confirm";
                                                 root.dlg-section = "reset-theme";
@@ -10878,12 +11132,12 @@ export component AppWindow inherits Window {
                                                 root.dlg-visible = true;
                                             }
                                         }
-                                        TextButton { label: @tr("Save Override"); small: true; base-width: 110px; enabled: root.studio-active-builtin; clicked => { root.studio-save-override(); } }
+                                        TextButton { label: @tr("Save Override"); small: true; base-width: 104px; enabled: root.studio-active-builtin; clicked => { root.studio-save-override(); } }
                                         TextButton {
                                             label: @tr("Save as Preset");
                                             small: true;
                                             primary: !root.studio-active-builtin;
-                                            base-width: 118px;
+                                            base-width: 112px;
                                             clicked => {
                                                 if (root.studio-active-builtin) {
                                                     root.dlg-kind = "text";
@@ -10901,10 +11155,10 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Preset management row (custom themes: duplicate / rename / delete).
+                                    // Preset management row (custom themes: duplicate / rename / delete icons).
                                     HorizontalLayout {
                                         width: 100%; height: 34px;
-                                        spacing: 6px;
+                                        spacing: 4px;
                                         alignment: start;
                                         cross-axis-alignment: center;
                                         Text {
@@ -10916,11 +11170,15 @@ export component AppWindow inherits Window {
                                             horizontal-stretch: 1;
                                             horizontal-alignment: left;
                                             vertical-alignment: center;
+                                            overflow: elide;
+                                            wrap: no-wrap;
                                         }
-                                        if !root.studio-active-builtin : TextButton {
+                                        if !root.studio-active-builtin : IconButton {
+                                            glyph: "plus";
+                                            btn-size: 32px;
+                                            glyph-size: 16px;
                                             label: @tr("Duplicate");
-                                            small: true;
-                                            base-width: 86px;
+                                            fg: Theme.on-surface-variant;
                                             clicked => {
                                                 root.dlg-kind = "text";
                                                 root.dlg-section = "studio-duplicate-preset";
@@ -10932,10 +11190,12 @@ export component AppWindow inherits Window {
                                                 root.dlg-visible = true;
                                             }
                                         }
-                                        if !root.studio-active-builtin : TextButton {
+                                        if !root.studio-active-builtin : IconButton {
+                                            glyph: "edit";
+                                            btn-size: 32px;
+                                            glyph-size: 16px;
                                             label: @tr("Rename");
-                                            small: true;
-                                            base-width: 78px;
+                                            fg: Theme.on-surface-variant;
                                             clicked => {
                                                 root.dlg-kind = "text";
                                                 root.dlg-section = "studio-rename-preset";
@@ -10947,10 +11207,12 @@ export component AppWindow inherits Window {
                                                 root.dlg-visible = true;
                                             }
                                         }
-                                        if !root.studio-active-builtin : TextButton {
+                                        if !root.studio-active-builtin : IconButton {
+                                            glyph: "trash";
+                                            btn-size: 32px;
+                                            glyph-size: 16px;
                                             label: @tr("Delete");
-                                            small: true;
-                                            base-width: 74px;
+                                            fg: Theme.on-surface-variant;
                                             clicked => {
                                                 root.dlg-kind = "confirm";
                                                 root.dlg-section = "studio-delete-preset";
@@ -10981,6 +11243,7 @@ export component AppWindow inherits Window {
                                             StudioGroupButton { label: @tr("Now Playing"); active: root.studio-group == "nowplaying"; clicked => { root.studio-group = "nowplaying"; root.studio-group-changed("nowplaying"); } }
                                             StudioGroupButton { label: @tr("Settings"); active: root.studio-group == "settings"; clicked => { root.studio-group = "settings"; root.studio-group-changed("settings"); } }
                                             StudioGroupButton { label: @tr("Dialogs"); active: root.studio-group == "dialogs"; clicked => { root.studio-group = "dialogs"; root.studio-group-changed("dialogs"); } }
+                                            StudioGroupButton { label: @tr("Panels"); active: root.studio-group == "panels"; clicked => { root.studio-group = "panels"; root.studio-group-changed("panels"); } }
                                             StudioGroupButton { label: @tr("Opacity"); active: root.studio-group == "opacity"; clicked => { root.studio-group = "opacity"; root.studio-group-changed("opacity"); } }
                                             StudioGroupButton { label: @tr("All tokens"); active: root.studio-group == "all"; clicked => { root.studio-group = "all"; root.studio-group-changed("all"); } }
                                         }
@@ -11001,46 +11264,49 @@ export component AppWindow inherits Window {
                                                 vertical-alignment: center;
                                                 horizontal-alignment: left;
                                             }
-                                            if root.studio-group == "opacity" : VerticalLayout {
-                                                width: 100%;
-                                                spacing: 0px;
-                                                StudioSliderRow {
-                                                    label: @tr("Left panel opacity");
-                                                    value: root.navigation-rail-opacity;
-                                                    changed(v) => { root.navigation-rail-opacity = v; root.panel-opacity-changed("navigation-rail", v); }
-                                                }
-                                                StudioSliderRow {
-                                                    label: @tr("Bottom player bar opacity");
-                                                    value: root.mini-player-bar-opacity;
-                                                    changed(v) => { root.mini-player-bar-opacity = v; root.panel-opacity-changed("mini-player-bar", v); }
-                                                }
-                                                StudioSliderRow {
-                                                    label: @tr("Right panel opacity (full player)");
-                                                    value: root.now-playing-pane-opacity;
-                                                    changed(v) => { root.now-playing-pane-opacity = v; root.panel-opacity-changed("now-playing-pane", v); }
-                                                }
-                                                StudioSliderRow {
-                                                    label: @tr("Chips opacity");
-                                                    value: root.chips-opacity;
-                                                    changed(v) => { root.chips-opacity = v; root.panel-opacity-changed("chips", v); }
-                                                }
-                                                StudioSliderRow {
-                                                    label: @tr("Cards opacity");
-                                                    value: root.cards-opacity;
-                                                    changed(v) => { root.cards-opacity = v; root.panel-opacity-changed("cards", v); }
-                                                }
-                                                StudioSliderRow {
-                                                    label: @tr("Dialogs opacity");
-                                                    value: root.dialogs-opacity;
-                                                    changed(v) => { root.dialogs-opacity = v; root.panel-opacity-changed("dialogs", v); }
-                                                }
-                                                StudioSliderRow {
-                                                    label: @tr("Panels opacity");
-                                                    value: root.panels-opacity;
-                                                    changed(v) => { root.panels-opacity = v; root.panel-opacity-changed("panels", v); }
-                                                }
+                                            if root.studio-group == "opacity" || root.studio-group == "sidebar" : StudioSliderRow {
+                                                label: @tr("Left panel opacity");
+                                                panel: "navigation-rail";
+                                                value: root.navigation-rail-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
                                             }
-                                            if root.studio-group != "opacity" : VerticalLayout {
+                                            if root.studio-group == "opacity" || root.studio-group == "mini" : StudioSliderRow {
+                                                label: @tr("Bottom player bar opacity");
+                                                panel: "mini-player-bar";
+                                                value: root.mini-player-bar-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
+                                            }
+                                            if root.studio-group == "opacity" || root.studio-group == "nowplaying" : StudioSliderRow {
+                                                label: @tr("Right panel opacity (full player)");
+                                                panel: "now-playing-pane";
+                                                value: root.now-playing-pane-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
+                                            }
+                                            if root.studio-group == "opacity" || root.studio-group == "cards" : StudioSliderRow {
+                                                label: @tr("Chips opacity");
+                                                panel: "chips";
+                                                value: root.chips-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
+                                            }
+                                            if root.studio-group == "opacity" || root.studio-group == "cards" : StudioSliderRow {
+                                                label: @tr("Cards opacity");
+                                                panel: "cards";
+                                                value: root.cards-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
+                                            }
+                                            if root.studio-group == "opacity" || root.studio-group == "dialogs" : StudioSliderRow {
+                                                label: @tr("Dialogs opacity");
+                                                panel: "dialogs";
+                                                value: root.dialogs-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
+                                            }
+                                            if root.studio-group == "opacity" || root.studio-group == "panels" : StudioSliderRow {
+                                                label: @tr("Panels opacity");
+                                                panel: "panels";
+                                                value: root.panels-opacity;
+                                                panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }
+                                            }
+                                            if !root.group-has-opacity(root.studio-group) : VerticalLayout {
                                                 width: 100%;
                                                 spacing: 0px;
                                                 for row in root.studio-token-rows : ThemeTokenRowView {
@@ -11053,7 +11319,16 @@ export component AppWindow inherits Window {
                                                     hex-committed(id, hex) => { root.studio-token-committed(id, hex); }
                                                     swatch-clicked(id, label) => { root.open-color-dialog(id, label); }
                                                     eyedropper(id) => { root.studio-token-eyedropper(id); }
-                                                    restore(id) => { root.studio-token-restore(id); }
+                                                    restore(id) => {
+                                                        root.studio-pending-token = id;
+                                                        root.dlg-kind = "confirm";
+                                                        root.dlg-section = "studio-token-restore";
+                                                        root.dlg-title = @tr("Restore");
+                                                        root.dlg-message = @tr("Restore this color to its last saved value?");
+                                                        root.dlg-confirm-label = @tr("Restore");
+                                                        root.dlg-dismiss-label = @tr("Cancel");
+                                                        root.dlg-visible = true;
+                                                    }
                                                 }
                                             }
                                             Rectangle { width: 100%; height: 6px; background: transparent; }
@@ -11062,22 +11337,31 @@ export component AppWindow inherits Window {
                                                 spacing: 8px;
                                                 alignment: start;
                                                 cross-axis-alignment: center;
-                                                TextButton { label: @tr("Tune Group"); small: true; base-width: 100px; clicked => { root.studio-tune-theme(); } }
-                                                TextButton { label: @tr("Restore Group"); small: true; base-width: 108px; clicked => { root.studio-restore-group(root.studio-group); } }
+                                                IconButton {
+                                                    glyph: "refresh";
+                                                    btn-size: 34px;
+                                                    glyph-size: 18px;
+                                                    label: @tr("Restore Group");
+                                                    fg: Theme.on-surface-variant;
+                                                    clicked => {
+                                                        root.dlg-kind = "confirm";
+                                                        root.dlg-section = "studio-restore-group";
+                                                        root.dlg-title = @tr("Restore Group");
+                                                        root.dlg-message = @tr("Restore this group to its last saved values?");
+                                                        root.dlg-confirm-label = @tr("Restore");
+                                                        root.dlg-dismiss-label = @tr("Cancel");
+                                                        root.dlg-visible = true;
+                                                    }
+                                                }
                                             }
                                         }
 
-                                        // Right: live preview + Dynamic Dropper + recent colours.
+                                        // Right: live preview (per-token eyedropper buttons live on each row).
                                         VerticalLayout {
                                             width: 344px;
                                             spacing: 8px;
                                             alignment: start;
-                                            HorizontalLayout {
-                                                width: 100%; height: 24px;
-                                                cross-axis-alignment: center;
-                                                Text { text: @tr("Live preview"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; horizontal-alignment: left; vertical-alignment: center; }
-                                                Text { text: root.studio-dropper-target-label; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; vertical-alignment: center; overflow: elide; }
-                                            }
+                                            Text { width: 100%; height: 24px; text: @tr("Live preview"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: left; vertical-alignment: center; }
                                             ThemeStudioPreview {
                                                 pv-bg: root.studio-pv-bg;
                                                 pv-surface: root.studio-pv-surface;
@@ -11105,81 +11389,6 @@ export component AppWindow inherits Window {
                                                 photo-scale: root.background-scale;
                                                 offset-x: root.background-offset-x;
                                                 offset-y: root.background-offset-y;
-                                            }
-                                            Rectangle {
-                                                width: 100%; height: 42px;
-                                                border-radius: 12px;
-                                                background: drop-ta.has-hover ? Theme.primary-container : Theme.surface-container-high;
-                                                border-width: 1px;
-                                                border-color: Theme.primary;
-                                                HorizontalLayout {
-                                                    x: 12px; y: 0;
-                                                    width: parent.width - 24px; height: 100%;
-                                                    spacing: 8px;
-                                                    cross-axis-alignment: center;
-                                                    Icon { name: "eyedropper"; icon-size: 18px; tint: Theme.primary; }
-                                                    VerticalLayout {
-                                                        horizontal-stretch: 1;
-                                                        alignment: center;
-                                                        spacing: 0px;
-                                                        Text { text: @tr("Dynamic Dropper"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 600; horizontal-alignment: left; }
-                                                        Text { text: @tr("Live magnifier - click to pick"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; horizontal-alignment: left; }
-                                                    }
-                                                }
-                                                drop-ta := TouchArea {
-                                                    x: 0; y: 0; width: 100%; height: 100%;
-                                                    mouse-cursor: pointer;
-                                                    accessible-role: button;
-                                                    accessible-label: @tr("Dynamic Dropper");
-                                                    clicked => { root.studio-dropper-toolbar(); }
-                                                }
-                                            }
-                                            Text {
-                                                width: 100%;
-                                                text: @tr("Left click or Enter picks a colour, right click or Esc cancels. Arrow keys move 1 px (Shift: 10 px).");
-                                                color: Theme.on-surface-variant;
-                                                font-family: "Poppins";
-                                                font-size: 10px;
-                                                font-weight: 500;
-                                                wrap: word-wrap;
-                                                horizontal-alignment: left;
-                                            }
-                                            Text { width: 100%; text: @tr("Recent colors"); color: Theme.on-surface; font-family: "Poppins"; font-size: 11px; font-weight: 600; horizontal-alignment: left; }
-                                            if root.studio-recent.length == 0 : Text {
-                                                width: 100%;
-                                                text: @tr("No colors picked yet");
-                                                color: Theme.on-surface-variant;
-                                                font-family: "Poppins";
-                                                font-size: 11px;
-                                                font-weight: 500;
-                                                horizontal-alignment: left;
-                                            }
-                                            ScrollView {
-                                                width: 100%; height: 34px;
-                                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                                content-width: max(self.width, root.studio-recent.length * 32px);
-                                                content-height: 32px;
-                                                HorizontalLayout {
-                                                    x: 0; y: 0; height: 32px;
-                                                    spacing: 6px;
-                                                    alignment: start;
-                                                    for c in root.studio-recent : Rectangle {
-                                                        horizontal-stretch: 0;
-                                                        width: 26px; height: 26px;
-                                                        border-radius: 13px;
-                                                        background: c.swatch;
-                                                        border-width: 1px;
-                                                        border-color: Theme.outline;
-                                                        TouchArea {
-                                                            x: 0; y: 0; width: 100%; height: 100%;
-                                                            mouse-cursor: pointer;
-                                                            accessible-role: button;
-                                                            accessible-label: c.hex;
-                                                            clicked => { root.studio-recent-clicked(c.hex); }
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
                                     }
@@ -11306,96 +11515,73 @@ export component AppWindow inherits Window {
                                             padding-right: 16px;
                                             padding-top: 4px;
                                             padding-bottom: 4px;
-                                            HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background brightness"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                value: (root.background-brightness - 0.25) / 1.5;
+                                            NumericSliderRow {
+                                                label: @tr("Background brightness");
+                                                label-width: 184px;
+                                                value: root.background-brightness * 100.0;
+                                                min-value: 25.0; max-value: 175.0; decimals: 0; suffix: "%";
+                                                range-text: "25–175%";
                                                 changed(v) => {
-                                                    root.background-brightness = 0.25 + v * 1.5;
-                                                    root.background-setting-changed("brightness", v);
+                                                    root.background-brightness = v / 100.0;
+                                                    root.background-setting-changed("brightness", (v / 100.0 - 0.25) / 1.5);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.background-brightness * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background blur"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                value: root.background-blur / 40.0;
-                                                active-color: Theme.primary;
-                                                active-color2: Theme.accent-gradient-end;
+                                            NumericSliderRow {
+                                                label: @tr("Background blur");
+                                                label-width: 184px;
+                                                value: root.background-blur;
+                                                min-value: 0.0; max-value: 40.0; decimals: 0; suffix: "px";
+                                                range-text: "0–40 px";
                                                 changed(v) => {
-                                                    root.background-blur = v * 40.0;
-                                                    root.background-setting-changed("blur", v);
+                                                    root.background-blur = v;
+                                                    root.background-setting-changed("blur", v / 40.0);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.background-blur) + " px"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background opacity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                value: (root.background-opacity - 0.1) / 0.9;
-                                                active-color: Theme.primary;
-                                                active-color2: Theme.accent-gradient-end;
+                                            NumericSliderRow {
+                                                label: @tr("Background opacity");
+                                                label-width: 184px;
+                                                value: root.background-opacity * 100.0;
+                                                min-value: 0.0; max-value: 100.0; decimals: 0; suffix: "%";
+                                                range-text: "0–100%";
                                                 changed(v) => {
-                                                    root.background-opacity = 0.1 + v * 0.9;
-                                                    root.background-image-opacity = root.background-opacity;
-                                                    root.background-setting-changed("opacity", v);
+                                                    root.background-opacity = v / 100.0;
+                                                    root.background-image-opacity = v / 100.0;
+                                                    root.background-setting-changed("opacity", v / 100.0);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.background-opacity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background size"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                value: (root.background-scale - 0.5) / 2.5;
-                                                active-color: Theme.primary;
-                                                active-color2: Theme.accent-gradient-end;
+                                            NumericSliderRow {
+                                                label: @tr("Background size");
+                                                label-width: 184px;
+                                                value: root.background-scale * 100.0;
+                                                min-value: 50.0; max-value: 300.0; decimals: 0; suffix: "%";
+                                                range-text: "50–300%";
                                                 changed(v) => {
-                                                    root.background-scale = 0.5 + v * 2.5;
-                                                    root.background-setting-changed("scale", v);
+                                                    root.background-scale = v / 100.0;
+                                                    root.background-setting-changed("scale", (v / 100.0 - 0.5) / 2.5);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.background-scale * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background X offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                value: (root.background-offset-x + 1.0) / 2.0;
-                                                active-color: Theme.primary;
-                                                active-color2: Theme.accent-gradient-end;
+                                            NumericSliderRow {
+                                                label: @tr("Background X offset");
+                                                label-width: 184px;
+                                                value: root.background-offset-x * 100.0;
+                                                min-value: -100.0; max-value: 100.0; decimals: 0; suffix: "%";
+                                                range-text: "-100–100%";
                                                 changed(v) => {
-                                                    root.background-offset-x = -1.0 + v * 2.0;
-                                                    root.background-setting-changed("offset-x", v);
+                                                    root.background-offset-x = v / 100.0;
+                                                    root.background-setting-changed("offset-x", (v / 100.0 + 1.0) / 2.0);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.background-offset-x * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 184px; text: @tr("Background Y offset"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                value: (root.background-offset-y + 1.0) / 2.0;
-                                                active-color: Theme.primary;
-                                                active-color2: Theme.accent-gradient-end;
+                                            NumericSliderRow {
+                                                label: @tr("Background Y offset");
+                                                label-width: 184px;
+                                                value: root.background-offset-y * 100.0;
+                                                min-value: -100.0; max-value: 100.0; decimals: 0; suffix: "%";
+                                                range-text: "-100–100%";
                                                 changed(v) => {
-                                                    root.background-offset-y = -1.0 + v * 2.0;
-                                                    root.background-setting-changed("offset-y", v);
+                                                    root.background-offset-y = v / 100.0;
+                                                    root.background-setting-changed("offset-y", (v / 100.0 + 1.0) / 2.0);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.background-offset-y * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                    
                                         }
                                     }
                                 }
@@ -11502,68 +11688,79 @@ export component AppWindow inherits Window {
         clicked => { root.setting-changed("island-visualizer-sensitivity-reset", "yes"); }
     }
 }
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 260px; text: @tr("Overall sensitivity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
+                                        VerticalLayout {
+                                            width: 100%;
+                                            spacing: 2px;
+                                            NumericSliderRow {
                                                 label: @tr("Overall sensitivity");
-                                                value: (root.island-visualizer-sensitivity - 0.2) / 2.8;
+                                                label-width: 220px;
+                                                value: root.island-visualizer-sensitivity;
+                                                min-value: 0.2; max-value: 3.0; decimals: 2; suffix: "x";
+                                                range-text: "0.20x – 3.00x";
                                                 changed(v) => {
-                                                    let s = 0.2 + max(0.0, min(1.0, v)) * 2.8;
-                                                    root.island-visualizer-sensitivity = s;
-                                                    root.island-sensitivity-changed("master", s);
+                                                    root.island-visualizer-sensitivity = v;
+                                                    root.island-sensitivity-changed("master", v);
                                                 }
                                             }
-                                            Text { width: 52px; text: "" + Math.round(root.island-visualizer-sensitivity * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
+                                            NumericSliderRow {
+                                                label: @tr("Bass 20–120 Hz");
+                                                label-width: 220px;
+                                                value: root.island-sensitivity-bass;
+                                                min-value: 0.2; max-value: 3.0; decimals: 2; suffix: "x";
+                                                range-text: "0.20x – 3.00x";
+                                                changed(v) => {
+                                                    root.island-sensitivity-bass = v;
+                                                    root.island-sensitivity-changed("bass", v);
+                                                }
+                                            }
+                                            NumericSliderRow {
+                                                label: @tr("Low-mid 120–400 Hz");
+                                                label-width: 220px;
+                                                value: root.island-sensitivity-low-mid;
+                                                min-value: 0.2; max-value: 3.0; decimals: 2; suffix: "x";
+                                                range-text: "0.20x – 3.00x";
+                                                changed(v) => {
+                                                    root.island-sensitivity-low-mid = v;
+                                                    root.island-sensitivity-changed("low_mid", v);
+                                                }
+                                            }
+                                            NumericSliderRow {
+                                                label: @tr("Mid 400–1200 Hz");
+                                                label-width: 220px;
+                                                value: root.island-sensitivity-mid;
+                                                min-value: 0.2; max-value: 3.0; decimals: 2; suffix: "x";
+                                                range-text: "0.20x – 3.00x";
+                                                changed(v) => {
+                                                    root.island-sensitivity-mid = v;
+                                                    root.island-sensitivity-changed("mid", v);
+                                                }
+                                            }
+                                            NumericSliderRow {
+                                                label: @tr("High-mid 1.2–4 kHz");
+                                                label-width: 220px;
+                                                value: root.island-sensitivity-high-mid;
+                                                min-value: 0.2; max-value: 3.0; decimals: 2; suffix: "x";
+                                                range-text: "0.20x – 3.00x";
+                                                changed(v) => {
+                                                    root.island-sensitivity-high-mid = v;
+                                                    root.island-sensitivity-changed("high_mid", v);
+                                                }
+                                            }
+                                            NumericSliderRow {
+                                                label: @tr("Treble 4–16 kHz");
+                                                label-width: 220px;
+                                                value: root.island-sensitivity-treble;
+                                                min-value: 0.2; max-value: 3.0; decimals: 2; suffix: "x";
+                                                range-text: "0.20x – 3.00x";
+                                                changed(v) => {
+                                                    root.island-sensitivity-treble = v;
+                                                    root.island-sensitivity-changed("treble", v);
+                                                }
+                                            }
                                         }
-                                    
-    }
-}
-                                    SettingRow {
-                                        title: @tr("Frequency band");
-                                        subtitle: root.island-sensitivity-selected-label;
-                                        small-subtitle: true;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "island-sensitivity-band"; root.dlg-title = @tr("Frequency band");
-    root.dlg-message = ""; root.dlg-selected = root.island-sensitivity-band; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Bass 20-120 Hz"), value: "bass" }, { label: @tr("Low-mid 120-400 Hz"), value: "low_mid" }, { label: @tr("Mid 400 Hz-1.2 kHz"), value: "mid" }, { label: @tr("High-mid 1.2-4 kHz"), value: "high_mid" }, { label: @tr("Treble 4-16 kHz"), value: "treble" }]; root.dlg-visible = true;
-}
                                     }
-                                    Rectangle {
-    width: 100%;
-    background: transparent;
-    height: island-sensitivity-band.preferred-height;
-    island-sensitivity-band := VerticalLayout {
-                                        width: 100%;
-                                        spacing: 8px;
-                                        padding-left: 16px;
-                                        padding-right: 16px;
-                                        padding-top: 2px;
-                                        padding-bottom: 6px;
-                                        HorizontalLayout {
-                                            width: 100%; spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                                            Text { width: 260px; text: root.island-sensitivity-selected-label + " " + @tr("sensitivity"); color: Theme.on-surface; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
-                                            SeekBar {
-                                                horizontal-stretch: 1;
-                                                label: root.island-sensitivity-selected-label + " " + @tr("sensitivity");
-                                                value: (root.island-sensitivity-selected - 0.2) / 2.8;
-                                                changed(v) => {
-                                                    let s = 0.2 + max(0.0, min(1.0, v)) * 2.8;
-                                                    if (root.island-sensitivity-band == "low_mid") { root.island-sensitivity-low-mid = s; }
-                                                    else if (root.island-sensitivity-band == "mid") { root.island-sensitivity-mid = s; }
-                                                    else if (root.island-sensitivity-band == "high_mid") { root.island-sensitivity-high-mid = s; }
-                                                    else if (root.island-sensitivity-band == "treble") { root.island-sensitivity-treble = s; }
-                                                    else { root.island-sensitivity-bass = s; }
-                                                    root.island-sensitivity-changed(root.island-sensitivity-band, s);
-                                                }
-                                            }
-                                            Text { width: 52px; text: "" + Math.round(root.island-sensitivity-selected * 100) + "%"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 500; horizontal-alignment: right; }
-                                        }
-                                    
-    }
-}
                                 }
+                            }
                             }
 
                             // ---- Settings main list ----
@@ -13844,19 +14041,30 @@ fullscreen => { root.enter-fullscreen(); }
                             HorizontalLayout {
                                 width: 100%; height: 22px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
                                 Text { text: @tr("Speed"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                                Text { text: "0.20x–2.00x"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
                                 Text { text: @tr("base {}", root.base-speed-label); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
                                 Text { text: root.effective-speed-label; color: Theme.primary; font-family: "Poppins"; font-size: 17px; font-weight: 700; vertical-alignment: center; }
                             }
                             HorizontalLayout {
                                 width: 100%; height: 38px; spacing: 2px; alignment: stretch; cross-axis-alignment: center;
-                                IconButton { glyph: "minus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.speed-step(-0.1); } }
+                                IconButton { glyph: "minus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; label: @tr("Decrease"); clicked => { root.speed-step(-0.1); } }
                                 FxSlider {
                                     horizontal-stretch: 1; height: 28px;
                                     value: (root.base-speed - 0.2) / 1.8;
                                     changed(v) => { root.speed-set(v); }
                                 }
-                                IconButton { glyph: "plus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.speed-step(0.1); } }
+                                NumericField {
+                                    width: 64px; height: 28px; field-width: 64px;
+                                    value: root.base-speed;
+                                    min-value: 0.2;
+                                    max-value: 2.0;
+                                    decimals: 2;
+                                    suffix: "x";
+                                    label: @tr("Speed");
+                                    committed(v) => { root.speed-set((v - 0.2) / 1.8); }
+                                }
+                                IconButton { glyph: "plus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; label: @tr("Increase"); clicked => { root.speed-step(0.1); } }
                             }
                         }
                     }
@@ -13870,19 +14078,30 @@ fullscreen => { root.enter-fullscreen(); }
                             HorizontalLayout {
                                 width: 100%; height: 22px; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
                                 Text { text: @tr("Pitch"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                                Text { text: "-12–+12 st"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
                                 Text { text: @tr("base {} st", root.pitch-semitones); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
                                 Text { text: root.effective-pitch-label + " st"; color: Theme.primary; font-family: "Poppins"; font-size: 17px; font-weight: 700; vertical-alignment: center; }
                             }
                             HorizontalLayout {
                                 width: 100%; height: 38px; spacing: 2px; alignment: stretch; cross-axis-alignment: center;
-                                IconButton { glyph: "minus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.pitch-step(-1); } }
+                                IconButton { glyph: "minus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; label: @tr("Decrease"); clicked => { root.pitch-step(-1); } }
                                 FxSlider {
                                     horizontal-stretch: 1; height: 28px; bipolar: true;
                                     value: (root.base-pitch + 12.0) / 24.0;
                                     changed(v) => { root.pitch-set(v * 24.0 - 12.0); }
                                 }
-                                IconButton { glyph: "plus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; clicked => { root.pitch-step(1); } }
+                                NumericField {
+                                    width: 64px; height: 28px; field-width: 64px;
+                                    value: root.base-pitch;
+                                    min-value: -12.0;
+                                    max-value: 12.0;
+                                    decimals: 0;
+                                    suffix: "st";
+                                    label: @tr("Pitch");
+                                    committed(v) => { root.pitch-set(v); }
+                                }
+                                IconButton { glyph: "plus"; btn-size: 28px; glyph-size: 16px; fg: Theme.on-surface; label: @tr("Increase"); clicked => { root.pitch-step(1); } }
                             }
                         }
                     }
@@ -13954,6 +14173,7 @@ fullscreen => { root.enter-fullscreen(); }
                         HorizontalLayout {
                             width: 100%; height: 32px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
                             Text { text: @tr("Equalizer"); color: Theme.on-surface; font-family: "Poppins"; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            Text { text: "-20 dB … +20 dB"; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 9px; font-weight: 500; vertical-alignment: center; }
                             Text { horizontal-stretch: 1; text: root.eq-preset; color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 500; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
                             Rectangle {
                                 height: 24px; width: eq-reset-text.preferred-width + 16px; border-radius: 12px;
@@ -13993,17 +14213,27 @@ fullscreen => { root.enter-fullscreen(); }
                                 spacing: 6px;
                                 HorizontalLayout {
                                     width: 100%; height: 28px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                    Text { width: 46px; text: @tr("Preamp"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; vertical-alignment: center; }
+                                    Text { width: 64px; text: @tr("Preamp"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
                                     FxSlider {
                                         horizontal-stretch: 1; height: 28px; bipolar: true;
                                         value: root.eq-preamp;
                                         changed(v) => { root.eq-preamp = v; root.eq-preset = "Custom 1"; root.eq-value-changed("preamp", v); }
                                     }
-                                    Text {
-                                        width: 48px;
-                                        text: ((root.eq-preamp * 40 - 20) >= 0 ? "+" : "") + Math.round((root.eq-preamp * 40 - 20) * 10) / 10 + " dB";
-                                        color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 10px; font-weight: 600;
-                                        horizontal-alignment: right; vertical-alignment: center;
+                                    NumericField {
+                                        width: 66px; height: 28px; field-width: 66px;
+                                        value: root.eq-preamp * 40.0 - 20.0;
+                                        min-value: -20.0;
+                                        max-value: 20.0;
+                                        decimals: 1;
+                                        suffix: "dB";
+                                        enabled: root.eq-enabled;
+                                        label: @tr("Preamp");
+                                        committed(db) => {
+                                            let v = (db + 20.0) / 40.0;
+                                            root.eq-preamp = v;
+                                            root.eq-preset = "Custom 1";
+                                            root.eq-value-changed("preamp", v);
+                                        }
                                     }
                                 }
                                 HorizontalLayout {
@@ -15146,34 +15376,88 @@ fullscreen => { root.enter-fullscreen(); }
                     ColorGradientSlider {
                         width: 100%;
                         label: @tr("Hue");
-                        readout: "" + Math.round(root.dlg-color-h) + "°";
-                        value: root.dlg-color-h / 360.0;
+                        value: root.dlg-color-h;
+                        min-value: 0.0;
+                        max-value: 360.0;
+                        decimals: 0;
+                        suffix: "°";
+                        range-text: "0–360°";
                         track: @linear-gradient(90deg, #FF0000 0%, #FFFF00 16.667%, #00FF00 33.333%, #00FFFF 50%, #0000FF 66.667%, #FF00FF 83.333%, #FF0000 100%);
                         changed(v) => {
-                            root.dlg-color-h = v * 360.0;
+                            root.dlg-color-h = v;
                             root.color-dialog-hsv(root.dlg-color-h, root.dlg-color-s, root.dlg-color-v);
                         }
                     }
                     ColorGradientSlider {
                         width: 100%;
                         label: @tr("Saturation");
-                        readout: "" + Math.round(root.dlg-color-s * 100.0) + "%";
-                        value: root.dlg-color-s;
+                        value: root.dlg-color-s * 100.0;
+                        min-value: 0.0;
+                        max-value: 100.0;
+                        decimals: 0;
+                        suffix: "%";
+                        range-text: "0–100%";
                         track: @linear-gradient(90deg, root.dlg-sat-from 0%, root.dlg-sat-to 100%);
                         changed(v) => {
-                            root.dlg-color-s = v;
+                            root.dlg-color-s = v / 100.0;
                             root.color-dialog-hsv(root.dlg-color-h, root.dlg-color-s, root.dlg-color-v);
                         }
                     }
                     ColorGradientSlider {
                         width: 100%;
                         label: @tr("Brightness");
-                        readout: "" + Math.round(root.dlg-color-v * 100.0) + "%";
-                        value: root.dlg-color-v;
+                        value: root.dlg-color-v * 100.0;
+                        min-value: 0.0;
+                        max-value: 100.0;
+                        decimals: 0;
+                        suffix: "%";
+                        range-text: "0–100%";
                         track: @linear-gradient(90deg, #000000 0%, root.dlg-val-to 100%);
                         changed(v) => {
-                            root.dlg-color-v = v;
+                            root.dlg-color-v = v / 100.0;
                             root.color-dialog-hsv(root.dlg-color-h, root.dlg-color-s, root.dlg-color-v);
+                        }
+                    }
+                    if root.studio-recent.length > 0 : VerticalLayout {
+                        width: 100%;
+                        spacing: 4px;
+                        Text {
+                            width: 100%; height: 16px;
+                            text: @tr("Recent colors");
+                            color: Theme.on-surface;
+                            font-family: "Poppins"; font-size: 11px; font-weight: 600;
+                            horizontal-alignment: left; vertical-alignment: center;
+                        }
+                        ScrollView {
+                            width: 100%; height: 42px;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                            content-width: max(self.width, root.studio-recent.length * 34px);
+                            content-height: 36px;
+                            HorizontalLayout {
+                                x: 2px; y: 2px;
+                                height: 28px;
+                                spacing: 6px;
+                                alignment: start;
+                                for c in root.studio-recent : Rectangle {
+                                    horizontal-stretch: 0;
+                                    width: 28px; height: 28px;
+                                    border-radius: 14px;
+                                    background: c.swatch;
+                                    border-width: root.dlg-input.to-lowercase() == c.hex.to-lowercase() ? 2px : 1px;
+                                    border-color: root.dlg-input.to-lowercase() == c.hex.to-lowercase() ? Theme.primary : Theme.outline;
+                                    TouchArea {
+                                        x: 0; y: 0; width: 100%; height: 100%;
+                                        mouse-cursor: pointer;
+                                        accessible-role: button;
+                                        accessible-label: c.hex;
+                                        clicked => {
+                                            root.dlg-input = c.hex;
+                                            root.color-dialog-hex-edited(c.hex);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Rectangle {
@@ -15241,6 +15525,11 @@ fullscreen => { root.enter-fullscreen(); }
                                     root.reset-theme();
                                 } else if (root.dlg-section == "studio-delete-preset") {
                                     root.studio-delete-preset();
+                                } else if (root.dlg-section == "studio-token-restore") {
+                                    root.studio-token-restore(root.studio-pending-token);
+                                    root.studio-pending-token = "";
+                                } else if (root.dlg-section == "studio-restore-group") {
+                                    root.studio-restore-group(root.studio-group);
                                 } else if (root.dlg-section == "account-logout-confirm") {
                                     root.setting-changed("youtube-logout", "yes");
                                 } else if (root.dlg-section == "youtube-login") {

@@ -808,7 +808,7 @@ impl AppearanceSettings {
         if !self.background_opacity.is_finite() {
             self.background_opacity = 0.85;
         }
-        self.background_opacity = self.background_opacity.clamp(0.1, 1.0);
+        self.background_opacity = self.background_opacity.clamp(0.0, 1.0);
         if !self.background_scale.is_finite() {
             self.background_scale = 1.0;
         }
@@ -1087,7 +1087,7 @@ impl AppearanceSettings {
         match control {
             "brightness" => self.background_brightness = 0.25 + v * 1.5,
             "blur" => self.background_blur = v * 40.0,
-            "opacity" => self.background_opacity = 0.1 + v * 0.9,
+            "opacity" => self.background_opacity = v,
             "scale" => self.background_scale = 0.5 + v * 2.5,
             "offset-x" => self.background_offset_x = -1.0 + v * 2.0,
             "offset-y" => self.background_offset_y = -1.0 + v * 2.0,
@@ -3686,7 +3686,7 @@ mod tests {
         assert!(a.apply_background_slider("blur", 0.25));
         assert_eq!(a.background_blur, 10.0);
         assert!(a.apply_background_slider("opacity", 0.5));
-        assert_eq!(a.background_opacity, 0.55);
+        assert_eq!(a.background_opacity, 0.5);
 
         // Out-of-range normalized values clamp; NaN/infinity and unknown fields are ignored.
         assert!(a.apply_background_slider("scale", 7.0));

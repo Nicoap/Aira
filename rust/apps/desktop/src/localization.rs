@@ -654,6 +654,7 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
     ("group.nowplaying", "Now Playing", "Сейчас играет"),
     ("group.settings", "Settings", "Настройки"),
     ("group.dialogs", "Dialogs", "Диалоги"),
+    ("group.panels", "Panels", "Панели"),
     ("group.opacity", "Opacity", "Прозрачность"),
     ("group.all", "All tokens", "Все токены"),
     // ---- Theme Studio status / validation messages ----

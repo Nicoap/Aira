@@ -2286,3 +2286,39 @@ msgstr "Закрепить на панели"
 
 msgid "Unpin from rail"
 msgstr "Открепить от панели"
+
+msgid "Panels"
+msgstr "Панели"
+
+msgid "Search themes"
+msgstr "Поиск тем"
+
+msgid "No themes found"
+msgstr "Темы не найдены"
+
+msgid "Restore this color to its last saved value?"
+msgstr "Вернуть этот цвет к последнему сохранённому значению?"
+
+msgid "Restore this group to its last saved values?"
+msgstr "Вернуть эту группу к последним сохранённым значениям?"
+
+msgid "Decrease"
+msgstr "Уменьшить"
+
+msgid "Increase"
+msgstr "Увеличить"
+
+msgid "Bass 20–120 Hz"
+msgstr "Бас 20–120 Гц"
+
+msgid "Low-mid 120–400 Hz"
+msgstr "Низкие средние 120–400 Гц"
+
+msgid "Mid 400–1200 Hz"
+msgstr "Средние 400–1200 Гц"
+
+msgid "High-mid 1.2–4 kHz"
+msgstr "Высокие средние 1,2–4 кГц"
+
+msgid "Treble 4–16 kHz"
+msgstr "Высокие 4–16 кГц"

@@ -31,7 +31,7 @@ pub const LOUPE_BASE_WIDTH: i32 = 148;
 /// Gap between the picked point and the loupe window (96 DPI logical pixels).
 pub const LOUPE_CURSOR_OFFSET: i32 = 18;
 /// Maximum number of recent colours kept by the editor.
-pub const RECENT_COLOR_LIMIT: usize = 12;
+pub const RECENT_COLOR_LIMIT: usize = 20;
 
 /// Pure helper shared by Windows and tests: converts a Win32 `COLORREF` (`0x00BBGGRR`) to
 /// canonical `#RRGGBB`. `CLR_INVALID` (`0xFFFF_FFFF`) fails.

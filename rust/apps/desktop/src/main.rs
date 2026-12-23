@@ -49,7 +49,7 @@ use aira_core::settings::{
 };
 use aira_core::theme::{
     builtin_preset_input, export_theme_preset_json, find_theme_preset, import_theme_preset_json,
-    is_core_theme_token, is_overridable_theme_token, theme_contrast_warnings, theme_token_color,
+    is_overridable_theme_token, theme_contrast_warnings, theme_token_color,
     theme_token_def, Rgba, Theme, ThemeInput, ThemeTokenGroup, THEME_TOKEN_GROUPS,
     WAVORA_THEME_PRESETS,
 };
@@ -1672,6 +1672,7 @@ fn main() -> anyhow::Result<()> {
                         remember_recent_color(&mut s.settings, &hex);
                         let _ = s.settings.save(&s.store);
                         sync_settings_to_ui(&ui, &s.settings);
+                        sync_studio_to_ui(&ui, &s.settings);
                         let lang = s.settings.content.language.clone();
                         let label = theme_token_def(&target)
                             .map(|d| localization::host_text(&lang, d.label_key))
@@ -2121,11 +2122,15 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
         .unwrap_or_else(|| localization::host_text(lang, "token.primary"));
     ui.set_studio_dropper_target_label(target_label.into());
 
-    // ---- Gallery cards ----
+    // ---- Gallery cards (filtered live by the preset search query) ----
+    let preset_query = ui.get_studio_preset_query().trim().to_lowercase();
     let wallpaper = ui.get_background_image();
     let has_wallpaper_image = wallpaper.size().width > 0 && wallpaper.size().height > 0;
     let mut cards: Vec<ThemePresetCard> = Vec::new();
     for preset in WAVORA_THEME_PRESETS {
+        if !preset_query.is_empty() && !preset.label.to_lowercase().contains(&preset_query) {
+            continue;
+        }
         let (card_theme, card_overridden) = if let Some(ov) = a.find_builtin_override(preset.id) {
             (
                 derived_theme(
@@ -2164,6 +2169,9 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
         ));
     }
     for preset in &a.theme_presets {
+        if !preset_query.is_empty() && !preset.name.to_lowercase().contains(&preset_query) {
+            continue;
+        }
         let card_theme = derived_theme(
             preset.theme_mode,
             &preset.primary_color,
@@ -2197,9 +2205,12 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
 
     // ---- Editor token rows for the selected group ----
     let group_id = ui.get_studio_group().to_string();
-    let (group_label, rows) = if group_id == "opacity" {
+    let (group_label, rows) = if group_id == "opacity" || group_id == "panels" {
         (
-            localization::host_text(lang, "group.opacity"),
+            localization::host_text(
+                lang,
+                if group_id == "panels" { "group.panels" } else { "group.opacity" },
+            ),
             Vec::<ThemeTokenRow>::new(),
         )
     } else {
@@ -2332,31 +2343,89 @@ fn apply_draft_token_color(settings: &mut AppSettings, token: &str, raw_hex: &st
     }
 }
 
-/// Restore one token to the base built-in preset default: removes its override or resets the
-/// core colour.
-fn restore_draft_token(settings: &mut AppSettings, token: &str) -> bool {
-    let base = active_base_builtin_id(settings);
-    let input = builtin_preset_input(&base).unwrap_or_default();
-    if is_core_theme_token(token) {
-        let a = &mut settings.appearance;
-        match token {
-            "background" => a.background_color = input.background,
-            "surface" => a.surface_color = input.surface,
-            "primary" => a.primary_color = input.primary,
-            "text" => {
-                a.text_color = input.text;
-                a.secondary_text_color = "auto".to_string();
-            }
-            _ => return false,
+/// Resolve the saved (persisted) colour of one token in the active theme/preset/override.
+/// Used by Restore so it returns to the last saved value, never the built-in default unless
+/// that is what the active preset/override actually stores.
+fn saved_token_color_for_active(settings: &AppSettings, token: &str) -> Option<String> {
+    let a = &settings.appearance;
+    let active = a.theme_active_preset.trim();
+    let theme = if let Some(id) = active.strip_prefix("custom:") {
+        let p = a.find_custom_preset(id)?;
+        derived_theme(
+            p.theme_mode,
+            &p.primary_color,
+            &p.background_color,
+            &p.surface_color,
+            &p.text_color,
+            &p.secondary_text_color,
+            &p.overrides,
+        )
+    } else if let Some(base) = active.strip_prefix("builtin:") {
+        if let Some(ov) = a.find_builtin_override(base) {
+            derived_theme(
+                ov.theme_mode,
+                &ov.primary_color,
+                &ov.background_color,
+                &ov.surface_color,
+                &ov.text_color,
+                &ov.secondary_text_color,
+                &ov.overrides,
+            )
+        } else {
+            Theme::derive(&builtin_preset_input(base)?)
         }
-        a.custom_palette = pack_custom_palette(a);
-        true
-    } else if is_overridable_theme_token(token) {
-        settings.appearance.theme_overrides.remove(token);
-        true
     } else {
-        false
+        Theme::derive(&builtin_preset_input("graphite")?)
+    };
+    theme_token_color(&theme, token).map(|c| c.hex())
+}
+
+fn saved_secondary_text_for_active(settings: &AppSettings) -> String {
+    let a = &settings.appearance;
+    let active = a.theme_active_preset.trim();
+    if let Some(id) = active.strip_prefix("custom:") {
+        if let Some(p) = a.find_custom_preset(id) {
+            return p.secondary_text_color.clone();
+        }
+    } else if let Some(base) = active.strip_prefix("builtin:") {
+        if let Some(ov) = a.find_builtin_override(base) {
+            return ov.secondary_text_color.clone();
+        }
     }
+    "auto".to_string()
+}
+
+/// Saved element opacities of the active theme/preset/override.
+fn saved_opacities_for_active(settings: &AppSettings) -> ThemeOpacities {
+    let a = &settings.appearance;
+    let active = a.theme_active_preset.trim();
+    if let Some(id) = active.strip_prefix("custom:") {
+        if let Some(p) = a.find_custom_preset(id) {
+            return p.opacities;
+        }
+    } else if let Some(base) = active.strip_prefix("builtin:") {
+        if let Some(ov) = a.find_builtin_override(base) {
+            return ov.opacities;
+        }
+    }
+    ThemeOpacities::default()
+}
+
+/// Restore one token to its last saved value in the active theme/preset/override (not the
+/// built-in default when the preset or override stores a different value).
+fn restore_draft_token(settings: &mut AppSettings, token: &str) -> bool {
+    let Some(saved) = saved_token_color_for_active(settings, token) else {
+        return false;
+    };
+    if !apply_draft_token_color(settings, token, &saved) {
+        return false;
+    }
+    if token == "text" {
+        let secondary = saved_secondary_text_for_active(settings);
+        settings.appearance.secondary_text_color = secondary;
+        settings.appearance.custom_palette = pack_custom_palette(&settings.appearance);
+    }
+    true
 }
 
 fn custom_preset_from_draft(settings: &AppSettings, id: String, name: String) -> CustomThemePreset {
@@ -2502,10 +2571,6 @@ fn sync_island_sensitivity_to_ui(
     ui.set_island_sensitivity_mid(bands[2]);
     ui.set_island_sensitivity_high_mid(bands[3]);
     ui.set_island_sensitivity_treble(bands[4]);
-    let selected = aira_ui::visualizer::VisualizerSensitivity::band_code(
-        mini.island_sensitivity_band_index(),
-    );
-    ui.set_island_sensitivity_band(selected.into());
 }
 
 /// Initial draft for the color picker dialog: returns the field text plus whether it is the
@@ -4934,6 +4999,7 @@ fn install_callbacks(
                         } else {
                             s.settings.desktop.mini_player.accent_color = parsed.hex();
                         }
+                        remember_recent_color(&mut s.settings, v);
                         let _ = s.settings.save(&s.store);
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
@@ -4943,6 +5009,8 @@ fn install_callbacks(
                     return;
                 }
                 if apply_draft_token_color(&mut s.settings, f, v) {
+                    remember_recent_color(&mut s.settings, v);
+                    let _ = s.settings.save(&s.store);
                     sync_settings_to_ui(&ui, &s.settings);
                     ui.set_studio_status("".into());
                 } else {
@@ -5423,25 +5491,10 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
-        ui.on_studio_dropper_toolbar(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let target = ui.get_studio_dropper_target().to_string();
-            let target = if target.is_empty() { "primary".to_string() } else { target };
-            start_studio_picker(&ui, &st, target);
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_studio_recent_clicked(move |hex| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let target = ui.get_studio_dropper_target().to_string();
-            let target = if target.is_empty() { "primary".to_string() } else { target };
-            if apply_draft_token_color(&mut s.settings, &target, hex.as_str()) {
-                remember_recent_color(&mut s.settings, hex.as_str());
-                let _ = s.settings.save(&s.store);
-                sync_settings_to_ui(&ui, &s.settings);
+        ui.on_studio_preset_query_changed(move |_query| {
+            if let Some(ui) = w.upgrade() {
+                let s = st.borrow();
+                sync_studio_to_ui(&ui, &s.settings);
             }
         });
     }
@@ -5465,8 +5518,24 @@ fn install_callbacks(
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
             let group = group.as_str();
+            let saved = saved_opacities_for_active(&s.settings);
             if group == "opacity" {
-                s.settings.appearance.set_opacities(ThemeOpacities::default());
+                s.settings.appearance.set_opacities(saved);
+            } else if matches!(group, "sidebar" | "mini" | "nowplaying" | "cards" | "dialogs" | "panels") {
+                let mut o = s.settings.appearance.opacities();
+                match group {
+                    "sidebar" => o.navigation_rail_opacity = saved.navigation_rail_opacity,
+                    "mini" => o.mini_player_bar_opacity = saved.mini_player_bar_opacity,
+                    "nowplaying" => o.now_playing_pane_opacity = saved.now_playing_pane_opacity,
+                    "cards" => {
+                        o.chips_opacity = saved.chips_opacity;
+                        o.cards_opacity = saved.cards_opacity;
+                    }
+                    "dialogs" => o.dialogs_opacity = saved.dialogs_opacity,
+                    "panels" => o.panels_opacity = saved.panels_opacity,
+                    _ => {}
+                }
+                s.settings.appearance.set_opacities(o);
             } else {
                 let defs: Vec<&'static str> = studio_group_def(group)
                     .map(|g| g.tokens.iter().map(|t| t.id).collect())
@@ -9978,17 +10047,6 @@ impl AppState {
                         self.push_island_wave(&island, playing, has_track);
                     }
                 }
-            }
-            "island-sensitivity-band" => {
-                let code = VisualizerSensitivity::band_index(value)
-                    .map(VisualizerSensitivity::band_code)
-                    .unwrap_or("bass");
-                self.settings
-                    .desktop
-                    .mini_player
-                    .island_visualizer_sensitivity_band = code.to_string();
-                ui.set_island_sensitivity_band(code.into());
-                let _ = self.settings.save(&self.store);
             }
             "island-visualizer-sensitivity-reset" => {
                 self.settings
@@ -21433,10 +21491,11 @@ mod tests {
     fn island_visualizer_sensitivity_controls_are_wired() {
         let src = include_str!("../../../crates/ui/ui/app.slint");
         let main = include_str!("main.rs");
-        // Master + five independent band handlers + selected band dropdown live in Settings
-        // near Island visualizer (Theme -> Mini player), default 1.0x range 0.2x..3.0x.
+        // Master + five independent band sliders all shown at once in Theme -> Player & Island,
+        // default 1.0x range 0.2x..3.0x, each with a numeric field; the old dropdown is gone.
         assert!(src.contains("in-out property <float> island-visualizer-sensitivity: 1.0;"));
-        assert!(src.contains("in-out property <string> island-sensitivity-band: \"bass\";"));
+        assert!(!src.contains("in-out property <string> island-sensitivity-band"));
+        assert!(!src.contains("island-sensitivity-selected"));
         for prop in [
             "in-out property <float> island-sensitivity-bass: 1.0;",
             "in-out property <float> island-sensitivity-low-mid: 1.0;",
@@ -21448,38 +21507,35 @@ mod tests {
         }
         assert!(src.contains("callback island-sensitivity-changed(string, float);"));
         assert!(src.contains("text: @tr(\"Island visualizer sensitivity\");"));
-        assert!(src.contains("text: @tr(\"Overall sensitivity\");"));
-        assert!(src.contains("title: @tr(\"Frequency band\");"));
-        assert!(src.contains("root.dlg-section = \"island-sensitivity-band\";"));
-        assert!(src.contains(
-            "root.dlg-options = [{ label: @tr(\"Bass 20-120 Hz\"), value: \"bass\" }, { label: @tr(\"Low-mid 120-400 Hz\"), value: \"low_mid\" }, { label: @tr(\"Mid 400 Hz-1.2 kHz\"), value: \"mid\" }, { label: @tr(\"High-mid 1.2-4 kHz\"), value: \"high_mid\" }, { label: @tr(\"Treble 4-16 kHz\"), value: \"treble\" }];"
-        ));
-        assert!(src.contains("root.island-sensitivity-changed(\"master\", s);"));
-        assert!(src.contains("root.island-sensitivity-changed(root.island-sensitivity-band, s);"));
+        assert!(src.contains("label: @tr(\"Overall sensitivity\");"));
+        assert!(!src.contains("title: @tr(\"Frequency band\");"));
+        for band in ["master", "bass", "low_mid", "mid", "high_mid", "treble"] {
+            assert!(
+                src.contains(&format!("root.island-sensitivity-changed(\"{band}\", v);")),
+                "missing sensitivity callback for {band}"
+            );
+        }
         assert!(src.contains("root.setting-changed(\"island-visualizer-sensitivity-reset\", \"yes\");"));
-        // Values map 0.2x..3.0x on the normalized SeekBar.
-        assert!(src.contains("(root.island-visualizer-sensitivity - 0.2) / 2.8"));
-        assert!(src.contains("(root.island-sensitivity-selected - 0.2) / 2.8"));
+        assert!(src.contains("min-value: 0.2; max-value: 3.0; decimals: 2; suffix: \"x\";"));
         // Host callback persists to settings and live-updates capture/geometry.
         assert!(main.contains("ui.on_island_sensitivity_changed(move |band, value| {"));
-        assert!(main.contains("\"island-sensitivity-band\" =>"));
+        assert!(!main.contains("\"island-sensitivity-band\" =>"));
         assert!(main.contains("\"island-visualizer-sensitivity-reset\" =>"));
         assert!(main.contains("sync_island_sensitivity_to_ui(ui, &settings.desktop.mini_player);"));
         assert!(main.contains("start_with_sensitivity("));
         let viz = include_str!("../../../crates/ui/src/visualizer.rs");
         assert!(viz.contains("pub fn set_sensitivity(&mut self, sensitivity: VisualizerSensitivity)"));
         assert!(main.contains("flush_island_sensitivity_save"));
-        // RU catalog carries translations for every new control label.
+        // RU catalog carries translations for every control label.
         let po = include_str!("../../../crates/ui/ui/translations/ru/LC_MESSAGES/aira-ui.po");
         for key in [
             "Island visualizer sensitivity",
             "Overall sensitivity",
-            "Frequency band",
-            "Bass 20-120 Hz",
-            "Low-mid 120-400 Hz",
-            "Mid 400 Hz-1.2 kHz",
-            "High-mid 1.2-4 kHz",
-            "Treble 4-16 kHz",
+            "Bass 20–120 Hz",
+            "Low-mid 120–400 Hz",
+            "Mid 400–1200 Hz",
+            "High-mid 1.2–4 kHz",
+            "Treble 4–16 kHz",
             "Reset sensitivity",
         ] {
             assert!(po.contains(&format!("msgid \"{key}\"")), "missing RU msgid {key}");
@@ -21952,14 +22008,21 @@ mod tests {
         assert_eq!(settings.appearance.primary_color, "#4C8DFF");
         assert!((settings.appearance.chips_opacity - 0.5).abs() < 1e-6);
 
-        // Per-token Restore: removes an override / resets a core colour to the base preset.
+        // Per-token Restore returns to the last saved value of the active custom preset (not
+        // the built-in Graphite default).
+        apply_draft_token_color(&mut settings, "surface_container_high", "#000000");
+        apply_draft_token_color(&mut settings, "primary", "#000000");
         assert!(restore_draft_token(&mut settings, "surface_container_high"));
-        assert!(!settings
-            .appearance
-            .theme_overrides
-            .contains_key("surface_container_high"));
+        assert_eq!(
+            settings
+                .appearance
+                .theme_overrides
+                .get("surface_container_high")
+                .map(String::as_str),
+            Some("#112233")
+        );
         assert!(restore_draft_token(&mut settings, "primary"));
-        assert_eq!(settings.appearance.primary_color, "#FDC5E2");
+        assert_eq!(settings.appearance.primary_color, "#4C8DFF");
 
         // Save Override on a built-in preset: re-selecting that preset restores the draft.
         load_builtin_preset_into_draft(&mut settings, "nord");
