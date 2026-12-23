@@ -656,6 +656,48 @@ component Icon inherits Rectangle {
         commands: "M 11 4 L 13 4 L 13 13 L 16.5 9.5 L 18 11 L 12 17 L 6 11 L 7.5 9.5 L 11 13 Z M 5 19 L 19 19 L 19 21 L 5 21 Z";
         fill: root.tint;
     }
+    if root.name == "import" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 L 12 14 M 8 10 L 12 14 L 16 10 M 4 16 L 4 20 L 20 20 L 20 16";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.name == "export" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 14 L 12 3 M 8 7 L 12 3 L 16 7 M 4 16 L 4 20 L 20 20 L 20 16";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.name == "eye" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 12 C 5.5 7.5 8.5 5.5 12 5.5 C 15.5 5.5 18.5 7.5 21 12 C 18.5 16.5 15.5 18.5 12 18.5 C 8.5 18.5 5.5 16.5 3 12 Z M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-join: round;
+    }
+    if root.name == "save" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 4 L 16 4 L 20 8 L 20 20 L 5 20 Z M 8 4 L 8 9 L 15 9 L 15 4 M 8 14 L 16 14 L 16 20 L 8 20 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        stroke-line-join: round;
+    }
+    if root.name == "copy" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 9 L 20 9 L 20 20 L 9 20 Z M 5 16 L 4 16 L 4 4 L 16 4 L 16 5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        stroke-line-join: round;
+    }
     if root.name == "playlist-add" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 4 6 L 16 6 L 16 8 L 4 8 Z M 4 11 L 16 11 L 16 13 L 4 13 Z M 4 16 L 12 16 L 12 18 L 4 18 Z M 17 12 L 19 12 L 19 15 L 22 15 L 22 17 L 19 17 L 19 20 L 17 20 L 17 17 L 14 17 L 14 15 L 17 15 Z";
@@ -1907,21 +1949,26 @@ component WallpaperIconButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> danger: false;
     in property <bool> on-photo: false;
+    in property <bool> primary: false;
     callback clicked();
 
     width: 34px; height: 34px; border-radius: 17px;
-    background: root.on-photo
-        ? (wp-icon-ta.has-hover ? Theme.primary : #00000099)
-        : (wp-icon-ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high);
-    border-width: root.on-photo ? 0px : 1px;
+    background: root.primary
+        ? (wp-icon-ta.pressed ? Theme.primary.with-alpha(0.8) : (wp-icon-ta.has-hover ? Theme.accent-gradient-start : Theme.primary))
+        : (root.on-photo
+            ? (wp-icon-ta.has-hover ? Theme.primary : #00000099)
+            : (wp-icon-ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high));
+    border-width: (root.on-photo || root.primary) ? 0px : 1px;
     border-color: root.danger ? Theme.error : Theme.outline-variant;
     animate background { duration: 120ms; easing: ease-out; }
 
     Icon {
         x: 8px; y: 8px; name: root.icon; icon-size: 18px;
-        tint: root.on-photo
-            ? (wp-icon-ta.has-hover ? Theme.on-primary : #FFFFFFFF)
-            : (root.danger ? Theme.error : Theme.on-surface);
+        tint: root.primary
+            ? Theme.on-primary
+            : (root.on-photo
+                ? (wp-icon-ta.has-hover ? Theme.on-primary : #FFFFFFFF)
+                : (root.danger ? Theme.error : Theme.on-surface));
     }
     wp-icon-ta := TouchArea {
         x: 0; y: 0; width: 100%; height: 100%;
@@ -11248,13 +11295,20 @@ export component AppWindow inherits Window {
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
-                                        TextButton { label: @tr("Import"); small: true; base-width: 82px; clicked => { root.studio-import-preset(); } }
-                                        TextButton { label: @tr("Export"); small: true; base-width: 82px; clicked => { root.studio-export-preset(); } }
-                                        TextButton {
+                                        WallpaperIconButton {
+                                            icon: "import";
+                                            label: @tr("Import");
+                                            clicked => { root.studio-import-preset(); }
+                                        }
+                                        WallpaperIconButton {
+                                            icon: "export";
+                                            label: @tr("Export");
+                                            clicked => { root.studio-export-preset(); }
+                                        }
+                                        WallpaperIconButton {
+                                            icon: "plus";
                                             label: @tr("Add Theme");
-                                            small: true;
                                             primary: true;
-                                            base-width: 112px;
                                             clicked => {
                                                 root.dlg-kind = "text";
                                                 root.dlg-section = "studio-save-preset";
@@ -11391,25 +11445,12 @@ export component AppWindow inherits Window {
 
                                     Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
 
-                                    // Global editor actions: one Apply (Tune Theme) + Save buttons, icon reset.
+                                    // Global editor actions: one restore icon at left, preview eye, save override, save-as-preset copy.
                                     HorizontalLayout {
                                         width: 100%; height: 38px;
                                         spacing: 6px;
                                         alignment: stretch;
                                         cross-axis-alignment: center;
-                                        Text {
-                                            text: root.studio-active-name;
-                                            color: Theme.on-surface;
-                                            font-family: "Poppins";
-                                            font-size: 15px;
-                                            font-weight: 600;
-                                            horizontal-stretch: 1;
-                                            horizontal-alignment: left;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                            wrap: no-wrap;
-                                        }
-                                        TextButton { label: @tr("Tune Theme"); small: true; primary: true; base-width: 96px; clicked => { root.studio-tune-theme(); } }
                                         IconButton {
                                             glyph: "refresh";
                                             btn-size: 34px;
@@ -11426,12 +11467,40 @@ export component AppWindow inherits Window {
                                                 root.dlg-visible = true;
                                             }
                                         }
-                                        TextButton { label: @tr("Save Override"); small: true; base-width: 104px; enabled: root.studio-active-builtin; clicked => { root.studio-save-override(); } }
-                                        TextButton {
+                                        Text {
+                                            text: root.studio-active-name;
+                                            color: Theme.on-surface;
+                                            font-family: "Poppins";
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            horizontal-alignment: left;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            wrap: no-wrap;
+                                        }
+                                        IconButton {
+                                            glyph: "eye";
+                                            btn-size: 34px;
+                                            glyph-size: 18px;
+                                            label: @tr("Preview");
+                                            prominent: true;
+                                            clicked => { root.studio-tune-theme(); }
+                                        }
+                                        if root.studio-active-builtin : IconButton {
+                                            glyph: "save";
+                                            btn-size: 34px;
+                                            glyph-size: 18px;
+                                            label: @tr("Save Override");
+                                            fg: Theme.on-surface-variant;
+                                            clicked => { root.studio-save-override(); }
+                                        }
+                                        IconButton {
+                                            glyph: "copy";
+                                            btn-size: 34px;
+                                            glyph-size: 18px;
                                             label: @tr("Save as Preset");
-                                            small: true;
-                                            primary: !root.studio-active-builtin;
-                                            base-width: 112px;
+                                            fg: root.studio-active-builtin ? Theme.on-surface-variant : Theme.primary;
                                             clicked => {
                                                 if (root.studio-active-builtin) {
                                                     root.dlg-kind = "text";
@@ -11468,7 +11537,7 @@ export component AppWindow inherits Window {
                                             wrap: no-wrap;
                                         }
                                         if !root.studio-active-builtin : IconButton {
-                                            glyph: "plus";
+                                            glyph: "copy";
                                             btn-size: 32px;
                                             glyph-size: 16px;
                                             label: @tr("Duplicate");
@@ -11619,29 +11688,6 @@ export component AppWindow inherits Window {
                                                         root.dlg-section = "studio-token-restore";
                                                         root.dlg-title = @tr("Restore");
                                                         root.dlg-message = @tr("Restore this color to its last saved value?");
-                                                        root.dlg-confirm-label = @tr("Restore");
-                                                        root.dlg-dismiss-label = @tr("Cancel");
-                                                        root.dlg-visible = true;
-                                                    }
-                                                }
-                                            }
-                                            Rectangle { width: 100%; height: 6px; background: transparent; }
-                                            HorizontalLayout {
-                                                width: 100%; height: 38px;
-                                                spacing: 8px;
-                                                alignment: start;
-                                                cross-axis-alignment: center;
-                                                IconButton {
-                                                    glyph: "refresh";
-                                                    btn-size: 34px;
-                                                    glyph-size: 18px;
-                                                    label: @tr("Restore Group");
-                                                    fg: Theme.on-surface-variant;
-                                                    clicked => {
-                                                        root.dlg-kind = "confirm";
-                                                        root.dlg-section = "studio-restore-group";
-                                                        root.dlg-title = @tr("Restore Group");
-                                                        root.dlg-message = @tr("Restore this group to its last saved values?");
                                                         root.dlg-confirm-label = @tr("Restore");
                                                         root.dlg-dismiss-label = @tr("Cancel");
                                                         root.dlg-visible = true;
@@ -12236,6 +12282,43 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
     root.dlg-options = [{ label: @tr("Liquid"), value: "liquid" }, { label: @tr("Stereo"), value: "channels" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
 }
                                     }
+                            }
+                            }
+
+                            // ---- Settings main list ----
+                            if root.settings-page == "" : ScrollView {
+                                x: 0; y: 56px;
+                                width: 100%; height: parent.height - 56px;
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                                content-width: self.width;
+                                content-height: settings-col.preferred-height;
+                                settings-col := VerticalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 8px;
+                                    padding-bottom: 24px;
+                                    spacing: 4px;
+
+                                    // --- Interface ---
+                                    SectionHeader { label: @tr("Interface"); }
+                                    SettingRow {
+                                        title: @tr("Language");
+                                        subtitle: root.app-language;
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
+    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
+}
+                                    }
+                                    SettingRow {
+                                        title: @tr("Theme");
+                                        subtitle: root.studio-active-name;
+                                        glyph: "chevron-right";
+                                        clicked => {
+                                            root.open-theme-studio();
+                                        }
+                                    }
                                     Rectangle {
     width: 100%;
     background: transparent;
@@ -12343,43 +12426,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                         }
                                     }
                                 }
-                            }
-                            }
 
-                            // ---- Settings main list ----
-                            if root.settings-page == "" : ScrollView {
-                                x: 0; y: 56px;
-                                width: 100%; height: parent.height - 56px;
-                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                                content-width: self.width;
-                                content-height: settings-col.preferred-height;
-                                settings-col := VerticalLayout {
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    padding-top: 8px;
-                                    padding-bottom: 24px;
-                                    spacing: 4px;
-
-                                    // --- Interface ---
-                                    SectionHeader { label: @tr("Interface"); }
-                                    SettingRow {
-                                        title: @tr("Language");
-                                        subtitle: root.app-language;
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "language"; root.dlg-title = @tr("Language");
-    root.dlg-message = ""; root.dlg-selected = root.app-language; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: "English", value: "English" }, { label: "Tiếng Việt", value: "Tiếng Việt" }, { label: "Italiano", value: "Italiano" }, { label: "Deutsch", value: "Deutsch" }, { label: "Русский", value: "Русский" }, { label: "Türkçe", value: "Türkçe" }, { label: "Suomi", value: "Suomi" }, { label: "Polski", value: "Polski" }, { label: "Português", value: "Português" }, { label: "Français", value: "Français" }, { label: "Español", value: "Español" }, { label: "中文", value: "中文" }, { label: "Bahasa Indonesia", value: "Bahasa Indonesia" }, { label: "العربية", value: "العربية" }, { label: "日本語", value: "日本語" }, { label: "繁體中文", value: "繁體中文" }, { label: "Українська", value: "Українська" }, { label: "עברית", value: "עברית" }, { label: "Azərbaycanca", value: "Azərbaycanca" }, { label: "हिन्दी", value: "हिन्दी" }, { label: "ไทย", value: "ไทย" }, { label: "Nederlands", value: "Nederlands" }, { label: "한국어", value: "한국어" }, { label: "Català", value: "Català" }, { label: "فارسی", value: "فارسی" }, { label: "Български", value: "Български" }]; root.dlg-visible = true;
-}
-                                    }
-                                    SettingRow {
-                                        title: @tr("Theme");
-                                        subtitle: root.studio-active-name;
-                                        glyph: "chevron-right";
-                                        clicked => {
-                                            root.open-theme-studio();
-                                        }
-                                    }
                                     // --- Content ---
                                     SectionHeader { label: @tr("Content"); }
                                     SettingRow {

@@ -1810,6 +1810,7 @@ fn main() -> anyhow::Result<()> {
                         }
                         remember_recent_color(&mut s.settings, &hex);
                         let _ = s.settings.save(&s.store);
+                        apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
                         sync_studio_to_ui(&ui, &s.settings);
                         let lang = s.settings.content.language.clone();
@@ -5825,6 +5826,8 @@ fn install_callbacks(
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
             if restore_draft_token(&mut s.settings, token.as_str()) {
+                let _ = s.settings.save(&s.store);
+                apply_theme_to_ui(&ui, &s.settings);
                 sync_settings_to_ui(&ui, &s.settings);
                 let lang = s.settings.content.language.clone();
                 ui.set_studio_status(localization::host_text(&lang, "studio_token_restored").into());

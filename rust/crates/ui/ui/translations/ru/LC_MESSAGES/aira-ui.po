@@ -2412,3 +2412,6 @@ msgstr "Повторить сохранение"
 
 msgid "Unlink from YouTube"
 msgstr "Отвязать от YouTube"
+
+msgid "Preview"
+msgstr "Просмотреть"

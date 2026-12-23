@@ -334,9 +334,16 @@ mod platform {
     const WM_MOUSEACTIVATE: u32 = 0x0021;
     const WM_NCHITTEST: u32 = 0x0084;
 
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
     const VK_RETURN: usize = 0x0D;
     const VK_SHIFT: i32 = 0x10;
     const VK_ESCAPE: usize = 0x1B;
+    const VK_LEFT: i32 = 0x25;
+    const VK_UP: i32 = 0x26;
+    const VK_RIGHT: i32 = 0x27;
+    const VK_DOWN: i32 = 0x28;
+    const PM_REMOVE: u32 = 0x0001;
 
     const SW_SHOW: i32 = 5;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -451,6 +458,7 @@ mod platform {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+        fn Sleep(dw_milliseconds: u32);
     }
 
     #[link(name = "user32")]
@@ -475,7 +483,9 @@ mod platform {
         fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn SetFocus(hwnd: Hwnd) -> Hwnd;
+        fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
         fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn GetAsyncKeyState(vk: i32) -> i16;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostQuitMessage(exit_code: i32);
@@ -1324,6 +1334,14 @@ mod platform {
         let _ = RegisterClassW(&class);
     }
 
+    fn key_down(vk: i32) -> bool {
+        unsafe { GetAsyncKeyState(vk) < 0 }
+    }
+
+    /// Global live eyedropper: polls the physical mouse buttons and cursor position, keeps a
+    /// click-through topmost loupe next to the cursor and samples the screen live. No invisible
+    /// full-screen overlay is placed over the desktop, so clicks always reach the picker without
+    /// stealing focus or risking capture interference.
     pub fn run_picker() -> Option<String> {
         unsafe {
             // Per-monitor DPI aware worker thread: virtual-screen metrics, window coordinates,
@@ -1402,40 +1420,8 @@ mod platform {
             }
 
             let h_instance = GetModuleHandleW(std::ptr::null());
-            let hover_cursor = LoadCursorW(0, IDC_CROSS as *const u16);
             let arrow_cursor = LoadCursorW(0, IDC_ARROW as *const u16);
-            register_class(overlay_class_name(), h_instance, hover_cursor, wnd_proc);
             register_class(loupe_class_name(), h_instance, arrow_cursor, wnd_proc);
-
-            let overlay = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-                overlay_class_name().as_ptr(),
-                overlay_title().as_ptr(),
-                WS_POPUP | WS_VISIBLE,
-                left,
-                top,
-                width,
-                height,
-                0,
-                0,
-                h_instance,
-                std::ptr::null(),
-            );
-            if overlay == 0 {
-                DeleteObject(font_big);
-                DeleteObject(font_small);
-                DeleteObject(loupe_bmp);
-                DeleteObject(sample_bmp);
-                DeleteDC(loupe_dc);
-                DeleteDC(sample_dc);
-                ReleaseDC(0, screen_dc);
-                return None;
-            }
-            // Alpha 1 keeps the overlay fully input-capturing but invisible; the window is also
-            // excluded from screen capture so the live samples below see exactly the pixels
-            // underneath it (falls back silently on older Windows builds).
-            let _ = SetLayeredWindowAttributes(overlay, 0, 1, LWA_ALPHA);
-            let _ = SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE);
 
             let (work, dpi) = monitor_work_area_and_dpi(Point { x: px, y: py });
             let initial_geom = loupe_geometry(px, py, dpi, left, top, width, height);
@@ -1465,7 +1451,6 @@ mod platform {
                 std::ptr::null(),
             );
             if loupe == 0 {
-                DestroyWindow(overlay);
                 DeleteObject(font_big);
                 DeleteObject(font_small);
                 DeleteObject(loupe_bmp);
@@ -1475,17 +1460,14 @@ mod platform {
                 ReleaseDC(0, screen_dc);
                 return None;
             }
-            SelectObject(sample_dc, sample_bmp);
-            SelectObject(loupe_dc, loupe_bmp);
             ReleaseDC(0, screen_dc);
 
-            let (tx, rx) = mpsc::channel::<Option<String>>();
             match STATE.lock() {
                 Ok(mut guard) => {
                     *guard = Some(PickerState {
-                        overlay_hwnd: overlay,
+                        overlay_hwnd: 0,
                         loupe_hwnd: loupe,
-                        tx: Some(tx),
+                        tx: None,
                         left,
                         top,
                         width,
@@ -1509,7 +1491,6 @@ mod platform {
                 }
                 Err(_) => {
                     DestroyWindow(loupe);
-                    DestroyWindow(overlay);
                     DeleteObject(font_big);
                     DeleteObject(font_small);
                     DeleteObject(loupe_bmp);
@@ -1520,33 +1501,115 @@ mod platform {
                 }
             }
 
-            ShowWindow(overlay, SW_SHOW);
-            SetForegroundWindow(overlay);
-            SetFocus(overlay);
-            SetTimer(overlay, TIMER_ID, TIMER_INTERVAL_MS, std::ptr::null());
-            // First live frame immediately so the loupe is populated before the first timer tick.
-            {
+            // First live frame immediately so the loupe is populated before the first poll.
+            if let Ok(mut guard) = STATE.lock() {
+                if let Some(state) = guard.as_mut() {
+                    let _ = tick(state, true);
+                }
+            }
+            if loupe != 0 {
+                UpdateWindow(loupe);
+            }
+
+            // Ignore the button state from the click that opened the picker: wait until keys are
+            // released, then accept the next press.
+            let mut was_left = key_down(VK_LBUTTON);
+            let mut was_right = key_down(VK_RBUTTON);
+            let mut was_escape = key_down(VK_ESCAPE as i32);
+            let mut was_enter = key_down(VK_RETURN as i32);
+            let arrow_keys = [VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN];
+            let mut was_arrows = [
+                key_down(VK_LEFT),
+                key_down(VK_UP),
+                key_down(VK_RIGHT),
+                key_down(VK_DOWN),
+            ];
+            let mut result: Option<String> = None;
+
+            loop {
+                // Deliver WM_PAINT (and any other messages) for the click-through loupe.
+                let mut msg: Msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let mut last_hex = String::new();
                 if let Ok(mut guard) = STATE.lock() {
                     if let Some(state) = guard.as_mut() {
-                        let _ = tick(state, true);
+                        if let Some(hex) = tick(state, false) {
+                            last_hex = hex;
+                        } else {
+                            last_hex = state.last_hex.clone();
+                        }
                     }
                 }
-            }
-            paint_loupe_now();
+                if loupe != 0 {
+                    UpdateWindow(loupe);
+                }
 
-            let mut msg: Msg = std::mem::zeroed();
-            loop {
-                let result = GetMessageW(&mut msg, 0, 0, 0);
-                if result <= 0 {
+                let left_down = key_down(VK_LBUTTON);
+                let right_down = key_down(VK_RBUTTON);
+                let escape_down = key_down(VK_ESCAPE as i32);
+                let enter_down = key_down(VK_RETURN as i32);
+
+                if left_down && !was_left {
+                    if !last_hex.is_empty() {
+                        result = Some(last_hex.clone());
+                    }
                     break;
                 }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if (right_down && !was_right) || (escape_down && !was_escape) {
+                    result = None;
+                    break;
+                }
+                if enter_down && !was_enter {
+                    if !last_hex.is_empty() {
+                        result = Some(last_hex);
+                    }
+                    break;
+                }
+
+                let shift = key_down(VK_SHIFT);
+                let step = if shift { 10 } else { 1 };
+                let deltas = [(-step, 0), (0, -step), (step, 0), (0, step)];
+                for i in 0..4 {
+                    let down = key_down(arrow_keys[i]);
+                    if down && !was_arrows[i] {
+                        if let Ok(mut guard) = STATE.lock() {
+                            if let Some(state) = guard.as_mut() {
+                                if let Some((nx, ny)) = move_pick_point(
+                                    state.px,
+                                    state.py,
+                                    deltas[i].0,
+                                    deltas[i].1,
+                                    state.left,
+                                    state.top,
+                                    state.width,
+                                    state.height,
+                                ) {
+                                    state.px = nx;
+                                    state.py = ny;
+                                    let _ = tick(state, true);
+                                }
+                            }
+                        }
+                    }
+                    was_arrows[i] = down;
+                }
+                was_left = left_down;
+                was_right = right_down;
+                was_escape = escape_down;
+                was_enter = enter_down;
+
+                Sleep(16);
             }
+
             cleanup_state();
-            rx.try_recv().ok().flatten()
+            result
         }
     }
+
     #[cfg(test)]
     pub(super) fn win32_probe_backbuffer_and_capture() {
         // Hidden-window GDI probe (no visible GUI): render a synthetic 17x17 grid through the
