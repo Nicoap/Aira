@@ -4270,6 +4270,16 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_add_detail_all(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.add_detail_all_to_queue(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_play_genre_mix(move || {
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut().start_genre_mix(&ui);
@@ -11393,12 +11403,12 @@ impl AppState {
         if self.account_has_cookie() {
             self.refresh_saved_tracks_list(ui);
         }
-        if self
+        let is_current = self
             .current_track
             .as_ref()
             .map(|t| t.id == track.id)
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if is_current {
             ui.set_liked(rating == LikeStatus::Like);
             ui.set_disliked(rating == LikeStatus::Dislike);
         }
@@ -11415,6 +11425,12 @@ impl AppState {
                 .store
                 .enqueue_remote_write(RemoteTargetKind::Video, &track.id, action);
             self.spawn_outbox_flush(false);
+        }
+        // Disliking the currently playing track skips it immediately. The local rating and
+        // remote write above are already committed, so the disliked entry stays in ratings
+        // and history; normal queue rules (shuffle, repeat, continuation/radio/end) apply.
+        if rating == LikeStatus::Dislike && is_current {
+            self.step_track(ui, 1);
         }
     }
 
@@ -12291,7 +12307,9 @@ impl AppState {
         // Queue rows are virtualized: building the full list must never enqueue artwork for
         // all 600+ entries. Apply cached covers synchronously (no placeholder flash) and let
         // the visible range hydration pass request only viewport+overscan artwork.
-        let cover_mode = if matches!(which, ListRef::Queue) {
+        // Detail rows use the same cache-first build and are hydrated explicitly right after
+        // every detail list rebuild (cover art + first rows at high priority).
+        let cover_mode = if matches!(which, ListRef::Queue | ListRef::DetailTracks) {
             if fetch_covers {
                 CoverFetch::CacheOnly
             } else {
@@ -13123,6 +13141,35 @@ impl AppState {
         ui.set_detail_followed(followed);
     }
 
+    /// Request detail-row covers immediately: above-the-fold rows at high priority so the
+    /// opened album/playlist list paints artwork promptly, the rest at normal priority.
+    /// Missing per-track thumbnails fall back to the detail cover URL before this runs.
+    fn hydrate_detail_covers(&mut self) {
+        let len = self.detail_tracks.entries.len();
+        if len == 0 {
+            return;
+        }
+        let urgent = len.min(64);
+        self.detail_tracks.hydrate_covers_range(
+            &mut self.image_cache,
+            &mut self.requested_images,
+            &self.image_tx,
+            0,
+            urgent,
+            QUEUE_VISIBLE_COVER_PRIORITY,
+        );
+        if urgent < len {
+            self.detail_tracks.hydrate_covers_range(
+                &mut self.image_cache,
+                &mut self.requested_images,
+                &self.image_tx,
+                urgent,
+                len,
+                2,
+            );
+        }
+    }
+
     fn apply_detail_page(&mut self, ui: &AppWindow, page: DetailPage) {
         let DetailPage {
             kind,
@@ -13131,11 +13178,33 @@ impl AppState {
             subtitle,
             description,
             cover,
-            tracks,
+            mut tracks,
             sections,
             playlist_id,
             continuation,
         } = page;
+        // Some album payloads and playlist rows omit artwork. Fall back to the first available
+        // track cover so neither the hero nor the track list stays blank.
+        let cover = cover
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| {
+                tracks
+                    .iter()
+                    .find_map(|t| t.thumbnail.clone().filter(|url| !url.trim().is_empty()))
+            });
+        if let Some(fallback) = cover.as_deref() {
+            for track in &mut tracks {
+                if track
+                    .thumbnail
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::is_empty)
+                    .unwrap_or(true)
+                {
+                    track.thumbnail = Some(fallback.to_string());
+                }
+            }
+        }
         self.detail_local_id = None;
         self.detail_artist_id = if kind == CardKind::Artist {
             Some(id.clone())
@@ -13188,6 +13257,7 @@ impl AppState {
             ui.set_detail_cover(cover_img);
         }
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
+        self.hydrate_detail_covers();
         for i in 0..3 {
             let section = sections.get(i);
             let title = section.map(|s| s.title.clone()).unwrap_or_default();
@@ -13241,6 +13311,39 @@ impl AppState {
     ) {
         let source = self.detail_queue_source();
         self.play_track_with_source(ui, track, queue, index, Some(source));
+    }
+
+    /// Append every track of the opened album / playlist / local playlist to the end of the
+    /// live queue in playback order. Existing queue entries are preserved (no duplicates);
+    /// shuffle state is extended without disturbing the current cursor or already queued order.
+    fn add_detail_all_to_queue(&mut self, ui: &AppWindow) {
+        let tracks = self.detail_tracks_vec();
+        if tracks.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        for track in tracks {
+            if self.queue.iter().any(|existing| existing.id == track.id) {
+                continue;
+            }
+            let old_len = self.queue.len();
+            self.queue.push(track);
+            added += 1;
+            if self.shuffle_on
+                && !append_shuffle_index(&mut self.shuffle_order, old_len, old_len)
+            {
+                let cur = self.queue_index.unwrap_or(0);
+                self.rebuild_shuffle_order(cur);
+            }
+        }
+        if added > 0 {
+            self.refresh_queue(ui);
+            self.persist_queue_state();
+            let msg = self.trf("added_all_to_queue", &[&added.to_string()]);
+            ui.set_status_text(msg.into());
+        } else {
+            ui.set_status_text(self.tr("already_in_queue").into());
+        }
     }
 
     fn load_more_detail(&mut self, _ui: &AppWindow) {
@@ -13399,8 +13502,23 @@ impl AppState {
         else {
             return false;
         };
-        let tracks = self.store.local_playlist_tracks(id).unwrap_or_default();
-        let cover = tracks.first().and_then(|t| t.thumbnail.clone());
+        let mut tracks = self.store.local_playlist_tracks(id).unwrap_or_default();
+        let cover = tracks
+            .iter()
+            .find_map(|t| t.thumbnail.clone().filter(|url| !url.trim().is_empty()));
+        if let Some(fallback) = cover.as_deref() {
+            for track in &mut tracks {
+                if track
+                    .thumbnail
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::is_empty)
+                    .unwrap_or(true)
+                {
+                    track.thumbnail = Some(fallback.to_string());
+                }
+            }
+        }
         self.detail_local_id = Some(id);
         self.detail_request = None;
         self.detail_entity = None;
@@ -13441,6 +13559,7 @@ impl AppState {
             ui.set_detail_cover(cover_img);
         }
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
+        self.hydrate_detail_covers();
         self.clear_detail_sections(ui);
         self.refresh_detail_liked(ui);
         self.refresh_detail_pinned(ui);
@@ -14734,6 +14853,7 @@ impl AppState {
                             let mut tracks = self.detail_tracks_vec();
                             tracks.extend(page.tracks);
                             self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
+                            self.hydrate_detail_covers();
                         }
                         let next_token = page
                             .continuation

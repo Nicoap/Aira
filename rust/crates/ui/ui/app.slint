@@ -351,6 +351,16 @@ component Icon inherits Rectangle {
         stroke-line-cap: round;
         stroke-line-join: round;
     }
+    // Filled broken heart = disliked/set state (same heart + slash silhouette as heart-dislike).
+    if root.name == "heart-dislike-fill" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 20.5 C 10.5 19.3 4 14.6 4 9.1 C 4 6.3 6.2 4 9 4 C 10.4 4 11.5 4.6 12 5.6 C 12.5 4.6 13.6 4 15 4 C 17.8 4 20 6.3 20 9.1 C 20 14.6 13.5 19.3 12 20.5 Z M 4.5 4.5 L 19.5 19.5";
+        fill: root.tint;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
     if root.name == "tune" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 4 7 L 20 7 M 4 12 L 20 12 M 4 17 L 20 17";
@@ -885,13 +895,18 @@ component MotionLikeButton inherits Rectangle {
     in property <int> slot: 0;
     in property <length> grow: min(5px, root.base-size * 0.12);
     in property <bool> enabled: true;
+    // Disliked tracks hide the like button (and restore it when the dislike is removed).
+    in property <bool> disliked: false;
     callback clicked();
 
     property <bool> mine: Motion.ripple-active && Motion.ripple-slot == root.slot && Motion.ripple-control == 4;
+    property <float> dislike-hide: root.disliked ? 1.0 : 0.0;
+    animate dislike-hide { duration: 180ms; easing: ease-out; }
+    property <float> hide-t: clamp(root.dislike-hide, 0.0, 1.0);
     property <length> extra: (ta.pressed && Motion.enabled) ? root.grow : 0px;
     property <length> base: root.base-size;
     property <length> square-radius: max(8px, root.base * 0.24);
-    width: root.base + root.extra;
+    width: root.base * (1.0 - root.hide-t) + root.extra;
     height: root.base + root.extra;
     background: transparent;
     animate width { duration: 300ms; easing: spring(0.5); }
@@ -909,6 +924,7 @@ component MotionLikeButton inherits Rectangle {
     Rectangle {
         x: 0; y: 0; width: 100%; height: 100%;
         clip: true;
+        opacity: 1.0 - root.hide-t;
         property <float> shape: ta.pressed ? 1.0 : 0.0;
         animate shape { duration: 280ms; easing: spring(0.5); }
         border-radius: (root.width / 2) - (root.width / 2 - root.square-radius) * self.shape;
@@ -970,7 +986,8 @@ component MotionLikeButton inherits Rectangle {
     }
 
     ta := TouchArea {
-        enabled: root.enabled;
+        visible: root.hide-t < 0.999;
+        enabled: root.enabled && root.hide-t < 0.5;
         clicked => { root.clicked(); }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
@@ -995,14 +1012,18 @@ component MotionDislikeButton inherits Rectangle {
     in property <int> slot: 0;
     in property <length> grow: min(5px, root.base-size * 0.12);
     in property <bool> enabled: true;
+    // Set state: filled broken heart when disliked, outlined broken heart otherwise.
+    in property <bool> disliked: false;
     callback clicked();
 
     property <bool> mine: Motion.ripple-active && Motion.ripple-slot == root.slot && Motion.ripple-control == 5;
     property <float> hide-t: clamp(Motion.dislike-hide, 0.0, 1.0);
+    property <float> set-t: root.disliked ? 1.0 : 0.0;
+    animate set-t { duration: 180ms; easing: ease-out; }
     property <length> extra: (ta.pressed && Motion.enabled) ? root.grow : 0px;
     property <length> base: root.base-size;
     property <length> square-radius: max(8px, root.base * 0.24);
-    width: root.base + root.extra;
+    width: root.base * (1.0 - root.hide-t) + root.extra;
     height: root.base + root.extra;
     background: transparent;
     animate width { duration: 300ms; easing: spring(0.5); }
@@ -1017,24 +1038,12 @@ component MotionDislikeButton inherits Rectangle {
         background: root.accent.with-alpha(0.18 * Motion.ripple-halo-alpha);
     }
 
-    // Soft accent ring that blooms outward while the button tucks away after a like.
-    if root.hide-t > 0.001 && root.hide-t < 0.999 : Rectangle {
-        width: root.base * (0.62 + 0.58 * root.hide-t);
-        height: self.width;
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
-        border-radius: self.width / 2;
-        background: transparent;
-        border-width: 1.5px;
-        border-color: root.accent.with-alpha(0.42 * (1.0 - root.hide-t));
-    }
-
     Rectangle {
         x: 0; y: 0; width: 100%; height: 100%;
         clip: true;
         opacity: 1.0 - root.hide-t;
         property <float> shape: ta.pressed ? 1.0 : 0.0;
-        animate shape { duration: 280ms; easing: spring(0.5); }
+        animate shape { duration: 140ms; easing: ease-out; }
         border-radius: (root.width / 2) - (root.width / 2 - root.square-radius) * self.shape;
         background: ta.pressed
             ? root.fg.with-alpha(0.12)
@@ -1050,29 +1059,26 @@ component MotionDislikeButton inherits Rectangle {
             background: root.accent.with-alpha(0.12 * Motion.ripple-alpha);
         }
 
-        // Heart + slash group: scaled by the compression spring, tucked away while the track is
-        // liked (scale + tilt + fade) and micro-jiggled in px.
+        // Static broken heart: outlined by default, filled accent when set. Only a subtle
+        // press scale remains (no slash draw, no jiggle, no tuck rotation).
         heart-group := Rectangle {
             width: root.glyph-size; height: root.glyph-size;
-            x: (parent.width - root.glyph-size) / 2 + Motion.dislike-jiggle * 1px;
-            y: (parent.height - root.glyph-size) / 2 - 2px * root.hide-t;
+            x: (parent.width - root.glyph-size) / 2;
+            y: (parent.height - root.glyph-size) / 2;
             background: transparent;
             transform-origin: { x: self.width / 2, y: self.height / 2 };
-            transform-scale: Motion.dislike-scale * (1.0 - 0.42 * root.hide-t);
-            transform-rotation: root.hide-t * -24deg;
+            transform-scale: ta.pressed ? 0.9 : 1.0;
+            animate transform-scale { duration: 120ms; easing: ease-out; }
 
             MotionHeartGlyph {
                 x: 0; y: 0;
                 glyph-size: root.glyph-size;
                 neutral: root.fg;
                 accent: root.accent;
-                accent-alpha: Motion.dislike-color;
-                filled: false;
+                accent-alpha: root.set-t;
+                filled: true;
             }
 
-            // Full diagonal bar: the normal/unliked AND disliked states both show a crossed-out
-            // heart (old heart-dislike glyph). The slash tints from the neutral foreground to the
-            // dislike accent together with the heart outline while the dislike transition plays.
             property <length> slash-len: root.glyph-size * 0.8839;
             property <length> slash-thick: max(1.5px, root.glyph-size * 0.0792);
             Rectangle {
@@ -1087,7 +1093,7 @@ component MotionDislikeButton inherits Rectangle {
                     width: heart-group.slash-len;
                     height: heart-group.slash-thick;
                     border-radius: heart-group.slash-thick / 2;
-                    background: root.fg.mix(root.accent, clamp(Motion.dislike-color, 0.0, 1.0));
+                    background: root.fg;
                 }
             }
         }
@@ -2665,7 +2671,7 @@ component TrackRow inherits Rectangle {
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: root.liked ? "heart" : (root.disliked ? "heart-dislike" : "heart-o");
+                name: root.liked ? "heart" : (root.disliked ? "heart-dislike-fill" : "heart-o");
                 icon-size: 18px;
                 tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
@@ -2857,7 +2863,8 @@ component QueueRow inherits Rectangle {
                 MarqueeText {
                     x: 0; y: 0;
                     width: 100%; height: 100%;
-                    text: root.item.subtitle;
+                    text: root.item.subtitle != "" ? root.item.subtitle
+                        : (root.item.artists != "" ? root.item.artists : @tr("Unknown artist"));
                     text-color: artist-ta.has-hover && root.item.artists != "" ? Theme.primary : Theme.on-surface-variant;
                     font-size: 11px;
                     font-weight: 500;
@@ -2909,7 +2916,7 @@ component QueueRow inherits Rectangle {
             border-radius: 15px;
             background: like-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
             Icon {
-                name: root.liked ? "heart" : (root.disliked ? "heart-dislike" : "heart-o"); icon-size: 18px;
+                name: root.liked ? "heart" : (root.disliked ? "heart-dislike-fill" : "heart-o"); icon-size: 18px;
                 tint: root.liked || root.disliked ? Theme.primary : Theme.on-surface-variant;
                 x: (parent.width - 18px) / 2; y: (parent.height - 18px) / 2;
             }
@@ -5510,12 +5517,14 @@ component NowPlayingPanel inherits Rectangle {
                     base-size: 36px; glyph-size: 24px;
                     fg: Theme.on-surface-variant; accent: Theme.primary;
                     slot: 1;
+                    disliked: root.disliked;
                     clicked => { root.toggle-like(); }
                 }
                 MotionDislikeButton {
                     base-size: 36px; glyph-size: 20px;
                     fg: Theme.on-surface-variant; accent: Theme.error;
                     slot: 1;
+                    disliked: root.disliked;
                     clicked => { root.toggle-dislike(); }
                 }
                 IconButton {
@@ -5739,19 +5748,6 @@ component NowPlayingPanel inherits Rectangle {
                             }
                         }
                     }
-                    Rectangle { width: 12px; }
-                    MotionLikeButton {
-                        base-size: 40px; glyph-size: 26px;
-                        fg: Theme.on-surface-variant; accent: Theme.primary;
-                        slot: 1;
-                        clicked => { root.toggle-like(); }
-                    }
-                    MotionDislikeButton {
-                        base-size: 40px; glyph-size: 22px;
-                        fg: Theme.on-surface-variant; accent: Theme.error;
-                        slot: 1;
-                        clicked => { root.toggle-dislike(); }
-                    }
                     IconButton {
                         glyph: "add-circle";
                         btn-size: 40px; glyph-size: 24px;
@@ -5768,19 +5764,41 @@ component NowPlayingPanel inherits Rectangle {
 
                 Rectangle { height: 20px; }
 
-                WaveSeekBar {
+                // Seek row: Dislike immediately left of the progress bar, Like immediately right.
+                HorizontalLayout {
                     width: 100%;
-                    height: 24px;
-                    bar-id: "np";
-                    value: root.position;
-                    wave-path: root.wave-path;
-                    active-color: Theme.primary;
-                    track-color: Theme.outline-variant;
-                    thumb-color: Theme.primary;
-                    seek-start => { root.seek-start(); }
-                    seek-preview(v) => { root.seek-preview(v); }
-                    seek-end(v) => { root.seek-end(v); }
-                    metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                    height: 40px;
+                    spacing: 8px;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 36px; glyph-size: 20px;
+                        fg: Theme.on-surface-variant; accent: Theme.error;
+                        slot: 1;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    WaveSeekBar {
+                        horizontal-stretch: 1;
+                        height: 24px;
+                        bar-id: "np";
+                        value: root.position;
+                        wave-path: root.wave-path;
+                        active-color: Theme.primary;
+                        track-color: Theme.outline-variant;
+                        thumb-color: Theme.primary;
+                        seek-start => { root.seek-start(); }
+                        seek-preview(v) => { root.seek-preview(v); }
+                        seek-end(v) => { root.seek-end(v); }
+                        metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                    }
+                    MotionLikeButton {
+                        base-size: 36px; glyph-size: 24px;
+                        fg: Theme.on-surface-variant; accent: Theme.primary;
+                        slot: 1;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
+                    }
                 }
                 HorizontalLayout {
                     width: 100%;
@@ -6352,14 +6370,21 @@ component MiniPlayerBar inherits Rectangle {
                     alignment: stretch;
                     cross-axis-alignment: center;
                     Text {
-                        width: 44px;
+                        width: 40px;
                         text: root.position-text;
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
-                        font-size: 13px;
+                        font-size: 12px;
                         font-weight: 500;
                         horizontal-alignment: right;
                         vertical-alignment: center;
+                    }
+                    MotionDislikeButton {
+                        base-size: 30px; glyph-size: 17px;
+                        fg: Theme.on-surface-variant; accent: Theme.error;
+                        slot: 2;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
                     }
                     WaveSeekBar {
                         horizontal-stretch: 1;
@@ -6375,12 +6400,19 @@ component MiniPlayerBar inherits Rectangle {
                         seek-end(v) => { root.seek-end(v); }
                         metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                     }
+                    MotionLikeButton {
+                        base-size: 30px; glyph-size: 19px;
+                        fg: Theme.on-surface-variant; accent: root.accent;
+                        slot: 2;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
+                    }
                     Text {
-                        width: 44px;
+                        width: 40px;
                         text: root.duration-text;
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
-                        font-size: 13px;
+                        font-size: 12px;
                         font-weight: 500;
                         horizontal-alignment: left;
                         vertical-alignment: center;
@@ -6389,30 +6421,12 @@ component MiniPlayerBar inherits Rectangle {
             }
         }
 
-        // Zone 3: like, mini-player toggle, mute/volume, close
+        // Zone 3: mute/volume, playback controls.
         HorizontalLayout {
             width: (parent.width - 32px) / 3;
             alignment: end;
             cross-axis-alignment: center;
             spacing: 2px;
-            MotionLikeButton {
-                base-size: 36px; glyph-size: 22px;
-                fg: Theme.on-surface-variant; accent: root.accent;
-                slot: 2;
-                clicked => { root.toggle-like(); }
-            }
-            MotionDislikeButton {
-                base-size: 36px; glyph-size: 19px;
-                fg: Theme.on-surface-variant; accent: Theme.error;
-                slot: 2;
-                clicked => { root.toggle-dislike(); }
-            }
-            IconButton {
-                glyph: "open-in-new";
-                btn-size: 36px; glyph-size: 20px;
-                fg: Theme.on-surface-variant;
-                clicked => { root.toggle-mini-player(); }
-            }
             VolumeTrigger {
                 size: 36px;
                 volume: root.volume;
@@ -7952,6 +7966,9 @@ export component AppWindow inherits Window {
     in-out property <string> home-greeting: @tr("Good evening");
     in-out property <string> home-chip: "All";
     in-out property <string> library-tab: "your";
+    // Library subviews (Liked/Disliked/Recent/Followed/Most played) show their own sticky
+    // top navigation bar with an icon-only back arrow and title.
+    property <bool> library-subview: root.library-tab == "liked" || root.library-tab == "disliked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed";
     in-out property <bool> now-maximized: false;
     // Headroom for outward press growth of the transport rows: when the window gets narrow
     // the expansion is clamped instead of clipping against the edges.
@@ -8262,6 +8279,7 @@ export component AppWindow inherits Window {
     callback open-more-album(int);
     callback play-detail-track(int);
     callback play-detail-all();
+    callback add-detail-all();
     callback load-more-detail();
     callback play-genre-mix();
     callback detail-download();
@@ -9709,9 +9727,10 @@ export component AppWindow inherits Window {
                             x: 0; y: 0; width: 100%; height: 100%;
                             background: Theme.bg-active ? #00000000 : Theme.background;
 
-                            // Header + chips row
+                            // Header + chips row (hidden in subviews which have their own sticky nav).
                             Rectangle {
                                 x: 0; y: 0; width: 100%; height: 104px;
+                                visible: !root.library-subview;
                                 background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0;
@@ -9760,6 +9779,41 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            // Sticky library subview navigation bar: icon-only back arrow + title,
+                            // fixed above the scrolling list (Liked/Disliked/Recent/Followed/Most).
+                            if root.library-subview : Rectangle {
+                                x: 0; y: 0; width: 100%; height: 56px;
+                                background: Theme.bg-active ? Theme.surface.with-alpha(0.86) : Theme.background;
+                                Rectangle {
+                                    x: 0; y: parent.height - 1px; width: 100%; height: 1px;
+                                    background: Theme.outline-variant.with-alpha(0.55);
+                                }
+                                IconButton {
+                                    x: 8px; y: 8px;
+                                    glyph: "arrow-back"; btn-size: 40px; glyph-size: 22px;
+                                    fg: Theme.on-background;
+                                    label: @tr("Back");
+                                    clicked => { root.library-tab = "your"; }
+                                }
+                                MarqueeText {
+                                    x: 56px; y: 0;
+                                    width: max(0px, parent.width - (root.library-tab == "recent" ? 140px : 72px));
+                                    height: 56px;
+                                    text: root.library-tab == "liked" ? @tr("Favorite songs")
+                                        : root.library-tab == "disliked" ? @tr("Disliked songs")
+                                        : root.library-tab == "recent" ? @tr("Recently played")
+                                        : root.library-tab == "followed" ? @tr("Followed artists")
+                                        : @tr("Most played");
+                                    text-color: Theme.on-background;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                }
+                                if root.library-tab == "recent" : TextButton {
+                                    x: parent.width - 86px; y: 11px;
+                                    label: @tr("Clear"); small: true; base-width: 74px;
+                                    clicked => { root.clear-recent(); }
+                                }
+                            }
                             RefreshIndicator {
                                 x: (parent.width - self.width) / 2;
                                 y: root.library-refreshing ? 12px : -46px;
@@ -9768,8 +9822,8 @@ export component AppWindow inherits Window {
                                 animate opacity { duration: 160ms; easing: ease-out; }
                             }
                             ScrollView {
-                                x: 0; y: 104px;
-                                width: 100%; height: parent.height - 104px;
+                                x: 0; y: root.library-subview ? 56px : 104px;
+                                width: 100%; height: parent.height - (root.library-subview ? 56px : 104px);
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
@@ -9893,19 +9947,6 @@ export component AppWindow inherits Window {
                                     // ---- Liked songs dynamic view ----
                                     if root.library-tab == "liked" : VerticalLayout {
                                         spacing: 10px;
-                                        HorizontalLayout {
-                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: @tr("Favorite songs");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
-                                            }
-                                        }
                                         if root.liked-items.length > 0 : VerticalLayout {
                                             width: 100%;
                                             spacing: 0px;
@@ -9933,19 +9974,6 @@ export component AppWindow inherits Window {
                                     // ---- Disliked songs dynamic view ----
                                     if root.library-tab == "disliked" : VerticalLayout {
                                         spacing: 10px;
-                                        HorizontalLayout {
-                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: @tr("Disliked songs");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
-                                            }
-                                        }
                                         if root.disliked-items.length > 0 : VerticalLayout {
                                             width: 100%;
                                             spacing: 0px;
@@ -9973,20 +10001,6 @@ export component AppWindow inherits Window {
                                     // ---- Recently played dynamic view ----
                                     if root.library-tab == "recent" : VerticalLayout {
                                         spacing: 10px;
-                                        HorizontalLayout {
-                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: @tr("Recently played");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
-                                            }
-                                            TextButton { label: @tr("Clear"); small: true; base-width: 74px; clicked => { root.clear-recent(); } }
-                                        }
                                         if root.recent-items.length > 0 : VerticalLayout {
                                             width: 100%;
                                             spacing: 0px;
@@ -10014,19 +10028,6 @@ export component AppWindow inherits Window {
                                     // ---- Followed artists dynamic view ----
                                     if root.library-tab == "followed" : VerticalLayout {
                                         spacing: 10px;
-                                        HorizontalLayout {
-                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: @tr("Followed artists");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
-                                            }
-                                        }
                                         if root.followed-artists.length > 0 : CardGrid {
                                             items: root.followed-artists;
                                             card-clicked(idx) => { root.open-library-artist(idx); }
@@ -10044,19 +10045,6 @@ export component AppWindow inherits Window {
                                     // ---- Most played tracks dynamic view ----
                                     if root.library-tab == "most" : VerticalLayout {
                                         spacing: 10px;
-                                        HorizontalLayout {
-                                            spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-                                            TextButton { label: @tr("Back"); small: true; base-width: 74px; clicked => { root.library-tab = "your"; } }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: @tr("Most played");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
-                                            }
-                                        }
                                         if root.stats-tracks.length > 0 : VerticalLayout {
                                             width: 100%;
                                             spacing: 0px;
@@ -10619,7 +10607,14 @@ export component AppWindow inherits Window {
                                             glyph: root.detail-is-playing ? "pause" : "play";
                                             btn-size: 48px; glyph-size: 26px;
                                             prominent: true;
+                                            label: @tr("Play all");
                                             clicked => { root.play-detail-all(); }
+                                        }
+                                        if (root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local") && root.detail-tracks.length > 0 : TextButton {
+                                            label: @tr("Add all ({} tracks)", root.detail-tracks.length);
+                                            small: true;
+                                            base-width: 168px;
+                                            clicked => { root.add-detail-all(); }
                                         }
                                         if root.detail-kind == "genre" : Rectangle {
                                             width: 142px; height: 40px;
@@ -13130,18 +13125,6 @@ fullscreen => { root.enter-fullscreen(); }
                         }
                     }
                 }
-                MotionLikeButton {
-                    base-size: 40px; glyph-size: 20px;
-                    fg: #ffffff; accent: Theme.primary;
-                    slot: 3;
-                    clicked => { root.toggle-like(); }
-                }
-                MotionDislikeButton {
-                    base-size: 40px; glyph-size: 19px;
-                    fg: #ffffff; accent: Theme.error;
-                    slot: 3;
-                    clicked => { root.toggle-dislike(); }
-                }
                 IconButton {
                     glyph: "more-vert"; btn-size: 40px; glyph-size: 20px; fg: #ffffff;
                     clicked => { root.show-now-menu = true; }
@@ -13231,19 +13214,37 @@ fullscreen => { root.enter-fullscreen(); }
                 padding-bottom: 8px;
                 spacing: 6px;
                 Rectangle {
-                    width: 100%; height: 64px; background: transparent;
-                    WaveSeekBar {
-                        x: 0; y: 20px; width: 100%; height: 24px;
-                        bar-id: "zen";
-                        value: root.position;
-                        wave-path: root.wave-path-zen;
-                        active-color: Theme.primary;
-                        track-color: Theme.outline-variant;
-                        thumb-color: Theme.primary;
-                        seek-start => { root.seek-start(); }
-                        seek-preview(v) => { root.seek-preview(v); }
-                        seek-end(v) => { root.seek-end(v); }
-                        metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                    width: 100%; height: 56px; background: transparent;
+                    HorizontalLayout {
+                        x: 0; y: 0; width: 100%; height: 100%;
+                        spacing: 10px; alignment: stretch; cross-axis-alignment: center;
+                        MotionDislikeButton {
+                            base-size: 38px; glyph-size: 20px;
+                            fg: #ffffff; accent: Theme.error;
+                            slot: 3;
+                            disliked: root.disliked;
+                            clicked => { root.toggle-dislike(); }
+                        }
+                        WaveSeekBar {
+                            horizontal-stretch: 1; height: 24px;
+                            bar-id: "zen";
+                            value: root.position;
+                            wave-path: root.wave-path-zen;
+                            active-color: Theme.primary;
+                            track-color: Theme.outline-variant;
+                            thumb-color: Theme.primary;
+                            seek-start => { root.seek-start(); }
+                            seek-preview(v) => { root.seek-preview(v); }
+                            seek-end(v) => { root.seek-end(v); }
+                            metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                        }
+                        MotionLikeButton {
+                            base-size: 38px; glyph-size: 22px;
+                            fg: #ffffff; accent: Theme.primary;
+                            slot: 3;
+                            disliked: root.disliked;
+                            clicked => { root.toggle-like(); }
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -13327,12 +13328,6 @@ fullscreen => { root.enter-fullscreen(); }
                         font-weight: 500;
                     }
                 }
-                MotionLikeButton {
-                    base-size: 38px; glyph-size: 20px;
-                    fg: #ffffff; accent: Theme.primary;
-                    slot: 4;
-                    clicked => { root.toggle-like(); }
-                }
                 IconButton {
                     glyph: "more-vert"; btn-size: 38px; glyph-size: 20px; fg: #ffffff;
                     clicked => { root.show-now-menu = true; }
@@ -13392,24 +13387,45 @@ fullscreen => { root.enter-fullscreen(); }
             // Progress bar + time + transport (old FullscreenLyricsSheet bottom block).
             VerticalLayout {
                 width: 100%;
-                height: 128px;
+                height: 148px;
                 vertical-stretch: 0;
                 alignment: start;
                 padding-left: 40px; padding-right: 40px;
                 spacing: 4px;
-                WaveSeekBar {
+                HorizontalLayout {
                     width: 100%;
-                    height: 22px;
-                    bar-id: "fs";
-                    value: root.position;
-                    wave-path: root.wave-path-fs;
-                    active-color: Theme.primary;
-                    track-color: Theme.outline-variant;
-                    thumb-color: Theme.primary;
-                    seek-start => { root.seek-start(); }
-                    seek-preview(v) => { root.seek-preview(v); }
-                    seek-end(v) => { root.seek-end(v); }
-                    metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                    height: 40px;
+                    spacing: 10px;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 38px; glyph-size: 20px;
+                        fg: #ffffff; accent: Theme.error;
+                        slot: 4;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    WaveSeekBar {
+                        horizontal-stretch: 1;
+                        height: 22px;
+                        bar-id: "fs";
+                        value: root.position;
+                        wave-path: root.wave-path-fs;
+                        active-color: Theme.primary;
+                        track-color: Theme.outline-variant;
+                        thumb-color: Theme.primary;
+                        seek-start => { root.seek-start(); }
+                        seek-preview(v) => { root.seek-preview(v); }
+                        seek-end(v) => { root.seek-end(v); }
+                        metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                    }
+                    MotionLikeButton {
+                        base-size: 38px; glyph-size: 22px;
+                        fg: #ffffff; accent: Theme.primary;
+                        slot: 4;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
+                    }
                 }
                 HorizontalLayout {
                     width: 100%;
@@ -13595,7 +13611,7 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                     SheetActionButton {
                         label: root.track-menu-disliked ? @tr("Remove dislike") : @tr("Dislike");
-                        glyph: "heart-dislike";
+                        glyph: root.track-menu-disliked ? "heart-dislike-fill" : "heart-dislike";
                         accent: root.track-menu-disliked;
                         clicked => { root.track-menu-dislike(); }
                     }
@@ -13826,7 +13842,7 @@ fullscreen => { root.enter-fullscreen(); }
                 Rectangle { height: 4px; }
                 PopupMenuItem { label: @tr("Add to playlist"); glyph: "playlist-add"; clicked => { root.show-now-menu = false; root.open-playlist-picker(); } }
                 PopupMenuItem { label: root.liked ? @tr("Unlike") : @tr("Like"); glyph: "heart-o"; clicked => { root.toggle-like(); root.show-now-menu = false; } }
-                PopupMenuItem { label: root.disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: "heart-dislike"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
+                PopupMenuItem { label: root.disliked ? @tr("Remove dislike") : @tr("Dislike"); glyph: root.disliked ? "heart-dislike-fill" : "heart-dislike"; clicked => { root.toggle-dislike(); root.show-now-menu = false; } }
                 PopupMenuItem { label: @tr("Start radio"); glyph: "sensors"; clicked => { root.show-now-menu = false; root.start-radio(); } }
                 PopupMenuItem { label: @tr("Download track"); glyph: "download"; clicked => { root.setting-changed("detail-download", root.now-title); root.show-now-menu = false; } }
                 PopupMenuItem { label: @tr("Fullscreen lyrics"); glyph: "note"; clicked => { root.show-now-menu = false; root.open-fullscreen-lyrics(); } }
@@ -16080,11 +16096,11 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                // Seek row.
+                // Seek row: time, Dislike immediately left of the bar, Like immediately right, time.
                 HorizontalLayout {
-                    x: 23px; y: 86px;
-                    width: parent.width - 46px; height: 18px;
-                    spacing: 6px;
+                    x: 23px; y: 80px;
+                    width: parent.width - 46px; height: 30px;
+                    spacing: 4px;
                     alignment: stretch;
                     cross-axis-alignment: center;
                     Text {
@@ -16096,6 +16112,14 @@ export component IslandWindow inherits Window {
                         font-weight: 500;
                         horizontal-alignment: left;
                         vertical-alignment: center;
+                    }
+                    MotionDislikeButton {
+                        base-size: 28px; glyph-size: 16px;
+                        fg: root.secondary-color; accent: Theme.error;
+                        slot: 5;
+                        disliked: root.disliked;
+                        enabled: !root.loading;
+                        clicked => { root.toggle-dislike(); }
                     }
                     WaveSeekBar {
                         horizontal-stretch: 1;
@@ -16110,6 +16134,14 @@ export component IslandWindow inherits Window {
                         seek-preview(v) => { root.seek-preview(v); }
                         seek-end(v) => { root.seek-end(v); }
                         metrics(id, w, h) => { root.wave-metrics(id, w, h); }
+                    }
+                    MotionLikeButton {
+                        base-size: 28px; glyph-size: 18px;
+                        fg: root.secondary-color; accent: root.accent-color;
+                        slot: 5;
+                        disliked: root.disliked;
+                        enabled: !root.loading;
+                        clicked => { root.toggle-like(); }
                     }
                     Text {
                         width: 28px;
@@ -16205,32 +16237,7 @@ export component IslandWindow inherits Window {
                         }
                     }
 
-                    // Like / dislike (moved into the former volume slot on the right).
-                    Rectangle {
-                        x: parent.width - 23px - 60px; y: 8px;
-                        width: 60px; height: 30px;
-                        background: transparent;
-                        HorizontalLayout {
-                            x: 0; y: 0; width: 100%; height: 100%;
-                            spacing: 0px;
-                            alignment: start;
-                            cross-axis-alignment: center;
-                            MotionLikeButton {
-                                base-size: 30px; glyph-size: 23px;
-                                fg: root.text-color; accent: root.accent-color;
-                                slot: 5;
-                                enabled: !root.loading;
-                                clicked => { root.toggle-like(); }
-                            }
-                            MotionDislikeButton {
-                                base-size: 30px; glyph-size: 22px;
-                                fg: root.text-color; accent: Theme.error;
-                                slot: 5;
-                                enabled: !root.loading;
-                                clicked => { root.toggle-dislike(); }
-                            }
-                        }
-                    }
+                    // Like / dislike moved next to the progress bar above.
                 }
             }
         }

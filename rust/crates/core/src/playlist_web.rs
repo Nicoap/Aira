@@ -822,7 +822,10 @@ fn track_from_responsive_item(item: &Value) -> Option<Track> {
                     .iter()
                     .any(|run| run.get("navigationEndpoint").and_then(page_type).is_some());
                 if has_endpoint {
-                    let (col_artists, col_album, col_album_id) = parse_byline(runs, false);
+                    // Real web rows often give the album a browse endpoint while the artist
+                    // run has no recognized page type; allow the plain fallback so the
+                    // artist/authors line is never dropped (queue rows and detail rows).
+                    let (col_artists, col_album, col_album_id) = parse_byline(runs, true);
                     for artist in col_artists {
                         if !artists.contains(&artist) {
                             artists.push(artist);

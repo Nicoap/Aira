@@ -305,6 +305,11 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("added_to_queue", "Added to queue", "Добавлено в очередь"),
     (
+        "added_all_to_queue",
+        "Added {0} tracks to queue",
+        "Добавлено треков в очередь: {0}",
+    ),
+    (
         "error_reorder_playlist",
         "Could not reorder playlist",
         "Не удалось изменить порядок плейлиста",
