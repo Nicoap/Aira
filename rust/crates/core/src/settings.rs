@@ -2757,15 +2757,34 @@ pub struct DesktopSettings {
 pub struct PrivacySettings {
     /// old `local_tracking_enabled` (default `true`; local listening history/analytics only).
     pub local_tracking_enabled: bool,
-    /// old `send_back_to_google` (default `false`; enables YouTube videostats/ATR watchtime pings).
+    /// old `send_back_to_google` (default `true`; sends YouTube videostats playback/watch-time
+    /// beacons while signed in with a browser cookie). Persisted value is honoured once
+    /// `send_back_to_google_configured` is true.
     pub send_back_to_google: bool,
+    /// True after the user explicitly toggled the control in this build. Older configs
+    /// persisted a forced `false` while the toggle was inert; treating those as unconfigured
+    /// enables tracking by default for signed-in cookie accounts while still respecting a
+    /// later explicit turn-off.
+    pub send_back_to_google_configured: bool,
+}
+
+impl PrivacySettings {
+    /// Effective playback-tracking preference (default on until explicitly turned off).
+    pub fn send_back_to_google_enabled(&self) -> bool {
+        if self.send_back_to_google_configured {
+            self.send_back_to_google
+        } else {
+            true
+        }
+    }
 }
 
 impl Default for PrivacySettings {
     fn default() -> Self {
         Self {
             local_tracking_enabled: true,
-            send_back_to_google: false,
+            send_back_to_google: true,
+            send_back_to_google_configured: false,
         }
     }
 }
@@ -3440,8 +3459,32 @@ mod tests {
         assert!(!s.desktop.silent_startup);
 
         assert!(s.privacy.local_tracking_enabled);
-        assert!(!s.privacy.send_back_to_google);
+        assert!(s.privacy.send_back_to_google);
+        assert!(!s.privacy.send_back_to_google_configured);
+        assert!(s.privacy.send_back_to_google_enabled());
         assert_eq!(s.legacy_removed, LegacyRemovedSettings::default());
+    }
+
+    #[test]
+    fn legacy_send_back_false_defaults_enabled_until_explicitly_disabled() {
+        let legacy: PrivacySettings =
+            serde_json::from_str(r#"{"send_back_to_google":false}"#).unwrap();
+        assert!(!legacy.send_back_to_google);
+        assert!(!legacy.send_back_to_google_configured);
+        assert!(legacy.send_back_to_google_enabled());
+
+        let explicit_off: PrivacySettings = serde_json::from_str(
+            r#"{"send_back_to_google":false,"send_back_to_google_configured":true}"#,
+        )
+        .unwrap();
+        assert!(!explicit_off.send_back_to_google_enabled());
+
+        let explicit_on: PrivacySettings = serde_json::from_str(
+            r#"{"send_back_to_google":true,"send_back_to_google_configured":true}"#,
+        )
+        .unwrap();
+        assert!(explicit_on.send_back_to_google_enabled());
+        assert!(PrivacySettings::default().send_back_to_google_enabled());
     }
 
     #[test]

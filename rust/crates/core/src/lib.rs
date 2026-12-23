@@ -17,6 +17,7 @@ pub mod sponsorblock;
 pub mod store;
 pub mod stream_proxy;
 pub mod theme;
+pub mod watch_tracking;
 pub mod yt_media;
 pub mod yt_tv;
 pub mod ytmusic_account;

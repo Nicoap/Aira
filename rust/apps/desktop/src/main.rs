@@ -1365,6 +1365,8 @@ fn main() -> anyhow::Result<()> {
         last_tray_hide: None,
         scrobble,
         scrobbled_seq: 0,
+        watch_session: RefCell::new(None),
+        current_playback_tracking: RefCell::new(None),
         discord: None,
         discord_key: String::new(),
         discord_last_attempt: None,
@@ -2934,7 +2936,7 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_autoplay_video(settings.playback.watch_video_instead_of_playing_audio);
     ui.set_download_video(settings.downloads.download_video_enabled);
     ui.set_download_folder(settings.downloads.download_folder.clone().into());
-    ui.set_send_listening_data(false);
+    ui.set_send_listening_data(settings.privacy.send_back_to_google_enabled());
     ui.set_explicit_enabled(settings.content.explicit_content_enabled);
     ui.set_keep_playlist_offline(settings.content.keep_youtube_playlist_offline);
     ui.set_combine_local_youtube_liked(settings.content.combine_local_and_youtube_liked);
@@ -7828,9 +7830,35 @@ struct MediaPublishKey {
     repeat_mode: media_session::MediaRepeat,
 }
 
+/// Active YouTube playback-telemetry session (one CPN per stream playback).
+struct WatchTelemetrySession {
+    cpn: String,
+    tracking: aira_core::watch_tracking::PlaybackTracking,
+    format_itag: u32,
+    /// Start of the current contiguous playback segment (`st`).
+    period_start_ms: i64,
+    /// Last observed player position.
+    last_position_ms: i64,
+    /// Position at the last watch-time heartbeat.
+    last_emit_position_ms: i64,
+    playing: bool,
+    inflight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Heartbeat period for watch-time beacons while playing.
+const WATCH_HEARTBEAT_MS: i64 = 20_000;
+/// Max concurrent background telemetry requests per playback.
+const WATCH_MAX_INFLIGHT: usize = 4;
+
 struct AppState {
     scrobble: Option<Arc<tokio::sync::Mutex<ScrobbleManager>>>,
     scrobbled_seq: u64,
+    /// Current playback telemetry session (None when disabled, logged out, local/offline or
+    /// when the resolved stream carried no `playbackTracking` block).
+    watch_session: RefCell<Option<WatchTelemetrySession>>,
+    /// Tracking info of the currently loaded stream, kept so enabling the toggle mid-track
+    /// can start sending without re-resolving.
+    current_playback_tracking: RefCell<Option<(aira_core::watch_tracking::PlaybackTracking, u32)>>,
     discord: Option<DiscordRpc>,
     discord_key: String,
     discord_last_attempt: Option<Instant>,
@@ -10019,10 +10047,24 @@ impl AppState {
                 ui.set_download_folder(self.settings.downloads.download_folder.clone().into());
             }
             "send-listening-data" => {
-                // InnerTube/YouTube Music has no public watch-history upload API;
-                // keep the persisted legacy flag off so the control never pretends to work.
-                self.settings.privacy.send_back_to_google = false;
-                ui.set_send_listening_data(false);
+                // YouTube Music playback tracking (videostatsPlaybackUrl/WatchtimeUrl from the
+                // player response) sent with the signed-in browser cookie while playing.
+                self.settings.privacy.send_back_to_google = bool_val;
+                self.settings.privacy.send_back_to_google_configured = true;
+                ui.set_send_listening_data(bool_val);
+                let has_session = self.watch_session.borrow().is_some();
+                let saved_tracking = self.current_playback_tracking.borrow().clone();
+                if !bool_val || !self.watch_tracking_active() {
+                    *self.watch_session.borrow_mut() = None;
+                } else if !has_session && self.last_is_playing {
+                    if let Some((tracking, itag)) = saved_tracking {
+                        self.start_watch_session(
+                            tracking,
+                            itag,
+                            (self.current_time.max(0.0) * 1000.0).round() as i64,
+                        );
+                    }
+                }
             }
             "explicit-enabled" => self.settings.content.explicit_content_enabled = bool_val,
             "keep-playlist-offline" => {
@@ -14785,6 +14827,17 @@ impl AppState {
                         if let Some(track) = self.current_track.clone() {
                             self.request_remote_rating(&track);
                         }
+                        let needs_session = self.watch_session.borrow().is_none() && self.last_is_playing;
+                        let saved_tracking = self.current_playback_tracking.borrow().clone();
+                        if needs_session {
+                            if let Some((tracking, itag)) = saved_tracking {
+                                self.start_watch_session(
+                                    tracking,
+                                    itag,
+                                    (self.current_time.max(0.0) * 1000.0).round() as i64,
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
                         let es = e.to_string();
@@ -14811,6 +14864,8 @@ impl AppState {
                 self.settings.account.visitor_data.clear();
                 self.settings.account.account_name.clear();
                 self.settings.account.account_thumb_url.clear();
+                *self.watch_session.borrow_mut() = None;
+                *self.current_playback_tracking.borrow_mut() = None;
                 let _ = self.store.clear_google_accounts();
                 let _ = self.store.clear_remote_writes(None);
                 self.outbox_flushing = false;
@@ -15635,6 +15690,15 @@ impl AppState {
                             let _ = self.store.record_play(&track, 0);
                         } else {
                             let _ = self.store.add_recent(&track);
+                        }
+                        // Start a fresh YouTube playback-telemetry session (new CPN) when the
+                        // resolved stream carries `playbackTracking` and the account qualifies.
+                        self.finish_watch_session(true, None);
+                        if let Some(tracking) = media.playback_tracking.clone() {
+                            self.start_watch_session(tracking, media.audio_itag, 0);
+                        } else {
+                            *self.current_playback_tracking.borrow_mut() = None;
+                            *self.watch_session.borrow_mut() = None;
                         }
                         self.on_play_recorded(ui);
                         self.loaded_at = Some(Instant::now());
@@ -17453,6 +17517,7 @@ impl AppState {
             if let Some(player) = &self.player {
                 let _ = player.stop();
             }
+            self.finish_watch_session(false, None);
             self.player = None;
             self.player_video_mode = false;
             self.player_video_embedded = false;
@@ -17471,6 +17536,7 @@ impl AppState {
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
+        self.finish_watch_session(true, None);
         self.fade_stage = playback_effects::FadeStage::None;
         self.fade_in_started = None;
         self.stream_retry_count = 0;
@@ -17695,6 +17761,7 @@ impl AppState {
                     is_video_track: false,
                     source: "download".into(),
                     captions: Vec::new(),
+                    playback_tracking: None,
                 }),
             });
             return;
@@ -18876,6 +18943,7 @@ impl AppState {
     fn stop_queue_end(&mut self, ui: &AppWindow) {
         self.ended = true;
         self.stalled_since = None;
+        self.finish_watch_session(true, None);
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
@@ -18949,6 +19017,180 @@ impl AppState {
         let queue = self.queue.clone();
         self.play_track(ui, track, queue, next);
         true
+    }
+
+    fn watch_tracking_active(&self) -> bool {
+        self.settings.privacy.send_back_to_google_enabled() && self.account_has_cookie()
+    }
+
+    /// Spawn one non-blocking telemetry GET (capped in-flight, never awaited by playback).
+    fn send_watch_ping_bg(
+        &self,
+        ping: Option<aira_core::watch_tracking::WatchPing>,
+        inflight: &Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let Some(ping) = ping else { return };
+        if !self.watch_tracking_active() {
+            return;
+        }
+        let cookie = self.settings.account.cookie.trim().to_string();
+        if cookie.is_empty() {
+            return;
+        }
+        if inflight.fetch_add(1, Ordering::Relaxed) >= WATCH_MAX_INFLIGHT {
+            inflight.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let inflight = inflight.clone();
+        self.runtime.spawn(async move {
+            let result = catalog.send_watch_ping(&ping.url, &cookie).await;
+            if std::env::var_os("AIRA_WATCH_DEBUG").is_some() {
+                match result {
+                    Ok(status) if (200..300).contains(&status) => {
+                        eprintln!("[watch] {} -> HTTP {status}", ping.kind);
+                    }
+                    Ok(status) => eprintln!("[watch] {} -> HTTP {status}", ping.kind),
+                    Err(e) => eprintln!("[watch] {} failed: {e:#}", ping.kind),
+                }
+            }
+            inflight.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    fn start_watch_session(
+        &self,
+        tracking: aira_core::watch_tracking::PlaybackTracking,
+        format_itag: u32,
+        start_ms: i64,
+    ) {
+        use aira_core::watch_tracking;
+        *self.current_playback_tracking.borrow_mut() = Some((tracking.clone(), format_itag));
+        if !self.watch_tracking_active() || !watch_tracking::is_valid_tracking(&tracking) {
+            *self.watch_session.borrow_mut() = None;
+            return;
+        }
+        let cpn = watch_tracking::new_cpn();
+        let start_ms = start_ms.max(0);
+        let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ping = watch_tracking::playback_ping(&tracking, &cpn, start_ms, format_itag);
+        self.send_watch_ping_bg(ping, &inflight);
+        *self.watch_session.borrow_mut() = Some(WatchTelemetrySession {
+            cpn,
+            tracking,
+            format_itag,
+            period_start_ms: start_ms,
+            last_position_ms: start_ms,
+            last_emit_position_ms: start_ms,
+            playing: true,
+            inflight,
+        });
+    }
+
+    /// Close the current telemetry session. With `final_ping` and an eligible session a final
+    /// `videostatsWatchtimeUrl` request (`final=1`) is queued before releasing it.
+    fn finish_watch_session(&self, final_ping: bool, position_override_ms: Option<i64>) {
+        use aira_core::watch_tracking;
+        let Some(session) = self.watch_session.borrow_mut().take() else {
+            return;
+        };
+        *self.current_playback_tracking.borrow_mut() = None;
+        if !final_ping || !self.watch_tracking_active() {
+            return;
+        }
+        let position_ms = position_override_ms
+            .unwrap_or(session.last_position_ms)
+            .max(session.last_position_ms);
+        let ping = watch_tracking::watchtime_ping(
+            &session.tracking,
+            &session.cpn,
+            session.period_start_ms,
+            position_ms,
+            true,
+        );
+        self.send_watch_ping_bg(ping, &session.inflight);
+    }
+
+    /// Per-tick playback telemetry: start/seek/pause/resume detection and 20 s watch-time
+    /// heartbeats while the position advances. Never blocks the UI thread.
+    fn update_watch_telemetry(&self, playing: bool, time: f64, duration: f64) {
+        use aira_core::watch_tracking;
+        if self.watch_session.borrow().is_none() {
+            return;
+        }
+        if !self.watch_tracking_active() {
+            *self.watch_session.borrow_mut() = None;
+            return;
+        }
+        let pos_ms = (time.max(0.0) * 1000.0).round() as i64;
+        let dur_ms = (duration.max(0.0) * 1000.0).round() as i64;
+        let mut ping = None;
+        let mut inflight = None;
+        {
+            let mut guard = self.watch_session.borrow_mut();
+            let Some(session) = guard.as_mut() else {
+                return;
+            };
+            let last = session.last_position_ms;
+            let jumped = (pos_ms - last).abs() > 2500 && !(last == 0 && pos_ms < 2500);
+            if jumped {
+                // Seek/scrub: flush what was played before the jump, then start a new range.
+                let end_ms = last.min(dur_ms.max(last));
+                ping = watch_tracking::watchtime_ping(
+                    &session.tracking,
+                    &session.cpn,
+                    session.period_start_ms,
+                    end_ms,
+                    false,
+                );
+                session.period_start_ms = pos_ms;
+                session.last_position_ms = pos_ms;
+                session.last_emit_position_ms = pos_ms;
+            } else if session.playing && !playing {
+                // Pause: flush the played range up to the current position (not final).
+                let end_ms = pos_ms.max(last);
+                ping = watch_tracking::watchtime_ping(
+                    &session.tracking,
+                    &session.cpn,
+                    session.period_start_ms,
+                    end_ms,
+                    false,
+                );
+                session.period_start_ms = end_ms;
+                session.last_position_ms = end_ms;
+                session.last_emit_position_ms = end_ms;
+                session.playing = false;
+            } else if !session.playing && playing {
+                // Resume: a new contiguous watched range starts at the current position.
+                session.playing = true;
+                session.period_start_ms = pos_ms;
+                session.last_position_ms = pos_ms;
+                session.last_emit_position_ms = pos_ms;
+            } else if playing {
+                if pos_ms > last {
+                    session.last_position_ms = pos_ms;
+                }
+                let current = session.last_position_ms;
+                if current - session.last_emit_position_ms >= WATCH_HEARTBEAT_MS
+                    && current - session.period_start_ms >= 1000
+                {
+                    ping = watch_tracking::watchtime_ping(
+                        &session.tracking,
+                        &session.cpn,
+                        session.period_start_ms,
+                        current,
+                        false,
+                    );
+                    session.last_emit_position_ms = current;
+                }
+            }
+            if ping.is_some() {
+                inflight = Some(session.inflight.clone());
+            }
+        }
+        if let Some(inflight) = inflight {
+            self.send_watch_ping_bg(ping, &inflight);
+        }
     }
 
     fn poll_player(&mut self, ui: &AppWindow) {
@@ -19063,6 +19305,7 @@ impl AppState {
                 );
             }
         }
+        self.update_watch_telemetry(playing, time, self.duration);
         // Wave progress clock: mpv time is authoritative; between these 100 ms polls the clock
         // interpolates using the effective playback rate (manual speed + active remix presets).
         let wave_now = Instant::now();
@@ -19350,6 +19593,7 @@ impl AppState {
                     || (dur <= 0.5 && time > 0.5)));
         if !self.ended && loaded_long_enough && reached_end {
             self.ended = true;
+            self.finish_watch_session(true, Some((dur.max(0.0) * 1000.0).round() as i64));
             // Sleep timer "end of current track": stop here instead of advancing the queue.
             if self.sleep_end_of_track {
                 self.sleep_end_of_track = false;

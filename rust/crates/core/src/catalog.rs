@@ -1632,6 +1632,32 @@ impl Catalog {
             .map(str::to_string)
     }
 
+    /// Send one YouTube playback-telemetry (`videostatsPlaybackUrl` /
+    /// `videostatsWatchtimeUrl`) GET with the signed-in browser cookie. The URL
+    /// host is validated first so the cookie is never sent to a non-YouTube host.
+    pub async fn send_watch_ping(&self, url: &str, cookie: &str) -> Result<u16> {
+        if !crate::watch_tracking::is_trusted_stats_url(url) {
+            return Err(anyhow!("untrusted playback-tracking URL"));
+        }
+        let cookie = cookie.trim();
+        if cookie.is_empty() {
+            return Err(anyhow!("no browser cookie"));
+        }
+        let response = self
+            .http
+            .get(url)
+            .header("Cookie", cookie)
+            .header("User-Agent", ratings::WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.8")
+            .header("Origin", ratings::MUSIC_ORIGIN)
+            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| anyhow!("playback tracking request failed: {e}"))?;
+        Ok(response.status().as_u16())
+    }
+
     async fn ensure_session_scope(&self, cookie: &str) -> Result<SessionScope> {
         if let Ok(guard) = self.session_scope.lock() {
             if let Some((cached_cookie, scope)) = guard.as_ref() {
@@ -2622,6 +2648,7 @@ impl Catalog {
                         is_video_track: include_video,
                         source: "tv".into(),
                         captions: Vec::new(),
+                        playback_tracking: None,
                     })
                 }
                 Err(e) => errors.push(format!("TV URL rejected: {e}")),
@@ -2694,6 +2721,7 @@ impl Catalog {
                             is_video_track: false,
                             source: "legacy".into(),
                             captions: Vec::new(),
+                            playback_tracking: None,
                         });
                     }
                     last_err = Some(anyhow!("В треке нет доступного аудиопотока"));

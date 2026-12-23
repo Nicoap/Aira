@@ -17,6 +17,7 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::header::{ACCEPT_LANGUAGE, COOKIE, ORIGIN, RANGE, REFERER, USER_AGENT};
 use serde_json::{json, Value};
 
+use crate::watch_tracking::PlaybackTracking;
 use crate::yt_tv::{self, TvPlayerJs};
 
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -77,6 +78,8 @@ pub struct PlayerPayload {
     pub is_video_track: bool,
     pub hls_url: Option<String>,
     pub expires_in_seconds: Option<u64>,
+    /// `playbackTracking` base URLs for watch-time/history beacons.
+    pub playback_tracking: Option<PlaybackTracking>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +104,8 @@ pub struct ResolvedMedia {
     pub is_video_track: bool,
     pub source: String,
     pub captions: Vec<CaptionTrack>,
+    /// YouTube `playbackTracking` URLs from the player response used to resolve this stream.
+    pub playback_tracking: Option<PlaybackTracking>,
 }
 
 impl ResolvedMedia {
@@ -298,6 +303,10 @@ pub fn parse_player_payload(root: &Value) -> Result<PlayerPayload> {
         is_video_track: is_video_track_from(root),
         hls_url,
         expires_in_seconds,
+        playback_tracking: {
+            let tracking = PlaybackTracking::from_player_response(root);
+            tracking.is_usable().then_some(tracking)
+        },
     })
 }
 
@@ -652,6 +661,7 @@ pub async fn resolve_visionos_media(
         is_video_track: payload.is_video_track,
         source: "visionos".into(),
         captions: payload.captions,
+        playback_tracking: payload.playback_tracking,
     })
 }
 
@@ -768,6 +778,7 @@ pub async fn resolve_web_remix_media(
         is_video_track: payload.is_video_track,
         source: "web_remix".into(),
         captions: payload.captions,
+        playback_tracking: payload.playback_tracking,
     })
 }
 

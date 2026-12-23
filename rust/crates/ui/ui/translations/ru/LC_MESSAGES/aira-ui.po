@@ -1855,8 +1855,8 @@ msgstr "Сначала новые"
 msgid "Nightly (Android only)"
 msgstr "Nightly (только Android)"
 
-msgid "Not available: YouTube Music does not provide a history-upload API; history is only recorded by the official YouTube player. Local listening history and statistics still work."
-msgstr "Недоступно: YouTube Music не предоставляет API для загрузки истории — её записывает только официальный плеер YouTube. Локальная история и статистика работают."
+msgid "Send playback and watch-time data to YouTube with your signed-in session so watched tracks count toward your YouTube/YouTube Music history and recommendations. Requires a signed-in account; turn off to stop sending."
+msgstr "Отправляет данные о воспроизведении и времени прослушивания в YouTube через вашу авторизованную сессию, чтобы прослушанные треки учитывались в истории и рекомендациях YouTube/YouTube Music. Требуется вход в аккаунт; отключите, чтобы прекратить отправку."
 
 msgid "Older first"
 msgstr "Сначала старые"

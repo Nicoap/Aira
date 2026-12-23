@@ -12382,11 +12382,11 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                     }
                                     SettingRow {
                                         title: @tr("Send listening data to Google");
-                                        subtitle: @tr("Not available: YouTube Music does not provide a history-upload API; history is only recorded by the official YouTube player. Local listening history and statistics still work.");
+                                        subtitle: @tr("Send playback and watch-time data to YouTube with your signed-in session so watched tracks count toward your YouTube/YouTube Music history and recommendations. Requires a signed-in account; turn off to stop sending.");
                                         small-subtitle: true;
-                                        enabled: false;
                                         show-switch: true;
                                         checked <=> root.send-listening-data;
+                                        toggled(v) => { root.setting-changed("send-listening-data", v ? "true" : "false"); }
                                     }
                                     // --- Playback & audio ---
                                     SectionHeader { label: @tr("Playback"); }
