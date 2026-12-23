@@ -1496,6 +1496,8 @@ fn main() -> anyhow::Result<()> {
         stats_albums: CardList::new(),
         stats_tracks: CardList::new(),
         stats_range_days: 30,
+        stats_artist_thumbs: HashMap::new(),
+        stats_artist_fetching: HashSet::new(),
         volume,
         audio_quality,
         repeat_mode,
@@ -6555,6 +6557,7 @@ enum UiEvent {
         seq: u64,
         result: Result<SearchResults, String>,
     },
+    StatsArtistThumbs(Vec<(String, Option<String>)>),
     Suggestions {
         seq: u64,
         result: Result<(Vec<String>, Vec<Card>), String>,
@@ -6946,7 +6949,9 @@ fn list_is_active_for(
         | ListRef::SearchPlaylists => page == "search",
         ListRef::Liked => in_library && library_tab == "liked",
         ListRef::Disliked => in_library && library_tab == "disliked",
-        ListRef::Recent => in_library && (library_tab == "your" || library_tab == "recent"),
+        ListRef::Recent => {
+            page == "statistics" || (in_library && (library_tab == "your" || library_tab == "recent"))
+        }
         ListRef::FollowedArtists => in_library && library_tab == "followed",
         ListRef::SavedAlbums => {
             in_library && matches!(library_tab, "your" | "favorite" | "albums")
@@ -8037,6 +8042,10 @@ struct AppState {
     stats_albums: CardList,
     stats_tracks: CardList,
     stats_range_days: u32,
+    /// Resolved artist portraits keyed by artist credit; `None` records a completed fetch
+    /// with no usable artwork so repeated statistics refreshes don't hammer the network.
+    stats_artist_thumbs: HashMap<String, Option<String>>,
+    stats_artist_fetching: HashSet<String>,
     volume: f32,
     audio_quality: String,
     repeat_mode: String,
@@ -12876,6 +12885,9 @@ impl AppState {
                 return head.to_string();
             }
         }
+        if card.kind == CardKind::Artist {
+            return card.title.trim().to_string();
+        }
         String::new()
     }
 
@@ -15024,6 +15036,15 @@ impl AppState {
                     }
                 }
                 self.refresh_search_history(ui);
+            }
+            UiEvent::StatsArtistThumbs(items) => {
+                for (name, thumb) in items {
+                    self.stats_artist_fetching.remove(&name);
+                    self.stats_artist_thumbs.insert(name, thumb);
+                }
+                if self.current_page == "statistics" {
+                    self.refresh_statistics(ui);
+                }
             }
             UiEvent::Suggestions { seq, result } => {
                 if seq != self.suggest_seq {
@@ -18384,6 +18405,25 @@ impl AppState {
             );
         }
 
+        let mut local_artist_thumbs: HashMap<String, String> = HashMap::new();
+        for (track, _, _) in &entries {
+            let Some(thumb) = track
+                .thumbnail
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                continue;
+            };
+            for credit in track.artists.split(',') {
+                let credit = credit.trim();
+                if !credit.is_empty() {
+                    local_artist_thumbs
+                        .entry(credit.to_string())
+                        .or_insert_with(|| thumb.to_string());
+                }
+            }
+        }
         let artist_cards: Vec<Card> = analytics
             .top_artists
             .iter()
@@ -18394,13 +18434,51 @@ impl AppState {
                 id: a.name.clone(),
                 title: a.name.clone(),
                 subtitle: self.trf("stats_plays", &[&a.plays.to_string()]).into(),
-                thumbnail: None,
+                thumbnail: self
+                    .stats_artist_thumbs
+                    .get(&a.name)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| local_artist_thumbs.get(&a.name).cloned()),
                 round: true,
                 track: None,
                 playlist_id: None,
             })
             .collect();
+        let missing_artists: Vec<String> = if self.current_page == "statistics" {
+            analytics
+                .top_artists
+                .iter()
+                .take(5)
+                .map(|a| a.name.clone())
+                .filter(|name| {
+                    !name.trim().is_empty()
+                        && !self.stats_artist_thumbs.contains_key(name)
+                        && !self.stats_artist_fetching.contains(name)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.set_card_list(ListRef::StatsArtists, &artist_cards, COVER_SIZE);
+        if !missing_artists.is_empty() {
+            for name in &missing_artists {
+                self.stats_artist_fetching.insert(name.clone());
+            }
+            let catalog = self.catalog.clone();
+            let tx = self.event_tx.clone();
+            self.runtime.spawn(async move {
+                let mut resolved = Vec::with_capacity(missing_artists.len());
+                for name in missing_artists {
+                    let thumbnail = match catalog.find_artist(&name).await {
+                        Ok(Some(card)) => card.thumbnail,
+                        _ => None,
+                    };
+                    resolved.push((name, thumbnail));
+                }
+                let _ = tx.send(UiEvent::StatsArtistThumbs(resolved));
+            });
+        }
 
         let album_cards: Vec<Card> = analytics
             .top_albums
