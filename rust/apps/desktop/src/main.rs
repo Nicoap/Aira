@@ -6,6 +6,7 @@ mod browser_login;
 mod eyedropper;
 mod localization;
 mod media_session;
+mod notifications;
 mod playback_effects;
 mod playback_log;
 mod platform_win;
@@ -87,8 +88,6 @@ const IMAGE_WORKER_THREADS: usize = 6;
 /// Transient image fetch attempts per URL (covers network resets and flaky thumbnail CDNs).
 const IMAGE_MAX_ATTEMPTS: u32 = 3;
 const AUTHOR_THUMB_SIZE: u32 = 176;
-/// Old RecentlySongsViewModel PagingConfig pageSize.
-const RECENT_PAGE_SIZE: usize = 20;
 /// Maximum YouTube Music Home shelves rendered as horizontal rows. Explore shelves are merged
 /// into the same feed and Home continuation pages can fill up to this many rows.
 const MAX_HOME_ROWS: usize = 30;
@@ -1480,8 +1479,6 @@ fn main() -> anyhow::Result<()> {
         queue_list: CardList::new(),
         local_playlists: CardList::new(),
         local_mix: CardList::new(),
-        recently_added: CardList::new(),
-        recently_added_has_more: false,
         more_albums: CardList::new(),
         more_albums_seq: 0,
         more_albums_kind: String::new(),
@@ -1565,6 +1562,9 @@ fn main() -> anyhow::Result<()> {
         island_open: false,
         island_expanded: false,
         island_shrink_at: None,
+        notifications: notifications::NotificationCenter::load(&dir),
+        last_announcements_refresh: None,
+        announcements_in_flight: false,
         pending_update_url: String::new(),
         update_status_key: "update_up_to_date".to_string(),
         update_status_arg: String::new(),
@@ -1675,6 +1675,10 @@ fn main() -> anyhow::Result<()> {
             st.request_offline_playlist_sync(&ui);
         }
         st.update_offline_playlist_status(&ui);
+        st.refresh_notifications_ui(&ui);
+        if st.notifications.needs_announcements_refresh(unix_now()) {
+            st.request_announcements();
+        }
     }
 
     let timer = slint::Timer::default();
@@ -4040,25 +4044,6 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
-        ui.on_play_recently_added(move |idx| {
-            if let Some(ui) = w.upgrade() {
-                st.borrow_mut()
-                    .activate_list(&ui, ListRef::RecentlyAdded, idx.max(0) as usize);
-            }
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_load_more_recently_added(move || {
-            if let Some(ui) = w.upgrade() {
-                st.borrow_mut().load_more_recently_added(&ui);
-            }
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
         ui.on_load_more_detail(move || {
             if let Some(ui) = w.upgrade() {
                 st.borrow_mut().load_more_detail(&ui);
@@ -4947,6 +4932,51 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 s.handle_setting_changed(&ui, &section, &value);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_notifications_refresh(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.request_announcements();
+                s.refresh_notifications_ui(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_notifications_opened(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if s.notifications.mark_all_read() {
+                    s.refresh_notifications_ui(&ui);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_notification_dismiss(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if s.notifications.dismiss(id.as_str()) {
+                    s.refresh_notifications_ui(&ui);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_notification_open(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.open_notification(&ui, id.as_str());
             }
         });
     }
@@ -6632,6 +6662,7 @@ enum UiEvent {
     },
     LogoutDone,
     UpdateCheck(Result<UpdateInfo, String>),
+    Announcements(Result<Vec<notifications::Announcement>, String>),
 }
 
 #[derive(Clone, Debug)]
@@ -6889,7 +6920,6 @@ fn list_is_active_for(
         // Small list also rendered by the add-to-playlist picker on any page.
         ListRef::LocalPlaylists => true,
         ListRef::LocalMix => page == "local-mix",
-        ListRef::RecentlyAdded => page == "recently-added",
         ListRef::MoreAlbums => page == "more-albums",
         ListRef::DetailTracks | ListRef::DetailCards(_) => page == "detail",
         ListRef::StatsArtists | ListRef::StatsAlbums => page == "statistics",
@@ -7930,8 +7960,6 @@ struct AppState {
     queue_list: CardList,
     local_playlists: CardList,
     local_mix: CardList,
-    recently_added: CardList,
-    recently_added_has_more: bool,
     more_albums: CardList,
     more_albums_seq: u64,
     more_albums_kind: String,
@@ -8036,6 +8064,9 @@ struct AppState {
     /// Aira-only WASAPI process-loopback capture worker; exists only while the island is
     /// visible, playing and the selected visualizer style is reactive.
     island_audio_capture: Option<audio_visualizer::AudioCapture>,
+    notifications: notifications::NotificationCenter,
+    last_announcements_refresh: Option<Instant>,
+    announcements_in_flight: bool,
     pending_update_url: String,
     update_status_key: String,
     update_status_arg: String,
@@ -10345,11 +10376,6 @@ impl AppState {
                 "local-mix" => {
                     self.open_local_mix(ui);
                 }
-                "recent" => {
-                    self.open_recently_added(ui);
-                }
-                "notifications" => {
-                }
                 _ => {}
             },
             "local-mix" => {
@@ -11310,7 +11336,6 @@ impl AppState {
             "stats-tracks" => Some(&mut self.stats_tracks),
             "queue" => Some(&mut self.queue_list),
             "local-mix" => Some(&mut self.local_mix),
-            "recently-added" => Some(&mut self.recently_added),
             "more-albums" => Some(&mut self.more_albums),
             _ => None,
         }
@@ -11344,7 +11369,6 @@ impl AppState {
             "stats-tracks" => &self.stats_tracks,
             "queue" => &self.queue_list,
             "local-mix" => &self.local_mix,
-            "recently-added" => &self.recently_added,
             "more-albums" => &self.more_albums,
             _ => return None,
             }
@@ -11410,7 +11434,6 @@ impl AppState {
         self.queue_list.sync_liked_from_ratings(&ratings);
         self.local_playlists.sync_liked_from_ratings(&ratings);
         self.local_mix.sync_liked_from_ratings(&ratings);
-        self.recently_added.sync_liked_from_ratings(&ratings);
         self.more_albums.sync_liked_from_ratings(&ratings);
         self.detail_tracks.sync_liked_from_ratings(&ratings);
         for cards in &mut self.detail_cards {
@@ -11668,7 +11691,6 @@ impl AppState {
         f(&mut self.queue_list);
         f(&mut self.local_playlists);
         f(&mut self.local_mix);
-        f(&mut self.recently_added);
         f(&mut self.more_albums);
         f(&mut self.detail_tracks);
         for cards in &mut self.detail_cards {
@@ -12740,7 +12762,6 @@ impl AppState {
             ListRef::Queue => &mut self.queue_list,
             ListRef::LocalPlaylists => &mut self.local_playlists,
             ListRef::LocalMix => &mut self.local_mix,
-            ListRef::RecentlyAdded => &mut self.recently_added,
             ListRef::MoreAlbums => &mut self.more_albums,
             ListRef::DetailTracks => &mut self.detail_tracks,
             ListRef::DetailCards(i) if i < 3 => &mut self.detail_cards[i],
@@ -12790,59 +12811,6 @@ impl AppState {
         self.current_page = "local-mix".into();
         self.refresh_local_mix(ui);
         ui.set_active_page("local-mix".into());
-    }
-
-    /// Reload the first page of the "Recently added" screen (old RecentlySongsScreen).
-    fn refresh_recently_added(&mut self, ui: &AppWindow) {
-        let page = self
-            .store
-            .recent_tracks_page((RECENT_PAGE_SIZE + 1) as i64, 0)
-            .unwrap_or_default();
-        let has_more = page.len() > RECENT_PAGE_SIZE;
-        let mut tracks = page;
-        tracks.truncate(RECENT_PAGE_SIZE);
-        self.set_track_list(ListRef::RecentlyAdded, &tracks, ROW_COVER_SIZE);
-        self.recently_added_has_more = has_more;
-        ui.set_recently_added_has_more(has_more);
-    }
-
-    fn open_recently_added(&mut self, ui: &AppWindow) {
-        if self.current_page != "recently-added" {
-            self.page_stack.push(self.current_page.clone());
-        }
-        self.forward_stack.clear();
-        self.current_page = "recently-added".into();
-        self.refresh_recently_added(ui);
-        ui.set_active_page("recently-added".into());
-    }
-
-    /// Append the next page of local recents (old Paging append for RecentlySongsScreen).
-    fn load_more_recently_added(&mut self, ui: &AppWindow) {
-        if !self.recently_added_has_more {
-            return;
-        }
-        let offset = self.recently_added.entries.len();
-        let page = self
-            .store
-            .recent_tracks_page((RECENT_PAGE_SIZE + 1) as i64, offset as i64)
-            .unwrap_or_default();
-        let has_more = page.len() > RECENT_PAGE_SIZE;
-        let new_tracks: Vec<Track> = page.into_iter().take(RECENT_PAGE_SIZE).collect();
-        if new_tracks.is_empty() {
-            self.recently_added_has_more = false;
-            ui.set_recently_added_has_more(false);
-            return;
-        }
-        let mut tracks: Vec<Track> = self
-            .recently_added
-            .entries
-            .iter()
-            .filter_map(|c| c.track.clone())
-            .collect();
-        tracks.extend(new_tracks);
-        self.set_track_list(ListRef::RecentlyAdded, &tracks, ROW_COVER_SIZE);
-        self.recently_added_has_more = has_more;
-        ui.set_recently_added_has_more(has_more);
     }
 
     /// Open the old MoreAlbumsScreen for the current artist detail page.
@@ -13785,7 +13753,7 @@ impl AppState {
             ui.set_active_page("detail".into());
             return;
         }
-        if target == "more-albums" || target == "recently-added" || target == "local-mix" {
+        if target == "more-albums" || target == "local-mix" {
             self.current_page = target.clone();
             ui.set_active_page(target.into());
             return;
@@ -14028,7 +13996,6 @@ impl AppState {
             ListRef::Queue => self.queue_list.entries.clone(),
             ListRef::LocalPlaylists => self.local_playlists.entries.clone(),
             ListRef::LocalMix => self.local_mix.entries.clone(),
-            ListRef::RecentlyAdded => self.recently_added.entries.clone(),
             ListRef::MoreAlbums => self.more_albums.entries.clone(),
             ListRef::DetailTracks => self.detail_tracks.entries.clone(),
             ListRef::DetailCards(i) if i < 3 => self.detail_cards[i].entries.clone(),
@@ -14781,6 +14748,9 @@ impl AppState {
                     Err(e) => {
                         ui.set_login_status(format!("{}: {e}", self.tr("sign_in_failed")).into());
                         ui.set_status_text(format!("{}: {e}", self.tr("sign_in_error")).into());
+                        let title = self.tr("notif_login_error_title");
+                        let body = self.trf("notif_login_error_body", &[&e]);
+                        self.notify_local(ui, "login-error", "sync-error", title, body, None);
                     }
                 }
             }
@@ -14824,6 +14794,9 @@ impl AppState {
                             let msg = format!("{}: {e}", self.tr("sign_in_failed"));
                             ui.set_login_status(msg.clone().into());
                             ui.set_status_text(format!("{}: {e}", self.tr("sign_in_error")).into());
+                            let title = self.tr("notif_login_error_title");
+                            let body = self.trf("notif_login_error_body", &[&es]);
+                            self.notify_local(ui, "login-error", "sync-error", title, body, None);
                         }
                     }
                 }
@@ -14867,6 +14840,16 @@ impl AppState {
                     Err(e) => {
                         eprintln!("[auth] saved session could not be applied: {e}");
                         ui.set_status_text(self.tr("session_restore_failed").into());
+                        let title = self.tr("notif_session_restore_title");
+                        let body = self.trf("notif_session_restore_body", &[&e]);
+                        self.notify_local(
+                            ui,
+                            "session-restore-error",
+                            "sync-error",
+                            title,
+                            body,
+                            None,
+                        );
                     }
                 }
             }
@@ -14908,6 +14891,7 @@ impl AppState {
                 saved_tracks,
             } => {
                 self.remote_sync_in_flight = false;
+                let mut sync_error: Option<String> = None;
                 if let Ok(collection) = liked {
                     reconcile_remote_likes(
                         &self.store,
@@ -14918,11 +14902,17 @@ impl AppState {
                     );
                 } else if let Err(e) = &liked {
                     eprintln!("[sync] liked songs: {e}");
+                    if sync_error.is_none() {
+                        sync_error = Some(format!("liked songs: {e}"));
+                    }
                 }
                 if let Ok(collection) = history {
                     reconcile_remote_history(&self.store, &collection.items, started_at);
                 } else if let Err(e) = &history {
                     eprintln!("[sync] history: {e}");
+                    if sync_error.is_none() {
+                        sync_error = Some(format!("history: {e}"));
+                    }
                 }
                 if let Ok(collection) = artists {
                     reconcile_remote_artists(
@@ -14933,6 +14923,9 @@ impl AppState {
                     );
                 } else if let Err(e) = &artists {
                     eprintln!("[sync] saved artists: {e}");
+                    if sync_error.is_none() {
+                        sync_error = Some(format!("saved artists: {e}"));
+                    }
                 }
                 if let Ok(collection) = saved_albums {
                     reconcile_remote_saved_albums(
@@ -14943,6 +14936,9 @@ impl AppState {
                     );
                 } else if let Err(e) = &saved_albums {
                     eprintln!("[sync] saved albums: {e}");
+                    if sync_error.is_none() {
+                        sync_error = Some(format!("saved albums: {e}"));
+                    }
                 }
                 if let Ok(collection) = saved_playlists {
                     reconcile_remote_saved_playlists(
@@ -14953,6 +14949,9 @@ impl AppState {
                     );
                 } else if let Err(e) = &saved_playlists {
                     eprintln!("[sync] saved playlists: {e}");
+                    if sync_error.is_none() {
+                        sync_error = Some(format!("saved playlists: {e}"));
+                    }
                 }
                 if let Ok(collection) = saved_tracks {
                     reconcile_remote_saved_tracks(
@@ -14963,6 +14962,14 @@ impl AppState {
                     );
                 } else if let Err(e) = &saved_tracks {
                     eprintln!("[sync] saved tracks: {e}");
+                    if sync_error.is_none() {
+                        sync_error = Some(format!("saved tracks: {e}"));
+                    }
+                }
+                if let Some(err) = sync_error {
+                    let title = self.tr("notif_sync_error_title");
+                    let body = self.trf("notif_sync_error_body", &[&err]);
+                    self.notify_local(ui, "sync-error", "sync-error", title, body, None);
                 }
                 self.refresh_all_rating_marks();
                 self.refresh_library(ui);
@@ -15054,6 +15061,9 @@ impl AppState {
                     ui.set_status_text(
                         format!("{}: {err}", self.tr("error_rating_sync")).into(),
                     );
+                    let title = self.tr("notif_rating_sync_title");
+                    let body = self.trf("notif_rating_sync_body", &[&err]);
+                    self.notify_local(ui, "rating-sync-error", "sync-error", title, body, None);
                 }
                 if should_sync {
                     let has_due = self
@@ -15800,6 +15810,19 @@ impl AppState {
                         };
                         if let Err(e) = self.store.save_download(&record) {
                             ui.set_status_text(format!("{}: {e:#}", self.tr("error_download_save")).into());
+                            let title = self.tr("notif_download_error_title");
+                            let body = self.trf(
+                                "notif_download_error_body",
+                                &[&track.title, &format!("{e:#}")],
+                            );
+                            self.notify_local(
+                                ui,
+                                &format!("download-error:{}", track.id),
+                                "download-error",
+                                title,
+                                body,
+                                None,
+                            );
                             if was_offline {
                                 let _ = self.store.fail_offline_track(
                                     &track.id,
@@ -15813,6 +15836,16 @@ impl AppState {
                             }
                             ui.set_status_text(
                                 self.trf("downloaded_status", &[&track.title, &bytes.to_string()]).into(),
+                            );
+                            let title = self.tr("notif_download_title");
+                            let body = self.trf("notif_download_body", &[&track.title]);
+                            self.notify_local(
+                                ui,
+                                &format!("download:{}", track.id),
+                                "download",
+                                title,
+                                body,
+                                None,
                             );
                         }
                         self.refresh_downloaded_list(ui);
@@ -15836,6 +15869,16 @@ impl AppState {
                                     format!("{}: {e}", self.tr("error_download")).into(),
                                 );
                                 eprintln!("[offline] download {}: {e}", track.id);
+                                let title = self.tr("notif_download_error_title");
+                                let body = self.trf("notif_download_error_body", &[&track.title, &e]);
+                                self.notify_local(
+                                    ui,
+                                    &format!("download-error:{}", track.id),
+                                    "download-error",
+                                    title,
+                                    body,
+                                    None,
+                                );
                             }
                             self.update_offline_playlist_status(ui);
                         } else if is_cancel_error(&e) {
@@ -15843,6 +15886,16 @@ impl AppState {
                         } else {
                             ui.set_status_text(format!("{}: {e}", self.tr("error_download")).into());
                             eprintln!("[download] {}: {e}", track.id);
+                            let title = self.tr("notif_download_error_title");
+                            let body = self.trf("notif_download_error_body", &[&track.title, &e]);
+                            self.notify_local(
+                                ui,
+                                &format!("download-error:{}", track.id),
+                                "download-error",
+                                title,
+                                body,
+                                None,
+                            );
                         }
                     }
                 }
@@ -15880,7 +15933,19 @@ impl AppState {
                             }
                         }
                     }
-                    Err(e) => eprintln!("[offline] playlist {playlist_id} ({title}): {e}"),
+                    Err(e) => {
+                        eprintln!("[offline] playlist {playlist_id} ({title}): {e}");
+                        let heading = self.tr("notif_offline_sync_title");
+                        let body = self.trf("notif_offline_sync_body", &[&title, &e]);
+                        self.notify_local(
+                            ui,
+                            &format!("offline-sync:{playlist_id}"),
+                            "sync-error",
+                            heading,
+                            body,
+                            None,
+                        );
+                    }
                 }
                 self.update_offline_playlist_status(ui);
             }
@@ -15914,9 +15979,33 @@ impl AppState {
                     }
                 }
             }
+            UiEvent::Announcements(result) => {
+                self.announcements_in_flight = false;
+                self.last_announcements_refresh = Some(Instant::now());
+                match result {
+                    Ok(items) => {
+                        self.notifications.set_announcements(items, unix_now());
+                        self.refresh_notifications_ui(ui);
+                    }
+                    Err(e) => {
+                        // Offline or invalid feed: keep the cached announcements and stay quiet.
+                        eprintln!("[notifications] announcements refresh failed: {e}");
+                    }
+                }
+            }
             UiEvent::UpdateCheck(result) => match result {
                 Ok(info) => {
                     if version_newer(&info.version, APP_VERSION) {
+                        let title = self.tr("notif_update_title");
+                        let body = self.trf("notif_update_body", &[&info.version]);
+                        self.notify_local(
+                            ui,
+                            &format!("update:{}", info.version),
+                            "update",
+                            title,
+                            body,
+                            Some(info.url.clone()),
+                        );
                         self.pending_update_url = info.url.clone();
                         self.update_status_key = "update_available".into();
                         self.update_status_arg = info.version.clone();
@@ -16054,6 +16143,60 @@ impl AppState {
                     self.account_thumb_key = None;
                 }
             }
+        }
+    }
+
+    fn refresh_notifications_ui(&mut self, ui: &AppWindow) {
+        let locale = self.settings.content.language.clone();
+        let items = self.notifications.view(&locale, unix_now());
+        ui.set_notifications(model_rc(items));
+        ui.set_notification_unread(self.notifications.unread_count().min(i32::MAX as usize) as i32);
+    }
+
+    fn request_announcements(&mut self) {
+        if self.announcements_in_flight {
+            return;
+        }
+        self.announcements_in_flight = true;
+        self.last_announcements_refresh = Some(Instant::now());
+        let tx = self.event_tx.clone();
+        let network_settings = self.settings.network.clone();
+        self.runtime.spawn(async move {
+            let result = notifications::fetch_announcements(&network_settings).await;
+            let _ = tx.send(UiEvent::Announcements(result));
+        });
+    }
+
+    fn notify_local(
+        &mut self,
+        ui: &AppWindow,
+        id: &str,
+        kind: &str,
+        title: String,
+        body: String,
+        action_url: Option<String>,
+    ) {
+        if self
+            .notifications
+            .add_local(id, kind, title, body, action_url, false, unix_now())
+        {
+            self.refresh_notifications_ui(ui);
+        }
+    }
+
+    fn open_notification(&mut self, ui: &AppWindow, view_id: &str) {
+        let Some((kind, url)) = self.notifications.open_target(view_id) else {
+            return;
+        };
+        if !url.trim().is_empty() {
+            open_external_url(&url);
+            return;
+        }
+        if kind == "download" {
+            self.current_page = "library".into();
+            ui.set_active_page("library".into());
+            ui.set_library_tab("downloaded".into());
+            self.refresh_library(ui);
         }
     }
 
@@ -16219,7 +16362,6 @@ impl AppState {
         }
         sync_one!(ListRef::LocalPlaylists, self.local_playlists);
         sync_one!(ListRef::LocalMix, self.local_mix);
-        sync_one!(ListRef::RecentlyAdded, self.recently_added);
         sync_one!(ListRef::MoreAlbums, self.more_albums);
         sync_one!(ListRef::DetailTracks, self.detail_tracks);
         for i in 0..3 {
@@ -16302,6 +16444,15 @@ impl AppState {
                 .unwrap_or(true);
             if periodic_due && !self.remote_sync_in_flight && !self.outbox_flushing {
                 self.spawn_library_sync();
+            }
+        }
+        if self.notifications.needs_announcements_refresh(unix_now()) {
+            let due = self
+                .last_announcements_refresh
+                .map(|at| at.elapsed() >= Duration::from_secs(60))
+                .unwrap_or(true);
+            if due {
+                self.request_announcements();
             }
         }
         self.tick_offline_playlists(ui);
@@ -18319,6 +18470,16 @@ impl AppState {
             } else {
                 ui.set_status_text(format!("{}: {e}", self.tr("error_create_download_folder")).into());
             }
+            let title = self.tr("notif_download_error_title");
+            let body = self.trf("notif_download_error_body", &[&track.title, &format!("{e}")]);
+            self.notify_local(
+                ui,
+                &format!("download-error:{}", track.id),
+                "download-error",
+                title,
+                body,
+                None,
+            );
             return;
         }
         let safe_id: String = track
@@ -19275,7 +19436,6 @@ enum ListRef {
     Queue,
     LocalPlaylists,
     LocalMix,
-    RecentlyAdded,
     MoreAlbums,
     DetailTracks,
     DetailCards(usize),

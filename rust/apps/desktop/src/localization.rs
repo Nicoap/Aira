@@ -714,6 +714,80 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Низкий контраст: {0} на {1} — {2}:1 (нужно {3}:1)",
     ),
     ("theme_contrast_more", "and {0} more", "и ещё {0}"),
+    // ---- Notifications center (bell popover + local event rows) ----
+    ("notif_just_now", "Just now", "Только что"),
+    ("notif_minutes_ago", "{0} min ago", "{0} мин назад"),
+    ("notif_hours_ago", "{0} h ago", "{0} ч назад"),
+    ("notif_download_title", "Download complete", "Загрузка завершена"),
+    (
+        "notif_download_body",
+        "{0} is available offline",
+        "{0} доступен офлайн",
+    ),
+    ("notif_download_error_title", "Download failed", "Ошибка загрузки"),
+    (
+        "notif_download_error_body",
+        "Could not download {0}: {1}",
+        "Не удалось загрузить {0}: {1}",
+    ),
+    (
+        "notif_sync_error_title",
+        "Library sync failed",
+        "Ошибка синхронизации библиотеки",
+    ),
+    (
+        "notif_sync_error_body",
+        "YouTube Music library could not be synced: {0}",
+        "Не удалось синхронизировать библиотеку YouTube Music: {0}",
+    ),
+    ("notif_login_error_title", "Sign-in failed", "Ошибка входа"),
+    (
+        "notif_login_error_body",
+        "Could not sign in to YouTube Music: {0}",
+        "Не удалось войти в YouTube Music: {0}",
+    ),
+    (
+        "notif_session_restore_title",
+        "Session restore failed",
+        "Ошибка восстановления сессии",
+    ),
+    (
+        "notif_session_restore_body",
+        "Saved session could not be restored: {0}",
+        "Не удалось восстановить сохранённую сессию: {0}",
+    ),
+    (
+        "notif_rating_sync_title",
+        "Rating sync failed",
+        "Ошибка синхронизации оценок",
+    ),
+    (
+        "notif_rating_sync_body",
+        "Your like/dislike change could not be sent: {0}",
+        "Не удалось отправить оценку: {0}",
+    ),
+    (
+        "notif_offline_sync_title",
+        "Offline playlist sync failed",
+        "Ошибка синхронизации офлайн-плейлиста",
+    ),
+    (
+        "notif_offline_sync_body",
+        "Could not refresh offline playlist {0}: {1}",
+        "Не удалось обновить офлайн-плейлист {0}: {1}",
+    ),
+    ("notif_update_title", "Update available", "Доступно обновление"),
+    (
+        "notif_update_body",
+        "Aira {0} is available. Open the release page to download it.",
+        "Доступна Aira {0}. Откройте страницу релиза, чтобы скачать обновление.",
+    ),
+    ("notif_release_title", "New release", "Новый релиз"),
+    (
+        "notif_release_body",
+        "{0} — {1}",
+        "{0} — {1}",
+    ),
 ];
 
 /// Look up a host-rendered string in the selected language. Unknown keys pass through unchanged.

@@ -4,7 +4,7 @@
 //! - Now Playing's info button opens the Song info sheet while the header kebab keeps
 //!   opening the Now Playing options sheet.
 //! - Library "Your library" completes the 3x2 tile grid with "Recently played" (so the
-//!   `recent` tab is reachable) and the "Recently added" header links to the full page.
+//!   `recent` tab is reachable); the separate "Recently added" page is gone.
 //! - Local playlist rename/delete live in the detail overflow sheet instead of inline in
 //!   the primary play/download/like action row.
 //! - Add-to-playlist picker rows no longer render dead like / more buttons.
@@ -136,7 +136,7 @@ fn layout_logic_regressions() {
     settle(&ui, 15);
 
     // ------------------------------------------------------------------
-    // 2. Library: 6-tile grid + Recently added "More" action.
+    // 2. Library: 6-tile grid; no separate "Recently added" section remains.
     // ------------------------------------------------------------------
     let changed = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
     {
@@ -169,15 +169,12 @@ fn layout_logic_regressions() {
     assert_eq!(ui.get_library_tab(), "liked");
     ui.set_library_tab("your".into());
     settle(&ui, 6);
-
-    // "Recently added" header row (top 384, h 32) with More button on the right.
-    click(&ui, 1226.0, 400.0);
     assert!(
-        changed
+        !changed
             .borrow()
             .iter()
             .any(|(section, value)| section == "home" && value == "recent"),
-        "Library Recently added More button must open the paged Recently added screen: {:?}",
+        "Library must not navigate to the removed Recently added page: {:?}",
         changed.borrow()
     );
     changed.borrow_mut().clear();

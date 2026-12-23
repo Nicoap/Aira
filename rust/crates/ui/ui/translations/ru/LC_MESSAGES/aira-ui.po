@@ -2373,3 +2373,21 @@ msgstr "Библиотека обоев"
 
 msgid "Wallpaper position preview. Drag to move, scroll to zoom, double-click to reset."
 msgstr "Превью положения обоев. Перетаскивайте для перемещения, колесо — масштаб, двойной клик — сброс."
+
+msgid "Open"
+msgstr "Открыть"
+
+msgid "Refresh notifications"
+msgstr "Обновить уведомления"
+
+msgid "Close notifications"
+msgstr "Закрыть уведомления"
+
+msgid "Dismiss notification"
+msgstr "Скрыть уведомление"
+
+msgid "You're all caught up"
+msgstr "Все уведомления прочитаны"
+
+msgid "Announcements, downloads, updates and sync issues will appear here."
+msgstr "Здесь появятся объявления, загрузки, обновления и ошибки синхронизации."
