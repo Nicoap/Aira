@@ -62,7 +62,7 @@ use aira_player::MpvPlayer;
 use aira_ui::visualizer::{self, VisualFrame, VisualizerSensitivity, VisualizerStyle};
 use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
-    AccountItem, AppWindow, CardItem, CheckOption, GenreChip, HomeRowItem, IslandWindow,
+    AccountItem, AppWindow, CardItem, CheckOption, DialogOption, GenreChip, HomeRowItem, IslandWindow,
     LyricLineItem, LyricWordItem, PinnedItem, RecentColor, RemixEffectItem, ThemePresetCard,
     ThemeTokenRow, TrayPopupWindow,
 };
@@ -929,6 +929,11 @@ fn main() -> anyhow::Result<()> {
     if let Some(warning) = &settings_load_warning {
         eprintln!("[settings] {warning}");
     }
+    // A bound album/playlist theme is only active during playback. If the previous session
+    // ended while one was applied, put the user's own theme back before showing the UI.
+    if settings.appearance.restore_theme_binding_default_if_any() {
+        let _ = settings.save(&store);
+    }
     // Migrate values written by early Rust builds before the typed settings store existed.
     if settings_missing {
         if let Some(v) = store
@@ -1440,6 +1445,8 @@ fn main() -> anyhow::Result<()> {
         track_menu_origin: None,
         track_menu_cover_key: None,
         playlist_picker_track: None,
+        theme_binding_active_source: None,
+        theme_binding_manual: false,
     }));
 
     install_models(&ui, &state.borrow());
@@ -2437,6 +2444,24 @@ fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
     a.custom_palette = pack_custom_palette(a);
     a.theme_active_preset = format!("custom:{id}");
     true
+}
+
+/// Apply an existing Theme Studio preset by id using the exact same draft-loading path as
+/// selecting it in the gallery (built-in presets honour their saved ThemeOverride; custom
+/// presets apply colours, advanced overrides and opacities). Returns false for deleted/unknown
+/// preset ids so callers can fall back gracefully to the user's default theme.
+fn apply_theme_preset_by_id(settings: &mut AppSettings, preset_id: &str) -> bool {
+    if let Some(base) = preset_id.strip_prefix("builtin:") {
+        if WAVORA_THEME_PRESETS.iter().any(|p| p.id == base) {
+            load_builtin_preset_into_draft(settings, base);
+            return true;
+        }
+        false
+    } else if let Some(custom_id) = preset_id.strip_prefix("custom:") {
+        load_custom_preset_into_draft(settings, custom_id)
+    } else {
+        false
+    }
 }
 
 /// Record a Dynamic Dropper / dialog colour into the recent list and persist the draft.
@@ -3998,6 +4023,7 @@ fn install_callbacks(
                     s.ended = true;
                     s.last_is_playing = false;
                     s.playback_attempt.reset();
+                    s.restore_default_theme(&ui);
                     ui.set_now_visible(false);
                     ui.set_is_playing(false);
                     ui.set_now_title(localization::host_text(&s.settings.content.language, "select_a_track").into());
@@ -4164,6 +4190,15 @@ fn install_callbacks(
                 if let Some(first) = tracks.first().cloned() {
                     s.play_detail_queue(&ui, first, tracks, 0);
                 }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_theme_bind(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().open_theme_bind_picker(&ui);
             }
         });
     }
@@ -4745,6 +4780,7 @@ fn install_callbacks(
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
                         s.sync_island();
+                        s.note_manual_theme_change(&ui);
                     }
                 } else {
                     // Old applyCustomTheme: restore last custom palette packed as
@@ -4785,6 +4821,7 @@ fn install_callbacks(
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
                         s.sync_island();
+                        s.note_manual_theme_change(&ui);
                     } else {
                         ui.set_status_text(s.tr("custom_palette_missing").into());
                     }
@@ -4805,6 +4842,7 @@ fn install_callbacks(
                 ui.set_studio_status("".into());
                 s.reload_background(&ui);
                 s.sync_island();
+                s.note_manual_theme_change(&ui);
             }
         });
     }
@@ -4853,6 +4891,7 @@ fn install_callbacks(
                 }
                 _ => return,
             }
+            s.note_manual_theme_change(&ui);
             s.panel_opacity_save_at = Some(Instant::now() + Duration::from_millis(180));
         });
     }
@@ -5038,6 +5077,7 @@ fn install_callbacks(
             apply_theme_to_ui(&ui, &s.settings);
             sync_settings_to_ui(&ui, &s.settings);
             s.sync_island();
+            s.note_manual_theme_change(&ui);
             ui.set_studio_status(localization::host_text(&lang, "studio_applied").into());
         });
     }
@@ -5053,6 +5093,7 @@ fn install_callbacks(
             sync_settings_to_ui(&ui, &s.settings);
             s.reload_background(&ui);
             s.sync_island();
+            s.note_manual_theme_change(&ui);
             ui.set_studio_status(localization::host_text(&lang, "studio_applied").into());
         });
     }
@@ -5150,6 +5191,7 @@ fn install_callbacks(
             apply_theme_to_ui(&ui, &s.settings);
             sync_settings_to_ui(&ui, &s.settings);
             s.sync_island();
+            s.note_manual_theme_change(&ui);
             ui.set_studio_status(localization::host_text(&lang, status_key).into());
         });
     }
@@ -5175,6 +5217,7 @@ fn install_callbacks(
             apply_theme_to_ui(&ui, &s.settings);
             sync_settings_to_ui(&ui, &s.settings);
             s.sync_island();
+            s.note_manual_theme_change(&ui);
             ui.set_studio_status(localization::host_text(&lang, "studio_preset_saved").into());
         });
     }
@@ -5234,11 +5277,19 @@ fn install_callbacks(
                 .theme_presets
                 .retain(|p| p.id != id);
             load_builtin_preset_into_draft(&mut s.settings, "graphite");
+            // Drop bindings that referenced the deleted preset, then put the user's own theme
+            // back if that preset was owning the playback theme right now.
+            s.settings.clamp_in_place();
+            s.sync_detail_theme_badge(&ui);
             let lang = s.settings.content.language.clone();
-            let _ = s.settings.save(&s.store);
-            apply_theme_to_ui(&ui, &s.settings);
-            sync_settings_to_ui(&ui, &s.settings);
-            s.sync_island();
+            if s.theme_binding_active_source.is_some() {
+                s.restore_default_theme(&ui);
+            } else {
+                let _ = s.settings.save(&s.store);
+                apply_theme_to_ui(&ui, &s.settings);
+                sync_settings_to_ui(&ui, &s.settings);
+                s.sync_island();
+            }
             ui.set_studio_status(localization::host_text(&lang, "studio_preset_deleted").into());
         });
     }
@@ -5330,6 +5381,7 @@ fn install_callbacks(
             apply_theme_to_ui(&ui, &s.settings);
             sync_settings_to_ui(&ui, &s.settings);
             s.sync_island();
+            s.note_manual_theme_change(&ui);
             ui.set_studio_status(
                 localization::host_format(&lang, "studio_imported", &[&name]).into(),
             );
@@ -5521,6 +5573,7 @@ fn install_callbacks(
                 s.shuffle_order.clear();
                 s.shuffle_cursor = 0;
                 s.clear_queue_source();
+                s.restore_default_theme(&ui);
                 s.current_time = 0.0;
                 s.duration = 0.0;
                 s.ended = true;
@@ -7105,8 +7158,18 @@ enum QueueSource {
     RemotePlaylist {
         playlist_id: String,
         continuation: Option<String>,
+        /// Album/playlist detail page binding key when playback started from that page.
+        binding_key: Option<String>,
     },
-    LocalPlaylist,
+    /// Playback started from an album detail page. Access stays Auto (matching the previous
+    /// behaviour where album playback used `Other` and pruned disliked tracks); only the
+    /// album/playlist theme binding key is new.
+    Album {
+        album_id: String,
+    },
+    LocalPlaylist {
+        id: Option<i64>,
+    },
     SingleTrack,
     Other,
 }
@@ -7114,9 +7177,24 @@ enum QueueSource {
 impl QueueSource {
     fn access(&self) -> QueueAccess {
         match self {
-            QueueSource::RemotePlaylist { .. } | QueueSource::LocalPlaylist => QueueAccess::Playlist,
+            QueueSource::RemotePlaylist { .. } | QueueSource::LocalPlaylist { .. } => {
+                QueueAccess::Playlist
+            }
             QueueSource::SingleTrack => QueueAccess::SingleTrack,
-            QueueSource::Other => QueueAccess::Auto,
+            QueueSource::Album { .. } | QueueSource::Other => QueueAccess::Auto,
+        }
+    }
+
+    /// Theme binding key for a specific album/playlist source, or None for auto/radio/single
+    /// track/unrelated sources that must restore the user's default theme.
+    fn binding_key(&self) -> Option<String> {
+        match self {
+            QueueSource::RemotePlaylist { binding_key, .. } => binding_key.clone(),
+            QueueSource::Album { album_id } if !album_id.trim().is_empty() => {
+                Some(format!("album:{album_id}"))
+            }
+            QueueSource::LocalPlaylist { id } => id.map(|id| format!("local:{id}")),
+            _ => None,
         }
     }
 }
@@ -7633,6 +7711,11 @@ struct AppState {
     track_menu_target: Option<Track>,
     track_menu_origin: Option<(String, usize)>,
     track_menu_cover_key: Option<String>,
+    /// Album/playlist binding key whose bound preset is currently owning the playback theme.
+    theme_binding_active_source: Option<String>,
+    /// True after the user manually picked/tuned a theme during a bound source; the manual
+    /// theme stays displayed and the binding re-applies next time that source starts.
+    theme_binding_manual: bool,
     /// Track selected for the "Add to a playlist" picker when opened from a row's
     /// context sheet (`None` means the Now Playing current track).
     playlist_picker_track: Option<Track>,
@@ -8207,6 +8290,209 @@ impl AppState {
 
     fn trf(&self, key: &str, args: &[&str]) -> String {
         localization::host_format(&self.settings.content.language, key, args)
+    }
+
+    /// Binding key for the detail page currently shown: `album:<id>`, `playlist:<id>` or
+    /// `local:<id>`; artists/genres have no theme binding.
+    fn detail_binding_key(&self) -> Option<String> {
+        if let Some(id) = self.detail_local_id {
+            return Some(format!("local:{id}"));
+        }
+        let (kind, id) = self.detail_request.as_ref()?;
+        match kind {
+            CardKind::Album => Some(format!("album:{id}")),
+            CardKind::Playlist => Some(format!("playlist:{id}")),
+            _ => None,
+        }
+    }
+
+    /// Push the bound theme preset name (or empty = unbound) for the detail page badge/button.
+    fn sync_detail_theme_badge(&self, ui: &AppWindow) {
+        let name = self
+            .detail_binding_key()
+            .and_then(|key| self.settings.appearance.theme_binding_name(&key))
+            .unwrap_or_default();
+        if ui.get_detail_theme_name() != name.as_str() {
+            ui.set_detail_theme_name(name.into());
+        }
+    }
+
+    /// Restore the user's own theme captured before a bound album/playlist preset was applied.
+    /// Safe to call when no binding theme is active (no-op, no UI churn).
+    fn restore_default_theme(&mut self, ui: &AppWindow) {
+        let had_state = self.theme_binding_active_source.is_some()
+            || self.theme_binding_manual
+            || self.settings.appearance.theme_binding_default.is_some();
+        self.theme_binding_active_source = None;
+        self.theme_binding_manual = false;
+        let restored = self.settings.appearance.restore_theme_binding_default_if_any();
+        if !restored && !had_state {
+            return;
+        }
+        let _ = self.settings.save(&self.store);
+        if restored {
+            apply_theme_to_ui(ui, &self.settings);
+            sync_settings_to_ui(ui, &self.settings);
+            self.sync_island();
+        }
+    }
+
+    /// Enter a playback source. When it is an album/playlist with a valid bound preset, snapshot
+    /// the user's theme (first time) and apply the preset through the same full path as Theme
+    /// Studio selection. Unbound, auto/radio/mix and unknown sources restore the default theme.
+    fn enter_playback_theme_source(&mut self, ui: &AppWindow, source_key: Option<&str>) {
+        let Some(key) = source_key else {
+            self.restore_default_theme(ui);
+            return;
+        };
+        let bound_preset = self
+            .settings
+            .appearance
+            .theme_bindings
+            .get(key)
+            .cloned()
+            .filter(|id| self.settings.appearance.is_known_theme_preset(id));
+        let Some(preset_id) = bound_preset else {
+            self.restore_default_theme(ui);
+            return;
+        };
+        let preset_name = self
+            .settings
+            .appearance
+            .theme_preset_display_name(&preset_id)
+            .unwrap_or_default();
+        if self.settings.appearance.theme_binding_default.is_none() {
+            let snapshot = self.settings.appearance.capture_theme_default();
+            self.settings.appearance.theme_binding_default = Some(snapshot);
+        }
+        if !apply_theme_preset_by_id(&mut self.settings, &preset_id) {
+            self.restore_default_theme(ui);
+            return;
+        }
+        self.theme_binding_active_source = Some(key.to_string());
+        self.theme_binding_manual = false;
+        let _ = self.settings.save(&self.store);
+        apply_theme_to_ui(ui, &self.settings);
+        sync_settings_to_ui(ui, &self.settings);
+        self.sync_island();
+        let source_label = if key.starts_with("album:") { "album" } else { "playlist" };
+        ui.set_status_text(
+            format!("Theme \"{preset_name}\" applied for this {source_label}.").into(),
+        );
+    }
+
+    /// Called after any manual theme pick/tune/reset while a bound source is playing: keep the
+    /// manual theme displayed, remember it as the new default snapshot, keep the binding, and
+    /// tell the user why the bound theme is temporarily not shown.
+    fn note_manual_theme_change(&mut self, ui: &AppWindow) {
+        let Some(source_key) = self.theme_binding_active_source.clone() else {
+            return;
+        };
+        if self.theme_binding_manual || self.settings.appearance.theme_binding_default.is_none() {
+            return;
+        }
+        self.theme_binding_manual = true;
+        let snapshot = self.settings.appearance.capture_theme_default();
+        self.settings.appearance.theme_binding_default = Some(snapshot);
+        let _ = self.settings.save(&self.store);
+        let source_label = if source_key.starts_with("album:") { "album" } else { "playlist" };
+        let bound_name = self
+            .settings
+            .appearance
+            .theme_binding_name(&source_key)
+            .unwrap_or_else(|| "Bound".to_string());
+        ui.set_status_text(
+            format!(
+                "\"{bound_name}\" theme is bound to this {source_label}, but your manual theme is shown for now. It applies again next time playback starts from this {source_label}."
+            )
+            .into(),
+        );
+    }
+
+    /// Open the Theme Studio preset picker for the current album/playlist detail page.
+    fn open_theme_bind_picker(&mut self, ui: &AppWindow) {
+        let Some(key) = self.detail_binding_key() else {
+            return;
+        };
+        let mut options: Vec<DialogOption> = Vec::new();
+        for preset in WAVORA_THEME_PRESETS {
+            options.push(DialogOption {
+                label: preset.label.to_string().into(),
+                value: format!("builtin:{}", preset.id).into(),
+            });
+        }
+        for preset in &self.settings.appearance.theme_presets {
+            options.push(DialogOption {
+                label: preset.name.clone().into(),
+                value: format!("custom:{}", preset.id).into(),
+            });
+        }
+        if self
+            .settings
+            .appearance
+            .theme_bindings
+            .get(&key)
+            .map(|id| self.settings.appearance.is_known_theme_preset(id))
+            .unwrap_or(false)
+        {
+            options.push(DialogOption {
+                label: "Unbind".into(),
+                value: "".into(),
+            });
+        }
+        let current = self
+            .settings
+            .appearance
+            .theme_bindings
+            .get(&key)
+            .filter(|id| self.settings.appearance.is_known_theme_preset(id))
+            .cloned()
+            .unwrap_or_default();
+        let is_album = key.starts_with("album:");
+        let kind_label = if is_album { "album" } else { "playlist" };
+        ui.set_dlg_kind("select".into());
+        ui.set_dlg_section("bind-theme".into());
+        ui.set_dlg_title(format!("{kind_label} theme").into());
+        ui.set_dlg_message(
+            format!("Choose a Theme Studio preset to show while this {kind_label} plays. Choose Unbind to remove the binding.").into(),
+        );
+        ui.set_dlg_options(ModelRc::new(VecModel::from(options)));
+        ui.set_dlg_selected(current.into());
+        ui.set_dlg_input("".into());
+        ui.set_dlg_confirm_label("Apply".into());
+        ui.set_dlg_dismiss_label("Cancel".into());
+        ui.set_dlg_visible(true);
+    }
+
+    /// Bind/unbind the current detail album/playlist to an existing preset id (empty = unbind).
+    fn apply_detail_theme_binding(&mut self, ui: &AppWindow, preset_id: &str) {
+        let Some(key) = self.detail_binding_key() else {
+            return;
+        };
+        let preset_id = preset_id.trim();
+        if preset_id.is_empty() {
+            self.settings.appearance.theme_bindings.remove(&key);
+        } else if self.settings.appearance.is_known_theme_preset(preset_id) {
+            self.settings
+                .appearance
+                .theme_bindings
+                .insert(key.clone(), preset_id.to_string());
+        } else {
+            return;
+        }
+        let _ = self.settings.save(&self.store);
+        self.sync_detail_theme_badge(ui);
+        if self.theme_binding_active_source.as_deref() == Some(key.as_str()) {
+            if self.theme_binding_manual {
+                // Manual selection stays displayed; a removed binding just drops the override
+                // marker (the manual theme is already the default snapshot).
+                if preset_id.is_empty() {
+                    self.restore_default_theme(ui);
+                }
+            } else {
+                self.enter_playback_theme_source(ui, Some(key.as_str()));
+            }
+        }
     }
 
     fn sync_island(&mut self) {
@@ -9138,6 +9424,10 @@ impl AppState {
     fn handle_setting_changed(&mut self, ui: &AppWindow, section: &str, value: &str) {
         let bool_val = matches!(value, "true" | "1" | "yes" | "on");
         match section {
+            "bind-theme" => {
+                self.apply_detail_theme_binding(ui, value);
+                return;
+            }
             "home" if value == "edit-chips" => {
                 if self.all_genres.is_empty() {
                     self.fetch_genres(ui);
@@ -12853,24 +13143,33 @@ impl AppState {
         }
         self.refresh_detail_liked(ui);
         self.refresh_detail_pinned(ui);
+        self.sync_detail_theme_badge(ui);
     }
 
     fn detail_queue_source(&self) -> QueueSource {
-        if self.detail_local_id.is_some() {
-            return QueueSource::LocalPlaylist;
+        if let Some(local_id) = self.detail_local_id {
+            return QueueSource::LocalPlaylist { id: Some(local_id) };
         }
-        match self.detail_request.as_ref().map(|(kind, _)| *kind) {
-            Some(CardKind::Playlist) => {
+        match self.detail_request.as_ref() {
+            Some((CardKind::Playlist, request_id)) => {
                 let playlist_id = self
                     .detail_playlist_id
                     .clone()
-                    .or_else(|| self.detail_request.as_ref().map(|(_, id)| id.clone()))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| request_id.clone());
+                let binding_key = if request_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(format!("playlist:{request_id}"))
+                };
                 QueueSource::RemotePlaylist {
                     playlist_id,
                     continuation: self.detail_continuation.clone(),
+                    binding_key,
                 }
             }
+            Some((CardKind::Album, album_id)) => QueueSource::Album {
+                album_id: album_id.clone(),
+            },
             _ => QueueSource::Other,
         }
     }
@@ -13087,6 +13386,7 @@ impl AppState {
         self.clear_detail_sections(ui);
         self.refresh_detail_liked(ui);
         self.refresh_detail_pinned(ui);
+        self.sync_detail_theme_badge(ui);
         true
     }
 
@@ -16130,6 +16430,7 @@ impl AppState {
         ui.set_now_backdrop(Image::default());
         self.media_publish_key = None;
         self.media_last_publish = None;
+        self.restore_default_theme(ui);
         self.sync_island();
     }
 
@@ -16294,6 +16595,7 @@ impl AppState {
             QueueSource::RemotePlaylist {
                 playlist_id,
                 continuation,
+                ..
             } => {
                 if !playlist_id.trim().is_empty() {
                     self.queue_playlist_id = Some(playlist_id);
@@ -16301,8 +16603,8 @@ impl AppState {
                         continuation.filter(|token| !token.trim().is_empty());
                 }
             }
-            QueueSource::LocalPlaylist => self.queue_local_source = true,
-            QueueSource::SingleTrack | QueueSource::Other => {}
+            QueueSource::LocalPlaylist { .. } => self.queue_local_source = true,
+            QueueSource::Album { .. } | QueueSource::SingleTrack | QueueSource::Other => {}
         }
     }
 
@@ -16433,6 +16735,7 @@ impl AppState {
             self.fade_in_started = None;
             ui.set_is_playing(false);
             ui.set_is_loading(false);
+            self.restore_default_theme(ui);
             ui.set_status_text(self.tr("explicit_skipped").into());
             return;
         }
@@ -16463,6 +16766,20 @@ impl AppState {
         } else {
             (queue, index)
         };
+        // Entering a specific album/playlist applies its bound theme preset; entering an
+        // auto/radio/mix/single/unrelated source restores the user's default theme. When the
+        // same queue continues (next/previous step, no explicit source, queue unchanged) the
+        // current binding state stays untouched.
+        let theme_entry: Option<Option<String>> = match &source {
+            Some(src) => Some(src.binding_key()),
+            None if queue_changed => Some(None),
+            None if self.theme_binding_active_source.is_none() => self
+                .queue_playlist_id
+                .as_ref()
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| Some(format!("playlist:{id}"))),
+            None => None,
+        };
         if queue_changed {
             self.clear_queue_source();
         }
@@ -16470,6 +16787,9 @@ impl AppState {
         self.queue_index = Some(index);
         if let Some(source) = source {
             self.apply_queue_source(source);
+        }
+        if let Some(binding_key) = theme_entry {
+            self.enter_playback_theme_source(ui, binding_key.as_deref());
         }
         if self.shuffle_on {
             if queue_changed || self.shuffle_order.len() != self.queue.len() {
@@ -17569,6 +17889,11 @@ impl AppState {
                 // This client applies the restored state in-process, so every persisted setting
                 // and the restored queue must be re-applied to the live UI/catalog/playback.
                 self.settings = AppSettings::load(&self.store);
+                self.theme_binding_active_source = None;
+                self.theme_binding_manual = false;
+                if self.settings.appearance.restore_theme_binding_default_if_any() {
+                    let _ = self.settings.save(&self.store);
+                }
                 if let Some(player) = &self.player {
                     let _ = player.stop();
                 }
@@ -17816,6 +18141,7 @@ impl AppState {
             let _ = player.stop();
         }
         self.last_is_playing = false;
+        self.restore_default_theme(ui);
         ui.set_is_playing(false);
         ui.set_is_loading(false);
     }
@@ -19977,17 +20303,33 @@ mod tests {
         assert!(!QueueAccess::Auto.allows_disliked());
         assert!(QueueAccess::SingleTrack.allows_disliked());
         assert!(QueueAccess::Playlist.allows_disliked());
+        let remote = QueueSource::RemotePlaylist {
+            playlist_id: "PL1".into(),
+            continuation: None,
+            binding_key: Some("playlist:PL1".into()),
+        };
+        assert_eq!(remote.access(), QueueAccess::Playlist);
+        assert_eq!(remote.binding_key().as_deref(), Some("playlist:PL1"));
         assert_eq!(
-            QueueSource::RemotePlaylist {
-                playlist_id: "PL1".into(),
-                continuation: None,
-            }
-            .access(),
+            QueueSource::LocalPlaylist { id: Some(7) }.access(),
             QueueAccess::Playlist
         );
-        assert_eq!(QueueSource::LocalPlaylist.access(), QueueAccess::Playlist);
+        assert_eq!(
+            QueueSource::LocalPlaylist { id: Some(7) }.binding_key().as_deref(),
+            Some("local:7")
+        );
+        assert_eq!(
+            QueueSource::Album { album_id: "MPRE1".into() }.binding_key().as_deref(),
+            Some("album:MPRE1")
+        );
+        assert_eq!(
+            QueueSource::Album { album_id: "MPRE1".into() }.access(),
+            QueueAccess::Auto
+        );
         assert_eq!(QueueSource::SingleTrack.access(), QueueAccess::SingleTrack);
+        assert_eq!(QueueSource::SingleTrack.binding_key(), None);
         assert_eq!(QueueSource::Other.access(), QueueAccess::Auto);
+        assert_eq!(QueueSource::Other.binding_key(), None);
         assert!(should_prune_disliked_queue(QueueAccess::Auto));
         assert!(!should_prune_disliked_queue(QueueAccess::Playlist));
         assert!(!should_prune_disliked_queue(QueueAccess::SingleTrack));
@@ -21377,6 +21719,56 @@ mod tests {
         assert_eq!(island.matches("MarqueeText {").count(), 2);
         assert!(island.contains("text: root.track-title;"));
         assert!(island.contains("text: root.track-subtitle;"));
+    }
+
+    #[test]
+    fn theme_preset_apply_by_id_uses_override_and_custom_preset_and_rejects_deleted() {
+        let mut settings = AppSettings::default();
+        settings.appearance.theme_builtin_overrides.push(ThemeOverride {
+            base: "nord".into(),
+            primary_color: "#FFAA00".into(),
+            ..ThemeOverride::default()
+        });
+        // Built-in preset honours its saved ThemeOverride exactly like gallery selection.
+        assert!(apply_theme_preset_by_id(&mut settings, "builtin:nord"));
+        assert_eq!(settings.appearance.theme_active_preset, "builtin:nord");
+        assert_eq!(settings.appearance.primary_color, "#FFAA00");
+        // A built-in without override resets overrides/opacities to the preset defaults.
+        settings
+            .appearance
+            .theme_overrides
+            .insert("surface_container_high".into(), "#112233".into());
+        settings.appearance.chips_opacity = 0.2;
+        assert!(apply_theme_preset_by_id(&mut settings, "builtin:paper"));
+        assert_eq!(settings.appearance.theme_active_preset, "builtin:paper");
+        assert_eq!(
+            settings.appearance.theme_mode,
+            aira_core::settings::ThemeMode::Light
+        );
+        assert!(settings.appearance.theme_overrides.is_empty());
+        assert!((settings.appearance.chips_opacity - 1.0).abs() < 1e-6);
+        // Custom preset applies palette/overrides/opacities and stays referenced by id.
+        let mut preset = CustomThemePreset {
+            id: "c1".into(),
+            name: "Mine".into(),
+            primary_color: "#00AAFF".into(),
+            ..CustomThemePreset::default()
+        };
+        preset.opacities.chips_opacity = 0.5;
+        preset.sanitize();
+        settings.appearance.theme_presets.push(preset);
+        assert!(apply_theme_preset_by_id(&mut settings, "custom:c1"));
+        assert_eq!(settings.appearance.theme_active_preset, "custom:c1");
+        assert_eq!(settings.appearance.primary_color, "#00AAFF");
+        assert!((settings.appearance.chips_opacity - 0.5).abs() < 1e-6);
+        // Editing the referenced preset shows up on next apply (binding stores the id only).
+        settings.appearance.theme_presets[0].primary_color = "#00FF11".into();
+        assert!(apply_theme_preset_by_id(&mut settings, "custom:c1"));
+        assert_eq!(settings.appearance.primary_color, "#00FF11");
+        // Deleted/unknown preset ids are ignored gracefully.
+        assert!(!apply_theme_preset_by_id(&mut settings, "custom:deleted"));
+        assert!(!apply_theme_preset_by_id(&mut settings, "builtin:nope"));
+        assert!(!apply_theme_preset_by_id(&mut settings, "bogus"));
     }
 
     #[test]

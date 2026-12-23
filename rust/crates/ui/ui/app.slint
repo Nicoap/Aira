@@ -7652,6 +7652,7 @@ export component AppWindow inherits Window {
     in-out property <bool> endless-queue: false;
 
     in property <string> detail-kind: "";
+    in property <string> detail-theme-name: "";
     in property <string> detail-title: "";
     in property <string> detail-subtitle: "";
     in property <string> detail-description: "";
@@ -8079,6 +8080,7 @@ export component AppWindow inherits Window {
     callback detail-download();
     callback detail-toggle-like();
     callback detail-start-radio();
+    callback open-theme-bind();
     callback detail-toggle-shuffle();
     callback nav-back();
     callback nav-forward();
@@ -10395,6 +10397,14 @@ export component AppWindow inherits Window {
                                         font-weight: 500;
                                         horizontal-alignment: left;
                                     }
+                                    if root.detail-theme-name != "" : Text {
+                                        text: @tr("Theme: {}", root.detail-theme-name);
+                                        color: Theme.primary;
+                                        font-family: "Poppins";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                    }
                                     Rectangle { height: 10px; }
                                     HorizontalLayout {
                                         width: 100%;
@@ -10438,6 +10448,12 @@ export component AppWindow inherits Window {
                                             glyph: "download"; btn-size: 40px; glyph-size: 24px;
                                             fg: Theme.on-background;
                                             clicked => { root.detail-download(); }
+                                        }
+                                        if root.detail-kind != "genre" && root.detail-kind != "artist" : TextButton {
+                                            label: root.detail-theme-name == "" ? @tr("Bind theme") : @tr("Change theme");
+                                            small: true;
+                                            base-width: 118px;
+                                            clicked => { root.open-theme-bind(); }
                                         }
                                         if root.detail-kind == "artist" : TextButton {
                                             label: root.detail-followed ? @tr("Following") : @tr("Follow");

@@ -609,6 +609,52 @@ impl ThemeOverride {
     }
 }
 
+/// Snapshot of the user's own theme while an album/playlist-bound preset is temporarily shown.
+/// Captures every field that preset selection (`load_builtin_preset_into_draft` /
+/// `load_custom_preset_into_draft`) replaces so leaving the bound source restores it exactly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeDefaultSnapshot {
+    pub theme_mode: ThemeMode,
+    pub primary_color: String,
+    pub background_color: String,
+    pub surface_color: String,
+    pub text_color: String,
+    pub secondary_text_color: String,
+    pub custom_palette: String,
+    pub theme_overrides: std::collections::BTreeMap<String, String>,
+    pub opacities: ThemeOpacities,
+    pub theme_active_preset: String,
+}
+
+impl Default for ThemeDefaultSnapshot {
+    fn default() -> Self {
+        let a = AppearanceSettings::default();
+        let opacities = a.opacities();
+        Self {
+            theme_mode: a.theme_mode,
+            primary_color: a.primary_color,
+            background_color: a.background_color,
+            surface_color: a.surface_color,
+            text_color: a.text_color,
+            secondary_text_color: a.secondary_text_color,
+            custom_palette: a.custom_palette,
+            theme_overrides: a.theme_overrides,
+            opacities,
+            theme_active_preset: a.theme_active_preset,
+        }
+    }
+}
+
+/// Valid album/playlist binding key format: `<kind>:<non-empty id>` where kind is one of
+/// `album`, `playlist` (remote YouTube Music source) or `local` (local playlist row id).
+pub fn is_theme_binding_key(key: &str) -> bool {
+    let Some((kind, id)) = key.split_once(':') else {
+        return false;
+    };
+    matches!(kind, "album" | "playlist" | "local") && !id.trim().is_empty()
+}
+
 /// Theme / visual appearance settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -690,6 +736,13 @@ pub struct AppearanceSettings {
     /// Most recent colours sampled with the Dynamic Dropper / colour dialog (newest first,
     /// up to 12 canonical `#RRGGBB` values).
     pub theme_recent_colors: Vec<String>,
+    /// Album/playlist theme bindings: source key (`album:<id>`, `playlist:<id>`, `local:<id>`)
+    /// mapped to an existing preset id (`builtin:<id>` or `custom:<id>`). Presets are referenced
+    /// by id, never copied, so edits to the preset apply automatically.
+    pub theme_bindings: std::collections::BTreeMap<String, String>,
+    /// Present only while a bound preset is displayed in place of the user's own theme; stores
+    /// the user's theme so leaving/finishing the bound playback source restores it.
+    pub theme_binding_default: Option<ThemeDefaultSnapshot>,
 }
 
 /// Lowest selectable opacity for the translucent application panels (0% = fully transparent
@@ -734,6 +787,8 @@ impl Default for AppearanceSettings {
             theme_presets: Vec::new(),
             theme_builtin_overrides: Vec::new(),
             theme_recent_colors: Vec::new(),
+            theme_bindings: std::collections::BTreeMap::new(),
+            theme_binding_default: None,
         }
     }
 }
@@ -895,6 +950,123 @@ impl AppearanceSettings {
         } else {
             "builtin:graphite".to_string()
         };
+        // Bindings reference existing presets by id; drop malformed keys and bindings whose
+        // preset was deleted so playback and the detail badge never see dangling targets.
+        let custom_ids: BTreeSet<String> =
+            self.theme_presets.iter().map(|p| p.id.clone()).collect();
+        self.theme_bindings.retain(|key, preset_id| {
+            is_theme_binding_key(key)
+                && (preset_id.starts_with("builtin:")
+                    && crate::theme::WAVORA_THEME_PRESETS
+                        .iter()
+                        .any(|p| Some(p.id) == preset_id.strip_prefix("builtin:"))
+                    || preset_id
+                        .strip_prefix("custom:")
+                        .map(|id| custom_ids.contains(id))
+                        .unwrap_or(false))
+        });
+    }
+
+    /// True when `id` names an existing built-in or custom Theme Studio preset.
+    pub fn is_known_theme_preset(&self, id: &str) -> bool {
+        if let Some(base) = id.strip_prefix("builtin:") {
+            crate::theme::WAVORA_THEME_PRESETS
+                .iter()
+                .any(|p| p.id == base)
+        } else if let Some(custom) = id.strip_prefix("custom:") {
+            self.theme_presets.iter().any(|p| p.id == custom)
+        } else {
+            false
+        }
+    }
+
+    /// Display name of an existing theme preset (`None` when the preset was deleted/unknown).
+    pub fn theme_preset_display_name(&self, id: &str) -> Option<String> {
+        if let Some(base) = id.strip_prefix("builtin:") {
+            crate::theme::WAVORA_THEME_PRESETS
+                .iter()
+                .find(|p| p.id == base)
+                .map(|p| p.label.to_string())
+        } else if let Some(custom) = id.strip_prefix("custom:") {
+            self.find_custom_preset(custom).map(|p| p.name.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Name of the theme bound to `key` (`album:...`, `playlist:...`, `local:...`), or `None`
+    /// when unbound or the referenced preset no longer exists.
+    pub fn theme_binding_name(&self, key: &str) -> Option<String> {
+        let preset_id = self.theme_bindings.get(key)?;
+        self.theme_preset_display_name(preset_id)
+    }
+
+    /// Capture the user's current theme (before a bound album/playlist preset replaces it).
+    pub fn capture_theme_default(&self) -> ThemeDefaultSnapshot {
+        ThemeDefaultSnapshot {
+            theme_mode: self.theme_mode,
+            primary_color: self.primary_color.clone(),
+            background_color: self.background_color.clone(),
+            surface_color: self.surface_color.clone(),
+            text_color: self.text_color.clone(),
+            secondary_text_color: self.secondary_text_color.clone(),
+            custom_palette: self.custom_palette.clone(),
+            theme_overrides: self.theme_overrides.clone(),
+            opacities: self.opacities(),
+            theme_active_preset: self.theme_active_preset.clone(),
+        }
+    }
+
+    /// Restore the user's theme from a previously captured snapshot (heals hand-edited JSON).
+    pub fn restore_theme_default(&mut self, snapshot: &ThemeDefaultSnapshot) {
+        let hex_or = |raw: &str, fallback: &str| {
+            crate::theme::parse_hex(raw)
+                .map(|c| c.hex())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        let d = AppearanceSettings::default();
+        self.theme_mode = snapshot.theme_mode;
+        self.primary_color = hex_or(&snapshot.primary_color, &d.primary_color);
+        self.background_color = hex_or(&snapshot.background_color, &d.background_color);
+        self.surface_color = hex_or(&snapshot.surface_color, &d.surface_color);
+        self.text_color = hex_or(&snapshot.text_color, &d.text_color);
+        let secondary = snapshot.secondary_text_color.trim();
+        self.secondary_text_color =
+            if secondary.eq_ignore_ascii_case("auto") || secondary.is_empty() {
+                "auto".to_string()
+            } else {
+                crate::theme::parse_hex(secondary)
+                    .map(|c| c.hex())
+                    .unwrap_or_else(|| "auto".to_string())
+            };
+        self.custom_palette = snapshot.custom_palette.clone();
+        self.theme_overrides = snapshot
+            .theme_overrides
+            .iter()
+            .filter_map(|(key, raw)| {
+                if crate::theme::is_overridable_theme_token(key) {
+                    crate::theme::parse_hex(raw).map(|c| (key.clone(), c.hex()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.set_opacities(snapshot.opacities);
+        self.theme_active_preset = snapshot.theme_active_preset.trim().to_string();
+        if !self.is_known_theme_preset(&self.theme_active_preset) {
+            self.theme_active_preset = "builtin:graphite".to_string();
+        }
+    }
+
+    /// On startup/backup-restore no bound playback source is active, so a persisted default
+    /// snapshot left by an interrupted session is restored immediately. Returns true if changed.
+    pub fn restore_theme_binding_default_if_any(&mut self) -> bool {
+        if let Some(snapshot) = self.theme_binding_default.take() {
+            self.restore_theme_default(&snapshot);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn find_custom_preset(&self, id: &str) -> Option<&CustomThemePreset> {
@@ -3754,5 +3926,96 @@ mod tests {
         assert_eq!(settings.appearance.cards_opacity, 1.0);
         assert_eq!(settings.appearance.theme_presets.len(), 1);
         assert_eq!(settings.appearance.theme_builtin_overrides.len(), 1);
+    }
+
+    #[test]
+    fn theme_bindings_sanitize_serde_and_default_snapshot_restore() {
+        let mut settings = AppSettings::default();
+        let a = &mut settings.appearance;
+        // Preset selection changes colours, overrides, opacities and the active pointer.
+        a.theme_active_preset = "builtin:nord".into();
+        a.background_color = "#2E3440".into();
+        a.primary_color = "#88C0D0".into();
+        a.theme_overrides
+            .insert("surface_container_high".into(), "#123456".into());
+        a.chips_opacity = 0.4;
+        let mut custom = CustomThemePreset {
+            id: "ocean".into(),
+            name: "Ocean".into(),
+            primary_color: "#00AAFF".into(),
+            ..CustomThemePreset::default()
+        };
+        custom.sanitize();
+        a.theme_presets.push(custom);
+        a.theme_bindings
+            .insert("album:MPRE1".into(), "builtin:midnight".into());
+        a.theme_bindings
+            .insert("playlist:PL1".into(), "custom:ocean".into());
+        a.theme_bindings
+            .insert("local:9".into(), "builtin:sepia".into());
+        a.theme_bindings
+            .insert("album:deleted".into(), "custom:gone".into());
+        a.theme_bindings
+            .insert("artist:nope".into(), "builtin:nord".into());
+        a.theme_bindings.insert("".into(), "builtin:nord".into());
+
+        let before = a.capture_theme_default();
+        a.theme_binding_default = Some(before.clone());
+        settings.clamp_in_place();
+
+        let a = &settings.appearance;
+        assert_eq!(a.theme_bindings.len(), 3);
+        assert_eq!(
+            a.theme_binding_name("album:MPRE1").as_deref(),
+            Some("Midnight")
+        );
+        assert_eq!(
+            a.theme_binding_name("playlist:PL1").as_deref(),
+            Some("Ocean")
+        );
+        assert_eq!(a.theme_binding_name("local:9").as_deref(), Some("Sepia"));
+        assert_eq!(a.theme_binding_name("album:deleted"), None);
+        assert_eq!(
+            a.theme_bindings.get("album:MPRE1").map(String::as_str),
+            Some("builtin:midnight")
+        );
+
+        // JSON round-trip keeps bindings (references to existing presets, not copies) and the
+        // default snapshot; older JSON without the fields defaults to no bindings / no snapshot.
+        let json = settings.to_json().unwrap();
+        let back = AppSettings::from_json(&json).unwrap();
+        assert_eq!(back.appearance.theme_bindings, a.theme_bindings);
+        assert_eq!(back.appearance.theme_binding_default, Some(before.clone()));
+        let legacy =
+            AppSettings::from_json(r#"{"appearance":{"theme_active_preset":"builtin:nord"}}"#)
+                .unwrap();
+        assert!(legacy.appearance.theme_bindings.is_empty());
+        assert!(legacy.appearance.theme_binding_default.is_none());
+
+        // Simulate a bound preset replacing the user's theme, then restore the snapshot exactly.
+        let mut settings = settings;
+        settings.appearance.background_color = "#0A1020".into();
+        settings.appearance.primary_color = "#4C8DFF".into();
+        settings.appearance.theme_overrides.clear();
+        settings.appearance.set_opacities(ThemeOpacities::default());
+        settings.appearance.theme_active_preset = "builtin:midnight".into();
+        assert!(settings.appearance.theme_binding_default.is_some());
+        assert!(settings.appearance.restore_theme_binding_default_if_any());
+        assert_eq!(settings.appearance.background_color, "#2E3440");
+        assert_eq!(settings.appearance.primary_color, "#88C0D0");
+        assert_eq!(settings.appearance.theme_active_preset, "builtin:nord");
+        assert_eq!(settings.appearance.chips_opacity, 0.4);
+        assert_eq!(
+            settings
+                .appearance
+                .theme_overrides
+                .get("surface_container_high")
+                .map(String::as_str),
+            Some("#123456")
+        );
+        assert!(settings.appearance.theme_binding_default.is_none());
+        assert!(!settings.appearance.restore_theme_binding_default_if_any());
+        // Bindings survive restoring the default theme (they stay attached to their sources).
+        assert_eq!(settings.appearance.theme_bindings.len(), 3);
     }
 }
