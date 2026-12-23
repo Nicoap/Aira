@@ -173,6 +173,7 @@ namespace AiraUninstaller
             Thread.Sleep(250);
 
             DeleteKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Aira");
+            DeleteKeyTree(@"Software\Classes\AppUserModelId\Aira.Desktop.Music");
             DeleteKeyTree(@"Software\Classes\aira");
             DeleteKeyTree(@"Software\Classes\wavora");
             DeleteRegistryValue(@"Software\Microsoft\Windows\CurrentVersion\Run", "Aira");

@@ -62,6 +62,7 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 Write-Host "Staging Aira $Version payload..."
 Copy-Item $exePath (Join-Path $stageDir "aira-desktop.exe") -Force
 Copy-Item $dllPath (Join-Path $stageDir "libmpv-2.dll") -Force
+Copy-Item $iconPath (Join-Path $stageDir "aira.ico") -Force
 if (Test-Path $licensePath) { Copy-Item $licensePath (Join-Path $stageDir "LICENSE") -Force }
 
 $installedBytes = 0L

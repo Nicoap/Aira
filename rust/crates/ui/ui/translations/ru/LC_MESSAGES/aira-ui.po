@@ -2415,3 +2415,30 @@ msgstr "Отвязать от YouTube"
 
 msgid "Preview"
 msgstr "Просмотреть"
+
+msgid "Add all ({} tracks)"
+msgstr "Добавить все ({} треков)"
+
+msgid "Bind theme"
+msgstr "Привязать тему"
+
+msgid "Change theme"
+msgstr "Сменить тему"
+
+msgid "Play all"
+msgstr "Включить все"
+
+msgid "Reload the active theme from its last saved values"
+msgstr "Перезагрузить активную тему из последних сохранённых значений"
+
+msgid "Restore theme"
+msgstr "Восстановить тему"
+
+msgid "Save theme"
+msgstr "Сохранить тему"
+
+msgid "Search themes by name"
+msgstr "Поиск тем по названию"
+
+msgid "Theme: {}"
+msgstr "Тема: {}"

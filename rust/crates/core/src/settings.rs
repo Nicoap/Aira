@@ -656,6 +656,10 @@ pub struct CustomThemePreset {
     /// Snapshot of the referenced wallpaper's composition/tone settings at save time, so a card
     /// preview and restoring the preset still work if the library entry is later removed.
     pub wallpaper_settings: Option<Wallpaper>,
+    /// Optional custom mini-player/island theme snapshot carried by this preset.
+    pub mini_player_theme_enabled: bool,
+    pub mini_player_background_color: String,
+    pub mini_player_accent_color: String,
 }
 
 impl Default for CustomThemePreset {
@@ -675,6 +679,9 @@ impl Default for CustomThemePreset {
             wallpaper: String::new(),
             wallpaper_id: String::new(),
             wallpaper_settings: None,
+            mini_player_theme_enabled: false,
+            mini_player_background_color: "auto".to_string(),
+            mini_player_accent_color: "auto".to_string(),
         }
     }
 }
@@ -722,6 +729,10 @@ impl CustomThemePreset {
             })
             .collect();
         self.opacities.clamp_in_place();
+        self.mini_player_background_color =
+            sanitize_optional_theme_color(&self.mini_player_background_color);
+        self.mini_player_accent_color =
+            sanitize_optional_theme_color(&self.mini_player_accent_color);
         self.wallpaper = self.wallpaper.trim().to_string();
         self.wallpaper_id = self.wallpaper_id.trim().chars().take(64).collect();
         if let Some(snapshot) = self.wallpaper_settings.as_mut() {
@@ -764,6 +775,10 @@ pub struct ThemeOverride {
     pub wallpaper_id: String,
     /// Snapshot of the referenced wallpaper's settings when the override was saved.
     pub wallpaper_settings: Option<Wallpaper>,
+    /// Optional custom mini-player/island theme snapshot carried by this override.
+    pub mini_player_theme_enabled: bool,
+    pub mini_player_background_color: String,
+    pub mini_player_accent_color: String,
 }
 
 impl Default for ThemeOverride {
@@ -780,6 +795,9 @@ impl Default for ThemeOverride {
             opacities: ThemeOpacities::default(),
             wallpaper_id: String::new(),
             wallpaper_settings: None,
+            mini_player_theme_enabled: false,
+            mini_player_background_color: "auto".to_string(),
+            mini_player_accent_color: "auto".to_string(),
         }
     }
 }
@@ -819,6 +837,10 @@ impl ThemeOverride {
             })
             .collect();
         self.opacities.clamp_in_place();
+        self.mini_player_background_color =
+            sanitize_optional_theme_color(&self.mini_player_background_color);
+        self.mini_player_accent_color =
+            sanitize_optional_theme_color(&self.mini_player_accent_color);
         self.wallpaper_id = self.wallpaper_id.trim().chars().take(64).collect();
         if let Some(snapshot) = self.wallpaper_settings.as_mut() {
             snapshot.sanitize();
@@ -851,6 +873,10 @@ pub struct ThemeDefaultSnapshot {
     pub theme_overrides: std::collections::BTreeMap<String, String>,
     pub opacities: ThemeOpacities,
     pub theme_active_preset: String,
+    /// Custom mini-player/island theme at snapshot time.
+    pub mini_player_theme_enabled: bool,
+    pub mini_player_background_color: String,
+    pub mini_player_accent_color: String,
 }
 
 impl Default for ThemeDefaultSnapshot {
@@ -868,7 +894,22 @@ impl Default for ThemeDefaultSnapshot {
             theme_overrides: a.theme_overrides,
             opacities,
             theme_active_preset: a.theme_active_preset,
+            mini_player_theme_enabled: false,
+            mini_player_background_color: "auto".to_string(),
+            mini_player_accent_color: "auto".to_string(),
         }
+    }
+}
+
+/// Normalize an optional `auto` / `#RRGGBB` mini-player theme colour.
+fn sanitize_optional_theme_color(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        "auto".to_string()
+    } else {
+        crate::theme::parse_hex(trimmed)
+            .map(|c| c.hex())
+            .unwrap_or_else(|| "auto".to_string())
     }
 }
 
@@ -1566,6 +1607,9 @@ impl AppearanceSettings {
             theme_overrides: self.theme_overrides.clone(),
             opacities: self.opacities(),
             theme_active_preset: self.theme_active_preset.clone(),
+            mini_player_theme_enabled: false,
+            mini_player_background_color: "auto".to_string(),
+            mini_player_accent_color: "auto".to_string(),
         }
     }
 
@@ -3183,6 +3227,35 @@ impl AppSettings {
             }
         }
         SUPPORTED_LANGUAGE_CODES[0]
+    }
+
+    /// Capture the full user's theme, including the custom mini-player/island theme.
+    pub fn capture_theme_default(&self) -> ThemeDefaultSnapshot {
+        let mut snapshot = self.appearance.capture_theme_default();
+        snapshot.mini_player_theme_enabled = self.desktop.mini_player.theme_enabled;
+        snapshot.mini_player_background_color = self.desktop.mini_player.background_color.clone();
+        snapshot.mini_player_accent_color = self.desktop.mini_player.accent_color.clone();
+        snapshot
+    }
+
+    /// Restore the full user's theme snapshot including the custom mini-player/island theme.
+    pub fn restore_theme_default(&mut self, snapshot: &ThemeDefaultSnapshot) {
+        self.appearance.restore_theme_default(snapshot);
+        self.desktop.mini_player.theme_enabled = snapshot.mini_player_theme_enabled;
+        self.desktop.mini_player.background_color =
+            sanitize_optional_theme_color(&snapshot.mini_player_background_color);
+        self.desktop.mini_player.accent_color =
+            sanitize_optional_theme_color(&snapshot.mini_player_accent_color);
+    }
+
+    /// Restore a pending bound-source default snapshot (including mini-player theme).
+    pub fn restore_theme_binding_default_if_any(&mut self) -> bool {
+        if let Some(snapshot) = self.appearance.theme_binding_default.take() {
+            self.restore_theme_default(&snapshot);
+            true
+        } else {
+            false
+        }
     }
 
     /// Old `resetThemeToDefaults()`: removes/resets theme keys (and mini-player theme keys,

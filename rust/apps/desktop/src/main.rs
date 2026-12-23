@@ -1059,7 +1059,7 @@ fn main() -> anyhow::Result<()> {
     }
     // A bound album/playlist theme is only active during playback. If the previous session
     // ended while one was applied, put the user's own theme back before showing the UI.
-    if settings.appearance.restore_theme_binding_default_if_any() {
+    if settings.restore_theme_binding_default_if_any() {
         let _ = settings.save(&store);
     }
     // Migrate values written by early Rust builds before the typed settings store existed.
@@ -1384,6 +1384,7 @@ fn main() -> anyhow::Result<()> {
         tray_popup_opened_at: Instant::now() - Duration::from_secs(10),
         tray_popup_armed: false,
         last_titlebar_apply: Instant::now(),
+        main_icon_reapplied: false,
         _platform_window: platform_window,
         _hotkeys: hotkeys,
         background: background::BackgroundState::default(),
@@ -1723,6 +1724,14 @@ fn main() -> anyhow::Result<()> {
                         st.handle_background_response(&ui, response);
                     }
                     st.poll_player(&ui);
+                    if !st.main_icon_reapplied {
+                        if let Some(hwnd) = main_window_hwnd(&ui) {
+                            if platform_win::is_native_window_visible(hwnd) {
+                                platform_win::apply_window_icon(hwnd, 1);
+                                st.main_icon_reapplied = true;
+                            }
+                        }
+                    }
                     // Wave bars: feed/refresh the playback clock and wake or sleep the shared
                     // 60 Hz ticker (`wave-tick` on AppWindow) based on what it actually needs.
                     st.update_wave(&ui);
@@ -1881,6 +1890,9 @@ fn main() -> anyhow::Result<()> {
         st.ensure_main_window_normal(&ui);
     }
     if let Some(hwnd) = main_window_hwnd(&ui) {
+        // Force the embedded Aira icon onto the freshly shown window (the Slint winit window
+        // otherwise carries a generic default icon until something explicitly assigns it).
+        platform_win::apply_window_icon(hwnd, 1);
         let nav_tx = event_tx.clone();
         if !platform_win::install_mouse_navigation_hook(hwnd, move |event| {
             let _ = nav_tx.send(UiEvent::Platform(event));
@@ -2607,6 +2619,9 @@ fn custom_preset_from_draft(settings: &AppSettings, id: String, name: String) ->
         wallpaper,
         wallpaper_id,
         wallpaper_settings,
+        mini_player_theme_enabled: settings.desktop.mini_player.theme_enabled,
+        mini_player_background_color: settings.desktop.mini_player.background_color.clone(),
+        mini_player_accent_color: settings.desktop.mini_player.accent_color.clone(),
     };
     preset.sanitize();
     preset
@@ -2651,6 +2666,10 @@ fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
         a.apply_theme_wallpaper_reference(&wallpaper_id, wallpaper_settings.as_ref(), "");
         a.custom_palette = pack_custom_palette(a);
         a.theme_active_preset = format!("builtin:{}", preset.id);
+        let mp = &mut settings.desktop.mini_player;
+        mp.theme_enabled = ov.mini_player_theme_enabled;
+        mp.background_color = ov.mini_player_background_color;
+        mp.accent_color = ov.mini_player_accent_color;
     } else {
         // Built-in presets without a saved override carry no wallpaper reference, so the
         // preview/card shows theme colours only. The wallpaper library itself is untouched.
@@ -2667,6 +2686,10 @@ fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
         a.apply_theme_wallpaper_reference("", None, "");
         a.custom_palette = pack_custom_palette(a);
         a.theme_active_preset = format!("builtin:{}", preset.id);
+        let mp = &mut settings.desktop.mini_player;
+        mp.theme_enabled = false;
+        mp.background_color = "auto".to_string();
+        mp.accent_color = "auto".to_string();
     }
 }
 
@@ -2690,6 +2713,10 @@ fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
     );
     a.custom_palette = pack_custom_palette(a);
     a.theme_active_preset = format!("custom:{id}");
+    let mp = &mut settings.desktop.mini_player;
+    mp.theme_enabled = preset.mini_player_theme_enabled;
+    mp.background_color = preset.mini_player_background_color;
+    mp.accent_color = preset.mini_player_accent_color;
     true
 }
 
@@ -5147,26 +5174,40 @@ fn install_callbacks(
                 let mut s = st.borrow_mut();
                 let p = preset.as_str();
                 if p != "custom" {
-                    if let Some(found) = WAVORA_THEME_PRESETS.iter().find(|t| t.id == p) {
-                        s.settings.appearance.background_color = found.background.to_string();
-                        s.settings.appearance.surface_color = found.surface.to_string();
-                        s.settings.appearance.text_color = found.text.to_string();
-                        s.settings.appearance.primary_color = found.primary.to_string();
-                        s.settings.appearance.secondary_text_color = "auto".to_string();
-                        s.settings.appearance.theme_mode = if p == "sepia" || p == "paper" {
-                            aira_core::settings::ThemeMode::Light
-                        } else {
-                            aira_core::settings::ThemeMode::Dark
-                        };
+                    // Legacy preset selector: apply the full built-in preset (including any
+                    // saved override, opacities and wallpaper reference) so every switching path
+                    // stays consistent and the background image is reloaded.
+                    if WAVORA_THEME_PRESETS.iter().any(|t| t.id == p) {
+                        load_builtin_preset_into_draft(&mut s.settings, p);
                         let _ = s.settings.save(&s.store);
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
+                        s.reload_background(&ui);
                         s.sync_island();
                         s.note_manual_theme_change(&ui);
                     }
                 } else {
-                    // Old applyCustomTheme: restore last custom palette packed as
+                    // Old applyCustomTheme: if a custom preset is active, reload its saved
+                    // snapshot; otherwise restore the legacy packed palette
                     // background|surface|text|primary|secondary.
+                    let active_custom = s
+                        .settings
+                        .appearance
+                        .theme_active_preset
+                        .strip_prefix("custom:")
+                        .map(str::to_string);
+                    if let Some(id) = active_custom.filter(|id| {
+                        s.settings.appearance.find_custom_preset(id).is_some()
+                    }) {
+                        load_custom_preset_into_draft(&mut s.settings, &id);
+                        let _ = s.settings.save(&s.store);
+                        apply_theme_to_ui(&ui, &s.settings);
+                        sync_settings_to_ui(&ui, &s.settings);
+                        s.reload_background(&ui);
+                        s.sync_island();
+                        s.note_manual_theme_change(&ui);
+                        return;
+                    }
                     let parts: Vec<String> = s
                         .settings
                         .appearance
@@ -5202,6 +5243,7 @@ fn install_callbacks(
                         let _ = s.settings.save(&s.store);
                         apply_theme_to_ui(&ui, &s.settings);
                         sync_settings_to_ui(&ui, &s.settings);
+                        s.reload_background(&ui);
                         s.sync_island();
                         s.note_manual_theme_change(&ui);
                     } else {
@@ -5217,7 +5259,18 @@ fn install_callbacks(
         ui.on_reset_theme(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                s.settings.reset_theme_to_defaults();
+                // Reset / Restore reloads the ACTIVE theme from its last saved values
+                // (built-in override, custom preset or plain built-in preset) — never a
+                // hard-coded Graphite replacement. Only an unknown/deleted id falls back.
+                let active = s
+                    .settings
+                    .appearance
+                    .theme_active_preset
+                    .trim()
+                    .to_string();
+                if active.is_empty() || !apply_theme_preset_by_id(&mut s.settings, &active) {
+                    s.settings.reset_theme_to_defaults();
+                }
                 let _ = s.settings.save(&s.store);
                 apply_theme_to_ui(&ui, &s.settings);
                 sync_settings_to_ui(&ui, &s.settings);
@@ -5328,7 +5381,15 @@ fn install_callbacks(
                 if apply_draft_token_color(&mut s.settings, f, v) {
                     remember_recent_color(&mut s.settings, v);
                     let _ = s.settings.save(&s.store);
+                    // Apply the draft immediately so Accent/Primary/Background/Text edits are
+                    // visible across the live UI and the Theme Studio preview without needing
+                    // to press Preview first.
+                    apply_theme_to_ui(&ui, &s.settings);
                     sync_settings_to_ui(&ui, &s.settings);
+                    if f == "background" {
+                        s.reload_background(&ui);
+                    }
+                    s.sync_island();
                     ui.set_studio_status("".into());
                 } else {
                     let message = s.tr("invalid_color_format");
@@ -5507,6 +5568,19 @@ fn install_callbacks(
                 opacities: a.opacities(),
                 wallpaper_id,
                 wallpaper_settings,
+                mini_player_theme_enabled: s.settings.desktop.mini_player.theme_enabled,
+                mini_player_background_color: s
+                    .settings
+                    .desktop
+                    .mini_player
+                    .background_color
+                    .clone(),
+                mini_player_accent_color: s
+                    .settings
+                    .desktop
+                    .mini_player
+                    .accent_color
+                    .clone(),
             };
             let overrides = &mut s.settings.appearance.theme_builtin_overrides;
             if let Some(existing) = overrides.iter_mut().find(|o| o.base == base) {
@@ -5524,7 +5598,9 @@ fn install_callbacks(
             let _ = s.settings.save(&s.store);
             apply_theme_to_ui(&ui, &s.settings);
             sync_settings_to_ui(&ui, &s.settings);
+            s.reload_background(&ui);
             s.sync_island();
+            s.note_manual_theme_change(&ui);
             ui.set_studio_status(
                 localization::host_format(&lang, "studio_override_saved", &[&name]).into(),
             );
@@ -6277,6 +6353,28 @@ fn install_callbacks(
             }
         });
     }
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_dlg_filter_edited(move |query| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                if ui.get_dlg_section() != "bind-theme" {
+                    return;
+                }
+                let q = query.trim().to_lowercase();
+                let all = s.theme_bind_picker_options();
+                let filtered: Vec<DialogOption> = if q.is_empty() {
+                    all
+                } else {
+                    all.into_iter()
+                        .filter(|opt| opt.label.to_lowercase().contains(&q))
+                        .collect()
+                };
+                ui.set_dlg_options(ModelRc::new(VecModel::from(filtered)));
+            }
+        });
     }
     {
         let w = weak.clone();
@@ -7919,6 +8017,9 @@ struct AppState {
     tray_popup_opened_at: Instant,
     tray_popup_armed: bool,
     last_titlebar_apply: Instant,
+    /// Re-apply the embedded window icon once after the first event-loop tick so a late
+    /// Slint/winit window-property sync cannot leave the large icon cleared.
+    main_icon_reapplied: bool,
     _platform_window: Option<platform_win::MessageWindow>,
     _hotkeys: Option<platform_win::HotkeyManager>,
     background: background::BackgroundState,
@@ -8767,7 +8868,7 @@ impl AppState {
             || self.settings.appearance.theme_binding_default.is_some();
         self.theme_binding_active_source = None;
         self.theme_binding_manual = false;
-        let restored = self.settings.appearance.restore_theme_binding_default_if_any();
+        let restored = self.settings.restore_theme_binding_default_if_any();
         if !restored && !had_state {
             return;
         }
@@ -8804,7 +8905,7 @@ impl AppState {
             .theme_preset_display_name(&preset_id)
             .unwrap_or_default();
         if self.settings.appearance.theme_binding_default.is_none() {
-            let snapshot = self.settings.appearance.capture_theme_default();
+            let snapshot = self.settings.capture_theme_default();
             self.settings.appearance.theme_binding_default = Some(snapshot);
         }
         if !apply_theme_preset_by_id(&mut self.settings, &preset_id) {
@@ -8834,7 +8935,7 @@ impl AppState {
             return;
         }
         self.theme_binding_manual = true;
-        let snapshot = self.settings.appearance.capture_theme_default();
+        let snapshot = self.settings.capture_theme_default();
         self.settings.appearance.theme_binding_default = Some(snapshot);
         let _ = self.settings.save(&self.store);
         let source_label = if source_key.starts_with("album:") { "album" } else { "playlist" };
@@ -8851,11 +8952,8 @@ impl AppState {
         );
     }
 
-    /// Open the Theme Studio preset picker for the current album/playlist detail page.
-    fn open_theme_bind_picker(&mut self, ui: &AppWindow) {
-        let Some(key) = self.detail_binding_key() else {
-            return;
-        };
+    /// Candidate options for the Theme Studio bind-theme picker (builtin + custom + optional unbind).
+    fn theme_bind_picker_options(&self) -> Vec<DialogOption> {
         let mut options: Vec<DialogOption> = Vec::new();
         for preset in WAVORA_THEME_PRESETS {
             options.push(DialogOption {
@@ -8869,19 +8967,30 @@ impl AppState {
                 value: format!("custom:{}", preset.id).into(),
             });
         }
-        if self
-            .settings
-            .appearance
-            .theme_bindings
-            .get(&key)
-            .map(|id| self.settings.appearance.is_known_theme_preset(id))
-            .unwrap_or(false)
-        {
-            options.push(DialogOption {
-                label: "Unbind".into(),
-                value: "".into(),
-            });
+        if let Some(key) = self.detail_binding_key() {
+            if self
+                .settings
+                .appearance
+                .theme_bindings
+                .get(&key)
+                .map(|id| self.settings.appearance.is_known_theme_preset(id))
+                .unwrap_or(false)
+            {
+                options.push(DialogOption {
+                    label: "Unbind".into(),
+                    value: "".into(),
+                });
+            }
         }
+        options
+    }
+
+    /// Open the Theme Studio preset picker for the current album/playlist detail page.
+    fn open_theme_bind_picker(&mut self, ui: &AppWindow) {
+        let Some(key) = self.detail_binding_key() else {
+            return;
+        };
+        let options = self.theme_bind_picker_options();
         let current = self
             .settings
             .appearance
@@ -19157,7 +19266,7 @@ impl AppState {
                 self.settings = AppSettings::load(&self.store);
                 self.theme_binding_active_source = None;
                 self.theme_binding_manual = false;
-                if self.settings.appearance.restore_theme_binding_default_if_any() {
+                if self.settings.restore_theme_binding_default_if_any() {
                     let _ = self.settings.save(&self.store);
                 }
                 if let Some(player) = &self.player {

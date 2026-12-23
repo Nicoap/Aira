@@ -182,6 +182,8 @@ namespace AiraSetup
 
             report(84, Program.T("Завершение установки...", "Finalizing install..."));
             string exePath = Path.Combine(dir, "aira-desktop.exe");
+            string iconPath = Path.Combine(dir, "aira.ico");
+            if (!File.Exists(iconPath)) iconPath = exePath;
 
             // Extract the uninstaller from the embedded resource.
             string uninstallerPath = Path.Combine(dir, "Uninstall.exe");
@@ -201,7 +203,7 @@ namespace AiraSetup
             if (o.StartMenuShortcut)
             {
                 Directory.CreateDirectory(startMenuDir);
-                CreateShortcut(startMenuLnk, exePath, dir, "Aira", exePath);
+                CreateShortcut(startMenuLnk, exePath, dir, "Aira", iconPath);
             }
             else
             {
@@ -211,12 +213,14 @@ namespace AiraSetup
 
             if (o.DesktopShortcut)
             {
-                CreateShortcut(desktopLnk, exePath, dir, "Aira", exePath);
+                CreateShortcut(desktopLnk, exePath, dir, "Aira", iconPath);
             }
             else
             {
                 TryDeleteFile(desktopLnk);
             }
+            // Ask Explorer to refresh shortcut/icon caches so the new Aira icon shows immediately.
+            try { SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); } catch { }
 
             report(94, Program.T("Регистрация в системе...", "Registering in Windows..."));
             long installedBytes = 0;
@@ -228,7 +232,7 @@ namespace AiraSetup
                 }
             }
             catch { }
-            WriteUninstallEntry(dir, exePath, installedBytes);
+            WriteUninstallEntry(dir, exePath, installedBytes, iconPath);
 
             report(100, Program.T("Готово", "Done"));
 
@@ -346,7 +350,7 @@ namespace AiraSetup
                 Program.T("Не удалось записать файл ", "Could not write file ") + path, last);
         }
 
-        private static void WriteUninstallEntry(string dir, string exePath, long installedBytes)
+        private static void WriteUninstallEntry(string dir, string exePath, long installedBytes, string iconPath)
         {
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallKey))
             {
@@ -355,7 +359,7 @@ namespace AiraSetup
                 key.SetValue("DisplayName", "Aira", RegistryValueKind.String);
                 key.SetValue("DisplayVersion", BuildInfo.Version, RegistryValueKind.String);
                 key.SetValue("Publisher", "Nicoap", RegistryValueKind.String);
-                key.SetValue("DisplayIcon", exePath + ",0", RegistryValueKind.String);
+                key.SetValue("DisplayIcon", iconPath + ",0", RegistryValueKind.String);
                 key.SetValue("InstallLocation", dir, RegistryValueKind.String);
                 key.SetValue("UninstallString", "\"" + uninstaller + "\"", RegistryValueKind.String);
                 key.SetValue("QuietUninstallString", "\"" + uninstaller + "\" /silent", RegistryValueKind.String);
@@ -390,6 +394,85 @@ namespace AiraSetup
             {
                 if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.FinalReleaseComObject(shortcut);
                 if (shell != null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
+            }
+            // Tag the shortcut with the process AppUserModelID so Windows maps the running app
+            // (taskbar grouping, media flyout / SMTC name and icon) to "Aira" instead of "Unknown app".
+            SetShortcutAppId(lnkPath, "Aira.Desktop.Music");
+        }
+
+        private const string AppUserModelId = "Aira.Desktop.Music";
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PropertyKey
+        {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PropVariant
+        {
+            public ushort vt;
+            public ushort reserved1;
+            public ushort reserved2;
+            public ushort reserved3;
+            public IntPtr value;
+            public IntPtr value2;
+        }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+        private interface IPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out PropertyKey key);
+            void GetValue(ref PropertyKey key, out PropVariant value);
+            void SetValue(ref PropertyKey key, ref PropVariant value);
+            void Commit();
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+        private static extern int SHGetPropertyStoreFromParsingName(
+            string path, IntPtr bindCtx, uint flags, ref Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PropVariant value);
+
+        [DllImport("shell32.dll")]
+        private static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
+
+        private static void SetShortcutAppId(string lnkPath, string appId)
+        {
+            IPropertyStore store = null;
+            try
+            {
+                Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+                // GPS_READWRITE = 2
+                int hr = SHGetPropertyStoreFromParsingName(lnkPath, IntPtr.Zero, 2, ref iid, out store);
+                if (hr != 0 || store == null) return;
+                PropertyKey key = new PropertyKey();
+                key.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+                key.pid = 5; // PKEY_AppUserModel_ID
+                PropVariant pv = new PropVariant();
+                pv.vt = 31; // VT_LPWSTR
+                pv.value = Marshal.StringToCoTaskMemUni(appId);
+                try
+                {
+                    store.SetValue(ref key, ref pv);
+                    store.Commit();
+                }
+                finally
+                {
+                    PropVariantClear(ref pv);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (store != null && Marshal.IsComObject(store))
+                {
+                    try { Marshal.FinalReleaseComObject(store); } catch { }
+                }
             }
         }
 

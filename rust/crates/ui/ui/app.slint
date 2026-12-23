@@ -5813,8 +5813,16 @@ component NowPlayingPanel inherits Rectangle {
                 width: 100%;
                 vertical-stretch: 1;
                 border-radius: 12px;
-                background: Theme.surface;
+                // Stable base so the side pane never inherits blurred cover/photo layers.
+                background: Theme.background;
                 clip: true;
+                Rectangle {
+                    x: 0; y: 0;
+                    width: 100%; height: 100%;
+                    border-radius: 12px;
+                    background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));
+                    animate background { duration: 120ms; easing: ease-out; }
+                }
                 SidePane {
                     width: 100%; height: 100%;
                     active: root.panel-active;
@@ -6032,20 +6040,12 @@ component NowPlayingPanel inherits Rectangle {
 
                 Rectangle { height: 20px; }
 
-                // Seek row: Dislike immediately left of the progress bar, Like immediately right.
+                // Seek row: progress bar first; timecodes follow below; like/dislike after them.
                 HorizontalLayout {
                     width: 100%;
-                    height: 40px;
-                    spacing: 8px;
+                    height: 32px;
                     alignment: stretch;
                     cross-axis-alignment: center;
-                    MotionDislikeButton {
-                        base-size: 36px; glyph-size: 20px;
-                        fg: Theme.on-surface-variant; accent: Theme.error;
-                        slot: 1;
-                        disliked: root.disliked;
-                        clicked => { root.toggle-dislike(); }
-                    }
                     WaveSeekBar {
                         horizontal-stretch: 1;
                         height: 24px;
@@ -6059,13 +6059,6 @@ component NowPlayingPanel inherits Rectangle {
                         seek-preview(v) => { root.seek-preview(v); }
                         seek-end(v) => { root.seek-end(v); }
                         metrics(id, w, h) => { root.wave-metrics(id, w, h); }
-                    }
-                    MotionLikeButton {
-                        base-size: 36px; glyph-size: 24px;
-                        fg: Theme.on-surface-variant; accent: Theme.primary;
-                        slot: 1;
-                        disliked: root.disliked;
-                        clicked => { root.toggle-like(); }
                     }
                 }
                 HorizontalLayout {
@@ -6088,6 +6081,27 @@ component NowPlayingPanel inherits Rectangle {
                         font-size: 11px;
                         font-weight: 500;
                         horizontal-alignment: right;
+                    }
+                }
+                HorizontalLayout {
+                    width: 100%;
+                    height: 38px;
+                    spacing: 10px;
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 36px; glyph-size: 20px;
+                        fg: Theme.on-surface-variant; accent: Theme.error;
+                        slot: 1;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    MotionLikeButton {
+                        base-size: 36px; glyph-size: 24px;
+                        fg: Theme.on-surface-variant; accent: Theme.primary;
+                        slot: 1;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
                     }
                 }
 
@@ -6165,13 +6179,21 @@ component NowPlayingPanel inherits Rectangle {
                 width: root.max-right-w;
                 height: parent.height - 32px;
                 border-radius: 12px;
-                // Panel background only: child tabs/queue rows/text stay fully opaque and readable.
-                background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));
+                // Stable opaque base: blur/photo layers behind the player never bleed into the
+                // right player/queue pane. The separate opacity blends the pane surface into
+                // this base; child tabs/queue rows/text stay fully opaque and readable.
+                background: Theme.background;
                 clip: true;
                 opacity: root.pane-collapsed ? 0.0 : 1.0;
                 animate x { duration: 220ms; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
                 animate opacity { duration: 180ms; easing: ease-out; }
-                animate background { duration: 120ms; easing: ease-out; }
+                Rectangle {
+                    x: 0; y: 0;
+                    width: 100%; height: 100%;
+                    border-radius: 12px;
+                    background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));
+                    animate background { duration: 120ms; easing: ease-out; }
+                }
                 SidePane {
                     width: 100%; height: 100%;
                     active: root.panel-active && !root.pane-collapsed;
@@ -6498,7 +6520,7 @@ component MiniPlayerBar inherits Rectangle {
     }
 
     width: 100%;
-    height: 84px;
+    height: 100px;
     background: root.bar-bg.with-alpha(clamp(root.bar-opacity, 0.0, 1.0));
     animate background { duration: 120ms; easing: ease-out; }
 
@@ -6582,9 +6604,9 @@ component MiniPlayerBar inherits Rectangle {
             height: 100%;
             background: transparent;
             VerticalLayout {
-                x: 0; y: 8px;
+                x: 0; y: 6px;
                 width: 100%;
-                height: parent.height - 16px;
+                height: parent.height - 12px;
                 alignment: center; cross-axis-alignment: center;
                 spacing: 0px;
                 HorizontalLayout {
@@ -6634,6 +6656,7 @@ component MiniPlayerBar inherits Rectangle {
                 }
                 HorizontalLayout {
                     width: 100%;
+                    height: 20px;
                     spacing: 4px;
                     alignment: stretch;
                     cross-axis-alignment: center;
@@ -6647,16 +6670,9 @@ component MiniPlayerBar inherits Rectangle {
                         horizontal-alignment: right;
                         vertical-alignment: center;
                     }
-                    MotionDislikeButton {
-                        base-size: 30px; glyph-size: 17px;
-                        fg: Theme.on-surface-variant; accent: Theme.error;
-                        slot: 2;
-                        disliked: root.disliked;
-                        clicked => { root.toggle-dislike(); }
-                    }
                     WaveSeekBar {
                         horizontal-stretch: 1;
-                        height: 24px;
+                        height: 18px;
                         bar-id: "mini";
                         value: root.position;
                         wave-path: root.wave-path;
@@ -6668,13 +6684,6 @@ component MiniPlayerBar inherits Rectangle {
                         seek-end(v) => { root.seek-end(v); }
                         metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                     }
-                    MotionLikeButton {
-                        base-size: 30px; glyph-size: 19px;
-                        fg: Theme.on-surface-variant; accent: root.accent;
-                        slot: 2;
-                        disliked: root.disliked;
-                        clicked => { root.toggle-like(); }
-                    }
                     Text {
                         width: 40px;
                         text: root.duration-text;
@@ -6684,6 +6693,27 @@ component MiniPlayerBar inherits Rectangle {
                         font-weight: 500;
                         horizontal-alignment: left;
                         vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    width: 100%;
+                    height: 26px;
+                    spacing: 8px;
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 26px; glyph-size: 14px;
+                        fg: Theme.on-surface-variant; accent: Theme.error;
+                        slot: 2;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    MotionLikeButton {
+                        base-size: 26px; glyph-size: 16px;
+                        fg: Theme.on-surface-variant; accent: root.accent;
+                        slot: 2;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
                     }
                 }
             }
@@ -8578,6 +8608,7 @@ export component AppWindow inherits Window {
     callback nav-library();
     callback search(string);
     callback search-query-edited(string);
+    callback dlg-filter-edited(string);
     callback search-suggest(string);
     callback clear-search-history();
     callback home-genre-selected(string);
@@ -8935,10 +8966,10 @@ export component AppWindow inherits Window {
     // stay out of the 80 dp left navigation rail and keep equal left/right margins.
     property <bool> mini-bar-visible: root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen;
     property <bool> max-player-open: root.now-visible && root.now-maximized && !root.app-fullscreen;
-    property <length> sheet-bottom: (root.mini-bar-visible && !root.max-player-open) ? 84px : 0px;
+    property <length> sheet-bottom: (root.mini-bar-visible && !root.max-player-open) ? 100px : 0px;
     property <length> sheet-inset: min(96px, max(24px, root.width * 0.1));
     property <length> sheet-w: max(0px, root.width - 2 * root.sheet-inset);
-    property <length> compact-art-size: max(120px, min((root.height - 84px - 64px - 32px) * 0.4, (root.width - 80px) * 0.345 - 32px));
+    property <length> compact-art-size: max(120px, min((root.height - 100px - 64px - 32px) * 0.4, (root.width - 80px) * 0.345 - 32px));
     property <float> grid-cols-f: max(2, Math.floor((page-host.width - 32px) / 184px));
     property <bool> home-is-empty: !root.home-overlay-mode && !root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0;
     property <bool> detail-artist-clickable: (root.detail-kind == "album" || root.detail-kind == "playlist") && root.detail-subtitle != "" && root.detail-subtitle != "Artist" && root.detail-subtitle != "Playlist";
@@ -9308,7 +9339,7 @@ export component AppWindow inherits Window {
                         }
                         pinned-rail-scroll := ScrollView {
                             width: 100%;
-                            height: min(root.pinned-items.length * 64px, max(0px, root.height - ((root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen) ? 84px : 0px) - 320px));
+                            height: min(root.pinned-items.length * 64px, max(0px, root.height - ((root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen) ? 100px : 0px) - 320px));
                             content-width: self.width;
                             content-height: root.pinned-items.length * 64px;
                             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -10923,10 +10954,11 @@ export component AppWindow inherits Window {
                                             label: @tr("Play all");
                                             clicked => { root.play-detail-all(); }
                                         }
-                                        if (root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local") && root.detail-tracks.length > 0 : TextButton {
+                                        if (root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local") && root.detail-tracks.length > 0 : IconButton {
+                                            glyph: "playlist-add";
+                                            btn-size: 40px; glyph-size: 22px;
+                                            fg: Theme.on-background;
                                             label: @tr("Add all ({} tracks)", root.detail-tracks.length);
-                                            small: true;
-                                            base-width: 168px;
                                             clicked => { root.add-detail-all(); }
                                         }
                                         if root.detail-kind == "genre" : Rectangle {
@@ -10960,10 +10992,11 @@ export component AppWindow inherits Window {
                                             fg: Theme.on-background;
                                             clicked => { root.detail-download(); }
                                         }
-                                        if root.detail-kind != "genre" && root.detail-kind != "artist" : TextButton {
+                                        if root.detail-kind != "genre" && root.detail-kind != "artist" : IconButton {
+                                            glyph: "settings";
+                                            btn-size: 40px; glyph-size: 21px;
+                                            fg: Theme.on-background;
                                             label: root.detail-theme-name == "" ? @tr("Bind theme") : @tr("Change theme");
-                                            small: true;
-                                            base-width: 118px;
                                             clicked => { root.open-theme-bind(); }
                                         }
                                         if root.detail-kind == "artist" : TextButton {
@@ -11460,9 +11493,9 @@ export component AppWindow inherits Window {
                                             clicked => {
                                                 root.dlg-kind = "confirm";
                                                 root.dlg-section = "reset-theme";
-                                                root.dlg-title = @tr("Reset Theme");
-                                                root.dlg-message = @tr("Restore the default Graphite theme and Aira colors");
-                                                root.dlg-confirm-label = @tr("Reset");
+                                                root.dlg-title = @tr("Restore theme");
+                                                root.dlg-message = @tr("Reload the active theme from its last saved values");
+                                                root.dlg-confirm-label = @tr("Restore");
                                                 root.dlg-dismiss-label = @tr("Cancel");
                                                 root.dlg-visible = true;
                                             }
@@ -11487,33 +11520,36 @@ export component AppWindow inherits Window {
                                             prominent: true;
                                             clicked => { root.studio-tune-theme(); }
                                         }
-                                        if root.studio-active-builtin : IconButton {
+                                        IconButton {
                                             glyph: "save";
                                             btn-size: 34px;
                                             glyph-size: 18px;
-                                            label: @tr("Save Override");
+                                            label: root.studio-active-builtin ? @tr("Save Override") : @tr("Save theme");
                                             fg: Theme.on-surface-variant;
-                                            clicked => { root.studio-save-override(); }
+                                            clicked => {
+                                                if (root.studio-active-builtin) {
+                                                    root.studio-save-override();
+                                                } else {
+                                                    root.studio-save-preset("");
+                                                }
+                                            }
                                         }
                                         IconButton {
                                             glyph: "copy";
                                             btn-size: 34px;
                                             glyph-size: 18px;
                                             label: @tr("Save as Preset");
-                                            fg: root.studio-active-builtin ? Theme.on-surface-variant : Theme.primary;
+                                            fg: Theme.on-surface-variant;
                                             clicked => {
-                                                if (root.studio-active-builtin) {
-                                                    root.dlg-kind = "text";
-                                                    root.dlg-section = "studio-save-preset";
-                                                    root.dlg-title = @tr("Save as Preset");
-                                                    root.dlg-message = @tr("Enter a name for the new theme");
-                                                    root.dlg-input = root.studio-active-name + " Custom";
-                                                    root.dlg-confirm-label = @tr("Save");
-                                                    root.dlg-dismiss-label = @tr("Cancel");
-                                                    root.dlg-visible = true;
-                                                } else {
-                                                    root.studio-save-preset("");
-                                                }
+                                                // Always create a NEW custom preset copy; never overwrite the source.
+                                                root.dlg-kind = "text";
+                                                root.dlg-section = "studio-save-preset";
+                                                root.dlg-title = @tr("Save as Preset");
+                                                root.dlg-message = @tr("Enter a name for the new theme");
+                                                root.dlg-input = root.studio-active-name + " Copy";
+                                                root.dlg-confirm-label = @tr("Save");
+                                                root.dlg-dismiss-label = @tr("Cancel");
+                                                root.dlg-visible = true;
                                             }
                                         }
                                     }
@@ -11586,6 +11622,29 @@ export component AppWindow inherits Window {
                                                 root.dlg-visible = true;
                                             }
                                         }
+                                    }
+
+                                    // Custom mini-player theme belongs to Themes (saved with presets/overrides).
+                                    SettingRow {
+                                        title: @tr("Custom mini player theme");
+                                        subtitle: root.mini-theme-enabled ? @tr("Override colors of the mini player") : @tr("Use app theme colors for the mini player");
+                                        show-switch: true;
+                                        checked <=> root.mini-theme-enabled;
+                                        toggled(v) => { root.setting-changed("mini-theme-enabled", v ? "true" : "false"); }
+                                    }
+                                    if root.mini-theme-enabled : SettingRow {
+                                        title: @tr("Mini player background color (HEX)");
+                                        show-swatch: true;
+                                        swatch: root.mini-player-background;
+                                        swatch-text: root.mini-player-background-hex;
+                                        clicked => { root.open-color-dialog("mini-background", @tr("Mini player background color")); }
+                                    }
+                                    if root.mini-theme-enabled : SettingRow {
+                                        title: @tr("Mini player accent color (HEX)");
+                                        show-swatch: true;
+                                        swatch: root.mini-player-accent;
+                                        swatch-text: root.mini-player-accent-hex;
+                                        clicked => { root.open-color-dialog("mini-accent", @tr("Mini player accent color")); }
                                     }
 
                                     // ---- Editor: group nav | token rows | live preview + dropper ----
@@ -12245,44 +12304,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                         checked <=> root.blur-fullscreen-lyrics;
                                         toggled(v) => { root.setting-changed("blur-fullscreen-lyrics", v ? "true" : "false"); }
                                     }
-                                    SettingRow {
-                                        title: @tr("Custom mini player theme");
-                                        subtitle: root.mini-theme-enabled ? @tr("Override colors of the mini player") : @tr("Use app theme colors for the mini player");
-                                        show-switch: true;
-                                        checked <=> root.mini-theme-enabled;
-                                        toggled(v) => { root.setting-changed("mini-theme-enabled", v ? "true" : "false"); }
-                                    }
-                                    if root.mini-theme-enabled : SettingRow {
-                                        title: @tr("Mini player background color (HEX)");
-                                        show-swatch: true;
-                                        swatch: root.mini-player-background;
-                                        swatch-text: root.mini-player-background-hex;
-                                        clicked => { root.open-color-dialog("mini-background", @tr("Mini player background color")); }
-                                    }
-                                    if root.mini-theme-enabled : SettingRow {
-                                        title: @tr("Mini player accent color (HEX)");
-                                        show-swatch: true;
-                                        swatch: root.mini-player-accent;
-                                        swatch-text: root.mini-player-accent-hex;
-                                        clicked => { root.open-color-dialog("mini-accent", @tr("Mini player accent color")); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Expand Dynamic Island on hover");
-                                        subtitle: root.island-expand-on-hover ? @tr("Hover over the island to expand it") : @tr("Click the island to expand it");
-                                        show-switch: true;
-                                        checked <=> root.island-expand-on-hover;
-                                        toggled(v) => { root.setting-changed("island-expand-on-hover", v ? "true" : "false"); }
-                                    }
-                                    SettingRow {
-                                        title: @tr("Island visualizer");
-                                        subtitle: root.island-visualizer-style == "liquid" ? @tr("Liquid: the bottom edge ripples like an equalizer, low frequencies left, high right") : (root.island-visualizer-style == "mountain" ? @tr("Mountain: bass, mids and highs rise as peaks on the bottom edge") : (root.island-visualizer-style == "mirror" ? @tr("Mirror: the waveform reflects symmetrically across the bottom edge") : (root.island-visualizer-style == "wave" ? @tr("Wave: the bottom edge flows with loudness, bass and spectrum") : (root.island-visualizer-style == "breathe" ? @tr("Breathe: the bottom edge swells and relaxes with bass and energy") : @tr("Stereo: left and right channels shape the bottom edge")))));
-                                        clicked => {
-    root.dlg-kind = "select"; root.dlg-section = "island-visualizer-style"; root.dlg-title = @tr("Island visualizer");
-    root.dlg-message = ""; root.dlg-selected = root.island-visualizer-style; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
-    root.dlg-options = [{ label: @tr("Liquid"), value: "liquid" }, { label: @tr("Stereo"), value: "channels" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
-}
-                                    }
-                            }
+                                }
                             }
 
                             // ---- Settings main list ----
@@ -12318,6 +12340,22 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                         clicked => {
                                             root.open-theme-studio();
                                         }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Expand Dynamic Island on hover");
+                                        subtitle: root.island-expand-on-hover ? @tr("Hover over the island to expand it") : @tr("Click the island to expand it");
+                                        show-switch: true;
+                                        checked <=> root.island-expand-on-hover;
+                                        toggled(v) => { root.setting-changed("island-expand-on-hover", v ? "true" : "false"); }
+                                    }
+                                    SettingRow {
+                                        title: @tr("Island visualizer");
+                                        subtitle: root.island-visualizer-style == "liquid" ? @tr("Liquid: the bottom edge ripples like an equalizer, low frequencies left, high right") : (root.island-visualizer-style == "mountain" ? @tr("Mountain: bass, mids and highs rise as peaks on the bottom edge") : (root.island-visualizer-style == "mirror" ? @tr("Mirror: the waveform reflects symmetrically across the bottom edge") : (root.island-visualizer-style == "wave" ? @tr("Wave: the bottom edge flows with loudness, bass and spectrum") : (root.island-visualizer-style == "breathe" ? @tr("Breathe: the bottom edge swells and relaxes with bass and energy") : @tr("Stereo: left and right channels shape the bottom edge")))));
+                                        clicked => {
+    root.dlg-kind = "select"; root.dlg-section = "island-visualizer-style"; root.dlg-title = @tr("Island visualizer");
+    root.dlg-message = ""; root.dlg-selected = root.island-visualizer-style; root.dlg-confirm-label = @tr("OK"); root.dlg-dismiss-label = @tr("Cancel");
+    root.dlg-options = [{ label: @tr("Liquid"), value: "liquid" }, { label: @tr("Stereo"), value: "channels" }, { label: @tr("Mountain"), value: "mountain" }, { label: @tr("Mirror"), value: "mirror" }, { label: @tr("Wave"), value: "wave" }, { label: @tr("Breathe"), value: "breathe" }]; root.dlg-visible = true;
+}
                                     }
                                     Rectangle {
     width: 100%;
@@ -13400,10 +13438,10 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
             }
         }
 
-        // ---- Bottom MiniPlayer bar: 84 dp, full window width ----
+        // ---- Bottom MiniPlayer bar: 100 dp, full window width ----
         if root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen : MiniPlayerBar {
             width: 100%;
-            height: 84px;
+            height: 100px;
             bar-bg: root.mini-player-background;
             bar-opacity: root.mini-player-bar-opacity;
             accent: root.mini-player-accent;
@@ -13467,7 +13505,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
         }
         VolumePopover {
             x: root.width - 108px;
-            y: root.height - 264px;
+            y: root.height - 272px;
             volume: root.volume;
             set-volume(v) => { root.set-volume(v); }
         }
@@ -13482,7 +13520,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
             width: min(parent.width - 80px, 560px);
             height: 46px;
             x: (parent.width - self.width) / 2;
-            y: parent.height - (root.now-title != "" && root.now-track-id != "" ? 100px : 24px) - 46px + ((root.toast-running && root.status-text != "") ? 0px : 14px);
+            y: parent.height - (root.now-title != "" && root.now-track-id != "" ? 116px : 24px) - 46px + ((root.toast-running && root.status-text != "") ? 0px : 14px);
             animate y { duration: 200ms; easing: ease-out; }
             border-radius: 23px;
             background: Theme.surface-container-highest;
@@ -13849,17 +13887,10 @@ fullscreen => { root.enter-fullscreen(); }
                 padding-bottom: 8px;
                 spacing: 6px;
                 Rectangle {
-                    width: 100%; height: 56px; background: transparent;
+                    width: 100%; height: 34px; background: transparent;
                     HorizontalLayout {
                         x: 0; y: 0; width: 100%; height: 100%;
-                        spacing: 10px; alignment: stretch; cross-axis-alignment: center;
-                        MotionDislikeButton {
-                            base-size: 38px; glyph-size: 20px;
-                            fg: #ffffff; accent: Theme.error;
-                            slot: 3;
-                            disliked: root.disliked;
-                            clicked => { root.toggle-dislike(); }
-                        }
+                        alignment: stretch; cross-axis-alignment: center;
                         WaveSeekBar {
                             horizontal-stretch: 1; height: 24px;
                             bar-id: "zen";
@@ -13872,13 +13903,6 @@ fullscreen => { root.enter-fullscreen(); }
                             seek-preview(v) => { root.seek-preview(v); }
                             seek-end(v) => { root.seek-end(v); }
                             metrics(id, w, h) => { root.wave-metrics(id, w, h); }
-                        }
-                        MotionLikeButton {
-                            base-size: 38px; glyph-size: 22px;
-                            fg: #ffffff; accent: Theme.primary;
-                            slot: 3;
-                            disliked: root.disliked;
-                            clicked => { root.toggle-like(); }
                         }
                     }
                 }
@@ -13893,6 +13917,26 @@ fullscreen => { root.enter-fullscreen(); }
                         text: root.duration-text;
                         color: #ffffffB8; font-family: "Poppins"; font-size: 12px; font-weight: 500;
                         horizontal-alignment: right;
+                    }
+                }
+                HorizontalLayout {
+                    width: 100%;
+                    height: 38px;
+                    spacing: 12px;
+                    alignment: center; cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 38px; glyph-size: 20px;
+                        fg: #ffffff; accent: Theme.error;
+                        slot: 3;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    MotionLikeButton {
+                        base-size: 38px; glyph-size: 22px;
+                        fg: #ffffff; accent: Theme.primary;
+                        slot: 3;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
                     }
                 }
             }
@@ -14019,27 +14063,19 @@ fullscreen => { root.enter-fullscreen(); }
                     }
                 }
             }
-            // Progress bar + time + transport (old FullscreenLyricsSheet bottom block).
+            // Progress bar + time + like/utility controls + transport (fullscreen bottom block).
             VerticalLayout {
                 width: 100%;
-                height: 148px;
+                height: 196px;
                 vertical-stretch: 0;
                 alignment: start;
                 padding-left: 40px; padding-right: 40px;
                 spacing: 4px;
                 HorizontalLayout {
                     width: 100%;
-                    height: 40px;
-                    spacing: 10px;
+                    height: 34px;
                     alignment: stretch;
                     cross-axis-alignment: center;
-                    MotionDislikeButton {
-                        base-size: 38px; glyph-size: 20px;
-                        fg: #ffffff; accent: Theme.error;
-                        slot: 4;
-                        disliked: root.disliked;
-                        clicked => { root.toggle-dislike(); }
-                    }
                     WaveSeekBar {
                         horizontal-stretch: 1;
                         height: 22px;
@@ -14053,13 +14089,6 @@ fullscreen => { root.enter-fullscreen(); }
                         seek-preview(v) => { root.seek-preview(v); }
                         seek-end(v) => { root.seek-end(v); }
                         metrics(id, w, h) => { root.wave-metrics(id, w, h); }
-                    }
-                    MotionLikeButton {
-                        base-size: 38px; glyph-size: 22px;
-                        fg: #ffffff; accent: Theme.primary;
-                        slot: 4;
-                        disliked: root.disliked;
-                        clicked => { root.toggle-like(); }
                     }
                 }
                 HorizontalLayout {
@@ -14077,7 +14106,59 @@ fullscreen => { root.enter-fullscreen(); }
                         horizontal-alignment: right;
                     }
                 }
-                Rectangle { height: 4px; }
+                HorizontalLayout {
+                    width: 100%;
+                    height: 38px;
+                    spacing: 6px;
+                    alignment: center; cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 38px; glyph-size: 20px;
+                        fg: #ffffff; accent: Theme.error;
+                        slot: 4;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    MotionLikeButton {
+                        base-size: 38px; glyph-size: 22px;
+                        fg: #ffffff; accent: Theme.primary;
+                        slot: 4;
+                        disliked: root.disliked;
+                        clicked => { root.toggle-like(); }
+                    }
+                    Rectangle { width: 10px; }
+                    IconButton {
+                        glyph: "minus"; btn-size: 34px; glyph-size: 16px;
+                        fg: #ffffffB3;
+                        label: @tr("Volume down");
+                        clicked => { root.shortcut("volume-down"); }
+                    }
+                    IconButton {
+                        glyph: root.volume <= 0.001 ? "volume-off" : "volume";
+                        btn-size: 34px; glyph-size: 18px;
+                        fg: #ffffffB3;
+                        label: @tr("Mute");
+                        clicked => { root.shortcut("mute"); }
+                    }
+                    IconButton {
+                        glyph: "plus"; btn-size: 34px; glyph-size: 16px;
+                        fg: #ffffffB3;
+                        label: @tr("Volume up");
+                        clicked => { root.shortcut("volume-up"); }
+                    }
+                    Rectangle { width: 10px; }
+                    IconButton {
+                        glyph: "tune"; btn-size: 36px; glyph-size: 18px;
+                        fg: #ffffffB3;
+                        label: @tr("Playback speed & pitch");
+                        clicked => {
+                            root.show-now-menu = false;
+                            root.volume-popover-open = false;
+                            root.mini-volume-open = false;
+                            root.show-speed-sheet = true;
+                        }
+                    }
+                }
+                Rectangle { height: 2px; }
                 HorizontalLayout {
                     width: 100%;
                     alignment: center; cross-axis-alignment: center;
@@ -14621,7 +14702,7 @@ fullscreen => { root.enter-fullscreen(); }
         TouchArea { x: 0; y: 0; width: 100%; height: 100%; clicked => { root.show-speed-sheet = false; } }
         Rectangle {
             x: parent.width - 620px - 16px;
-            y: parent.height - 84px - 10px - 680px + (root.show-speed-sheet ? 0px : 24px);
+            y: parent.height - 100px - 10px - 680px + (root.show-speed-sheet ? 0px : 24px);
             width: 620px; height: 680px;
             border-radius: 20px;
             // Theme-coherent sheet: panel uses the app surface token (like the track/now-playing
@@ -15942,6 +16023,34 @@ fullscreen => { root.enter-fullscreen(); }
                     content-height: dlg-select-col.preferred-height;
                     dlg-select-col := VerticalLayout {
                         spacing: 2px;
+                        if root.dlg-section == "bind-theme" : Rectangle {
+                            width: 100%; height: 44px;
+                            border-radius: 10px;
+                            background: Theme.surface-container;
+                            border-width: 1px;
+                            border-color: Theme.outline-variant;
+                            EditTextInput {
+                                x: 12px; y: 5px;
+                                width: parent.width - 24px; height: 34px;
+                                text <=> root.dlg-input;
+                                color: Theme.on-surface;
+                                font-family: "Poppins";
+                                font-size: 14px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                accepted => { root.dlg-visible = false; root.setting-changed(root.dlg-section, root.dlg-selected); }
+                                edited => { root.dlg-filter-edited(root.dlg-input); }
+                            }
+                            if root.dlg-input == "" : Text {
+                                x: 12px; y: 0; height: 100%;
+                                text: @tr("Search themes by name");
+                                color: Theme.on-surface-variant;
+                                font-family: "Poppins";
+                                font-size: 14px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                        }
                         for opt in root.dlg-options : ThemeOptionRow {
                             label: opt.label;
                             subtitle: "";
@@ -16775,7 +16884,7 @@ export component IslandWindow inherits Window {
                 // Header: spinning vinyl + title/artist (actions moved to transport row).
                 // Explicit positions mirror Kotlin: cover 64, gap 12, remaining width for text.
                 Rectangle {
-                    x: 23px; y: 12px;
+                    x: 23px; y: 6px;
                     width: parent.width - 46px; height: 64px;
                     background: transparent;
 
@@ -16806,34 +16915,14 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                // Seek row: time, Dislike immediately left of the bar, Like immediately right, time.
-                HorizontalLayout {
-                    x: 23px; y: 80px;
-                    width: parent.width - 46px; height: 30px;
-                    spacing: 4px;
-                    alignment: stretch;
-                    cross-axis-alignment: center;
-                    Text {
-                        width: 28px;
-                        text: root.position-text;
-                        color: root.secondary-color;
-                        font-family: "Poppins";
-                        font-size: 10px;
-                        font-weight: 500;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                    }
-                    MotionDislikeButton {
-                        base-size: 28px; glyph-size: 16px;
-                        fg: root.secondary-color; accent: Theme.error;
-                        slot: 5;
-                        disliked: root.disliked;
-                        enabled: !root.loading;
-                        clicked => { root.toggle-dislike(); }
-                    }
+                // Seek bar row, then timecodes, then like/dislike below them.
+                Rectangle {
+                    x: 23px; y: 72px;
+                    width: parent.width - 46px; height: 18px;
+                    background: transparent;
                     WaveSeekBar {
-                        horizontal-stretch: 1;
-                        height: 18px;
+                        x: 0; y: 0;
+                        width: 100%; height: 18px;
                         bar-id: "island";
                         value: root.position;
                         wave-path: root.wave-path;
@@ -16845,16 +16934,25 @@ export component IslandWindow inherits Window {
                         seek-end(v) => { root.seek-end(v); }
                         metrics(id, w, h) => { root.wave-metrics(id, w, h); }
                     }
-                    MotionLikeButton {
-                        base-size: 28px; glyph-size: 18px;
-                        fg: root.secondary-color; accent: root.accent-color;
-                        slot: 5;
-                        disliked: root.disliked;
-                        enabled: !root.loading;
-                        clicked => { root.toggle-like(); }
-                    }
+                }
+                HorizontalLayout {
+                    x: 23px; y: 90px;
+                    width: parent.width - 46px; height: 12px;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
                     Text {
-                        width: 28px;
+                        width: 40px;
+                        text: root.position-text;
+                        color: root.secondary-color;
+                        font-family: "Poppins";
+                        font-size: 10px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        width: 40px;
                         text: root.duration-text;
                         color: root.secondary-color;
                         font-family: "Poppins";
@@ -16864,13 +16962,33 @@ export component IslandWindow inherits Window {
                         vertical-alignment: center;
                     }
                 }
+                HorizontalLayout {
+                    x: 0; y: 104px;
+                    width: 100%; height: 28px;
+                    spacing: 10px;
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    MotionDislikeButton {
+                        base-size: 28px; glyph-size: 16px;
+                        fg: root.secondary-color; accent: Theme.error;
+                        slot: 5;
+                        disliked: root.disliked;
+                        enabled: !root.loading;
+                        clicked => { root.toggle-dislike(); }
+                    }
+                    MotionLikeButton {
+                        base-size: 28px; glyph-size: 18px;
+                        fg: root.secondary-color; accent: root.accent-color;
+                        slot: 5;
+                        disliked: root.disliked;
+                        enabled: !root.loading;
+                        clicked => { root.toggle-like(); }
+                    }
+                }
 
-                // Transport row: volume (left), centered controls, like/dislike (right).
-                // The old close X and hover/click mode pill were removed: hover/click behavior
-                // now lives in app Settings, like/dislike moved from the header into the
-                // volume slot, and volume took the free left slot.
+                // Transport row: volume (left), centered controls, like/dislike moved below timecodes.
                 Rectangle {
-                    x: 0; y: 114px; width: 100%; height: 46px;
+                    x: 0; y: 132px; width: 100%; height: 46px;
                     background: transparent;
 
                     // Volume control (moved into the former mode-pill slot).

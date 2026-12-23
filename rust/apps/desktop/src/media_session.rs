@@ -356,14 +356,13 @@ const TIMELINE_PROPERTIES_CLASS: &str =
     "Windows.Media.SystemMediaTransportControlsTimelineProperties";
 const RANDOM_ACCESS_STREAM_REFERENCE_CLASS: &str =
     "Windows.Storage.Streams.RandomAccessStreamReference";
-/// Application identifier for the Windows media panel (not the process AppUserModelID; the
-/// old Kotlin app intentionally does not call SetCurrentProcessExplicitAppUserModelID so the
-/// taskbar keeps Aira.exe's embedded icon).
-const SMTC_APP_MEDIA_ID: &str = "Aira";
-
 /// Explicit AppUserModelID used by Windows to map the unpackaged process and its media
 /// session to an application name/icon instead of showing "Unknown app" in the media flyout.
 pub const APP_USER_MODEL_ID: &str = "Aira.Desktop.Music";
+
+/// AppMediaId must match the process AUMID; otherwise Windows treats the media session as
+/// belonging to a different (unregistered) application and labels it "Unknown app".
+const SMTC_APP_MEDIA_ID: &str = APP_USER_MODEL_ID;
 
 /// Register the per-user AppUserModelId metadata and set it as the process identity.
 /// Must be called before creating the main window. Failures are harmless: SMTC still works,

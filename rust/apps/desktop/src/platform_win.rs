@@ -3260,6 +3260,51 @@ pub fn load_icon_from_resource(
     }
 }
 
+/// Apply the executable's embedded `RT_GROUP_ICON` (id 1) to the main window as both the
+/// large and small icon. Windows uses these for the taskbar, Alt+Tab and the window header;
+/// without them a newly shown Slint window (and the media flyout fallback) shows a generic icon.
+#[cfg(windows)]
+pub fn apply_window_icon(hwnd: Hwnd, resource_id: u16) {
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageW(hwnd: WinHwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    if hwnd == 0 || resource_id == 0 {
+        return;
+    }
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    for (which, cx_metric, cy_metric, fallback) in [
+        (ICON_BIG, SM_CXICON, SM_CYICON, 32),
+        (ICON_SMALL, SM_CXSMICON, SM_CYSMICON, 16),
+    ] {
+        let cx = unsafe { GetSystemMetrics(cx_metric) };
+        let cy = unsafe { GetSystemMetrics(cy_metric) };
+        let handle = unsafe {
+            LoadImageW(
+                instance,
+                resource_id as usize as *const u16,
+                IMAGE_ICON,
+                if cx > 0 { cx } else { fallback },
+                if cy > 0 { cy } else { fallback },
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if !handle.is_null() {
+            unsafe {
+                SendMessageW(hwnd as WinHwnd, WM_SETICON, which, handle as isize);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_window_icon(_hwnd: Hwnd, _resource_id: u16) {}
+
 /// Load an `.ico`/image file as an icon of `size` px. Owned: free with [`destroy_icon`].
 #[cfg(windows)]
 pub fn load_icon_from_file(path: &Path, size: i32) -> Result<Hicon, PlatformError> {
