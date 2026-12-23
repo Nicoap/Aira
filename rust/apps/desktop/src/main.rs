@@ -43,8 +43,8 @@ use aira_core::ratings::{self, AccountProfileInfo};
 use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, SkipTracker};
 use aira_core::settings::{
     AudioQuality, AutoBackupFrequency, CustomThemePreset, LocalPlaylistFilter, LyricsProvider,
-    ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus, ThemeOpacities, ThemeOverride,
-    UpdateChannel, VideoQuality,
+    PinnedLibraryItem, ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus,
+    ThemeOpacities, ThemeOverride, UpdateChannel, VideoQuality,
 };
 use aira_core::theme::{
     builtin_preset_input, export_theme_preset_json, find_theme_preset, import_theme_preset_json,
@@ -62,8 +62,8 @@ use aira_ui::visualizer::{self, VisualFrame, VisualizerSensitivity, VisualizerSt
 use aira_ui::wave::{BarMetrics, WaveClock};
 use aira_ui::{
     AccountItem, AppWindow, CardItem, CheckOption, GenreChip, HomeRowItem, IslandWindow,
-    LyricLineItem, LyricWordItem, RecentColor, RemixEffectItem, ThemePresetCard, ThemeTokenRow,
-    TrayPopupWindow,
+    LyricLineItem, LyricWordItem, PinnedItem, RecentColor, RemixEffectItem, ThemePresetCard,
+    ThemeTokenRow, TrayPopupWindow,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
@@ -1345,6 +1345,7 @@ fn main() -> anyhow::Result<()> {
     }));
 
     install_models(&ui, &state.borrow());
+    state.borrow_mut().publish_pinned(&ui);
     install_callbacks(&ui, &state, &event_tx);
     setup_island(&ui, &state, &motion_host);
     setup_tray_popup(&ui, &state);
@@ -2933,16 +2934,7 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_nav_search(move || {
             if let Some(ui) = w.upgrade() {
-                let mut s = st.borrow_mut();
-                s.forward_stack.clear();
-                s.current_page = "search".into();
-                ui.set_active_page("search".into());
-                s.refresh_search_history(&ui);
-                if ui.get_search_text().is_empty() {
-                    ui.set_search_tab("all".into());
-                }
-                ui.set_search_field_active(true);
-                s.pending_search_focus = true;
+                st.borrow_mut().open_home_search(&ui);
             }
         });
     }
@@ -3015,7 +3007,8 @@ fn install_callbacks(
                 return;
             }
             let Some(ui) = w.upgrade() else { return };
-            ui.set_active_page("search".into());
+            ui.set_active_page("home".into());
+            ui.set_home_scroll_y(0.0);
             ui.set_search_text(q.clone().into());
             ui.set_search_tab("all".into());
             ui.set_search_field_active(false);
@@ -3023,7 +3016,7 @@ fn install_callbacks(
             ui.set_is_loading(true);
             let mut s = st.borrow_mut();
             s.forward_stack.clear();
-            s.current_page = "search".into();
+            s.current_page = "home".into();
             s.suggest_seq += 1;
             let seq = next_request_seq(&mut s.search_seq);
             let _ = s.store.add_search_history(&q);
@@ -3074,9 +3067,12 @@ fn install_callbacks(
                 return;
             }
             if let Some(ui) = w.upgrade() {
+                ui.set_active_page("home".into());
+                ui.set_home_scroll_y(0.0);
                 ui.set_search_text(q.clone().into());
                 ui.set_search_field_active(false);
                 let mut s = st.borrow_mut();
+                s.current_page = "home".into();
                 s.run_search(&ui, &q);
             }
         });
@@ -3099,6 +3095,13 @@ fn install_callbacks(
             let Some(ui) = w.upgrade() else { return };
             let id = id.to_string();
             let mut s = st.borrow_mut();
+            ui.set_home_scroll_y(0.0);
+            if let Some(shortcut_id) = id.strip_prefix("s:") {
+                // Unified Home chip strip: an enabled Explore shortcut chip behaves exactly
+                // like the old embedded Explore shortcut (filters Home in place).
+                s.select_home_shortcut(&ui, &format!("s:{shortcut_id}"));
+                return;
+            }
             if id.is_empty() {
                 // "All": leave the in-place genre / shortcut feed and restore the cached base
                 // Home shelves (Home header stays visible in both states).
@@ -5738,19 +5741,38 @@ fn install_callbacks(
         ui.on_dlg_check_toggle(move |value| {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                if ui.get_dlg_section() != "home-chips" {
+                    return;
+                }
                 let v = value.to_string();
                 if let Some(pos) = s.home_chip_pending.iter().position(|x| x == &v) {
                     s.home_chip_pending.remove(pos);
                 } else {
                     s.home_chip_pending.push(v);
                 }
-                let pending = s.home_chip_pending.clone();
-                let opts: Vec<CheckOption> = s.all_genres.iter().map(|g| CheckOption {
-                    label: g.name.clone().into(),
-                    value: g.name.clone().into(),
-                    checked: pending.iter().any(|x| x == &g.name),
-                }).collect();
-                ui.set_dlg_check_options(model_rc(opts));
+                s.refresh_chip_dialog_options(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_home_chips_toggle_all(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let all: Vec<String> = s
+                    .chip_dialog_options()
+                    .into_iter()
+                    .map(|(_, value)| value)
+                    .collect();
+                let all_selected = !all.is_empty()
+                    && all.iter().all(|v| s.home_chip_pending.iter().any(|p| p == v));
+                if all_selected {
+                    s.home_chip_pending.clear();
+                } else {
+                    s.home_chip_pending = all;
+                }
+                s.refresh_chip_dialog_options(&ui);
             }
         });
     }
@@ -5760,7 +5782,8 @@ fn install_callbacks(
         ui.on_home_chips_save(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                s.settings.content.home_genre_chip_titles = s.home_chip_pending.clone();
+                s.settings.content.home_chip_ids = s.home_chip_pending.clone();
+                s.settings.content.home_chip_ids_configured = true;
                 let _ = s.settings.save(&s.store);
                 ui.set_dlg_visible(false);
                 let items = s.all_genres.clone();
@@ -5771,21 +5794,64 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
+        ui.on_search_closed(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                s.search_seq = s.search_seq.wrapping_add(1);
+                s.suggest_seq = s.suggest_seq.wrapping_add(1);
+                ui.set_is_loading(false);
+                ui.set_search_field_active(false);
+                ui.set_search_suggestion_terms(model_rc(Vec::<slint::SharedString>::new()));
+                s.set_card_list(ListRef::SearchSuggestions, &[], 80);
+                ui.set_home_scroll_y(0.0);
+                ui.set_active_page("home".into());
+                s.current_page = "home".into();
+                s.forward_stack.clear();
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_pin_detail(move || {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().toggle_pin_current_detail(&ui);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_unpin_item(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                let mut s = st.borrow_mut();
+                let i = idx.max(0) as usize;
+                if i < s.settings.content.pinned_items.len() {
+                    s.settings.content.pinned_items.remove(i);
+                    let _ = s.settings.save(&s.store);
+                    s.publish_pinned(&ui);
+                    s.refresh_detail_pinned(&ui);
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
+        ui.on_open_pinned(move |idx| {
+            if let Some(ui) = w.upgrade() {
+                st.borrow_mut().open_pinned(&ui, idx.max(0) as usize);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let st = state.clone();
         ui.on_shortcut(move |action| {
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
             match action.as_str() {
-                "search" => {
-                    s.forward_stack.clear();
-                    s.current_page = "search".into();
-                    ui.set_active_page("search".into());
-                    s.refresh_search_history(&ui);
-                    if ui.get_search_text().is_empty() {
-                        ui.set_search_tab("all".into());
-                    }
-                    ui.set_search_field_active(true);
-                    s.pending_search_focus = true;
-                }
+                "search" => s.open_home_search(&ui),
                 "play-pause" => s.toggle_playback(&ui),
                 "backward" => s.seek_relative(&ui, -5.0),
                 "forward" => s.seek_relative(&ui, 5.0),
@@ -8957,27 +9023,8 @@ impl AppState {
                 if self.all_genres.is_empty() {
                     self.fetch_genres(ui);
                 }
-                let titles: Vec<String> = self
-                    .settings
-                    .content
-                    .home_genre_chip_titles
-                    .iter()
-                    .flat_map(|v| v.split('|'))
-                    .map(|x| x.trim().to_string())
-                    .filter(|x| !x.is_empty())
-                    .collect();
-                if titles.is_empty() {
-                    self.home_chip_pending = self.all_genres.iter().map(|g| g.name.clone()).collect();
-                } else {
-                    self.home_chip_pending = titles;
-                }
-                let pending = self.home_chip_pending.clone();
-                let opts: Vec<CheckOption> = self.all_genres.iter().map(|g| CheckOption {
-                    label: g.name.clone().into(),
-                    value: g.name.clone().into(),
-                    checked: pending.iter().any(|x| x == &g.name),
-                }).collect();
-                ui.set_dlg_check_options(model_rc(opts));
+                self.home_chip_pending = self.enabled_home_chip_ids();
+                self.refresh_chip_dialog_options(ui);
                 ui.set_dlg_kind("chips".into());
                 ui.set_dlg_section("home-chips".into());
                 ui.set_dlg_title(self.tr("dialog_genre_chips_title").into());
@@ -9806,6 +9853,9 @@ impl AppState {
     }
 
     fn apply_genres(&mut self, ui: &AppWindow, items: &[GenreItem]) {
+        // Unified Home chip strip: All + enabled moods/genres + enabled embedded Explore
+        // shortcuts in one horizontally scrollable row. Fresh profiles show only All.
+        let enabled = self.enabled_home_chip_ids();
         let mut chips: Vec<GenreChip> = Vec::with_capacity(items.len() + 1);
         chips.push(GenreChip {
             id: "".into(),
@@ -9813,32 +9863,256 @@ impl AppState {
         });
         let mut moods: Vec<GenreChip> = Vec::new();
         let mut genres: Vec<GenreChip> = Vec::new();
-        let visible = &self.settings.content.home_genre_chip_titles;
-        let visible_names: Vec<String> = visible
-            .iter()
-            .flat_map(|v| v.split('|'))
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
         for g in items {
+            let id = format!("g:{}", g.id);
+            if !enabled.iter().any(|e| e == &id) {
+                continue;
+            }
             let chip = GenreChip {
                 id: g.id.clone().into(),
                 name: g.name.clone().into(),
             };
-            let show_chip = visible_names.is_empty()
-                || visible_names.iter().any(|n| n == &g.name.to_lowercase());
-            if show_chip {
-                chips.push(chip.clone());
-                if g.is_mood {
-                    moods.push(chip);
-                } else {
-                    genres.push(chip);
-                }
+            chips.push(chip.clone());
+            if g.is_mood {
+                moods.push(chip);
+            } else {
+                genres.push(chip);
+            }
+        }
+        let shortcuts = self.home_shortcuts.clone();
+        for shortcut in &shortcuts {
+            let id = Self::shortcut_chip_id(shortcut);
+            if enabled.iter().any(|e| e == &id) {
+                chips.push(GenreChip {
+                    id: id.into(),
+                    name: shortcut.title.clone().into(),
+                });
             }
         }
         ui.set_home_chips(model_rc(chips));
         ui.set_home_moods(model_rc(moods));
         ui.set_home_genres(model_rc(genres));
+    }
+
+    fn shortcut_chip_id(shortcut: &ExploreShortcut) -> String {
+        format!(
+            "s:{}:{}",
+            shortcut.browse_id,
+            shortcut.params.as_deref().unwrap_or("")
+        )
+    }
+
+    /// Enabled Home chip ids. Existing profiles that saved the legacy `|`-joined genre chip
+    /// titles are migrated by name; a fresh profile (both fields empty) has only All enabled.
+    fn enabled_home_chip_ids(&self) -> Vec<String> {
+        let content = &self.settings.content;
+        if content.home_chip_ids_configured || !content.home_chip_ids.is_empty() {
+            return content.home_chip_ids.clone();
+        }
+        let legacy_names: Vec<String> = content
+            .home_genre_chip_titles
+            .iter()
+            .flat_map(|v| v.split('|'))
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if legacy_names.is_empty() {
+            return Vec::new();
+        }
+        self.all_genres
+            .iter()
+            .filter(|g| legacy_names.iter().any(|n| n == &g.name.to_lowercase()))
+            .map(|g| format!("g:{}", g.id))
+            .collect()
+    }
+
+    /// Ordered (label, value) pairs shown in the "Choose genres" chips dialog.
+    fn chip_dialog_options(&self) -> Vec<(String, String)> {
+        let mut options: Vec<(String, String)> = Vec::new();
+        for g in &self.all_genres {
+            options.push((g.name.clone(), format!("g:{}", g.id)));
+        }
+        for shortcut in &self.home_shortcuts {
+            options.push((
+                format!("Explore · {}", shortcut.title),
+                Self::shortcut_chip_id(shortcut),
+            ));
+        }
+        options
+    }
+
+    fn refresh_chip_dialog_options(&self, ui: &AppWindow) {
+        let options = self.chip_dialog_options();
+        let total = options.len();
+        let selected = options
+            .iter()
+            .filter(|(_, value)| self.home_chip_pending.iter().any(|p| p == value))
+            .count();
+        let opts: Vec<CheckOption> = options
+            .into_iter()
+            .map(|(label, value)| CheckOption {
+                label: label.into(),
+                value: value.clone().into(),
+                checked: self.home_chip_pending.iter().any(|p| p == &value),
+            })
+            .collect();
+        ui.set_dlg_check_options(model_rc(opts));
+        let lang = self.settings.content.language.clone();
+        let toggle_key = if total > 0 && selected >= total {
+            "clear_all"
+        } else {
+            "select_all"
+        };
+        ui.set_dlg_chips_toggle_label(localization::host_text(&lang, toggle_key).into());
+    }
+
+    fn publish_pinned(&mut self, ui: &AppWindow) {
+        let entries = self.settings.content.pinned_items.clone();
+        let mut out: Vec<PinnedItem> = Vec::with_capacity(entries.len());
+        for item in entries {
+            let (cover, _) = Self::cover_for_priority(
+                &mut self.image_cache,
+                &mut self.requested_images,
+                &self.image_tx,
+                if item.thumbnail.trim().is_empty() {
+                    None
+                } else {
+                    Some(item.thumbnail.as_str())
+                },
+                96,
+                false,
+                1,
+            );
+            out.push(PinnedItem {
+                id: item.id.clone().into(),
+                kind: item.kind.clone().into(),
+                title: item.title.clone().into(),
+                subtitle: item.subtitle.clone().into(),
+                cover,
+            });
+        }
+        ui.set_pinned_items(model_rc(out));
+    }
+
+    fn is_pinned(&self, kind: &str, id: &str) -> bool {
+        self.settings
+            .content
+            .pinned_items
+            .iter()
+            .any(|p| p.kind == kind && p.id == id)
+    }
+
+    fn refresh_detail_pinned(&self, ui: &AppWindow) {
+        let pinned = if let Some(local_id) = self.detail_local_id {
+            self.is_pinned("local", &local_id.to_string())
+        } else if let Some((kind, id)) = self.detail_request.as_ref() {
+            match kind {
+                CardKind::Album => self.is_pinned("album", id),
+                CardKind::Playlist => self.is_pinned("playlist", id),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        ui.set_detail_pinned(pinned);
+    }
+
+    fn toggle_pin_current_detail(&mut self, ui: &AppWindow) {
+        let (kind, id, title, subtitle, thumbnail) = if let Some(local_id) = self.detail_local_id {
+            let thumbnail = self
+                .store
+                .local_playlist_tracks(local_id)
+                .ok()
+                .and_then(|tracks| tracks.into_iter().find_map(|t| t.thumbnail))
+                .unwrap_or_default();
+            (
+                "local".to_string(),
+                local_id.to_string(),
+                ui.get_detail_title().to_string(),
+                ui.get_detail_subtitle().to_string(),
+                thumbnail,
+            )
+        } else if let Some((kind, id)) = self.detail_request.clone() {
+            let kind = match kind {
+                CardKind::Album => "album",
+                CardKind::Playlist => "playlist",
+                _ => return,
+            };
+            let thumbnail = self
+                .detail_entity
+                .as_ref()
+                .and_then(|c| c.thumbnail.clone())
+                .unwrap_or_default();
+            (
+                kind.to_string(),
+                id,
+                ui.get_detail_title().to_string(),
+                ui.get_detail_subtitle().to_string(),
+                thumbnail,
+            )
+        } else {
+            return;
+        };
+        if id.trim().is_empty() || title.trim().is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .settings
+            .content
+            .pinned_items
+            .iter()
+            .position(|p| p.kind == kind && p.id == id)
+        {
+            self.settings.content.pinned_items.remove(pos);
+        } else {
+            self.settings
+                .content
+                .pinned_items
+                .insert(0, PinnedLibraryItem {
+                    kind,
+                    id,
+                    title,
+                    subtitle,
+                    thumbnail,
+                });
+        }
+        let _ = self.settings.save(&self.store);
+        self.publish_pinned(ui);
+        self.refresh_detail_pinned(ui);
+    }
+
+    fn open_pinned(&mut self, ui: &AppWindow, idx: usize) {
+        let Some(item) = self.settings.content.pinned_items.get(idx).cloned() else {
+            return;
+        };
+        match item.kind.as_str() {
+            "local" => {
+                if let Ok(id) = item.id.parse::<i64>() {
+                    self.open_local_detail(ui, id);
+                }
+            }
+            "album" => self.open_detail(ui, CardKind::Album, item.id),
+            "playlist" => self.open_detail(ui, CardKind::Playlist, item.id),
+            _ => {}
+        }
+    }
+
+    /// Focus the in-place Home search bar (there is no dedicated Search page/rail item).
+    fn open_home_search(&mut self, ui: &AppWindow) {
+        if self.current_page != "home" {
+            self.forward_stack.clear();
+            self.page_stack.clear();
+            self.back_page = "home".into();
+            self.current_page = "home".into();
+            ui.set_active_page("home".into());
+            ui.set_home_scroll_y(0.0);
+        }
+        self.refresh_search_history(ui);
+        if ui.get_search_text().is_empty() {
+            ui.set_search_tab("all".into());
+        }
+        ui.set_search_field_active(true);
+        self.pending_search_focus = true;
     }
 
     fn rebuild_catalog(&mut self) -> Result<(), String> {
@@ -11076,6 +11350,7 @@ impl AppState {
 
     fn begin_refresh_home(&mut self, ui: &AppWindow) {
         ui.set_home_refreshing(true);
+        ui.set_home_scroll_y(0.0);
         ui.set_home_chip_id("".into());
         ui.set_home_shortcut_id("".into());
         self.home_more_seq = self.home_more_seq.wrapping_add(1);
@@ -11229,6 +11504,11 @@ impl AppState {
             rest.parse::<usize>()
                 .ok()
                 .and_then(|i| self.home_overlay_shortcuts.get(i).cloned())
+        } else if id.starts_with("s:") {
+            self.home_shortcuts
+                .iter()
+                .find(|s| Self::shortcut_chip_id(s) == id)
+                .cloned()
         } else {
             id.trim()
                 .parse::<usize>()
@@ -11236,6 +11516,9 @@ impl AppState {
                 .and_then(|i| self.home_shortcuts.get(i).cloned())
         };
         let Some(shortcut) = shortcut else { return };
+        ui.set_home_scroll_y(0.0);
+        ui.set_home_chip_id(id.to_string().into());
+        ui.set_home_shortcut_id(id.to_string().into());
         if shortcut.browse_id == "FEmusic_moods_and_genres_category" {
             if let Some(params) = shortcut.params.clone() {
                 ui.set_home_shortcut_id("".into());
@@ -11289,6 +11572,7 @@ impl AppState {
         self.refresh_local_playlists(ui);
         self.update_offline_playlist_status(ui);
         self.library_refresh_at = Some(Instant::now());
+        ui.set_library_scroll_y(0.0);
         ui.set_library_refreshing(true);
     }
 
@@ -12449,6 +12733,7 @@ impl AppState {
             self.set_card_list(ListRef::DetailCards(i), &cards, COVER_SIZE);
         }
         self.refresh_detail_liked(ui);
+        self.refresh_detail_pinned(ui);
     }
 
     fn detail_queue_source(&self) -> QueueSource {
@@ -12574,6 +12859,7 @@ impl AppState {
         self.current_page = "detail".into();
         self.detail_local_id = None;
         self.detail_cover_key = None;
+        ui.set_detail_pinned(false);
         ui.set_active_page("detail".into());
         self.fetch_detail(ui, kind, id);
     }
@@ -12607,6 +12893,7 @@ impl AppState {
         ui.set_detail_cover(Image::default());
         self.set_track_list(ListRef::DetailTracks, &[], ROW_COVER_SIZE);
         ui.set_detail_liked(false);
+        ui.set_detail_pinned(false);
         self.clear_detail_sections(ui);
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
@@ -12680,6 +12967,7 @@ impl AppState {
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
         self.clear_detail_sections(ui);
         self.refresh_detail_liked(ui);
+        self.refresh_detail_pinned(ui);
         true
     }
 
@@ -12843,6 +13131,8 @@ impl AppState {
                             .continuation
                             .filter(|token| !token.trim().is_empty());
                         sync_home_rows_ui(ui, self);
+                        let genres = self.all_genres.clone();
+                        self.apply_genres(ui, &genres);
                     }
                     Err(e) => {
                         ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
@@ -12979,6 +13269,9 @@ impl AppState {
                 if let Ok(items) = result {
                     self.all_genres = items.clone();
                     self.apply_genres(ui, &items);
+                    if ui.get_dlg_visible() && ui.get_dlg_section() == "home-chips" {
+                        self.refresh_chip_dialog_options(ui);
+                    }
                 }
             }
             UiEvent::LoginCode { user_code, url } => {
@@ -14093,6 +14386,7 @@ impl AppState {
                     }
                 }
                 self.image_cache.insert(key.clone(), image.clone(), bytes);
+                self.publish_pinned(ui);
                 let limit_bytes = image_cache_byte_limit(self.settings.storage.max_song_cache_size_mb);
                 // LRU-trim instead of dropping all decoded artwork at the 400-entry mark.
                 self.evict_image_cache_lru(limit_bytes);
@@ -14708,17 +15002,7 @@ impl AppState {
                 self.apply_playback_processing();
             }
             HotkeyAction::Like => self.toggle_like_current(ui),
-            HotkeyAction::Search => {
-                self.forward_stack.clear();
-                self.current_page = "search".into();
-                ui.set_active_page("search".into());
-                self.refresh_search_history(ui);
-                if ui.get_search_text().is_empty() {
-                    ui.set_search_tab("all".into());
-                }
-                ui.set_search_field_active(true);
-                self.pending_search_focus = true;
-            }
+            HotkeyAction::Search => self.open_home_search(ui),
             HotkeyAction::Fullscreen => {
                 let fs = ui.window().is_fullscreen();
                 ui.window().set_fullscreen(!fs);
@@ -15137,8 +15421,12 @@ impl AppState {
             }
             DeepLinkRoute::Notification { .. } => {}
             DeepLinkRoute::Search { query } => {
-                ui.set_active_page("search".into());
+                ui.set_active_page("home".into());
+                ui.set_home_scroll_y(0.0);
+                ui.set_search_field_active(false);
+                ui.set_search_tab("all".into());
                 ui.set_search_text(query.clone().into());
+                self.current_page = "home".into();
                 self.run_search(ui, &query);
             }
             DeepLinkRoute::Album { id } => self.open_detail(ui, CardKind::Album, id),

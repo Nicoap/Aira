@@ -926,6 +926,20 @@ impl AppearanceSettings {
     }
 }
 
+/// A pinned album or playlist shown in the left navigation rail.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinnedLibraryItem {
+    /// "album" | "playlist" | "local".
+    pub kind: String,
+    /// YouTube Music browse id (or local playlist id for kind == "local").
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    /// Remote cover URL used to reload artwork on the next launch.
+    pub thumbnail: String,
+}
+
 /// Language, region, home layout and content filters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -940,8 +954,17 @@ pub struct ContentSettings {
     pub chart_key: String,
     /// old `home_limit` (default `5`).
     pub home_limit: u32,
-    /// old `home_genre_chip_titles` (old key stored `|`-joined titles; default empty = use default selection).
+    /// old `home_genre_chip_titles` (legacy `|`-joined titles; migrated into `home_chip_ids`
+    /// when the user has not saved the new chip picker yet).
     pub home_genre_chip_titles: Vec<String>,
+    /// Enabled Home chip ids: `"g:<genre id>"` for moods/genres and `"s:<browse_id>[:<params>]"`
+    /// for embedded Explore shortcuts. Empty means only the always-present "All" chip is shown.
+    pub home_chip_ids: Vec<String>,
+    /// True once the user saved the "Choose genres" dialog; makes an empty `home_chip_ids`
+    /// an explicit choice (only All) instead of a fresh/unconfigured profile.
+    pub home_chip_ids_configured: bool,
+    /// Albums/playlists pinned in the left navigation rail, in display order.
+    pub pinned_items: Vec<PinnedLibraryItem>,
     /// old `local_playlist_filter` (default `older_first`).
     pub local_playlist_filter: LocalPlaylistFilter,
     /// old `keep_youtube_playlist_offline` (default `false`).
@@ -969,6 +992,9 @@ impl Default for ContentSettings {
             chart_key: "ZZ".to_string(),
             home_limit: 5,
             home_genre_chip_titles: Vec::new(),
+            home_chip_ids: Vec::new(),
+            home_chip_ids_configured: false,
+            pinned_items: Vec::new(),
             local_playlist_filter: LocalPlaylistFilter::OlderFirst,
             keep_youtube_playlist_offline: false,
             combine_local_and_youtube_liked: true,

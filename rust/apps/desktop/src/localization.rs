@@ -183,14 +183,16 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "dialog_genre_chips_title",
-        "Choose genre chips",
+        "Choose genres",
         "Выберите жанры",
     ),
     (
         "dialog_genre_chips_message",
-        "Pick the moods and genres shown as chips on Home",
-        "Выберите настроения и жанры, отображаемые на главной",
+        "Pick the moods, genres and Explore shortcuts shown as chips on Home",
+        "Выберите настроения, жанры и разделы Explore, отображаемые на главной",
     ),
+    ("select_all", "Select all", "Выбрать все"),
+    ("clear_all", "Clear all", "Сбросить все"),
     (
         "select_download_folder",
         "Select download folder",

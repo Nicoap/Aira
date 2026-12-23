@@ -2277,3 +2277,12 @@ msgstr "Плеер и остров"
 
 msgid "Updates & About"
 msgstr "Обновления и о программе"
+
+msgid "Pinned"
+msgstr "Закреплённые"
+
+msgid "Pin to rail"
+msgstr "Закрепить на панели"
+
+msgid "Unpin from rail"
+msgstr "Открепить от панели"

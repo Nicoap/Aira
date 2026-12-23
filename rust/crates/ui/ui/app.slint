@@ -36,6 +36,15 @@ export struct GenreChip {
     name: string,
 }
 
+// Album / playlist pinned in the left rail; cover is hydrated by the host.
+export struct PinnedItem {
+    id: string,
+    kind: string,
+    title: string,
+    subtitle: string,
+    cover: image,
+}
+
 export struct LyricWordItem {
     start-ms: int,
     end-ms: int,
@@ -549,6 +558,19 @@ component Icon inherits Rectangle {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
         commands: "M 12 4.2 A 1.8 1.8 0 1 0 12 7.8 A 1.8 1.8 0 1 0 12 4.2 Z M 12 10.2 A 1.8 1.8 0 1 0 12 13.8 A 1.8 1.8 0 1 0 12 10.2 Z M 12 16.2 A 1.8 1.8 0 0 0 12 19.8 A 1.8 1.8 0 1 0 12 16.2 Z";
         fill: root.tint;
+    }
+    if root.name == "pin" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 3 L 15 3 L 15 5 L 14 5 L 14 10 L 17 13 L 17 15 L 13 15 L 13 21 L 11 21 L 11 15 L 7 15 L 7 13 L 10 10 L 10 5 L 9 5 Z";
+        fill: root.tint;
+    }
+    if root.name == "pin-o" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 3 L 15 3 L 15 5 L 14 5 L 14 10 L 17 13 L 17 15 L 13 15 L 13 21 L 11 21 L 11 15 L 7 15 L 7 13 L 10 10 L 10 5 L 9 5 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.6px;
+        stroke-line-join: round;
     }
     if root.name == "info" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
@@ -7661,6 +7683,14 @@ export component AppWindow inherits Window {
     in property <[GenreChip]> home-shortcuts;
     in-out property <string> home-chip-id: "";
     in-out property <string> home-shortcut-id: "";
+    // Preserved vertical scroll offsets (logical px) for in-place Home/Library feeds.
+    in-out property <length> home-scroll-y: 0px;
+    in-out property <length> library-scroll-y: 0px;
+    // Pinned albums/playlists shown in the left rail (hydrated by the host).
+    in-out property <[PinnedItem]> pinned-items: [];
+    in-out property <bool> detail-pinned: false;
+    // Label for the chips dialog Select all / Clear all toggle (localized by the host).
+    in-out property <string> dlg-chips-toggle-label: "Select all";
     in property <[CardItem]> local-playlists;
     in property <[CardItem]> local-mix-items;
     in property <[CardItem]> recently-added-items;
@@ -8094,6 +8124,11 @@ export component AppWindow inherits Window {
     callback close-account-dialog();
     callback dlg-check-toggle(string);
     callback home-chips-save();
+    callback home-chips-toggle-all();
+    callback search-closed();
+    callback pin-detail();
+    callback unpin-item(int);
+    callback open-pinned(int);
     callback retry-home();
     callback refresh-home();
     callback refresh-library();
@@ -8282,6 +8317,9 @@ export component AppWindow inherits Window {
     property <float> grid-cols-f: max(2, Math.floor((page-host.width - 32px) / 184px));
     property <bool> home-is-empty: !root.home-overlay-mode && !root.is-loading && root.quick-items.length == 0 && root.home-rows.length == 0;
     property <bool> detail-artist-clickable: (root.detail-kind == "album" || root.detail-kind == "playlist") && root.detail-subtitle != "" && root.detail-subtitle != "Artist" && root.detail-subtitle != "Playlist";
+    // Home doubles as the search surface (no separate Search page/rail item): focusing the
+    // compact Home search field or submitting a query replaces Home content in place.
+    property <bool> home-search-open: root.search-text != "" || root.search-field-active;
     property <bool> search-has-results:
         (root.search-tab == "tracks" || root.search-tab == "songs") ? root.search-items.length > 0
         : root.search-tab == "videos" ? root.search-videos.length > 0
@@ -8376,6 +8414,14 @@ export component AppWindow inherits Window {
         root.show-detail-menu = false;
     }
 
+    // Pull-to-refresh / refresh button always returns the Home feed to the top.
+    changed home-refreshing => {
+        if (root.home-refreshing) { root.home-scroll-y = 0px; }
+    }
+    changed library-refreshing => {
+        if (root.library-refreshing) { root.library-scroll-y = 0px; }
+    }
+
     // Zen fullscreen player: controls auto-hide after 3 s (old FullscreenPlayer 3000 ms),
     // double-tap indicators and idle timers.
     out property <bool> zen-controls-visible: true;
@@ -8427,7 +8473,7 @@ export component AppWindow inherits Window {
 
     Timer {
         interval: 3s;
-        running: root.active-page == "search" && root.search-text == "" && !root.show-onboarding && !root.show-login;
+        running: root.active-page == "home" && root.search-text == "" && !root.home-search-open && !root.show-onboarding && !root.show-login;
         triggered => {
             root.placeholder-idx = Math.mod(root.placeholder-idx + 1, 6);
         }
@@ -8594,7 +8640,6 @@ export component AppWindow inherits Window {
                     Rectangle { vertical-stretch: 1; }
 
                     RailButton { label: @tr("Home"); glyph: "home"; active: root.active-page == "home"; clicked => { root.nav-home(); } }
-                    RailButton { label: @tr("Search"); glyph: "search"; active: root.active-page == "search"; clicked => { root.nav-search(); } }
                     RailButton { label: @tr("Library"); glyph: "library"; active: root.active-page == "library"; clicked => { root.nav-library(); } }
 
                     Rectangle { height: 8px; }
@@ -8608,6 +8653,75 @@ export component AppWindow inherits Window {
 
                     RailButton { label: @tr("Settings"); glyph: "settings"; active: root.active-page == "settings"; clicked => { root.nav-settings(); } }
                     RailButton { label: @tr("Statistics"); glyph: "insights"; active: root.active-page == "statistics"; clicked => { root.nav-statistics(); } }
+
+                    // Pinned albums/playlists: compact, independently scrollable, hidden when empty.
+                    // Height is capped against the window height so main nav stays visible in short windows.
+                    if root.pinned-items.length > 0 && root.height > 470px : VerticalLayout {
+                        width: 100%;
+                        spacing: 2px;
+                        padding-top: 8px;
+                        HorizontalLayout {
+                            width: 100%; height: 1px;
+                            alignment: center; cross-axis-alignment: center;
+                            Rectangle { width: 48px; height: 1px; background: Theme.outline-variant; }
+                        }
+                        Text {
+                            width: 100%; height: 16px;
+                            text: @tr("Pinned");
+                            color: Theme.on-surface-variant;
+                            font-family: "Poppins";
+                            font-size: 9px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                        pinned-rail-scroll := ScrollView {
+                            width: 100%;
+                            height: min(root.pinned-items.length * 46px, max(0px, root.height - 84px - 420px));
+                            content-width: self.width;
+                            content-height: root.pinned-items.length * 46px;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                            for item[idx] in root.pinned-items : Rectangle {
+                                width: 100%; height: 46px;
+                                background: pin-ta.has-hover ? Theme.on-surface.with-alpha(0.08) : transparent;
+                                border-radius: 8px;
+                                Rectangle {
+                                    x: (parent.width - 30px) / 2; y: 2px;
+                                    width: 30px; height: 30px;
+                                    border-radius: item.kind == "album" ? 4px : 15px;
+                                    clip: true;
+                                    background: Theme.surface-variant;
+                                    Icon { name: item.kind == "album" ? "library" : "queue"; icon-size: 16px; tint: Theme.on-surface-variant; x: 7px; y: 7px; }
+                                    Image { source: item.cover; width: 100%; height: 100%; image-fit: ImageFit.cover; }
+                                }
+                                Text {
+                                    x: 4px; y: 32px;
+                                    width: parent.width - 8px; height: 12px;
+                                    text: item.title;
+                                    color: Theme.on-surface;
+                                    font-family: "Poppins";
+                                    font-size: 8px;
+                                    font-weight: 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                }
+                                pin-ta := TouchArea { clicked => { root.open-pinned(idx); } }
+                                if pin-ta.has-hover : Rectangle {
+                                    x: parent.width - 17px; y: 1px;
+                                    width: 16px; height: 16px;
+                                    border-radius: 8px;
+                                    background: Theme.surface-container-highest;
+                                    Icon { name: "close"; icon-size: 10px; tint: Theme.on-surface; x: 3px; y: 3px; }
+                                    pin-unpin-ta := TouchArea { clicked => { root.unpin-item(idx); } }
+                                }
+                            }
+                        }
+                    }
 
                 }
             }
@@ -8637,11 +8751,11 @@ export component AppWindow inherits Window {
                             // Uses the theme surface colour (same as the nav rail) instead of the
                             // page background so the app header follows Settings > Surface color.
                             Rectangle {
-                                x: 0; y: 0; width: 100%; height: 112px;
+                                x: 0; y: 0; width: 100%; height: 154px;
                                 background: transparent;
                                 HorizontalLayout {
                                     x: 0; y: 0;
-                                    width: 100%; height: 64px;
+                                    width: 100%; height: 60px;
                                     padding-left: 24px;
                                     padding-right: 14px;
                                     spacing: 2px;
@@ -8681,24 +8795,103 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                ChipStrip {
-                                    x: 0; y: 64px;
+                                // Always-visible compact search bar at the top of Home.
+                                Rectangle {
+                                    x: 15px; y: 58px;
+                                    width: parent.width - 30px; height: 40px;
+                                    border-radius: 20px;
+                                    background: Theme.surface-container-high;
+                                    border-width: 1px;
+                                    border-color: root.search-field-active ? Theme.primary : Theme.outline-variant;
+                                    animate border-color { duration: 140ms; }
+                                    Icon { x: 12px; y: 10px; name: "search"; icon-size: 19px; tint: Theme.on-surface-variant; }
+                                    SearchInput {
+                                        x: 40px; y: 5px;
+                                        width: parent.width - 84px; height: 30px;
+                                        focus-tick: root.search-focus-tick;
+                                        text <=> root.search-text;
+                                        color: Theme.on-surface;
+                                        font-family: "Poppins";
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                        accepted => {
+                                            root.search-field-active = false;
+                                            if (root.search-text != "") {
+                                                root.home-scroll-y = 0px;
+                                                root.search(root.search-text);
+                                            }
+                                        }
+                                        edited => {
+                                            root.search-text = self.text;
+                                            root.search-field-active = true;
+                                            root.search-query-edited(self.text);
+                                        }
+                                        changed has-focus => {
+                                            if (self.has-focus) { root.search-field-active = true; }
+                                        }
+                                    }
+                                    if root.search-text == "" && !root.search-field-active : Text {
+                                        x: 40px; y: 0; width: parent.width - 84px; height: 100%;
+                                        text: root.placeholder-idx == 0 ? @tr("Search for songs...") : root.placeholder-idx == 1 ? @tr("Search for artists...") : root.placeholder-idx == 2 ? @tr("Search for albums...") : root.placeholder-idx == 3 ? @tr("Search for playlists...") : root.placeholder-idx == 4 ? @tr("Search for videos...") : @tr("Search for podcasts...");
+                                        color: Theme.on-surface-variant;
+                                        font-family: "Poppins";
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        wrap: no-wrap;
+                                        animate opacity { duration: 220ms; }
+                                    }
+                                    if root.home-search-open : IconButton {
+                                        x: parent.width - 40px; y: 0px;
+                                        glyph: root.search-text != "" ? "close" : "chevron-left";
+                                        btn-size: 40px; glyph-size: 18px;
+                                        fg: Theme.on-surface-variant;
+                                        clicked => {
+                                            root.home-scroll-y = 0px;
+                                            root.search-text = "";
+                                            root.search-field-active = false;
+                                            root.search-query-edited("");
+                                            root.search-closed();
+                                        }
+                                    }
+                                }
+                                if !root.home-search-open : ChipStrip {
+                                    x: 0; y: 104px;
                                     width: parent.width - 44px; height: 46px;
                                     row-height: 46px; pad-left: 15px; pad-right: 15px; chip-gap: 4px;
                                     chips: root.home-chips;
                                     selected-id: root.home-chip-id;
                                     loading: root.is-loading;
                                     chip-clicked(id) => {
+                                        root.home-scroll-y = 0px;
                                         root.home-chip-id = id;
                                         root.home-shortcut-id = "";
                                         root.home-genre-selected(id);
                                     }
                                 }
-                                IconButton {
-                                    x: parent.width - 48px; y: 70px;
+                                if !root.home-search-open : IconButton {
+                                    x: parent.width - 48px; y: 110px;
                                     glyph: "edit"; btn-size: 32px; glyph-size: 17px;
                                     fg: Theme.on-surface-variant;
                                     clicked => { root.setting-changed("home", "edit-chips"); }
+                                }
+                                // Search result tabs replace the Home chip strip in place.
+                                if root.home-search-open && root.search-text != "" && !root.search-field-active : ChipStrip {
+                                    x: 0; y: 104px;
+                                    width: 100%; height: 46px;
+                                    row-height: 46px; pad-left: 12px; pad-right: 12px; chip-gap: 4px;
+                                    chips: [
+                                        { id: "all", name: @tr("All") },
+                                        { id: "tracks", name: @tr("Songs") },
+                                        { id: "videos", name: @tr("Videos") },
+                                        { id: "albums", name: @tr("Albums") },
+                                        { id: "artists", name: @tr("Artists") },
+                                        { id: "playlists", name: @tr("Playlists") }
+                                    ];
+                                    selected-id: root.search-tab == "all" ? "all" : (root.search-tab == "tracks" || root.search-tab == "songs") ? "tracks" : root.search-tab;
+                                    chip-clicked(id) => { root.home-scroll-y = 0px; root.set-search-tab(id); }
                                 }
                             }
 
@@ -8709,13 +8902,15 @@ export component AppWindow inherits Window {
                                 animate y { duration: 200ms; easing: ease-out; }
                                 animate opacity { duration: 160ms; easing: ease-out; }
                             }
-                            ScrollView {
-                                x: 0; y: 112px;
-                                width: 100%; height: parent.height - 112px;
+                            home-scroll := ScrollView {
+                                visible: !root.home-search-open;
+                                x: 0; y: 154px;
+                                width: 100%; height: parent.height - 154px;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: home-col.preferred-height;
+                                content-y <=> root.home-scroll-y;
                                 home-col := VerticalLayout {
                                     padding-left: 15px;
                                     padding-right: 15px;
@@ -8786,17 +8981,7 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                             }
-                                            if root.home-shortcuts.length > 0 : ChipStrip {
-                                                width: 100%; height: 42px;
-                                                row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 4px;
-                                                chips: root.home-shortcuts;
-                                                selected-id: root.home-shortcut-id;
-                                                chip-clicked(id) => {
-                                                    root.home-shortcut-id = id;
-                                                    root.explore-shortcut-selected(id);
-                                                }
-                                            }
-                                            if root.home-rows.length == 0 && root.home-shortcuts.length == 0 : Text {
+                                            if root.home-rows.length == 0 : Text {
                                                 text: @tr("Can't connect");
                                                 color: Theme.on-surface-variant;
                                                 font-family: "Poppins";
@@ -8867,30 +9052,6 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        // Explore category shortcuts (New releases, Charts, Moods & genres)
-                                        // embedded at the top of Home; selecting one filters Home in place.
-                                        if root.home-shortcuts.length > 0 : VerticalLayout {
-                                            spacing: 6px;
-                                            Text {
-                                                text: @tr("Explore");
-                                                color: Theme.on-background;
-                                                font-family: "Poppins";
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                horizontal-alignment: left;
-                                            }
-                                            ChipStrip {
-                                                width: 100%; height: 42px;
-                                                row-height: 42px; pad-left: 0px; pad-right: 0px; chip-gap: 4px;
-                                                chips: root.home-shortcuts;
-                                                selected-id: root.home-shortcut-id;
-                                                chip-clicked(id) => {
-                                                    root.home-shortcut-id = id;
-                                                    root.explore-shortcut-selected(id);
-                                                }
-                                            }
-                                        }
-
                                         // First home shelf (Quick picks / Listen again horizontal carousel).
                                         if root.quick-items.length > 0 : CardRow {
                                             heading: root.quick-title;
@@ -8938,6 +9099,7 @@ export component AppWindow inherits Window {
                                                 items: root.home-moods;
                                                 selected-id: root.home-chip-id;
                                                 chip-clicked(id) => {
+                                                    root.home-scroll-y = 0px;
                                                     root.home-chip-id = id;
                                                     root.home-shortcut-id = "";
                                                     root.home-genre-selected(id);
@@ -8961,6 +9123,7 @@ export component AppWindow inherits Window {
                                                 items: root.home-genres;
                                                 selected-id: root.home-chip-id;
                                                 chip-clicked(id) => {
+                                                    root.home-scroll-y = 0px;
                                                     root.home-chip-id = id;
                                                     root.home-shortcut-id = "";
                                                     root.home-genre-selected(id);
@@ -8983,115 +9146,11 @@ export component AppWindow inherits Window {
 
                                 }
                             }
-                        }
-
-                        // ===================================================
-                        // SEARCH
-                        // ===================================================
-                        if root.active-page == "search" : Rectangle {
-                            opacity: root.page-enter;
-                            x: 0; y: 0; width: 100%; height: 100%;
-                            background: Theme.bg-active ? #00000000 : Theme.background;
-
-                            VerticalLayout {
-                                x: 0; y: 0; width: 100%; height: 100%;
-                                spacing: 0px;
-
-                                // Search bar (top header uses the theme surface colour)
-                                Rectangle {
-                                    width: 100%;
-                                    height: 66px;
-                                    background: transparent;
-                                    HorizontalLayout {
-                                        width: 100%;
-                                        height: 100%;
-                                        padding-left: 16px;
-                                        padding-right: 16px;
-                                        padding-top: 10px;
-                                        padding-bottom: 6px;
-                                        alignment: stretch;
-                                    Rectangle {
-                                        horizontal-stretch: 1;
-                                        height: 48px;
-                                        border-radius: 8px;
-                                        background: Theme.surface-container-high;
-                                        border-width: 1px;
-                                        border-color: root.search-field-active ? Theme.primary : Theme.outline-variant;
-                                        animate border-color { duration: 140ms; }
-
-                                        Icon {
-                                            x: 16px; y: 14px;
-                                            name: "search"; icon-size: 20px; tint: Theme.on-surface-variant;
-                                        }
-                                        SearchInput {
-                                            x: 48px; y: 6px;
-                                            width: parent.width - 96px;
-                                            height: 36px;
-                                            focus-tick: root.search-focus-tick;
-                                            text <=> root.search-text;
-                                            color: Theme.on-surface;
-                                            font-family: "Poppins";
-                                            font-size: 14px;
-                                            font-weight: 500;
-                                            vertical-alignment: center;
-                                            accepted => {
-                                                root.search-field-active = false;
-                                                if (root.search-text != "") { root.search(root.search-text); }
-                                            }
-                                            edited => {
-                                                root.search-text = self.text;
-                                                root.search-field-active = true;
-                                                root.search-query-edited(self.text);
-                                            }
-                                            changed has-focus => {
-                                                if (self.has-focus) { root.search-field-active = true; }
-                                            }
-                                        }
-                                        if root.search-text == "" : Text {
-                                            x: 48px; y: 0;
-                                            width: parent.width - 70px;
-                                            height: 100%;
-                                            text: root.placeholder-idx == 0 ? @tr("Search for songs...") : root.placeholder-idx == 1 ? @tr("Search for artists...") : root.placeholder-idx == 2 ? @tr("Search for albums...") : root.placeholder-idx == 3 ? @tr("Search for playlists...") : root.placeholder-idx == 4 ? @tr("Search for videos...") : @tr("Search for podcasts...");
-                                            color: Theme.on-surface-variant;
-                                            font-family: "Poppins";
-                                            font-size: 14px;
-                                            font-weight: 500;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                            wrap: no-wrap;
-                                            animate opacity { duration: 220ms; }
-                                        }
-                                        if root.search-text != "" : IconButton {
-                                            x: parent.width - 44px; y: 4px;
-                                            glyph: "close"; btn-size: 40px; glyph-size: 18px;
-                                            fg: Theme.on-surface-variant;
-                                            clicked => {
-                                                root.search-text = "";
-                                                root.search-field-active = true;
-                                                root.search-query-edited("");
-                                            }
-                                        }
-                                    }
-                                    }
-                                }
-
-                                // Filter chips appear once a search was submitted (old results screen)
-                                if root.search-text != "" && !root.search-field-active : ChipStrip {
-                                    width: 100%; height: 42px;
-                                    row-height: 42px; pad-left: 12px; pad-right: 12px; chip-gap: 4px;
-                                    chips: [
-                                        { id: "all", name: @tr("All") },
-                                        { id: "tracks", name: @tr("Songs") },
-                                        { id: "videos", name: @tr("Videos") },
-                                        { id: "albums", name: @tr("Albums") },
-                                        { id: "artists", name: @tr("Artists") },
-                                        { id: "playlists", name: @tr("Playlists") }
-                                    ];
-                                    selected-id: root.search-tab == "all" ? "all" : (root.search-tab == "tracks" || root.search-tab == "songs") ? "tracks" : root.search-tab;
-                                    chip-clicked(id) => { root.set-search-tab(id); }
-                                }
-
-                                // Results / suggestions / history / empty / loading
+                            // ---- In-place search surface (replaces Home feed while searching) ----
+                            if root.home-search-open : Rectangle {
+                                x: 0; y: 154px;
+                                width: 100%; height: parent.height - 154px;
+                                background: transparent;
                                 Rectangle {
                                     width: 100%;
                                     vertical-stretch: 1;
@@ -9492,7 +9551,7 @@ export component AppWindow inherits Window {
                                         { id: "downloaded", name: @tr("Downloaded") }
                                     ];
                                     selected-id: root.library-tab == "your" || root.library-tab == "liked" || root.library-tab == "disliked" || root.library-tab == "recent" || root.library-tab == "most" || root.library-tab == "followed" ? "your" : root.library-tab;
-                                    chip-clicked(id) => { root.library-tab = id; }
+                                    chip-clicked(id) => { root.library-scroll-y = 0px; root.library-tab = id; }
                                 }
                             }
 
@@ -9510,6 +9569,7 @@ export component AppWindow inherits Window {
                                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                                 content-width: self.width;
                                 content-height: library-col.preferred-height;
+                                content-y <=> root.library-scroll-y;
                                 library-col := VerticalLayout {
                                     padding-left: 16px;
                                     padding-right: 16px;
@@ -10392,6 +10452,13 @@ export component AppWindow inherits Window {
                                             fg: root.detail-liked ? Theme.primary : Theme.on-background;
                                             clicked => { root.detail-toggle-like(); }
                                         }
+                                        // Pin/unpin album or playlist in the left navigation rail.
+                                        if root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local" : IconButton {
+                                            glyph: root.detail-pinned ? "pin" : "pin-o";
+                                            btn-size: 40px; glyph-size: 21px;
+                                            fg: root.detail-pinned ? Theme.primary : Theme.on-background;
+                                            clicked => { root.pin-detail(); }
+                                        }
                                         if root.detail-kind == "local" : IconButton {
                                             glyph: "plus"; btn-size: 40px; glyph-size: 22px;
                                             fg: Theme.on-background;
@@ -10414,7 +10481,7 @@ export component AppWindow inherits Window {
                                             slot: 6;
                                             clicked => { root.detail-toggle-shuffle(); }
                                         }
-                                        if root.detail-kind == "local" : IconButton {
+                                        if root.detail-kind == "local" || root.detail-kind == "album" || root.detail-kind == "playlist" : IconButton {
                                             glyph: "more-vert"; btn-size: 40px; glyph-size: 22px;
                                             fg: root.show-detail-menu ? Theme.primary : Theme.on-background;
                                             clicked => { root.show-detail-menu = !root.show-detail-menu; }
@@ -13494,12 +13561,17 @@ fullscreen => { root.enter-fullscreen(); }
                             background: Theme.outline-variant;
                         }
                     }
-                    SheetActionButton {
+                    if root.detail-kind == "album" || root.detail-kind == "playlist" || root.detail-kind == "local" : SheetActionButton {
+                        label: root.detail-pinned ? @tr("Unpin from rail") : @tr("Pin to rail");
+                        glyph: root.detail-pinned ? "pin" : "pin-o";
+                        clicked => { root.show-detail-menu = false; root.pin-detail(); }
+                    }
+                    if root.detail-kind == "local" : SheetActionButton {
                         label: @tr("Rename playlist");
                         glyph: "edit";
                         clicked => { root.show-detail-menu = false; root.setting-changed("local", "rename"); }
                     }
-                    SheetActionButton {
+                    if root.detail-kind == "local" : SheetActionButton {
                         label: @tr("Delete playlist");
                         glyph: "trash";
                         clicked => { root.show-detail-menu = false; root.setting-changed("local", "delete"); }
@@ -14940,6 +15012,12 @@ fullscreen => { root.enter-fullscreen(); }
                     content-height: dlg-chips-col.preferred-height;
                     dlg-chips-col := VerticalLayout {
                         spacing: 2px;
+                        TextButton {
+                            label: root.dlg-chips-toggle-label;
+                            small: true;
+                            base-width: 140px;
+                            clicked => { root.home-chips-toggle-all(); }
+                        }
                         for opt in root.dlg-check-options : DialogCheckBox {
                             label: opt.label;
                             checked: opt.checked;
