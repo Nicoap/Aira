@@ -9308,7 +9308,7 @@ export component AppWindow inherits Window {
                         }
                         pinned-rail-scroll := ScrollView {
                             width: 100%;
-                            height: min(root.pinned-items.length * 64px, max(0px, root.height - 332px));
+                            height: min(root.pinned-items.length * 64px, max(0px, root.height - ((root.now-title != "" && root.now-track-id != "" && !root.app-fullscreen) ? 84px : 0px) - 320px));
                             content-width: self.width;
                             content-height: root.pinned-items.length * 64px;
                             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
