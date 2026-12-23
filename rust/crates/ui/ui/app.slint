@@ -2606,7 +2606,9 @@ component QueueRow inherits Rectangle {
     callback drag-move(length, length);
     callback drag-end();
     callback drag-cancel();
+    callback row-created();
 
+    init => { root.row-created(); }
     property <bool> pulse: false;
     property <bool> drag-moved: false;
     // 500 ms press-and-hold opens the context menu; scrolling/dragging (>= 5 px) or leaving
@@ -2633,6 +2635,8 @@ component QueueRow inherits Rectangle {
     }
 
     height: 60px;
+    accessible-role: list-item;
+    accessible-label: root.item.title;
     border-radius: root.dragging ? 10px : 0px;
     border-width: root.dragging ? 1px : 0px;
     border-color: Theme.primary.with-alpha(0.45);
@@ -2824,6 +2828,47 @@ component QueueRow inherits Rectangle {
             }
             more-ta := TouchArea { enabled: root.interactive; clicked => { root.more(); } }
         }
+    }
+}
+
+// Lightweight conditional holder for the virtualized queue: the repeater instantiates one
+// tiny slot per entry, but the full QueueRow (cover image, marquee timers, drag/long-press
+// listeners) only exists while `shown` is true for the viewport+overscan window.
+component QueueRowSlot inherits Rectangle {
+    in property <[CardItem]> items;
+    in property <int> index: 0;
+    in property <string> current-id: "";
+    in property <bool> shown: false;
+    in property <bool> interactive: true;
+    callback clicked();
+    callback like();
+    callback more();
+    callback context-menu();
+    callback artist-clicked();
+    callback drag-start();
+    callback drag-move(length, length);
+    callback drag-end();
+    callback drag-cancel();
+    callback row-created();
+
+    visible: root.shown;
+    if root.shown : QueueRow {
+        x: 0; y: 0; width: 100%; height: 100%;
+        item: root.items[root.index];
+        current: root.items[root.index].id == root.current-id;
+        liked: root.items[root.index].liked;
+        disliked: root.items[root.index].disliked;
+        interactive: root.interactive;
+        clicked => { root.clicked(); }
+        like => { root.like(); }
+        more => { root.more(); }
+        context-menu => { root.context-menu(); }
+        artist-clicked => { root.artist-clicked(); }
+        drag-start => { root.drag-start(); }
+        drag-move(dy, my) => { root.drag-move(dy, my); }
+        drag-end => { root.drag-end(); }
+        drag-cancel => { root.drag-cancel(); }
+        row-created => { root.row-created(); }
     }
 }
 
@@ -3896,6 +3941,8 @@ component SidePane inherits Rectangle {
     callback lyrics-seek(int);
     callback fullscreen-lyrics();
     callback collapse();
+    callback queue-visible-range(int, int);
+    callback queue-row-created();
 
     // Pointer drag-to-reorder state for the queue (compact + maximized share this component).
     property <int> queue-drag-index: -1;
@@ -3903,10 +3950,41 @@ component SidePane inherits Rectangle {
     property <length> queue-drag-dy: 0px;
     property <length> queue-drag-pointer-y: 0px;
     property <length> queue-row-h: 60px;
+    // Virtual window: only rows intersecting the scroll viewport plus this overscan are
+    // instantiated (QueueRow carries cover, marquee timers and drag/long-press listeners).
+    property <length> queue-overscan: 240px;
     // Mirrored from the queue ScrollView (which lives inside the Queue tab conditional) so
     // drag callbacks at component scope can track pointer position and scroll extents.
     property <length> queue-scroll-y: 0px;
     property <length> queue-viewport-h: 0px;
+    // Half-open [start, end) range of queue entries to render. Bound to the live scroll
+    // position so a 600+ track queue builds only ~viewport_rows + overscan rows instead of
+    // every row; the large content-height spacer still gives native scrollbar/wheel range.
+    property <int> queue-range-start: clamp(
+        floor((-root.queue-scroll-y - root.queue-overscan) / root.queue-row-h),
+        0,
+        max(0, root.queue-items.length - 1)
+    );
+    property <int> queue-range-end: clamp(
+        ceil((root.queue-viewport-h - root.queue-scroll-y + root.queue-overscan) / root.queue-row-h),
+        0,
+        root.queue-items.length
+    );
+    init => {
+        if (root.active && root.tab == "queue" && root.queue-items.length > 0) {
+            root.queue-visible-range(root.queue-range-start, root.queue-range-end);
+        }
+    }
+    changed queue-range-start => {
+        if (root.active && root.tab == "queue" && root.queue-items.length > 0) {
+            root.queue-visible-range(root.queue-range-start, root.queue-range-end);
+        }
+    }
+    changed queue-range-end => {
+        if (root.active && root.tab == "queue" && root.queue-items.length > 0) {
+            root.queue-visible-range(root.queue-range-start, root.queue-range-end);
+        }
+    }
     // Pointer moves are coalesced to one ghost update per 16 ms frame; the pending slot is
     // still recomputed from the latest pointer so the drop target never lags behind.
     property <bool> queue-drag-pending: false;
@@ -4008,13 +4086,23 @@ component SidePane inherits Rectangle {
         }
     }
     changed active => {
-        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
-            root.queue-scroll-to-current();
+        if (root.active && root.queue-drag-index < 0) {
+            if (root.tab == "queue" && root.queue-items.length > 0) {
+                root.queue-visible-range(root.queue-range-start, root.queue-range-end);
+            }
+            if (root.tab == "queue") { root.queue-scroll-to-current(); }
         }
     }
     changed tab => {
-        if (root.active && root.tab == "queue" && root.queue-drag-index < 0) {
-            root.queue-scroll-to-current();
+        if (root.active) {
+            if (root.tab == "queue" && root.queue-items.length > 0) {
+                root.queue-visible-range(root.queue-range-start, root.queue-range-end);
+            } else if (root.tab != "queue") {
+                root.queue-visible-range(-1, -1);
+            }
+            if (root.tab == "queue" && root.queue-drag-index < 0) {
+                root.queue-scroll-to-current();
+            }
         }
     }
 
@@ -4290,7 +4378,10 @@ component SidePane inherits Rectangle {
                             border-color: Theme.primary.with-alpha(0.35);
                         }
 
-                        for item[idx] in root.queue-items : QueueRow {
+                        // Virtualized: full QueueRow components exist only for the viewport window
+                        // (+ overscan), or for the hidden drag source row while a drag is in
+                        // flight. QueueRowSlot wrappers for the rest stay empty and hidden.
+                        for item[idx] in root.queue-items : QueueRowSlot {
                             x: 0;
                             // The source row stays at its original y (invisible) so the grabbed
                             // TouchArea keeps receiving pointer moves with a stable delta.
@@ -4304,10 +4395,12 @@ component SidePane inherits Rectangle {
                                 duration: root.queue-drag-index >= 0 && idx != root.queue-drag-index ? 140ms : 0ms;
                                 easing: ease-out;
                             }
-                            item: item;
-                            current: item.id == root.current-id;
-                            liked: item.liked;
-                            disliked: item.disliked;
+                            items: root.queue-items;
+                            index: idx;
+                            current-id: root.current-id;
+                            shown: (idx >= root.queue-range-start && idx < root.queue-range-end)
+                                || idx == root.queue-drag-index;
+                            row-created => { root.queue-row-created(); }
                             drag-start => { root.queue-drag-begin(idx); }
                             drag-move(dy, my) => { root.queue-drag-update(idx, dy, my); }
                             drag-end => { root.queue-drag-finish(idx); }
@@ -5030,6 +5123,8 @@ component NowPlayingPanel inherits Rectangle {
     callback fullscreen-lyrics();
     callback lyrics-seek(int);
     callback open-queue-tab();
+    callback queue-visible-range(int, int);
+    callback queue-row-created();
     callback play-queue(int);
     callback add-to-playlist();
     callback start-radio();
@@ -5393,6 +5488,8 @@ component NowPlayingPanel inherits Rectangle {
                             if (t == "lyrics") { root.open-lyrics(); } else { root.open-queue-tab(); }
                         }
                     }
+                    queue-visible-range(a, b) => { root.queue-visible-range(a, b); }
+                    queue-row-created => { root.queue-row-created(); }
                     play-queue(idx) => { root.play-queue(idx); }
                 }
             }
@@ -5741,6 +5838,8 @@ component NowPlayingPanel inherits Rectangle {
                             if (t == "lyrics") { root.open-lyrics(); } else { root.open-queue-tab(); }
                         }
                     }
+                    queue-visible-range(a, b) => { root.queue-visible-range(a, b); }
+                    queue-row-created => { root.queue-row-created(); }
                     play-queue(idx) => { root.play-queue(idx); }
                 }
             }
@@ -7956,6 +8055,10 @@ export component AppWindow inherits Window {
     callback open-lyrics();
     callback lyrics-seek(int);
     callback open-queue-tab();
+    // Queue virtualization diagnostics: visible range incl. overscan (start, end exclusive)
+    // drives host-side cover loading; row-created is a headless-test instantiation counter.
+    callback queue-visible-range(int, int);
+    callback queue-row-created();
     callback start-radio();
     callback toggle-shuffle();
     callback cycle-repeat();
@@ -12376,6 +12479,8 @@ export component AppWindow inherits Window {
                             open-lyrics => { root.open-lyrics(); }
             fullscreen-lyrics => { root.open-fullscreen-lyrics(); }
                             open-queue-tab => { root.open-queue-tab(); }
+                            queue-visible-range(a, b) => { root.queue-visible-range(a, b); }
+                            queue-row-created => { root.queue-row-created(); }
                             play-queue(idx) => { root.play-queue(idx); }
                             add-to-playlist => { root.open-playlist-picker(); }
                             start-radio => { root.start-radio(); }
@@ -12592,6 +12697,8 @@ fullscreen => { root.enter-fullscreen(); }
             open-lyrics => { root.open-lyrics(); }
             fullscreen-lyrics => { root.open-fullscreen-lyrics(); }
             open-queue-tab => { root.open-queue-tab(); }
+            queue-visible-range(a, b) => { root.queue-visible-range(a, b); }
+            queue-row-created => { root.queue-row-created(); }
             play-queue(idx) => { root.play-queue(idx); }
             add-to-playlist => { root.open-playlist-picker(); }
             start-radio => { root.start-radio(); }

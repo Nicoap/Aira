@@ -11,7 +11,7 @@ mod platform_win;
 mod remix;
 mod video_surface;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -94,6 +94,21 @@ const MAX_HOME_ROWS: usize = 30;
 const IMAGE_EVENTS_PER_TICK: usize = 16;
 /// Maximum UI-thread time spent applying artwork events per 100 ms tick.
 const IMAGE_EVENT_BUDGET_MS: u64 = 6;
+/// Priority given to visible queue-row covers in the image worker queue: below the
+/// now-playing/detail cover (0), alongside backdrop/avatar art (1) and ahead of general
+/// card shelves (2).
+const QUEUE_VISIBLE_COVER_PRIORITY: u8 = 1;
+
+/// How `build_cards` should populate covers while rebuilding a card list model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoverFetch {
+    /// No artwork at all (hidden list).
+    None,
+    /// Keep only already-decoded cache hits, never enqueue network work.
+    CacheOnly,
+    /// Resolve cache hits and enqueue missing covers for download.
+    Request,
+}
 
 fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
@@ -1084,6 +1099,9 @@ fn main() -> anyhow::Result<()> {
     // RefCell so layout-triggered metric callbacks can never collide with a state borrow.
     let wave_metrics: Rc<RefCell<HashMap<String, BarMetrics>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    // Visible queue row window reported by Slint (start, end exclusive; (-1,-1) when hidden).
+    // Kept outside AppState's RefCell because it is written from a layout-time UI callback.
+    let queue_range_signal: Rc<Cell<(i32, i32)>> = Rc::new(Cell::new((-1, -1)));
     let (studio_pick_tx, studio_pick_rx) = std::sync::mpsc::channel::<(String, String)>();
     let state = Rc::new(RefCell::new(AppState {
         studio_pick_tx,
@@ -1163,6 +1181,9 @@ fn main() -> anyhow::Result<()> {
         last_ui_page: String::new(),
         last_ui_library_tab: "your".into(),
         last_ui_now_visible: false,
+        queue_range_signal,
+        queue_visible_range: None,
+        queue_covers_dirty: false,
         lyrics_cache_bytes,
         cache_ui_dirty: false,
         recorded_queue_albums: HashSet::new(),
@@ -2833,6 +2854,14 @@ fn install_callbacks(
     let weak = ui.as_weak();
     state.borrow_mut().wave_ui = Some(weak.clone());
 
+    // ---- Queue virtualization: Slint reports the rendered row window; host loads covers
+    // for that window only instead of enqueueing all 600+ queue entries at once. ----
+    {
+        let signal = state.borrow().queue_range_signal.clone();
+        ui.on_queue_visible_range(move |start, end| {
+            signal.set((start, end));
+        });
+    }
     // ---- Material You wave progress bars: shared scrub callbacks, geometry + 60 Hz tick ----
     {
         // Layout-reported bar sizes (logical px); stored outside AppState to stay re-entrancy
@@ -6742,40 +6771,60 @@ impl CardList {
         released
     }
 
-    /// Re-request artwork for a list that became visible again. Cached covers are applied
-    /// immediately; missing ones are queued once and filled by `apply_image` on delivery.
+    /// Re-request artwork for every entry of a list that became visible again.
     fn hydrate_covers(
         &mut self,
         cache: &mut ImageCache,
         requested: &mut HashSet<String>,
         queue: &Arc<ImageQueue>,
     ) -> bool {
+        let end = self.entries.len();
+        self.hydrate_covers_range(cache, requested, queue, 0, end, 2)
+    }
+
+    /// Hydrate only the `[start, end)` window of rows. Used by the virtualized queue so
+    /// opening a 600+ track queue requests/decodes artwork for the viewport (+ overscan)
+    /// instead of enqueueing hundreds of covers behind each other. `priority` is forwarded
+    /// to the image worker queue (visible queue rows use 1 so they jump ahead of card art).
+    fn hydrate_covers_range(
+        &mut self,
+        cache: &mut ImageCache,
+        requested: &mut HashSet<String>,
+        queue: &Arc<ImageQueue>,
+        start: usize,
+        end: usize,
+        priority: u8,
+    ) -> bool {
         if self.cover_size == 0 || self.entries.is_empty() {
             return false;
         }
+        let end = end.min(self.entries.len());
+        if start >= end {
+            return false;
+        }
         let mut changed = false;
-        let mut keys_added = false;
-        for i in 0..self.entries.len() {
+        for i in start..end {
             if self.keys.get(i).and_then(|k| k.as_ref()).is_some() {
                 continue;
             }
             let Some(thumb) = self.entries[i].thumbnail.as_deref() else {
                 continue;
             };
-            let (image, key) = AppState::cover_for(
+            let (image, key) = AppState::cover_for_priority(
                 cache,
                 requested,
                 queue,
                 Some(thumb),
                 self.cover_size,
                 false,
+                priority,
             );
             if let Some(key) = key {
                 if self.keys.len() <= i {
                     self.keys.resize(i + 1, None);
                 }
-                self.keys[i] = Some(key);
-                keys_added = true;
+                self.keys[i] = Some(key.clone());
+                self.key_index.entry(key).or_default().push(i);
             }
             if image.size().width > 0 {
                 if self.covers.len() <= i {
@@ -6786,14 +6835,6 @@ impl CardList {
                     item.cover = image;
                     self.model.set_row_data(i, item);
                     changed = true;
-                }
-            }
-        }
-        if keys_added {
-            self.key_index.clear();
-            for (i, key) in self.keys.iter().enumerate() {
-                if let Some(key) = key {
-                    self.key_index.entry(key.clone()).or_default().push(i);
                 }
             }
         }
@@ -7216,6 +7257,10 @@ struct AppState {
     last_ui_page: String,
     last_ui_library_tab: String,
     last_ui_now_visible: bool,
+    /// Queue tab visible row window signalled by Slint + last applied hydration range.
+    queue_range_signal: Rc<Cell<(i32, i32)>>,
+    queue_visible_range: Option<(usize, usize)>,
+    queue_covers_dirty: bool,
     lyrics_cache_bytes: u64,
     cache_ui_dirty: bool,
     recorded_queue_albums: HashSet<String>,
@@ -11403,27 +11448,53 @@ impl AppState {
         String::new()
     }
 
+    /// Look up a cover already present in the decoded cache without enqueueing a fetch.
+    /// The virtualized queue uses this when rebuilding its model so cached artwork appears
+    /// immediately and missing rows are left to the viewport-range hydration pass.
+    fn cover_cached_only(
+        cache: &mut ImageCache,
+        url: Option<&str>,
+        size: u32,
+        blur: bool,
+    ) -> (Image, Option<String>) {
+        let normalized = url.map(str::trim).filter(|s| !s.is_empty());
+        let Some(normalized) = normalized else {
+            return (Image::default(), None);
+        };
+        let key = format!("{size}:{blur}:{normalized}");
+        if let Some(img) = cache.get(&key) {
+            (img.clone(), Some(key))
+        } else {
+            (Image::default(), None)
+        }
+    }
+
     fn build_cards(
         &mut self,
         cards: &[Card],
         size: u32,
         ratings: &HashMap<String, LikeStatus>,
-        fetch_covers: bool,
+        cover_mode: CoverFetch,
     ) -> (Vec<CardItem>, Vec<Option<String>>) {
         let mut items = Vec::with_capacity(cards.len());
         let mut keys = Vec::with_capacity(cards.len());
         for card in cards {
-            let (cover, key) = if fetch_covers {
-                Self::cover_for(
+            let (cover, key) = match cover_mode {
+                CoverFetch::Request => Self::cover_for(
                     &mut self.image_cache,
                     &mut self.requested_images,
                     &self.image_tx,
                     card.thumbnail.as_deref(),
                     size,
                     false,
-                )
-            } else {
-                (Image::default(), None)
+                ),
+                CoverFetch::CacheOnly => Self::cover_cached_only(
+                    &mut self.image_cache,
+                    card.thumbnail.as_deref(),
+                    size,
+                    false,
+                ),
+                CoverFetch::None => (Image::default(), None),
             };
             keys.push(key);
             let (liked, disliked) = if card.kind == CardKind::Track {
@@ -11466,7 +11537,21 @@ impl AppState {
             &self.last_ui_library_tab,
             self.last_ui_now_visible,
         );
-        let (items, keys) = self.build_cards(cards, size, ratings, fetch_covers);
+        // Queue rows are virtualized: building the full list must never enqueue artwork for
+        // all 600+ entries. Apply cached covers synchronously (no placeholder flash) and let
+        // the visible range hydration pass request only viewport+overscan artwork.
+        let cover_mode = if matches!(which, ListRef::Queue) {
+            if fetch_covers {
+                CoverFetch::CacheOnly
+            } else {
+                CoverFetch::None
+            }
+        } else if fetch_covers {
+            CoverFetch::Request
+        } else {
+            CoverFetch::None
+        };
+        let (items, keys) = self.build_cards(cards, size, ratings, cover_mode);
         let target = match which {
             ListRef::Quick => &mut self.quick,
             ListRef::Row(i) if i < MAX_HOME_ROWS => &mut self.rows[i],
@@ -12199,6 +12284,9 @@ impl AppState {
     fn refresh_queue(&mut self, ui: &AppWindow) {
         let queue = self.queue.clone();
         self.set_track_list(ListRef::Queue, &queue, ROW_COVER_SIZE);
+        // The rebuilt model starts with cache-only covers; hydrate the current viewport
+        // window on the next tick so visible artwork appears without loading the whole queue.
+        self.queue_covers_dirty = true;
         self.sync_queue_position_ui(ui);
     }
 
@@ -14029,7 +14117,12 @@ impl AppState {
                 self.recent.apply_image(&key, &image);
                 self.followed_artists.apply_image(&key, &image);
                 self.downloaded_tracks.apply_image(&key, &image);
-                self.queue_list.apply_image(&key, &image);
+                let queue_image_applied = self.queue_list.apply_image(&key, &image);
+                if !queue_image_applied && self.queue_visible_range.is_some() {
+                    // A cover for a visible queue row arrived after the queue model was
+                    // rebuilt (its keys were dropped): let the next range sync bind it.
+                    self.queue_covers_dirty = true;
+                }
                 self.local_playlists.apply_image(&key, &image);
                 self.detail_tracks.apply_image(&key, &image);
                 for cards in &mut self.detail_cards {
@@ -14132,6 +14225,57 @@ impl AppState {
     }
 
     /// Keep decoded artwork only for the currently visible page/library tab/Now Playing overlay.
+    /// Clamp the UI-reported visible queue window to the current queue length. Returns
+    /// `None` while the queue tab is hidden or before Slint has reported a valid window.
+    fn queue_cover_range(
+        active: bool,
+        signal: (i32, i32),
+        queue_len: usize,
+    ) -> Option<(usize, usize)> {
+        if !active || queue_len == 0 {
+            return None;
+        }
+        let (start, end) = signal;
+        if start < 0 || end <= start {
+            return None;
+        }
+        let start = (start as usize).min(queue_len);
+        let end = (end as usize).min(queue_len);
+        (start < end).then_some((start, end))
+    }
+
+    /// Hydrate covers only for the currently rendered queue window (viewport + overscan).
+    fn tick_queue_cover_window(&mut self, ui: &AppWindow) {
+        let active = ui.get_now_visible()
+            && !ui.get_app_fullscreen()
+            && !ui.get_np_description_tab()
+            && ui.get_np_tab().as_str() != "lyrics"
+            && (!ui.get_now_maximized() || !ui.get_np_side_collapsed());
+        let range = Self::queue_cover_range(
+            active,
+            self.queue_range_signal.get(),
+            self.queue_list.entries.len(),
+        );
+        if range != self.queue_visible_range {
+            self.queue_visible_range = range;
+            self.queue_covers_dirty = true;
+        }
+        if !self.queue_covers_dirty {
+            return;
+        }
+        self.queue_covers_dirty = false;
+        if let Some((start, end)) = self.queue_visible_range {
+            self.queue_list.hydrate_covers_range(
+                &mut self.image_cache,
+                &mut self.requested_images,
+                &self.image_tx,
+                start,
+                end,
+                QUEUE_VISIBLE_COVER_PRIORITY,
+            );
+        }
+    }
+
     fn sync_active_page_covers(&mut self) {
         let page = self.last_ui_page.clone();
         let tab = self.last_ui_library_tab.clone();
@@ -14170,7 +14314,18 @@ impl AppState {
         sync_one!(ListRef::SavedPlaylists, self.saved_playlists);
         sync_one!(ListRef::SavedTracks, self.saved_tracks);
         sync_one!(ListRef::DownloadedTracks, self.downloaded_tracks);
-        sync_one!(ListRef::Queue, self.queue_list);
+        // Queue rows are virtualized: never hydrate all 600+ rows from the generic pass.
+        // Hidden Now Playing drops decoded queue artwork; becoming visible arms the
+        // viewport-range hydration in tick_queue_cover_window().
+        if !now_visible {
+            for key in self.queue_list.release_covers() {
+                requested.remove(&key);
+            }
+            self.queue_visible_range = None;
+            self.queue_covers_dirty = false;
+        } else {
+            self.queue_covers_dirty = true;
+        }
         sync_one!(ListRef::LocalPlaylists, self.local_playlists);
         sync_one!(ListRef::LocalMix, self.local_mix);
         sync_one!(ListRef::RecentlyAdded, self.recently_added);
@@ -14199,6 +14354,7 @@ impl AppState {
             self.last_ui_now_visible = now_visible;
             self.sync_active_page_covers();
         }
+        self.tick_queue_cover_window(ui);
         // Debounced persistence for Settings panel-opacity + island sensitivity slider drags.
         if let Some(at) = self.panel_opacity_save_at {
             if Instant::now() >= at {
