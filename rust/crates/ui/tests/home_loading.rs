@@ -342,22 +342,35 @@ fn home_loading_shimmer_loader_and_idle_states() {
     ui.set_home_refreshing(true);
     tick(&ui, 220);
     let (w, h, refresh_px) = snapshot(&ui);
+    dump(&refresh_px, w, h, "home_refresh_indicator.png");
     let footer_px = count_primary(&refresh_px, w, lx0, ly0, lx1, ly1);
     assert!(
         footer_px < 8,
         "pull-to-refresh must not duplicate the footer loader (primary px={footer_px})"
     );
-    let top_indicator_px = count_primary(&refresh_px, w, 640, 4, 720, 68);
+    // Home's RefreshIndicator settles at y=62 with a 42 px container; its 24 px
+    // spinner starts at y=71. The former y=4..68 region missed the spinner.
+    let (rx0, rx1, ry0, ry1) = (loader_box - 21, loader_box + 21, 62, 104);
+    let top_indicator_px = count_primary(&refresh_px, w, rx0, ry0, rx1, ry1);
     assert!(
         top_indicator_px > 8,
         "existing top RefreshIndicator must be visible while refreshing (primary px={top_indicator_px})"
     );
-    dump(&refresh_px, w, h, "home_refresh_indicator.png");
+    tick(&ui, 160);
+    let (_, _, refresh_next) = snapshot(&ui);
+    assert!(
+        diff_region(&refresh_px, &refresh_next, w, rx0, ry0, rx1, ry1) > 20,
+        "top RefreshIndicator must animate while refreshing"
+    );
 
     ui.set_home_refreshing(false);
     ui.set_is_loading(false);
     tick(&ui, 420);
     let (w, h, settled0) = snapshot(&ui);
+    assert!(
+        count_primary(&settled0, w, rx0, ry0, rx1, ry1) < 8,
+        "top RefreshIndicator must disappear when refreshing ends"
+    );
     tick(&ui, 600);
     let (_, _, settled1) = snapshot(&ui);
     assert_eq!(

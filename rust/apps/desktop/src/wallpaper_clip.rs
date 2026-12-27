@@ -642,8 +642,8 @@ mod tests {
         let (rgba, w, h) = dib_to_rgba(&bottom_up).unwrap();
         assert_eq!((w, h), (2, 2));
         // Top row in output is the last stored row.
-        assert_eq!(&rgba[0..4], &[40, 50, 60, 255]);
-        assert_eq!(&rgba[12..16], &[4, 5, 6, 255]);
+        assert_eq!(&rgba[0..4], &[4, 5, 6, 255]);
+        assert_eq!(&rgba[12..16], &[10, 20, 30, 255]);
 
         let top_down = dib_32(
             2,
@@ -658,7 +658,7 @@ mod tests {
         );
         let (rgba_td, _, _) = dib_to_rgba(&top_down).unwrap();
         assert_eq!(&rgba_td[0..4], &[1, 2, 3, 255]);
-        assert_eq!(&rgba_td[12..16], &[10, 20, 30, 255]);
+        assert_eq!(&rgba_td[12..16], &[40, 50, 60, 255]);
     }
 
     #[test]

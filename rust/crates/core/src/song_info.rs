@@ -20,6 +20,13 @@ pub const WEB_CLIENT_ID: &str = "1";
 pub const WEB_CLIENT_VERSION: &str = "2.20241211.00.00";
 pub const RYD_API_URL: &str = "https://returnyoutubedislikeapi.com/Votes";
 
+/// A credit from a YouTube Music byline. Punctuation belongs to the displayed name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArtistCredit {
+    pub name: String,
+    pub browse_id: String,
+}
+
 /// Metadata for one video/song, matching the old Kotlin `SongInfo` model.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SongInfo {
@@ -27,6 +34,7 @@ pub struct SongInfo {
     pub title: Option<String>,
     pub author: Option<String>,
     pub author_id: Option<String>,
+    pub artists: Vec<ArtistCredit>,
     pub author_thumbnail: Option<String>,
     /// Album name/id from the YouTube Music watch-next byline (`MPREb_...`).
     pub album: Option<String>,
@@ -80,6 +88,7 @@ impl SongInfo {
         self.title.is_none()
             && self.author.is_none()
             && self.author_id.is_none()
+            && self.artists.is_empty()
             && self.author_thumbnail.is_none()
             && self.album.is_none()
             && self.album_id.is_none()
@@ -101,6 +110,9 @@ impl SongInfo {
         }
         if self.author.is_none() {
             self.author = other.author;
+        }
+        if self.artists.is_empty() {
+            self.artists = other.artists;
         }
         if self.author_id.is_none() {
             self.author_id = other.author_id;
@@ -684,41 +696,49 @@ pub fn build_ytm_next_body(hl: &str, gl: &str, video_id: &str) -> Value {
 /// `navigationEndpoint.browseEndpoint` points to an `MPREb_...` album page.
 /// Returns `(None, None)` for videos that are not associated with an album.
 pub fn parse_ytm_next_album(root: &Value, video_id: &str) -> (Option<String>, Option<String>) {
-    let video_id = video_id.trim();
+    let info = parse_ytm_byline(root, video_id);
+    (info.album, info.album_id)
+}
+
+/// Resolve credits and album only from the requested queue item, including video wrappers.
+pub fn parse_ytm_byline(root: &Value, video_id: &str) -> SongInfo {
+    let mut info = SongInfo::new(video_id);
     let Some(contents) = root.pointer(
         "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents",
     ).and_then(Value::as_array) else {
-        return (None, None);
+        return info;
     };
     for item in contents {
-        let renderer = item
-            .get("playlistPanelVideoRenderer")
-            .or_else(|| {
-                item.pointer(
-                    "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
-                )
-            })
-            .or_else(|| {
-                item.pointer(
-                    "/playlistPanelVideoWrapperRenderer/counterpart/0/playlistPanelVideoRenderer",
-                )
-            });
-        let Some(renderer) = renderer else { continue };
-        let id = renderer
-            .get("videoId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        // Never borrow an album from a different queue entry (e.g. when YouTube
-        // redirects an unavailable video to a replacement track).
-        if !video_id.is_empty() && id != video_id {
-            continue;
-        }
-        let found = album_from_playlist_panel_renderer(renderer);
-        if found.0.is_some() || found.1.is_some() {
-            return found;
+        for path in [
+            "/playlistPanelVideoRenderer",
+            "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+            "/playlistPanelVideoWrapperRenderer/counterpart/0/playlistPanelVideoRenderer",
+        ] {
+            let Some(renderer) = item.pointer(path) else { continue };
+            if renderer.get("videoId").and_then(Value::as_str) != Some(info.video_id.as_str()) {
+                continue;
+            }
+            (info.album, info.album_id) = album_from_playlist_panel_renderer(renderer);
+            for byline in ["/longBylineText/runs", "/shortBylineText/runs"] {
+                let Some(runs) = renderer.pointer(byline).and_then(Value::as_array) else { continue };
+                for run in runs {
+                    let Some(endpoint) = run.pointer("/navigationEndpoint/browseEndpoint") else { continue };
+                    let id = endpoint.get("browseId").and_then(Value::as_str).unwrap_or("").trim();
+                    let name = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    let kind = endpoint.pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                        .and_then(Value::as_str).unwrap_or("");
+                    if !name.is_empty() && !id.is_empty()
+                        && (id.starts_with("UC") || kind == "MUSIC_PAGE_TYPE_ARTIST")
+                        && !info.artists.iter().any(|a| a.browse_id == id)
+                    {
+                        info.artists.push(ArtistCredit { name: name.into(), browse_id: id.into() });
+                    }
+                }
+            }
+            if !info.is_empty() { return info; }
         }
     }
-    (None, None)
+    info
 }
 
 fn album_from_playlist_panel_renderer(renderer: &Value) -> (Option<String>, Option<String>) {
@@ -1182,6 +1202,20 @@ mod tests {
                 }
             }
         });
+        let mut with_artists = fixture.clone();
+        let runs = with_artists.pointer_mut(
+            "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents/0/playlistPanelVideoRenderer/longBylineText/runs"
+        ).unwrap().as_array_mut().unwrap();
+        runs.clear();
+        for (text, id) in [("A & B", "UC1"), ("C, D", "UC2"), ("A & B", "UC1"), ("Album", "MPREb_X")] {
+            runs.push(json!({"text": text, "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}));
+        }
+        let info = parse_ytm_byline(&with_artists, "lYBUbBu4W08");
+        assert_eq!(info.artists.len(), 2);
+        assert_eq!(info.artists[0].name, "A & B");
+        assert_eq!(info.artists[1].browse_id, "UC2");
+        assert!(parse_ytm_byline(&with_artists, "other").artists.is_empty());
+
         let (album, album_id) = parse_ytm_next_album(&fixture, "lYBUbBu4W08");
         assert_eq!(album.as_deref(), Some("Whenever You Need Somebody"));
         assert_eq!(album_id.as_deref(), Some("MPREb_dcYZhAh5urI"));

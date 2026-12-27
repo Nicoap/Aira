@@ -1870,11 +1870,11 @@ mod tests {
         assert_eq!(rgb, "RGB(18, 171, 255)");
         let mut recent = Vec::new();
         assert!(!push_recent_color(&mut recent, "nope"));
-        for i in 0..15 {
+        for i in 0..=RECENT_COLOR_LIMIT {
             assert!(push_recent_color(&mut recent, &format!("#{:02X}3366", i)));
         }
         assert_eq!(recent.len(), RECENT_COLOR_LIMIT);
-        assert_eq!(recent[0], "#0E3366");
+        assert_eq!(recent[0], format!("#{:02X}3366", RECENT_COLOR_LIMIT));
         // Duplicate moves to the front instead of repeating.
         assert!(push_recent_color(&mut recent, "#053366"));
         assert_eq!(recent.len(), RECENT_COLOR_LIMIT);

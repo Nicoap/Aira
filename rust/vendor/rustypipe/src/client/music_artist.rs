@@ -206,6 +206,7 @@ fn map_artist_page(
 
     let mut tracks_playlist_id = None;
     let mut videos_playlist_id = None;
+    let mut more_sections = Vec::new();
     let mut can_fetch_more = false;
 
     for section in sections {
@@ -229,6 +230,7 @@ fn map_artist_page(
             }
             response::music_item::ItemSection::MusicCarouselShelfRenderer(shelf) => {
                 let mut extendable_albums = false;
+                let mut target = None;
                 mapper.album_type = AlbumType::Single;
                 if let Some(h) = shelf.header {
                     if let Some(button) = h
@@ -239,6 +241,7 @@ fn map_artist_page(
                             browse_endpoint, ..
                         } = button.button_renderer.navigation_endpoint
                         {
+                            target = Some((browse_endpoint.browse_id.clone(), browse_endpoint.params.clone()));
                             // Music videos
                             if browse_endpoint
                                 .browse_endpoint_context_supported_configs
@@ -277,7 +280,10 @@ fn map_artist_page(
                 }
 
                 if !skip_extendables || !extendable_albums {
-                    mapper.map_response(shelf.contents);
+                    let item_type = mapper.map_response(shelf.contents);
+                    if let (Some(kind), Some((id, params))) = (item_type, target) {
+                        more_sections.push((kind, mapper.album_type, id, params));
+                    }
                 }
             }
             _ => {}
@@ -331,6 +337,7 @@ fn map_artist_page(
                 similar_artists: mapped.c.artists,
                 tracks_playlist_id,
                 videos_playlist_id,
+                more_sections,
                 radio_id,
             },
             can_fetch_more,

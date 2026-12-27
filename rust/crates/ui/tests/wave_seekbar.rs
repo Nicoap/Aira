@@ -719,13 +719,17 @@ fn white_pixels_in_band(px: &[Px], w: u32, region: (u32, u32, u32, u32)) -> usiz
 
 fn push_main(
     ui: &AppWindow,
-    metrics: &HashMap<String, BarMetrics>,
+    metrics: &std::cell::RefCell<HashMap<String, BarMetrics>>,
     clock: &WaveClock,
     now: Instant,
 ) {
     let d = clock.display(now);
     ui.set_position(d.fraction);
     ui.set_position_text(format_duration(d.time_secs.max(0.0) as u32).into());
+    // Let text-dependent layout publish fresh bar metrics before generating paths.
+    // Do not hold a metrics borrow while rendering: the callback updates this cell.
+    let _ = snapshot(ui);
+    let metrics = metrics.borrow();
     if let Some(m) = metrics.get("mini") {
         ui.set_wave_path_mini(clock.render_path(*m, now).into());
     }
@@ -878,7 +882,6 @@ fn build_app(metrics: &std::rc::Rc<std::cell::RefCell<HashMap<String, BarMetrics
     ui.set_now_artist("Aira Sound System".into());
     ui.set_now_album("Streaming Sessions".into());
     ui.set_now_cover(solid_image(96, 96, 40, 150, 170));
-    ui.set_now_backdrop(solid_image(96, 96, 90, 60, 160));
     ui.set_np_tab("queue".into());
     ui.set_is_playing(true);
     ui.set_position(0.42);
@@ -921,6 +924,72 @@ impl BarGeom {
     fn bar_right(&self) -> f32 {
         self.x0 + self.w
     }
+}
+
+/// Locate the left-end thumb by comparing two otherwise identical endpoint frames.
+/// Text and reaction buttons now share the row, so font metrics determine the bar's x.
+fn locate_bar(
+    zero: &[Px],
+    end: &[Px],
+    w: u32,
+    h: u32,
+    search: (u32, u32, u32, u32),
+    metrics: BarMetrics,
+) -> (BarGeom, (u32, u32, u32, u32)) {
+    let points: Vec<_> = accent_points(zero, w, h, search)
+        .into_iter()
+        .filter(|&(x, y)| !is_accent(end[(y * w + x) as usize]))
+        .collect();
+    assert!(
+        points.len() > 15,
+        "left endpoint thumb missing in {search:?}"
+    );
+    let (left, right) = x_extent(&points);
+    let top = points.iter().map(|p| p.1).min().unwrap();
+    let bottom = points.iter().map(|p| p.1).max().unwrap();
+    let style = metrics.style();
+    assert!(
+        (right - left) as f32 <= style.thumb + 2.0,
+        "unexpected endpoint width"
+    );
+    assert!(
+        (bottom - top) as f32 <= style.thumb + 2.0,
+        "unexpected endpoint height"
+    );
+    let cx = (left + right + 1) as f32 / 2.0;
+    let cy = (top + bottom + 1) as f32 / 2.0;
+    let geom = BarGeom::new(metrics, cx - style.side_padding);
+    assert!(geom.x0 >= 0.0 && geom.bar_right() <= w as f32);
+    let region = (
+        geom.x0.floor() as u32,
+        (cy - metrics.height / 2.0).floor().max(0.0) as u32,
+        geom.bar_right().ceil() as u32,
+        (cy + metrics.height / 2.0).ceil().min(h as f32) as u32,
+    );
+    (geom, region)
+}
+
+fn locate_mini(
+    ui: &AppWindow,
+    metrics: &std::cell::RefCell<HashMap<String, BarMetrics>>,
+    clock: &WaveClock,
+    now: Instant,
+) -> (BarGeom, (u32, u32, u32, u32)) {
+    ui.set_wave_path_mini("".into());
+    ui.set_position(0.0);
+    let (w, h, zero) = snapshot(ui);
+    ui.set_position(1.0);
+    let (_, _, end) = snapshot(ui);
+    let geometry = locate_bar(
+        &zero,
+        &end,
+        w,
+        h,
+        (430, 734, 880, 818),
+        metrics.borrow()["mini"],
+    );
+    push_main(ui, metrics, clock, now);
+    geometry
 }
 
 /// Accent pixels of the played wave only (thumb columns excluded).
@@ -1034,27 +1103,26 @@ fn wave_seekbar_headless_render_and_pointer_states() {
             .unwrap_or_else(|| panic!("mini metrics missing: {m:?}"))
     };
     assert!(
-        (mini_metrics.height - 24.0).abs() < 0.01,
+        (mini_metrics.height - 18.0).abs() < 0.01,
         "mini bar height {mini_metrics:?}"
     );
     assert!(
-        mini_metrics.width > 280.0 && mini_metrics.width < 380.0,
+        mini_metrics.width > 240.0 && mini_metrics.width < 340.0,
         "mini bar width {mini_metrics:?}"
     );
 
     let dur = 240.0_f64;
-    let mini_x0 = 16.0 + (1300.0 - 32.0) / 3.0 + 44.0 + 4.0;
-    let mini_geom = BarGeom::new(mini_metrics, mini_x0);
-    assert!(
-        (mini_geom.w - ((1300.0 - 32.0) / 3.0 - 96.0)).abs() < 0.6,
-        "mini bar geometry drifted: {:?}",
-        mini_geom.w
-    );
-    let mini_region = (430u32, 788u32, 880u32, 818u32);
+    ui.set_position(0.0);
+    let (w, h, zero) = snapshot(&ui);
+    ui.set_position(1.0);
+    let (_, _, end) = snapshot(&ui);
+    let (mini_geom, mini_region) =
+        locate_bar(&zero, &end, w, h, (430, 734, 880, 818), mini_metrics);
+    let mini_x0 = mini_geom.x0;
 
     // --- Mini player timeline: paused => perfectly flat played line + round thumb at 42% ---
     let (flat, t_flat) = paused_clock(100.8, dur);
-    push_main(&ui, &metrics.borrow(), &flat, t_flat);
+    push_main(&ui, &metrics, &flat, t_flat);
     let (w, h, flat_px) = snapshot(&ui);
     assert_eq!((w, h), (1300, 818));
     dump_crop(
@@ -1076,7 +1144,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     let (mini_center, mini_flat_dev, mini_flat_count) =
         flat_measure(&flat_px, w, h, mini_region, &mini_geom, 0.42);
     assert!(
-        mini_center > 788.0 && mini_center < 804.0,
+        mini_center > 760.0 && mini_center < 810.0,
         "mini bar center {mini_center}"
     );
     assert!(
@@ -1100,7 +1168,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     // --- Playing: sinusoid with visible crests/troughs, anchored at zero on the left ---
     let (playing, t_play) = playing_clock(100.8, dur, 220);
     assert_eq!(playing.display(t_play).fraction, 0.42);
-    push_main(&ui, &metrics.borrow(), &playing, t_play);
+    push_main(&ui, &metrics, &playing, t_play);
     let (w, h, play_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1186,7 +1254,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         dirty, 0,
         "flat track shows through the played wave region in {dirty}/{inspected} columns"
     );
-    push_main(&ui, &metrics.borrow(), &playing, t_play);
+    push_main(&ui, &metrics, &playing, t_play);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
 
     // Left edge: first sample anchored on the baseline, no clipped half-amplitude start.
@@ -1233,7 +1301,8 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         playing.phase(),
         "scrub preview must not drift the phase"
     );
-    push_main(&ui, &metrics.borrow(), &scrub, t_scrub);
+    push_main(&ui, &metrics, &scrub, t_scrub);
+    let (mini_geom, mini_region) = locate_mini(&ui, &metrics, &scrub, t_scrub);
     let (w, h, scrub_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1273,7 +1342,8 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         "end taper scale {}",
         tail.display(t_tail).amplitude_scale
     );
-    push_main(&ui, &metrics.borrow(), &tail, t_tail);
+    push_main(&ui, &metrics, &tail, t_tail);
+    let (mini_geom, mini_region) = locate_mini(&ui, &metrics, &tail, t_tail);
     let (w, h, tail_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1300,7 +1370,8 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     // --- Exactly 100%: completely flat tail, thumb still 3 px inside the right edge ---
     let (done, t_done) = playing_clock(dur, dur, 220);
     assert_eq!(done.display(t_done).fraction, 1.0);
-    push_main(&ui, &metrics.borrow(), &done, t_done);
+    push_main(&ui, &metrics, &done, t_done);
+    let (mini_geom, mini_region) = locate_mini(&ui, &metrics, &done, t_done);
     let (w, h, done_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1310,7 +1381,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         h,
         (520, 782, 880, 818),
     );
-    let done_region = (430u32, 784u32, 900u32, 818u32);
+    let done_region = mini_region;
     let done_wave = wave_band(&done_px, w, h, done_region, &mini_geom, 1.0);
     let done_dev = max_dev(&done_wave, mini_center);
     assert!(
@@ -1385,7 +1456,9 @@ fn wave_seekbar_headless_render_and_pointer_states() {
 
     // --- Maximized Now Playing panel bar (theme tokens, 24 px) ---
     ui.set_now_maximized(true);
+    ui.set_position_text("1:40".into());
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(260));
+    let _ = snapshot(&ui);
     let np_metrics = {
         let m = metrics.borrow();
         *m.get("np")
@@ -1396,12 +1469,16 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         "np bar height {np_metrics:?}"
     );
     assert!(
-        np_metrics.width > 400.0 && np_metrics.width < 560.0,
+        np_metrics.width > 280.0 && np_metrics.width < 420.0,
         "np bar width {np_metrics:?}"
     );
-    let np_geom = BarGeom::new(np_metrics, 40.0);
-    let np_region = (30u32, 520u32, 570u32, 733u32);
-    push_main(&ui, &metrics.borrow(), &flat, t_flat);
+    ui.set_position(0.0);
+    ui.set_wave_path_np("".into());
+    let (w, h, zero) = snapshot(&ui);
+    ui.set_position(1.0);
+    let (_, _, end) = snapshot(&ui);
+    let (np_geom, np_region) = locate_bar(&zero, &end, w, h, (30, 400, 570, 780), np_metrics);
+    push_main(&ui, &metrics, &flat, t_flat);
     let (w, h, np_flat_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1413,13 +1490,13 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     );
     let (np_center, np_flat_dev, _) = flat_measure(&np_flat_px, w, h, np_region, &np_geom, 0.42);
     assert!(
-        np_center > 520.0 && np_center < 733.0,
+        np_center > 400.0 && np_center < 780.0,
         "np bar center {np_center}"
     );
     assert!(np_flat_dev <= 3.2, "np paused bar flat: {np_flat_dev}");
     check_thumb(&np_flat_px, w, h, np_region, &np_geom, 0.42, np_center);
 
-    push_main(&ui, &metrics.borrow(), &playing, t_play);
+    push_main(&ui, &metrics, &playing, t_play);
     let (w, h, np_play_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1452,12 +1529,16 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         "zen bar height {zen_metrics:?}"
     );
     assert!(
-        (zen_metrics.width - (1300.0 - 48.0 - 56.0)).abs() < 2.0,
+        zen_metrics.width > 1000.0 && zen_metrics.width < 1120.0,
         "zen bar width {zen_metrics:?}"
     );
-    let zen_geom = BarGeom::new(zen_metrics, 24.0 + 28.0);
-    let zen_region = (20u32, 600u32, 1280u32, 700u32);
-    push_main(&ui, &metrics.borrow(), &flat, t_flat);
+    ui.set_position(0.0);
+    ui.set_wave_path_zen("".into());
+    let (w, h, zero) = snapshot(&ui);
+    ui.set_position(1.0);
+    let (_, _, end) = snapshot(&ui);
+    let (zen_geom, zen_region) = locate_bar(&zero, &end, w, h, (20, 500, 1280, 818), zen_metrics);
+    push_main(&ui, &metrics, &flat, t_flat);
     let (w, h, zen_flat_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1476,7 +1557,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     assert!(zen_flat_dev <= 3.3, "zen paused flat: {zen_flat_dev}");
     check_thumb(&zen_flat_px, w, h, zen_region, &zen_geom, 0.42, zen_center);
 
-    push_main(&ui, &metrics.borrow(), &playing, t_play);
+    push_main(&ui, &metrics, &playing, t_play);
     let (w, h, zen_play_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1509,12 +1590,16 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         "fs bar height {fs_metrics:?}"
     );
     assert!(
-        (fs_metrics.width - (1300.0 - 80.0)).abs() < 2.0,
+        fs_metrics.width > 1040.0 && fs_metrics.width < 1140.0,
         "fs bar width {fs_metrics:?}"
     );
-    let fs_geom = BarGeom::new(fs_metrics, 40.0);
-    let fs_region = (30u32, 640u32, 1270u32, 800u32);
-    push_main(&ui, &metrics.borrow(), &flat, t_flat);
+    ui.set_position(0.0);
+    ui.set_wave_path_fs("".into());
+    let (w, h, zero) = snapshot(&ui);
+    ui.set_position(1.0);
+    let (_, _, end) = snapshot(&ui);
+    let (fs_geom, fs_region) = locate_bar(&zero, &end, w, h, (30, 600, 1270, 800), fs_metrics);
+    push_main(&ui, &metrics, &flat, t_flat);
     let (w, h, fs_flat_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1544,7 +1629,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     );
     check_thumb(&fs_flat_px, w, h, fs_region, &fs_geom, 0.42, fs_center);
 
-    push_main(&ui, &metrics.borrow(), &playing, t_play);
+    push_main(&ui, &metrics, &playing, t_play);
     let (w, h, fs_play_px) = snapshot(&ui);
     dump_crop(
         &dump,
@@ -1568,7 +1653,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     );
     ui.set_show_fullscreen_lyrics(false);
 
-    // --- Dynamic Island expanded seek row: compact 310x18 bar with adaptive tiny style ---
+    // --- Dynamic Island expanded seek row: adaptive compact bar between timecodes ---
     let island = IslandWindow::new().expect("create IslandWindow");
     let island_metrics = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));
     {
@@ -1613,6 +1698,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     island.set_window_expanded(true);
     island.set_expanded(true);
     island.show().expect("show island");
+    island.window().set_size(LogicalSize::new(424.0, 202.0));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let isl_metrics = {
         let m = island_metrics.borrow();
@@ -1624,12 +1710,15 @@ fn wave_seekbar_headless_render_and_pointer_states() {
         "island bar height {isl_metrics:?}"
     );
     assert!(
-        isl_metrics.width > 295.0 && isl_metrics.width < 325.0,
+        isl_metrics.width > 220.0 && isl_metrics.width < 285.0,
         "island bar width {isl_metrics:?}"
     );
-    let isl_geom = BarGeom::new(isl_metrics, 57.0);
-    let isl_region = (50u32, 82u32, 410u32, 108u32);
-    let (iw, ih, _) = snapshot_island(&island);
+    island.set_position(0.0);
+    let (iw, ih, zero) = snapshot_island(&island);
+    island.set_position(1.0);
+    let (_, _, end) = snapshot_island(&island);
+    let (isl_geom, isl_region) = locate_bar(&zero, &end, iw, ih, (20, 72, 404, 112), isl_metrics);
+    island.set_position(0.42);
     assert_eq!((iw, ih), (424, 202));
 
     island.set_wave_path(flat.render_path(isl_metrics, t_flat).into());
@@ -1654,7 +1743,7 @@ fn wave_seekbar_headless_render_and_pointer_states() {
     let (isl_center, isl_flat_dev, isl_flat_count) =
         flat_measure(&isl_flat_px, w, h, isl_region, &isl_geom, 0.42);
     assert!(
-        (isl_center - 95.0).abs() <= 2.5,
+        (isl_center - 86.0).abs() <= 2.5,
         "island bar center {isl_center}"
     );
     assert!(

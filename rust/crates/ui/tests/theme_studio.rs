@@ -222,7 +222,7 @@ fn scenario_settings_entry_and_dedicated_page_navigation() {
     assert!(button_by_any(&ui, &["Themes", "Темы"]).is_none());
     assert!(button_by_any(&ui, &["Wallpaper", "Обои"]).is_none());
     assert!(
-        sliders(&ui).is_empty(),
+        sliders(&ui).iter().all(|(label, _)| !label.to_lowercase().contains("opacity") && !label.to_lowercase().contains("прозрачност")),
         "Settings main must not host opacity sliders"
     );
     let src = include_str!("../ui/app.slint");
@@ -571,14 +571,6 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
     }
     {
         let e = events.clone();
-        ui.on_studio_dropper_toolbar(move || e.borrow_mut().push("toolbar-dropper".into()));
-    }
-    {
-        let e = events.clone();
-        ui.on_studio_recent_clicked(move |hex| e.borrow_mut().push(format!("recent:{hex}")));
-    }
-    {
-        let e = events.clone();
         ui.on_studio_group_changed(move |group| e.borrow_mut().push(format!("group:{group}")));
     }
     {
@@ -617,8 +609,7 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
         }
         last_y = Some(b.y);
     }
-    // Eyedropper buttons per row + toolbar Dynamic Dropper + recent colours are present and
-    // inside the window.
+    // One eyedropper per token row.
     let all = buttons(&ui);
     let eyedroppers: Vec<_> = all
         .iter()
@@ -631,70 +622,34 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
             "eyedropper inside window"
         );
     }
-    let toolbar = button_by_any(&ui, &["Dynamic Dropper", "Динамическая пипетка"])
-        .expect("toolbar dropper button");
-    let recent0 = button_by_label(&ui, "#112233").expect("recent colour chip");
-    let recent1 = button_by_label(&ui, "#445566").expect("second recent colour chip");
-    assert!(
-        recent1.x > recent0.x && recent1.y == recent0.y,
-        "recent colours in a row"
-    );
-    assert!(
-        toolbar.y + toolbar.h < recent0.y,
-        "dropper toolbar sits above the recent colours: toolbar=({},{}) {}x{} recent0=({},{}) {}x{} hover",
-        toolbar.x, toolbar.y, toolbar.w, toolbar.h,
-        recent0.x, recent0.y, recent0.w, recent0.h
-    );
-
+    // Recent colours now live inside the colour dialog.
+    assert!(button_by_label(&ui, "#112233").is_none());
     // Click first row's eyedropper button -> targets "background".
     let e0 = &eyedroppers[0].1;
     click(&ui, e0.x + e0.w / 2.0, e0.y + e0.h / 2.0);
-    click(
-        &ui,
-        toolbar.x + toolbar.w / 2.0,
-        toolbar.y + toolbar.h / 2.0,
-    );
-    click(
-        &ui,
-        recent0.x + recent0.w / 2.0,
-        recent0.y + recent0.h / 2.0,
-    );
-    click(
-        &ui,
-        recent1.x + recent1.w / 2.0,
-        recent1.y + recent1.h / 2.0,
-    );
     advance(80);
     let recorded = events.borrow().clone();
     assert!(
         recorded.contains(&"eyedrop:background".to_string()),
         "{recorded:?}"
     );
-    assert!(
-        recorded.contains(&"toolbar-dropper".to_string()),
-        "{recorded:?}"
-    );
-    assert!(
-        recorded.contains(&"recent:#112233".to_string()),
-        "{recorded:?}"
-    );
-    assert!(
-        recorded.contains(&"recent:#445566".to_string()),
-        "{recorded:?}"
-    );
     assert_eq!(ui.get_studio_dropper_target().as_str(), "background");
 
     // ---- Live preview mockup: colours + background-only alpha ----
-    let (w, _, px) = snapshot(&ui);
-    let pv_x = toolbar.x as i32;
-    let pv_y = (toolbar.y - 8.0 - 252.0) as i32;
+    let (w, h, px) = snapshot(&ui);
+    let background = |x, y| close_rgb(at(&px, w, x, y), (0xC0, 0x20, 0x20), 3);
+    let pv_y = (300..h).find(|&y| (700..w).filter(|&x| background(x,y)).count() > 200).expect("preview top") as i32 - 1;
+    // The translucent 48px rail covers the left edge of the preview.
+    let pv_x = (700..w)
+        .find(|&x| background(x, (pv_y + 4) as u32))
+        .expect("preview background beside rail") as i32 - 48;
     assert!(
         pv_x >= 500 && pv_x + 344 <= 1280 && pv_y > 300,
         "preview position sane: {pv_x},{pv_y}"
     );
     let dv = vec![
         // Card 1 background below its cover and text, left of the floating dialog.
-        (pv_x + 135, pv_y + 180, "cards"),
+        (pv_x + 88, pv_y + 180, "cards"),
         // Dialog fill on the right of the cards, clear of the rounded corners and buttons.
         (pv_x + 234, pv_y + 140, "dialogs"),
     ];
@@ -726,9 +681,7 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
     );
 
     // ---- Opacity group: 7 labelled sliders in a non-overlapping column ----
-    ui.set_studio_group("opacity".into());
     settle();
-    assert_eq!(ui.get_studio_group().as_str(), "opacity");
     let group_btn = button_by_any(&ui, &["Opacity", "Прозрачность"]).expect("Opacity group button");
     click(
         &ui,
@@ -750,8 +703,8 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
             "Прозрачность нижней панели плеера",
         ],
         [
-            "Right panel opacity (full player)",
-            "Прозрачность правой панели в полном плеере",
+            "Player panel and navigation opacity",
+            "Прозрачность панели плеера и навигации",
         ],
         ["Chips opacity", "Прозрачность чипов"],
         ["Cards opacity", "Прозрачность карточек"],
@@ -812,16 +765,16 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
         "root.studio-export-preset();",
         "root.studio-import-preset();",
         "root.studio-token-committed(id, hex);",
-        "root.studio-token-restore(id);",
+        "root.studio-token-restore(root.studio-pending-token);",
         "root.studio-restore-group(root.studio-group);",
-        "root.studio-recent-clicked(c.hex);",
-        "@tr(\"Tune Theme\")",
+        "root.color-dialog-hex-edited(c.hex);",
+        "@tr(\"Common\")",
         "@tr(\"Reset Theme\")",
         "@tr(\"Save Override\")",
         "@tr(\"Save as Preset\")",
         "@tr(\"Add Theme\")",
-        "@tr(\"Tune Group\")",
-        "@tr(\"Restore Group\")",
+        "@tr(\"Opacity\")",
+        "@tr(\"All tokens\")",
         "@tr(\"Restore\")",
     ] {
         assert!(

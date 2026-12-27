@@ -581,8 +581,7 @@ pub fn decode_background_bytes(bytes: &[u8]) -> Result<RawBackground, String> {
 fn decode_still(bytes: &[u8]) -> Result<RawBackground, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("unsupported image: {e}"))?;
     let img = fit_within(img, MAX_STATIC_EDGE);
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let (width, height) = img.dimensions();
     if width == 0 || height == 0 {
         return Err("image has zero size".to_string());
     }
@@ -590,7 +589,7 @@ fn decode_still(bytes: &[u8]) -> Result<RawBackground, String> {
         frames: vec![RawFrame {
             width,
             height,
-            rgba: rgba.into_raw(),
+            rgba: img.into_raw(),
             delay_ms: 0,
         }],
         animated: false,
@@ -627,7 +626,7 @@ fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
             let scale = MAX_ANIMATED_EDGE as f32 / width.max(height) as f32;
             let nw = ((width as f32 * scale).round() as u32).max(1);
             let nh = ((height as f32 * scale).round() as u32).max(1);
-            let small = image::imageops::resize(&buffer, nw, nh, FilterType::Triangle);
+            let small = resize_rgba_premultiplied(&buffer, nw, nh);
             (nw, nh, small.into_raw())
         } else {
             (width, height, buffer.into_raw())
@@ -650,15 +649,58 @@ fn decode_gif(bytes: &[u8]) -> Result<RawBackground, String> {
     Ok(RawBackground { frames, animated })
 }
 
-fn fit_within(img: DynamicImage, max_edge: u32) -> DynamicImage {
-    let (w, h) = (img.width(), img.height());
-    if w.max(h) <= max_edge {
-        return img;
+fn fit_within(img: DynamicImage, max_edge: u32) -> RgbaImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w.max(h) <= max_edge {
+        return rgba;
     }
     let scale = max_edge as f32 / w.max(h) as f32;
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
-    img.resize_exact(nw, nh, FilterType::Triangle)
+    // `image`'s resize filters assume alpha-premultiplied input whenever alpha is not constant.
+    resize_rgba_premultiplied(&rgba, nw, nh)
+}
+
+/// Resize straight-alpha RGBA while filtering in premultiplied-alpha space so transparent
+/// pixels cannot bleed dark fringes into partially covered edge pixels.
+fn resize_rgba_premultiplied(src: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let mut premultiplied = src.clone();
+    premultiply_rgba_in_place(premultiplied.as_mut());
+    let mut resized = image::imageops::resize(&premultiplied, width, height, FilterType::Triangle);
+    unpremultiply_rgba_in_place(resized.as_mut());
+    resized
+}
+
+fn premultiply_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let alpha = px[3] as u32;
+        if alpha == 255 {
+            continue;
+        }
+        for channel in 0..3 {
+            px[channel] = ((px[channel] as u32 * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+fn unpremultiply_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let alpha = px[3] as u32;
+        if alpha == 255 {
+            continue;
+        }
+        if alpha == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            continue;
+        }
+        let half = alpha / 2;
+        for channel in 0..3 {
+            px[channel] = ((px[channel] as u32 * 255 + half) / alpha).min(255) as u8;
+        }
+    }
 }
 
 /// Process all raw frames with the current brightness/blur/mirror parameters into plain RGBA
@@ -700,8 +742,9 @@ pub fn process_background_buffers(
             if (brightness - 1.0).abs() > 0.001 {
                 apply_brightness(&mut rgba, brightness);
             }
-            ensure_opaque(&mut rgba);
-            // Mirroring is a cheap in-place pixel flip on the worker thread; the Slint layout
+            // Keep straight-alpha RGBA (including transparent PNG/GIF regions); Slint's
+            // `Image::from_rgba8` consumes straight alpha. Mirroring is a cheap in-place pixel
+            // flip on the worker thread; the Slint layout
             // (aspect, fit, scale, offsets, tile grid) stays untouched and the Settings preview
             // reuses the same flipped frame buffer.
             if mirror_x {
@@ -775,16 +818,23 @@ fn downsample_2x(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
         for x in 0..nw {
             let sx = (x * 2).min(w.saturating_sub(1));
             let sx1 = (sx + 1).min(w.saturating_sub(1));
-            let mut acc = [0u32; 4];
+            // Weight RGB by alpha so averaging never pulls transparent black into visible edges.
+            let mut sum_alpha = 0u32;
+            let mut sum_rgb = [0u32; 3];
             for (px, py) in [(sx, sy), (sx1, sy), (sx, sy1), (sx1, sy1)] {
                 let i = ((py * w + px) * 4) as usize;
-                for c in 0..4 {
-                    acc[c] += src[i + c] as u32;
+                let alpha = src[i + 3] as u32;
+                sum_alpha += alpha;
+                for c in 0..3 {
+                    sum_rgb[c] += src[i + c] as u32 * alpha;
                 }
             }
             let o = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                out[o + c] = (acc[c] / 4) as u8;
+            out[o + 3] = ((sum_alpha + 2) / 4) as u8;
+            if sum_alpha > 0 {
+                for c in 0..3 {
+                    out[o + c] = ((sum_rgb[c] + sum_alpha / 2) / sum_alpha).min(255) as u8;
+                }
             }
         }
     }
@@ -804,19 +854,15 @@ pub fn apply_brightness(rgba: &mut [u8], brightness: f32) {
     }
 }
 
-fn ensure_opaque(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
-}
-
-/// Separable box blur over RGBA pixels (alpha preserved). `passes` repeated 3x approximates a
-/// Gaussian blur closely enough for a full-window backdrop.
+/// Separable box blur over RGBA pixels (keeps straight-alpha RGBA in and out). Filtering happens
+/// in premultiplied-alpha space so transparent pixels do not create dark halos around opaque
+/// edges. `passes` repeated 3x approximates a Gaussian blur closely enough for a backdrop.
 pub fn box_blur_rgba(rgba: &mut [u8], width: usize, height: usize, radius: usize, passes: usize) {
     if radius == 0 || width == 0 || height == 0 || rgba.len() < width * height * 4 {
         return;
     }
     let radius = radius.min(width.max(1)).min(height.max(1)).min(96);
+    premultiply_rgba_in_place(rgba);
     let mut tmp = vec![0u8; rgba.len()];
     let window = (radius * 2 + 1) as u32;
     for _ in 0..passes.max(1) {
@@ -877,6 +923,7 @@ pub fn box_blur_rgba(rgba: &mut [u8], width: usize, height: usize, radius: usize
             }
         }
     }
+    unpremultiply_rgba_in_place(rgba);
 }
 
 /// Upload an RGBA8 buffer to Slint.
@@ -937,6 +984,131 @@ mod tests {
         assert!(at(7, 0) > 0 && at(7, 0) < 255, "edge pixel {}", at(7, 0));
         assert!(at(8, 0) > 0 && at(8, 0) < 255, "edge pixel {}", at(8, 0));
         assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn box_blur_keeps_transparent_edges_clean_and_keeps_partial_alpha() {
+        let (w, h) = (16u32, 4u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < 8 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        box_blur_rgba(&mut rgba, w as usize, h as usize, 2, 2);
+        let mut partial = 0;
+        for px in rgba.chunks_exact(4) {
+            if px[3] == 0 {
+                continue;
+            }
+            assert!(
+                px[0] >= 230 && px[1] >= 230 && px[2] >= 230,
+                "blurred white edge must not pick up dark RGB from transparent pixels: {px:?}"
+            );
+            if px[3] < 255 {
+                partial += 1;
+            }
+        }
+        assert!(partial > 0, "edge should have partially transparent pixels");
+        assert!(rgba.chunks_exact(4).any(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn alpha_weighted_downsample_avoids_dark_halo() {
+        // Three transparent pixels and one opaque white pixel in a 2x2 cell.
+        let src = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
+        let out = downsample_2x(&src, 2, 2, 1, 1);
+        assert_eq!(out[3], 64);
+        assert!(
+            out[0] >= 250 && out[1] >= 250 && out[2] >= 250,
+            "downsampled straight RGB should stay white, got {:?}",
+            &out[..4]
+        );
+    }
+
+    #[test]
+    fn fit_within_resizes_transparent_images_without_dark_fringes() {
+        let (w, h) = (40u32, 20u32);
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if x < 20 {
+                    [0, 0, 0, 0]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                img.put_pixel(x, y, image::Rgba(px));
+            }
+        }
+        let resized = fit_within(DynamicImage::ImageRgba8(img), 20);
+        assert_eq!(resized.dimensions(), (20, 10));
+        let mut partial = 0;
+        for px in resized.pixels() {
+            if px[3] == 0 {
+                continue;
+            }
+            assert!(
+                px[0] >= 230 && px[1] >= 230 && px[2] >= 230,
+                "resized white edge must not darken next to transparency: {px:?}"
+            );
+            if px[3] < 255 {
+                partial += 1;
+            }
+        }
+        assert!(
+            partial > 0,
+            "downscale should interpolate across the alpha edge"
+        );
+        assert!(resized.pixels().any(|p| p[3] == 0));
+        assert!(resized.pixels().any(|p| p[3] == 255));
+    }
+
+    fn transparent_sample_png() -> Vec<u8> {
+        let mut img = RgbaImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                let px = match x {
+                    0 | 1 => [0, 0, 0, 0],
+                    2 => [200, 100, 50, 128],
+                    _ => [200, 100, 50, 255],
+                };
+                img.put_pixel(x, y, image::Rgba(px));
+            }
+        }
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn png_alpha_survives_decode_and_processing() {
+        let raw = decode_background_bytes(&transparent_sample_png()).unwrap();
+        assert_eq!((raw.frames[0].width, raw.frames[0].height), (4, 2));
+        let rgba = &raw.frames[0].rgba;
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        assert_eq!(rgba[2 * 4 + 3], 128);
+        assert_eq!(rgba[3 * 4 + 3], 255);
+
+        let frames = process_background_buffers(&raw, 1.0, 0.0, false, false);
+        let out = frames[0].buffer.as_slice();
+        assert_eq!(out[0].a, 0);
+        assert_eq!(out[2].a, 128);
+        assert_eq!((out[2].r, out[2].g, out[2].b), (200, 100, 50));
+        assert_eq!(out[3].a, 255);
+
+        // Brightness changes RGB but never forces alpha to opaque.
+        let frames = process_background_buffers(&raw, 0.5, 0.0, false, false);
+        let dim = frames[0].buffer.as_slice();
+        assert_eq!(dim[2].a, 128);
+        assert_eq!(dim[0].a, 0);
+        assert_eq!(dim[2].r, 100);
     }
 
     #[test]

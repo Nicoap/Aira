@@ -2116,6 +2116,9 @@ msgstr "Прозрачность нижней панели плеера"
 msgid "Right panel opacity (full player)"
 msgstr "Прозрачность правой панели в полном плеере"
 
+msgid "Lyrics / Queue / Description opacity"
+msgstr "Прозрачность панелей «Текст / Очередь / Описание»"
+
 msgid "Open all"
 msgstr "Открыть все"
 
@@ -2425,6 +2428,9 @@ msgstr "Привязать тему"
 msgid "Change theme"
 msgstr "Сменить тему"
 
+msgid "Remove theme binding"
+msgstr "Отвязать тему"
+
 msgid "Play all"
 msgstr "Включить все"
 
@@ -2440,5 +2446,89 @@ msgstr "Сохранить тему"
 msgid "Search themes by name"
 msgstr "Поиск тем по названию"
 
+msgid "Search albums"
+msgstr "Поиск по альбомам"
+
+msgid "Search loaded tracks"
+msgstr "Поиск по загруженной части списка"
+
 msgid "Theme: {}"
 msgstr "Тема: {}"
+
+msgid "Source"
+msgstr "Источник"
+
+msgid "Copy link"
+msgstr "Скопировать ссылку"
+
+msgid "Unpin"
+msgstr "Открепить"
+
+msgid "Collapse description"
+msgstr "Свернуть описание"
+
+msgid "Previous"
+msgstr "Назад"
+
+msgid "Pin"
+msgstr "Закрепить"
+
+msgid "Hide Dynamic Island in fullscreen"
+msgstr "Скрывать Dynamic Island в полноэкранном режиме"
+
+msgid "Shift+Enter: pinned item menu"
+msgstr "Shift+Enter — меню закреплённого элемента"
+
+msgid "My mix"
+msgstr "Мой микс"
+
+msgid "Player panel and navigation opacity"
+msgstr "Прозрачность панели плеера и навигации"
+
+msgid "Restore it when you leave a fullscreen app on this display"
+msgstr "Окно вернётся, когда приложение на этом экране выйдет из полноэкранного режима"
+
+msgid "Pause"
+msgstr "Пауза"
+
+msgid "Repeat"
+msgstr "Повтор"
+
+msgid "Palette"
+msgstr "Палитра"
+
+msgid "Suggested tracks"
+msgstr "Предложенные треки"
+
+msgid "Refresh"
+msgstr "Обновить"
+
+msgid "Edit"
+msgstr "Изменить"
+
+msgid "Expand description"
+msgstr "Развернуть описание"
+
+msgid "More options"
+msgstr "Другие действия"
+
+msgid "Add current track"
+msgstr "Добавить текущий трек"
+
+msgid "Next track"
+msgstr "Следующий трек"
+
+msgid "Expand player"
+msgstr "Развернуть плеер"
+
+msgid "Fullscreen"
+msgstr "Во весь экран"
+
+msgid "Previous track"
+msgstr "Предыдущий трек"
+
+msgid "Play"
+msgstr "Воспроизвести"
+
+msgid "Dynamic Island"
+msgstr "Окно Dynamic Island"

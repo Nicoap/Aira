@@ -11,6 +11,8 @@ mod playback_effects;
 mod playback_log;
 mod platform_win;
 mod remix;
+mod scrobbling;
+mod track_credits;
 mod video_surface;
 mod wallpaper_clip;
 
@@ -78,7 +80,6 @@ const COVER_SIZE: u32 = 180;
 const ROW_COVER_SIZE: u32 = 72;
 const NOW_COVER_SIZE: u32 = 360;
 const DETAIL_COVER_SIZE: u32 = 320;
-const BACKDROP_SIZE: u32 = 64;
 /// Decoded artwork kept in memory before LRU eviction starts (old hard clear was at >400).
 const IMAGE_CACHE_MAX_ENTRIES: usize = 400;
 /// Default decoded-artwork byte budget when the legacy unlimited setting (-1) is active.
@@ -88,8 +89,7 @@ const IMAGE_WORKER_THREADS: usize = 6;
 /// Transient image fetch attempts per URL (covers network resets and flaky thumbnail CDNs).
 const IMAGE_MAX_ATTEMPTS: u32 = 3;
 const AUTHOR_THUMB_SIZE: u32 = 176;
-/// Maximum YouTube Music Home shelves rendered as horizontal rows. Explore shelves are merged
-/// into the same feed and Home continuation pages can fill up to this many rows.
+/// Maximum in-place genre/browse overlay shelves; the paginated base Home grows dynamically.
 const MAX_HOME_ROWS: usize = 30;
 /// Decoded artwork events drained per UI tick; keeps bursts from blocking input/render.
 const IMAGE_EVENTS_PER_TICK: usize = 16;
@@ -113,6 +113,10 @@ enum CoverFetch {
 
 fn model_rc<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+fn media_load_ready(confirmed: Option<(u64, Instant)>, seq: u64, loaded: Option<Instant>, blocked: bool) -> bool {
+    !blocked && loaded.is_some_and(|at| confirmed == Some((seq, at)))
 }
 
 /// Allocate the next sequence number for an async request. Responses carrying an older
@@ -344,13 +348,13 @@ fn should_retry_initial_load_stall(
     playback_started: bool,
     load_elapsed: f64,
     idle: bool,
-    time: f64,
     paused: bool,
 ) -> bool {
-    !playback_started && load_elapsed > 8.0 && idle && time <= 0.5 && !paused
+    // A resumed stream may freeze at a nonzero start offset before its first frame.
+    !playback_started && load_elapsed > VIDEO_RECOVERY_LOAD_GRACE_SECS && idle && !paused
 }
 
-/// Bounded mid-track recovery: how many fresh resolves/reloads before surfacing an error.
+/// Total stream attempts per track, including its initial resolve/load.
 const VIDEO_RECOVERY_MAX_ATTEMPTS: u32 = 3;
 /// An EOF/idle stop while at least this much of a known-duration track is still ahead is
 /// treated as a premature interruption, not as the real end of the track.
@@ -383,7 +387,7 @@ fn video_recovery_include_video(attempt: u32, originally_wants_video: bool) -> b
 /// failure / decoder error often surfaces as early EOF with time reset to 0).
 /// Returns the playback position (seconds) to resume from, or `None` for a true track end.
 fn video_playback_ended_prematurely(
-    video_playback: bool,
+    _video_playback: bool,
     playback_started: bool,
     paused: bool,
     eof_or_idle: bool,
@@ -391,7 +395,7 @@ fn video_playback_ended_prematurely(
     reported_time_secs: f64,
     duration_secs: f64,
 ) -> Option<f64> {
-    if !video_playback || !playback_started || paused || !eof_or_idle {
+    if !playback_started || paused || !eof_or_idle {
         return None;
     }
     if !duration_secs.is_finite() || duration_secs <= PREMATURE_EOF_MIN_REMAINING_SECS {
@@ -410,7 +414,7 @@ fn video_playback_ended_prematurely(
     // Normal playback reports the current position; a load/network error resets time-pos to
     // 0 before mpv goes idle, so fall back to the last position observed while playing.
     let position = if reported >= 0.5 { reported } else { last }.min(duration_secs);
-    if position < 0.5 || duration_secs - position < PREMATURE_EOF_MIN_REMAINING_SECS {
+    if duration_secs - position < PREMATURE_EOF_MIN_REMAINING_SECS {
         return None;
     }
     Some(position)
@@ -426,8 +430,8 @@ enum VideoRecoveryPhase {
     Reloading,
 }
 
-/// Mid-track recovery state. While active the UI keeps the track loaded and playing; only a
-/// real error after all attempts surfaces as `playback_failed`.
+/// Initial-load and mid-track recovery state. Track metadata and the resume position
+/// survive retries; exhausting the budget surfaces an error and visits the next eligible track.
 #[derive(Clone, Debug)]
 struct VideoRecoveryState {
     track_id: String,
@@ -439,6 +443,114 @@ struct VideoRecoveryState {
     reloaded_at: Option<Instant>,
     audio_only_fallback: bool,
     video_requested: bool,
+    progress_from: Option<f64>,
+    corrective_seek_sent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecoveryReloadAction {
+    Wait,
+    Observe(f64),
+    Seek,
+    Resumed,
+    Retry,
+}
+
+fn next_recovery_attempt(attempt: u32) -> Option<u32> {
+    attempt.checked_add(1).filter(|&next| next < VIDEO_RECOVERY_MAX_ATTEMPTS)
+}
+
+fn playback_result_is_current(
+    current_seq: u64,
+    result_seq: u64,
+    current_track_id: Option<&str>,
+    result_track_id: &str,
+) -> bool {
+    current_seq == result_seq && current_track_id == Some(result_track_id)
+}
+
+#[derive(Default)]
+struct PlaybackFailureTraversal {
+    failed: HashSet<String>,
+    /// Freeze the eligible set on the first failure: concurrent playlist prefetch must
+    /// not extend an all-failing traversal indefinitely.
+    queue_ids: Option<HashSet<String>>,
+}
+
+impl PlaybackFailureTraversal {
+    fn record_failure(&mut self, track_id: &str, queue_ids: impl Iterator<Item = String>) {
+        if self.queue_ids.is_none() {
+            self.queue_ids = Some(queue_ids.collect());
+        }
+        self.failed.insert(track_id.to_string());
+    }
+
+    fn eligible(&self, track_id: &str) -> bool {
+        self.queue_ids.as_ref().map(|ids| ids.contains(track_id)).unwrap_or(false)
+            && !self.failed.contains(track_id)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl VideoRecoveryState {
+    fn matches_result(&self, track_id: &str, attempt: u32) -> bool {
+        self.track_id == track_id
+            && self.attempt == attempt
+            && self.phase == VideoRecoveryPhase::Resolving
+    }
+
+    /// A non-idle flag alone is not proof of recovery: require actual clock progress.
+    /// The absolute deadline also bounds frozen buffering and repeated ineffective seeks.
+    fn reload_action(&self, elapsed: f64, playing: bool, time: f64) -> RecoveryReloadAction {
+        if playing && time.is_finite() && time + 2.5 >= self.position_secs {
+            if self.progress_from.map(|from| time > from + 0.05).unwrap_or(false) {
+                return RecoveryReloadAction::Resumed;
+            }
+            if elapsed >= VIDEO_RECOVERY_LOAD_GRACE_SECS {
+                return RecoveryReloadAction::Retry;
+            }
+            if self.progress_from.is_none() {
+                return RecoveryReloadAction::Observe(time);
+            }
+        } else if elapsed >= VIDEO_RECOVERY_LOAD_GRACE_SECS {
+            return RecoveryReloadAction::Retry;
+        } else if playing && time + 2.5 < self.position_secs && elapsed >= 1.0
+            && !self.corrective_seek_sent
+        {
+            return RecoveryReloadAction::Seek;
+        }
+        RecoveryReloadAction::Wait
+    }
+}
+
+fn interrupted_position(time: f64, last_position: f64) -> f64 {
+    if time > 0.5 { time } else { last_position }
+}
+
+fn idle_at_track_end(time: f64, last_position: f64, duration: f64) -> bool {
+    duration > 0.5 && duration - interrupted_position(time, last_position)
+        < PREMATURE_EOF_MIN_REMAINING_SECS.min(duration * 0.5)
+}
+
+/// Unknown-duration EOF cannot safely be distinguished from a genuine end. Non-EOF
+/// idle/frozen playback can still be recovered without guessing a duration.
+fn playback_stall_candidate(
+    started: bool,
+    paused: bool,
+    eof: bool,
+    ended: bool,
+    seeking: bool,
+    time: f64,
+    previous_time: f64,
+    last_position: f64,
+    duration: f64,
+) -> bool {
+    started && !paused && !eof && !ended && !seeking
+        && !idle_at_track_end(time, last_position, duration)
+        && (time - previous_time).abs() < 0.001
 }
 
 /// Non-destructive stream resolution / failure tracking for the current playback
@@ -446,9 +558,9 @@ struct VideoRecoveryState {
 /// deterministic in unit tests:
 /// - a failed resolve leaves the current track and mini-player metadata visible
 ///   (callers must not clear `now-track-id`), while `error_key` records the status;
-/// - play/pause while resolving is ignored (no duplicate/orphan resolves);
+/// - the resolving flag lets the caller cancel in-flight work on manual pause;
 /// - the next play/pause after a failure starts a fresh resolve;
-/// - repeated failures stay in the failed state (still visible and retryable).
+/// - a final failure stays visible and retryable if no eligible queued track remains.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PlaybackAttemptState {
     resolving: bool,
@@ -1201,7 +1313,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     const APP_ICON_ICO: &[u8] =
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../composeApp/icon/circle_app_icon.ico"));
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/aira.ico"));
     let tray = platform_window.as_ref().and_then(|w| {
         let (icon, owns_icon) = match platform_win::load_app_icon(APP_ICON_ICO) {
             Ok(icon) => (icon, true),
@@ -1227,10 +1339,12 @@ fn main() -> anyhow::Result<()> {
         manager
     });
 
+    let (api_key, api_secret) = scrobbling::credentials();
+    let (feedback_tx, feedback_rx) = tokio::sync::mpsc::unbounded_channel();
     let scrobble = match (
         LastFmClient::with_network_config(
-            std::env::var("LASTFM_API_KEY").unwrap_or_default(),
-            std::env::var("LASTFM_API_SECRET").unwrap_or_default(),
+            api_key,
+            api_secret,
             &settings.network,
         ),
         ListenBrainzClient::with_network(&settings.network),
@@ -1245,7 +1359,9 @@ fn main() -> anyhow::Result<()> {
                 listenbrainz_enabled: sc.listen_brainz.enabled,
                 listenbrainz_token: sc.listen_brainz.token.clone(),
             });
-            Some(Arc::new(tokio::sync::Mutex::new(manager)))
+            let manager = Arc::new(tokio::sync::Mutex::new(manager));
+            runtime.spawn(scrobbling::Feedback::run(manager.clone(), feedback_rx));
+            Some(manager)
         }
         _ => None,
     };
@@ -1366,9 +1482,11 @@ fn main() -> anyhow::Result<()> {
         last_tray_toggle: Instant::now() - Duration::from_secs(10),
         last_tray_hide: None,
         scrobble,
+        feedback_tx,
         scrobbled_seq: 0,
         watch_session: RefCell::new(None),
         current_playback_tracking: RefCell::new(None),
+        watch_generation: Cell::new(0),
         discord: None,
         discord_key: String::new(),
         discord_last_attempt: None,
@@ -1376,6 +1494,8 @@ fn main() -> anyhow::Result<()> {
         media_open_in_flight: false,
         media_open_failed: false,
         media_last_open_attempt: None,
+        media_ready_load: None,
+        pinned_cover_keys: Vec::new(),
         media_publish_key: None,
         media_last_publish: None,
         tray,
@@ -1414,6 +1534,7 @@ fn main() -> anyhow::Result<()> {
         queue_range_signal,
         queue_visible_range: None,
         queue_covers_dirty: false,
+        queue_cover_view: ModelRc::default(),
         lyrics_cache_bytes,
         cache_ui_dirty: false,
         recorded_queue_albums: HashSet::new(),
@@ -1447,11 +1568,13 @@ fn main() -> anyhow::Result<()> {
         image_proxy,
         event_tx: event_tx.clone(),
         quick: CardList::new(),
-        rows: std::array::from_fn(|_| CardList::new()),
-        home_row_titles: std::array::from_fn(|_| String::new()),
+        rows: Vec::new(),
+        home_row_titles: Vec::new(),
         home_shortcuts: Vec::new(),
         home_continuation: None,
         home_loading_more: false,
+        home_more_failed: false,
+        home_loaded_tokens: HashSet::new(),
         home_more_seq: 0,
         home_overlay_rows: std::array::from_fn(|_| CardList::new()),
         home_overlay_row_titles: std::array::from_fn(|_| String::new()),
@@ -1486,13 +1609,13 @@ fn main() -> anyhow::Result<()> {
         local_mix: CardList::new(),
         more_albums: CardList::new(),
         more_albums_seq: 0,
-        more_albums_kind: String::new(),
+        artist_shelves: [""; 5],
         detail_artist_id: None,
         detail_tracks: CardList::new(),
         detail_continuation: None,
         detail_loading_more: false,
         detail_more_seq: 0,
-        detail_cards: [CardList::new(), CardList::new(), CardList::new()],
+        detail_cards: std::array::from_fn(|_| CardList::new()),
         stats_artists: CardList::new(),
         stats_albums: CardList::new(),
         stats_tracks: CardList::new(),
@@ -1505,6 +1628,7 @@ fn main() -> anyhow::Result<()> {
         shuffle_on,
         shuffle_order: Vec::new(),
         shuffle_cursor: 0,
+        queue_context: saved_queue.as_ref().map(|q| q.context_title.clone()).unwrap_or_default(),
         queue_playlist_id: saved_queue.as_ref().and_then(|q| q.playlist_id.clone()),
         queue_continuation: saved_queue.as_ref().and_then(|q| q.continuation.clone()),
         queue_local_source: false,
@@ -1520,7 +1644,6 @@ fn main() -> anyhow::Result<()> {
         playback_started: false,
         ended: false,
         now_cover_key: None,
-        now_backdrop_key: None,
         now_author_key: None,
         detail_cover_key: None,
         last_position_text: restored_pos_text.clone(),
@@ -1557,6 +1680,8 @@ fn main() -> anyhow::Result<()> {
         last_queue_save: Instant::now(),
         lastfm_password: String::new(),
         stream_retry_count: 0,
+        failed_playback_tracks: PlaybackFailureTraversal::default(),
+        playback_start_recorded: false,
         last_playing_pos: restored_time,
         video_recovery: None,
         current_stream_video_mode: false,
@@ -1567,6 +1692,8 @@ fn main() -> anyhow::Result<()> {
         home_chip_pending: Vec::new(),
         island: None,
         island_open: false,
+        island_suppressed: false,
+        island_fullscreen_check: None,
         island_expanded: false,
         island_shrink_at: None,
         notifications: notifications::NotificationCenter::load(&dir),
@@ -1580,6 +1707,7 @@ fn main() -> anyhow::Result<()> {
         track_menu_target: None,
         track_menu_origin: None,
         track_menu_cover_key: None,
+        credits: track_credits::Credits::default(),
         playlist_picker_track: None,
         theme_binding_active_source: None,
         theme_binding_manual: false,
@@ -1649,6 +1777,7 @@ fn main() -> anyhow::Result<()> {
     {
         let mut st = state.borrow_mut();
         if let Some(track) = restored_track.clone() {
+            ui.set_now_context(st.queue_context.clone().into());
             ui.set_now_title(track.title.clone().into());
             ui.set_now_track_id(now_track_id_for(&track.id).into());
             apply_now_metadata(&ui, &track, &st.settings.content.language);
@@ -2030,57 +2159,13 @@ fn slint_color(c: Rgba) -> slint::Color {
     slint::Color::from_argb_u8(c.a, c.r, c.g, c.b)
 }
 
-/// Extract a representative saturated accent from cover pixels for the old CoverGlow.
-fn accent_from_pixels(pixels: &[u8]) -> Option<Rgba> {
-    let mut sr = 0.0f64;
-    let mut sg = 0.0f64;
-    let mut sb = 0.0f64;
-    let mut sw = 0.0f64;
-    for (i, px) in pixels.chunks_exact(4).enumerate() {
-        if i % 24 != 0 || px[3] < 128 {
-            continue;
-        }
-        let r = px[0] as f64;
-        let g = px[1] as f64;
-        let b = px[2] as f64;
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        if max < 40.0 {
-            continue;
-        }
-        let sat = (max - min) / max;
-        if sat < 0.16 {
-            continue;
-        }
-        let w = sat * (0.35 + max / 255.0);
-        sr += r * w;
-        sg += g * w;
-        sb += b * w;
-        sw += w;
-    }
-    if sw <= 0.0 {
-        return None;
-    }
-    let mut r = (sr / sw).clamp(0.0, 255.0);
-    let mut g = (sg / sw).clamp(0.0, 255.0);
-    let mut b = (sb / sw).clamp(0.0, 255.0);
-    // Lift dark covers a little so the glow remains visible on the dark theme.
-    let max = r.max(g).max(b);
-    if max > 0.0 && max < 150.0 {
-        let k = 150.0 / max;
-        r = (r * k).min(255.0);
-        g = (g * k).min(255.0);
-        b = (b * k).min(255.0);
-    }
-    Some(Rgba::new(r as u8, g as u8, b as u8))
-}
-
 fn apply_theme_to_ui(ui: &AppWindow, settings: &AppSettings) {
     let theme = theme_from_settings(settings);
     let c = &theme.colors;
     let p = &theme.palette;
     ui.set_theme_background(slint_color(c.background));
     ui.set_theme_surface(slint_color(c.surface));
+    ui.set_theme_player_panel(slint_color(c.player_panel));
     ui.set_theme_surface_variant(slint_color(c.surface_variant));
     ui.set_theme_surface_bright(slint_color(c.surface_bright));
     ui.set_theme_surface_dim(slint_color(c.surface_dim));
@@ -2242,6 +2327,7 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
     let c = &theme.colors;
     ui.set_studio_pv_bg(slint_color(c.background));
     ui.set_studio_pv_surface(slint_color(c.surface));
+    ui.set_studio_pv_player_panel(slint_color(c.player_panel));
     ui.set_studio_pv_surface_low(slint_color(c.surface_container_low));
     ui.set_studio_pv_surface_high(slint_color(c.surface_container_high));
     ui.set_studio_pv_surface_highest(slint_color(c.surface_container_highest));
@@ -2378,12 +2464,9 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
 
     // ---- Editor token rows for the selected group ----
     let group_id = ui.get_studio_group().to_string();
-    let (group_label, rows) = if group_id == "opacity" || group_id == "panels" {
+    let (group_label, rows) = if group_id == "opacity" {
         (
-            localization::host_text(
-                lang,
-                if group_id == "panels" { "group.panels" } else { "group.opacity" },
-            ),
+            localization::host_text(lang, "group.opacity"),
             Vec::<ThemeTokenRow>::new(),
         )
     } else {
@@ -3012,9 +3095,8 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_translation_enabled(settings.lyrics.translation_enabled);
     ui.set_translation_language(settings.lyrics.translation_language.clone().into());
     ui.set_update_channel(update_channel_label(settings.updates.channel).into());
-    ui.set_blur_player_background(settings.appearance.blur_player_background);
-    ui.set_blur_fullscreen_lyrics(settings.appearance.blur_fullscreen_lyrics);
     ui.set_island_expand_on_hover(settings.desktop.mini_player.island_expand_on_hover);
+    ui.set_island_hide_fullscreen(settings.desktop.mini_player.island_hide_fullscreen);
     ui.set_island_visualizer_style(
         VisualizerStyle::from_code(&settings.desktop.mini_player.island_visualizer_style)
             .code()
@@ -3174,7 +3256,7 @@ fn sync_home_rows_ui(ui: &AppWindow, st: &AppState) {
             })
             .collect()
     } else {
-        (0..MAX_HOME_ROWS)
+        (0..st.rows.len())
             .filter(|&i| !st.rows[i].entries.is_empty())
             .map(|i| HomeRowItem {
                 title: st.home_row_titles[i].clone().into(),
@@ -3210,6 +3292,7 @@ fn sync_home_rows_ui(ui: &AppWindow, st: &AppState) {
     ui.set_home_genre_mode(overlay && st.home_overlay_kind == "genre");
     ui.set_home_has_more(!overlay && st.home_continuation.is_some());
     ui.set_home_loading_more(st.home_loading_more);
+    ui.set_home_more_failed(st.home_more_failed);
 }
 
 fn install_models(ui: &AppWindow, st: &AppState) {
@@ -3236,6 +3319,9 @@ fn install_models(ui: &AppWindow, st: &AppState) {
     ui.set_detail_cards_a(ModelRc::from(st.detail_cards[0].model.clone()));
     ui.set_detail_cards_b(ModelRc::from(st.detail_cards[1].model.clone()));
     ui.set_detail_cards_c(ModelRc::from(st.detail_cards[2].model.clone()));
+    ui.set_detail_cards_d(ModelRc::from(st.detail_cards[3].model.clone()));
+    ui.set_detail_cards_e(ModelRc::from(st.detail_cards[4].model.clone()));
+    ui.set_more_albums_items(ModelRc::from(st.more_albums.model.clone()));
     ui.set_stats_artists(ModelRc::from(st.stats_artists.model.clone()));
     ui.set_stats_albums(ModelRc::from(st.stats_albums.model.clone()));
     ui.set_stats_tracks(ModelRc::from(st.stats_tracks.model.clone()));
@@ -3247,7 +3333,9 @@ fn install_callbacks(
     _event_tx: &Sender<UiEvent>,
 ) {
     let weak = ui.as_weak();
+    aira_ui::local_search::install(ui);
     state.borrow_mut().wave_ui = Some(weak.clone());
+    track_credits::install(ui, state);
 
     // ---- Queue virtualization: Slint reports the rendered row window; host loads covers
     // for that window only instead of enqueueing all 600+ queue entries at once. ----
@@ -3548,12 +3636,18 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_play_row(move |row, idx| {
             if let Some(ui) = w.upgrade() {
-                if (1..=MAX_HOME_ROWS as i32).contains(&row) {
+                if row > 0 {
                     let mut s = st.borrow_mut();
-                    let row = row.max(1) as usize - 1;
+                    let visible_index = row as usize - 1;
                     let list = if s.home_overlay_active() {
+                        let Some(row) = s.home_overlay_rows.iter().enumerate()
+                            .filter(|(_, row)| !row.entries.is_empty())
+                            .nth(visible_index).map(|(i, _)| i) else { return };
                         ListRef::OverlayRow(row)
                     } else {
+                        let Some(row) = s.rows.iter().enumerate()
+                            .filter(|(_, row)| !row.entries.is_empty())
+                            .nth(visible_index).map(|(i, _)| i) else { return };
                         ListRef::Row(row)
                     };
                     s.activate_list(&ui, list, idx.max(0) as usize);
@@ -3564,9 +3658,9 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
-        ui.on_load_more_home(move || {
+        ui.on_load_more_home(move |retry| {
             if let Some(ui) = w.upgrade() {
-                st.borrow_mut().load_more_home(&ui);
+                st.borrow_mut().load_more_home(&ui, retry);
             }
         });
     }
@@ -3753,6 +3847,7 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let Some(track) = s.track_menu_target.clone() else { return; };
+                s.close_track_menu(&ui);
                 s.insert_track_after_current(&ui, track, true);
             }
         });
@@ -3809,18 +3904,12 @@ fn install_callbacks(
         ui.on_track_menu_remove_queue(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                let Some(track) = s.track_menu_target.clone() else { return; };
-                let is_current = s.current_track.as_ref().map(|t| t.id == track.id).unwrap_or(false);
-                if !is_current {
-                    s.queue.retain(|t| t.id != track.id);
-                    if s.shuffle_on {
-                        let cur = s.queue_index.unwrap_or(0);
-                        s.rebuild_shuffle_order(cur);
-                    }
-                    s.refresh_queue(&ui);
-                    s.persist_queue_state();
-                }
+                let index = s.track_menu_queue_index(false);
                 s.close_track_menu(&ui);
+                drop(s);
+                if let Some(index) = index {
+                    ui.invoke_queue_remove(index as i32);
+                }
             }
         });
     }
@@ -3860,7 +3949,12 @@ fn install_callbacks(
                         ui.set_status_text(localization::host_text(&s.settings.content.language, "track_order_updated").into());
                     }
                 }
+                let movement = s.track_menu_queue_index(true).map(|from| (from, from.saturating_sub(1)));
                 s.close_track_menu(&ui);
+                drop(s);
+                if let Some((from, to)) = movement {
+                    ui.invoke_queue_move(from as i32, to as i32);
+                }
             }
         });
     }
@@ -3875,7 +3969,12 @@ fn install_callbacks(
                         ui.set_status_text(localization::host_text(&s.settings.content.language, "track_order_updated").into());
                     }
                 }
+                let movement = s.track_menu_queue_index(true).map(|from| (from, from + 1));
                 s.close_track_menu(&ui);
+                drop(s);
+                if let Some((from, to)) = movement {
+                    ui.invoke_queue_move(from as i32, to as i32);
+                }
             }
         });
     }
@@ -3899,27 +3998,12 @@ fn install_callbacks(
         ui.on_track_menu_queue_start(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                let Some(track) = s.track_menu_target.clone() else { return; };
-                if let Some(from) = s.queue.iter().position(|t| t.id == track.id) {
-                    let moved = s.queue.remove(from);
-                    s.queue.insert(0, moved);
-                    if let Some(cur) = s.queue_index {
-                        s.queue_index = Some(if cur == from {
-                            0
-                        } else if from < cur {
-                            cur - 1
-                        } else {
-                            cur + 1
-                        });
-                    }
-                    if s.shuffle_on {
-                        let cur = s.queue_index.unwrap_or(0);
-                        s.rebuild_shuffle_order(cur);
-                    }
-                    s.refresh_queue(&ui);
-                    s.persist_queue_state();
-                }
+                let movement = s.track_menu_queue_index(true).map(|from| (from, 0));
                 s.close_track_menu(&ui);
+                drop(s);
+                if let Some((from, to)) = movement {
+                    ui.invoke_queue_move(from as i32, to as i32);
+                }
             }
         });
     }
@@ -3929,31 +4013,12 @@ fn install_callbacks(
         ui.on_track_menu_queue_end(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                let Some(track) = s.track_menu_target.clone() else { return; };
-                if let Some(from) = s.queue.iter().position(|t| t.id == track.id) {
-                    let len = s.queue.len();
-                    let to = len.saturating_sub(1);
-                    if from != to && len > 1 {
-                        let moved = s.queue.remove(from);
-                        s.queue.push(moved);
-                        if let Some(cur) = s.queue_index {
-                            s.queue_index = Some(if cur == from {
-                                to
-                            } else if from < cur {
-                                cur - 1
-                            } else {
-                                cur
-                            });
-                        }
-                        if s.shuffle_on {
-                            let cur = s.queue_index.unwrap_or(0);
-                            s.rebuild_shuffle_order(cur);
-                        }
-                        s.refresh_queue(&ui);
-                        s.persist_queue_state();
-                    }
-                }
+                let movement = s.track_menu_queue_index(true).map(|from| (from, s.queue.len().saturating_sub(1)));
                 s.close_track_menu(&ui);
+                drop(s);
+                if let Some((from, to)) = movement {
+                    ui.invoke_queue_move(from as i32, to as i32);
+                }
             }
         });
     }
@@ -3992,27 +4057,6 @@ fn install_callbacks(
                     s.persist_queue_state();
                 }
                 s.close_track_menu(&ui);
-            }
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_track_menu_artists(move || {
-            if let Some(ui) = w.upgrade() {
-                let name = {
-                    let mut s = st.borrow_mut();
-                    let name = s
-                        .track_menu_target
-                        .as_ref()
-                        .map(|t| t.artists.clone())
-                        .unwrap_or_default();
-                    s.close_track_menu(&ui);
-                    name
-                };
-                if !name.trim().is_empty() {
-                    ui.invoke_open_artist(name.into());
-                }
             }
         });
     }
@@ -4143,29 +4187,6 @@ fn install_callbacks(
     {
         let w = weak.clone();
         let st = state.clone();
-        ui.on_open_artist(move |name| {
-            if w.upgrade().is_none() {
-                return;
-            }
-            let name = name.to_string();
-            let (seq, catalog, tx, runtime) = {
-                let mut s = st.borrow_mut();
-                s.artist_seq = next_request_seq(&mut s.artist_seq);
-                (s.artist_seq, s.catalog.clone(), s.event_tx.clone(), s.runtime.clone())
-            };
-            runtime.spawn(async move {
-                let result = catalog
-                    .find_artist(&name)
-                    .await
-                    .map(|o| o.map(|c| c.id))
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(UiEvent::OpenArtist { seq, result });
-            });
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
         ui.on_open_album(move |id| {
             if let Some(ui) = w.upgrade() {
                 let id = id.trim().to_string();
@@ -4268,20 +4289,9 @@ fn install_callbacks(
                     _ => {}
                 }
                 if stop_now {
-                    if let Some(player) = &s.player {
-                        let _ = player.stop();
-                    }
-                    s.player = None;
-                    s.current_track = None;
-                    s.ended = true;
-                    s.last_is_playing = false;
-                    s.playback_attempt.reset();
-                    s.restore_default_theme(&ui);
+                    s.clear_queue_source();
+                    s.stop_from_media_session(&ui);
                     ui.set_now_visible(false);
-                    ui.set_is_playing(false);
-                    ui.set_now_title(localization::host_text(&s.settings.content.language, "select_a_track").into());
-                    ui.set_now_track_id("".into());
-                    clear_now_metadata(&ui);
                 }
                 if s.shuffle_on {
                     let cur = s.queue_index.unwrap_or(0);
@@ -4376,10 +4386,8 @@ fn install_callbacks(
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
                 let sec = section.max(0) as usize;
-                if sec < 3 {
-                    if let Some(card) = s.detail_cards[sec].entries.get(idx.max(0) as usize).cloned() {
-                        s.open_detail(&ui, card.kind, card.id);
-                    }
+                if sec < s.detail_cards.len() {
+                    s.activate_list(&ui, ListRef::DetailCards(sec), idx.max(0) as usize);
                 }
             }
         });
@@ -4909,18 +4917,7 @@ fn install_callbacks(
             }
             let dur = s.duration;
             if dur > 0.5 {
-                if let Some(player) = &s.player {
-                    let target = (v as f64) * dur;
-                    let _ = player.seek_absolute(target);
-                    s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
-                    s.position_frac = v;
-                    s.current_time = target;
-                    ui.set_position(v);
-                    let text = format_duration(target as u32);
-                    s.last_position_text = text.clone();
-                    ui.set_position_text(text.into());
-                    s.wave_clock.seek(target, Instant::now());
-                }
+                s.seek_absolute_seconds(&ui, (v as f64) * dur);
             }
         });
     }
@@ -5920,21 +5917,6 @@ fn install_callbacks(
             let saved = saved_opacities_for_active(&s.settings);
             if group == "opacity" {
                 s.settings.appearance.set_opacities(saved);
-            } else if matches!(group, "sidebar" | "mini" | "nowplaying" | "cards" | "dialogs" | "panels") {
-                let mut o = s.settings.appearance.opacities();
-                match group {
-                    "sidebar" => o.navigation_rail_opacity = saved.navigation_rail_opacity,
-                    "mini" => o.mini_player_bar_opacity = saved.mini_player_bar_opacity,
-                    "nowplaying" => o.now_playing_pane_opacity = saved.now_playing_pane_opacity,
-                    "cards" => {
-                        o.chips_opacity = saved.chips_opacity;
-                        o.cards_opacity = saved.cards_opacity;
-                    }
-                    "dialogs" => o.dialogs_opacity = saved.dialogs_opacity,
-                    "panels" => o.panels_opacity = saved.panels_opacity,
-                    _ => {}
-                }
-                s.settings.appearance.set_opacities(o);
             } else {
                 let defs: Vec<&'static str> = studio_group_def(group)
                     .map(|g| g.tokens.iter().map(|t| t.id).collect())
@@ -6031,6 +6013,8 @@ fn install_callbacks(
         ui.on_close_mini_player(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
+                s.cancel_playback_recovery(&ui);
+                s.resume_candidate = None;
                 if let Some(player) = &s.player {
                     let _ = player.stop();
                 }
@@ -6148,8 +6132,11 @@ fn install_callbacks(
             };
             if let Some(ui) = w.upgrade() {
                 let mut s = st.borrow_mut();
-                if let Some(player) = &s.player {
-                    let _ = player.seek_absolute(target);
+                if s.player.is_some() || s.video_recovery.is_some() {
+                    s.note_playback_seek(target);
+                    if let Some(player) = &s.player {
+                        let _ = player.seek_absolute(target);
+                    }
                     s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
                     s.current_time = target;
                     let frac = if s.duration > 0.5 {
@@ -6359,12 +6346,11 @@ fn install_callbacks(
         let st = state.clone();
         ui.on_dlg_filter_edited(move |query| {
             if let Some(ui) = w.upgrade() {
-                let mut s = st.borrow_mut();
                 if ui.get_dlg_section() != "bind-theme" {
                     return;
                 }
                 let q = query.trim().to_lowercase();
-                let all = s.theme_bind_picker_options();
+                let all = st.borrow().theme_bind_picker_options();
                 let filtered: Vec<DialogOption> = if q.is_empty() {
                     all
                 } else {
@@ -6641,6 +6627,11 @@ fn install_callbacks(
 
 #[derive(Debug)]
 enum UiEvent {
+    MusicTracking {
+        generation: u64,
+        tracking: aira_core::watch_tracking::PlaybackTracking,
+        itag: u32,
+    },
     Home(Result<HomeFeed, String>),
     HomeBrowse {
         seq: u64,
@@ -6760,6 +6751,7 @@ enum UiEvent {
         result: Result<FetchedAccountProfile, String>,
     },
     OpenArtist { seq: u64, result: Result<Option<String>, String> },
+    TrackByline(SongInfo),
     TrackAlbumResolved {
         track_id: String,
         album: Option<String>,
@@ -7092,7 +7084,6 @@ struct ImageJob {
     url: String,
     fallback_url: Option<String>,
     size: u32,
-    blur: bool,
     avatar: bool,
     cookie: Option<String>,
     /// Lower values fetch first: 0 = now-playing cover/detail art, 1 = backdrop/avatar, 2 = rows/cards.
@@ -7112,7 +7103,7 @@ struct ImageQueue {
 }
 
 enum ImageRequestKind<'a> {
-    Cover { blur: bool, priority: u8 },
+    Cover { priority: u8 },
     Avatar { cookie: Option<&'a str> },
 }
 
@@ -7206,15 +7197,10 @@ fn image_request(
     req
 }
 
-fn decode_image_job(bytes: &[u8], size: u32, blur: bool) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+fn decode_image_job(bytes: &[u8], size: u32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(bytes)?;
-    let rgba = if blur {
-        let small = img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle);
-        image::imageops::blur(&small, 3.0)
-    } else {
-        img.resize_to_fill(size, size, image::imageops::FilterType::Triangle)
-            .to_rgba8()
-    };
+    let rgba = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle)
+        .to_rgba8();
     let (width, height) = rgba.dimensions();
     Ok((width, height, rgba.into_raw()))
 }
@@ -7250,7 +7236,7 @@ fn fetch_image_url(
                 .send()?
                 .error_for_status()?;
             let bytes = resp.bytes()?;
-            decode_image_job(&bytes, job.size, job.blur)
+            decode_image_job(&bytes, job.size)
         })();
         match result {
             Ok(decoded) => return Ok(decoded),
@@ -7297,7 +7283,6 @@ enum ImageEvent {
         key: String,
         buffer: SharedPixelBuffer<Rgba8Pixel>,
         bytes: usize,
-        glow: Option<Rgba>,
     },
     Failed {
         key: String,
@@ -7325,11 +7310,6 @@ fn image_worker(
         };
         let event = match fetch_image_job(client, &job) {
             Ok((width, height, pixels)) => {
-                let glow = if job.priority <= 1 {
-                    accent_from_pixels(&pixels)
-                } else {
-                    None
-                };
                 let bytes = pixels.len();
                 let buffer =
                     SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
@@ -7337,7 +7317,6 @@ fn image_worker(
                     key: job.key,
                     buffer,
                     bytes,
-                    glow,
                 }
             }
             Err(err) => {
@@ -7547,7 +7526,6 @@ impl CardList {
                 queue,
                 Some(thumb),
                 self.cover_size,
-                false,
                 priority,
             );
             if let Some(key) = key {
@@ -7955,6 +7933,42 @@ fn upcoming_queue_indices(
     result
 }
 
+fn downloaded_playback_media(track_id: &str, file_path: String) -> ResolvedMedia {
+    let mp4 = Path::new(&file_path).extension().and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    ResolvedMedia {
+        video_id: track_id.to_string(),
+        audio_url: file_path,
+        audio_mime: if mp4 { "audio/mp4" } else { "audio/webm" }.into(),
+        audio_content_length: None,
+        audio_itag: 0,
+        audio_bitrate: 0,
+        video_url: None,
+        video_mime: None,
+        video_content_length: None,
+        video_muxed: false,
+        video_itag: None,
+        video_height: None,
+        hls_url: None,
+        is_video_track: false,
+        source: "download".into(),
+        captions: Vec::new(),
+        playback_tracking: None,
+    }
+}
+
+fn next_failed_playback_index(
+    queue_len: usize,
+    current: usize,
+    shuffle_order: Option<&[usize]>,
+    repeat_all: bool,
+    mut eligible: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    upcoming_queue_indices(queue_len, current, shuffle_order, repeat_all, queue_len)
+        .into_iter().find(|&index| eligible(index))
+}
+
 /// Host-side snapshot identity for the Windows media session. A change triggers an immediate
 /// publish; otherwise the position is re-published every 5 seconds to correct drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7976,7 +7990,6 @@ struct MediaPublishKey {
 struct WatchTelemetrySession {
     cpn: String,
     tracking: aira_core::watch_tracking::PlaybackTracking,
-    format_itag: u32,
     /// Start of the current contiguous playback segment (`st`).
     period_start_ms: i64,
     /// Last observed player position.
@@ -7989,11 +8002,13 @@ struct WatchTelemetrySession {
 
 /// Heartbeat period for watch-time beacons while playing.
 const WATCH_HEARTBEAT_MS: i64 = 20_000;
+const WATCH_FIRST_REPORT_MS: i64 = 5_540;
 /// Max concurrent background telemetry requests per playback.
 const WATCH_MAX_INFLIGHT: usize = 4;
 
 struct AppState {
     scrobble: Option<Arc<tokio::sync::Mutex<ScrobbleManager>>>,
+    feedback_tx: tokio::sync::mpsc::UnboundedSender<scrobbling::Feedback>,
     scrobbled_seq: u64,
     /// Current playback telemetry session (None when disabled, logged out, local/offline or
     /// when the resolved stream carried no `playbackTracking` block).
@@ -8001,6 +8016,7 @@ struct AppState {
     /// Tracking info of the currently loaded stream, kept so enabling the toggle mid-track
     /// can start sending without re-resolving.
     current_playback_tracking: RefCell<Option<(aira_core::watch_tracking::PlaybackTracking, u32)>>,
+    watch_generation: Cell<u64>,
     discord: Option<DiscordRpc>,
     discord_key: String,
     discord_last_attempt: Option<Instant>,
@@ -8009,6 +8025,8 @@ struct AppState {
     media_open_in_flight: bool,
     media_open_failed: bool,
     media_last_open_attempt: Option<Instant>,
+    media_ready_load: Option<(u64, Instant)>,
+    pinned_cover_keys: Vec<Option<String>>,
     media_publish_key: Option<MediaPublishKey>,
     media_last_publish: Option<Instant>,
     tray: Option<platform_win::TrayIcon>,
@@ -8046,6 +8064,7 @@ struct AppState {
     queue_range_signal: Rc<Cell<(i32, i32)>>,
     queue_visible_range: Option<(usize, usize)>,
     queue_covers_dirty: bool,
+    queue_cover_view: ModelRc<CardItem>,
     lyrics_cache_bytes: u64,
     cache_ui_dirty: bool,
     recorded_queue_albums: HashSet<String>,
@@ -8091,13 +8110,15 @@ struct AppState {
     image_proxy: Arc<Mutex<Option<String>>>,
     event_tx: Sender<UiEvent>,
     quick: CardList,
-    rows: [CardList; MAX_HOME_ROWS],
-    home_row_titles: [String; MAX_HOME_ROWS],
+    rows: Vec<CardList>,
+    home_row_titles: Vec<String>,
     /// Explore category tiles embedded in the base Home feed.
     home_shortcuts: Vec<ExploreShortcut>,
-    /// Continuation token for additional FEmusic_home shelves (`Load more`).
+    /// Continuation token for automatically loaded FEmusic_home shelves.
     home_continuation: Option<String>,
     home_loading_more: bool,
+    home_more_failed: bool,
+    home_loaded_tokens: HashSet<String>,
     home_more_seq: u64,
     /// In-place Home feed used while a chip (genre/mood) or Explore shortcut filters Home.
     home_overlay_rows: [CardList; MAX_HOME_ROWS],
@@ -8135,13 +8156,13 @@ struct AppState {
     local_mix: CardList,
     more_albums: CardList,
     more_albums_seq: u64,
-    more_albums_kind: String,
+    artist_shelves: [&'static str; 5],
     detail_artist_id: Option<String>,
     detail_tracks: CardList,
     detail_continuation: Option<String>,
     detail_loading_more: bool,
     detail_more_seq: u64,
-    detail_cards: [CardList; 3],
+    detail_cards: [CardList; 5],
     stats_artists: CardList,
     stats_albums: CardList,
     stats_tracks: CardList,
@@ -8156,6 +8177,7 @@ struct AppState {
     shuffle_on: bool,
     shuffle_order: Vec<usize>,
     shuffle_cursor: usize,
+    queue_context: String,
     queue_playlist_id: Option<String>,
     queue_continuation: Option<String>,
     queue_local_source: bool,
@@ -8172,7 +8194,6 @@ struct AppState {
     playback_started: bool,
     ended: bool,
     now_cover_key: Option<String>,
-    now_backdrop_key: Option<String>,
     now_author_key: Option<String>,
     detail_cover_key: Option<String>,
     last_position_text: String,
@@ -8213,6 +8234,9 @@ struct AppState {
     last_queue_save: Instant,
     lastfm_password: String,
     stream_retry_count: u32,
+    /// Failed ids in the current automatic traversal; manual play starts a fresh traversal.
+    failed_playback_tracks: PlaybackFailureTraversal,
+    playback_start_recorded: bool,
     /// Last position observed while mpv was actually playing; used to resume after a
     /// premature EOF/error resets time-pos to zero.
     last_playing_pos: f64,
@@ -8231,6 +8255,8 @@ struct AppState {
     home_chip_pending: Vec<String>,
     island: Option<Rc<IslandWindow>>,
     island_open: bool,
+    island_suppressed: bool,
+    island_fullscreen_check: Option<Instant>,
     island_expanded: bool,
     island_shrink_at: Option<Instant>,
     /// Browser-independent blend of real WASAPI process-loopback analysis frames (attack/release).
@@ -8252,6 +8278,7 @@ struct AppState {
     track_menu_target: Option<Track>,
     track_menu_origin: Option<(String, usize)>,
     track_menu_cover_key: Option<String>,
+    credits: track_credits::Credits,
     /// Album/playlist binding key whose bound preset is currently owning the playback theme.
     theme_binding_active_source: Option<String>,
     /// True after the user manually picked/tuned a theme during a bound source; the manual
@@ -8564,18 +8591,7 @@ fn setup_island(
             }
             let dur = s.duration;
             if dur > 0.5 {
-                if let Some(player) = &s.player {
-                    let target = (v as f64) * dur;
-                    let _ = player.seek_absolute(target);
-                    s.seek_hold_until = Instant::now() + Duration::from_millis(1200);
-                    s.position_frac = v;
-                    s.current_time = target;
-                    ui.set_position(v);
-                    let text = format_duration(target as u32);
-                    s.last_position_text = text.clone();
-                    ui.set_position_text(text.into());
-                    s.wave_clock.seek(target, Instant::now());
-                }
+                s.seek_absolute_seconds(&ui, (v as f64) * dur);
             }
         });
     }
@@ -8875,6 +8891,7 @@ impl AppState {
         let _ = self.settings.save(&self.store);
         if restored {
             apply_theme_to_ui(ui, &self.settings);
+            self.reload_background(ui);
             sync_settings_to_ui(ui, &self.settings);
             self.sync_island();
         }
@@ -8916,6 +8933,7 @@ impl AppState {
         self.theme_binding_manual = false;
         let _ = self.settings.save(&self.store);
         apply_theme_to_ui(ui, &self.settings);
+        self.reload_background(ui);
         sync_settings_to_ui(ui, &self.settings);
         self.sync_island();
         let source_label = if key.starts_with("album:") { "album" } else { "playlist" };
@@ -8952,7 +8970,7 @@ impl AppState {
         );
     }
 
-    /// Candidate options for the Theme Studio bind-theme picker (builtin + custom + optional unbind).
+    /// Only presets belong in the searchable list. Removal is a separate action.
     fn theme_bind_picker_options(&self) -> Vec<DialogOption> {
         let mut options: Vec<DialogOption> = Vec::new();
         for preset in WAVORA_THEME_PRESETS {
@@ -8966,21 +8984,6 @@ impl AppState {
                 label: preset.name.clone().into(),
                 value: format!("custom:{}", preset.id).into(),
             });
-        }
-        if let Some(key) = self.detail_binding_key() {
-            if self
-                .settings
-                .appearance
-                .theme_bindings
-                .get(&key)
-                .map(|id| self.settings.appearance.is_known_theme_preset(id))
-                .unwrap_or(false)
-            {
-                options.push(DialogOption {
-                    label: "Unbind".into(),
-                    value: "".into(),
-                });
-            }
         }
         options
     }
@@ -9000,18 +9003,15 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         let is_album = key.starts_with("album:");
-        let kind_label = if is_album { "album" } else { "playlist" };
         ui.set_dlg_kind("select".into());
         ui.set_dlg_section("bind-theme".into());
-        ui.set_dlg_title(format!("{kind_label} theme").into());
-        ui.set_dlg_message(
-            format!("Choose a Theme Studio preset to show while this {kind_label} plays. Choose Unbind to remove the binding.").into(),
-        );
+        ui.set_dlg_title(self.tr(if is_album { "album_theme" } else { "playlist_theme" }).into());
+        ui.set_dlg_message(self.tr("playback_theme_hint").into());
         ui.set_dlg_options(ModelRc::new(VecModel::from(options)));
         ui.set_dlg_selected(current.into());
         ui.set_dlg_input("".into());
-        ui.set_dlg_confirm_label("Apply".into());
-        ui.set_dlg_dismiss_label("Cancel".into());
+        ui.set_dlg_confirm_label(self.tr("apply").into());
+        ui.set_dlg_dismiss_label(self.tr("cancel").into());
         ui.set_dlg_visible(true);
     }
 
@@ -9047,7 +9047,7 @@ impl AppState {
     }
 
     fn sync_island(&mut self) {
-        if !self.island_open {
+        if !self.island_open || self.island_suppressed {
             return;
         }
         let Some(island) = self.island.clone() else {
@@ -9200,7 +9200,7 @@ impl AppState {
         let has_track = self.current_track.is_some();
         let style = self.island_visualizer_style();
         if !island_wave_should_run(
-            self.island_open,
+            self.island_open && !self.island_suppressed,
             island.get_shown(),
             self.last_is_playing,
             has_track,
@@ -9250,7 +9250,7 @@ impl AppState {
                 eprintln!(
                     "[island-visualizer] host style={} open={} shown={} playing={} capture={:?} frames={} err={:?} raw_level={:.3} level={:.3} bass={:.3} breath={:.3} wave_peak={:.3}",
                     style.code(),
-                    self.island_open,
+                    self.island_open && !self.island_suppressed,
                     island.get_shown(),
                     island_playing(self.last_is_playing, has_track),
                     status,
@@ -9282,7 +9282,7 @@ impl AppState {
             ui.get_now_maximized(),
             ui.get_show_fullscreen_lyrics(),
             ui.get_zen_controls_visible(),
-            self.island_open,
+            self.island_open && !self.island_suppressed,
             self.island_expanded,
         )
     }
@@ -9455,6 +9455,7 @@ impl AppState {
         let dur = self.duration;
         if dur > 0.5 {
             let target = v as f64 * dur;
+            self.note_playback_seek(target);
             let text = format_duration(target as u32);
             if text != self.last_position_text {
                 self.last_position_text = text.clone();
@@ -9530,6 +9531,11 @@ impl AppState {
         let mirror_x = self.settings.appearance.background_mirror_x;
         let mirror_y = self.settings.appearance.background_mirror_y;
         let spec = (path.clone(), brightness, blur, mirror_x, mirror_y);
+        // Never display the previous preset's image while a different file decodes.
+        if self.background.path != path && self.background.is_active() {
+            self.background.clear();
+            self.sync_background_timer(ui);
+        }
         sync_background_to_ui(ui, &self.settings, &self.background);
         if self.background_pending_spec.as_ref() == Some(&spec) {
             return;
@@ -9771,7 +9777,7 @@ impl AppState {
         // Only run audio capture + the 30 fps timer while the island is visible, playing and
         // the style actually animates; otherwise join the capture worker and settle to idle.
         let should_run = island_wave_should_run(
-            self.island_open,
+            self.island_open && !self.island_suppressed,
             island_shown,
             self.last_is_playing,
             has_track,
@@ -10092,6 +10098,29 @@ impl AppState {
         }
     }
 
+    fn sync_island_visibility(&mut self) {
+        if !self.island_open { return; }
+        let enabled = self.settings.desktop.mini_player.island_hide_fullscreen;
+        if !enabled && !self.island_suppressed { return; }
+        if enabled && self.island_fullscreen_check.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+            return;
+        }
+        self.island_fullscreen_check = Some(Instant::now());
+        let hide = enabled && platform_win::fullscreen_on_island_display();
+        if self.island_suppressed == hide { return; }
+        let Some(island) = self.island.clone() else { return };
+        if hide {
+            if island.hide().is_err() { return; }
+            island.set_shown(false);
+        } else {
+            if island.show().is_err() { return; }
+            island.set_shown(true);
+            reposition_island(&island, self.island_expanded);
+        }
+        self.island_suppressed = hide;
+        self.sync_island_wave_timer();
+    }
+
     fn toggle_island(&mut self, _ui: &AppWindow) {
         let Some(island) = self.island.clone() else {
             return;
@@ -10102,10 +10131,18 @@ impl AppState {
             island.set_window_expanded(false);
             island.set_shown(false);
             self.island_open = false;
+            self.island_suppressed = false;
+            self.island_fullscreen_check = None;
             self.island_expanded = false;
             self.island_shrink_at = None;
         } else {
             self.island_open = true;
+            if self.settings.desktop.mini_player.island_hide_fullscreen
+                && platform_win::fullscreen_on_island_display()
+            {
+                self.island_suppressed = true;
+                return;
+            }
             self.island_expanded = false;
             island.set_expanded(false);
             island.set_shown(true);
@@ -10211,18 +10248,8 @@ impl AppState {
                 self.settings.privacy.send_back_to_google = bool_val;
                 self.settings.privacy.send_back_to_google_configured = true;
                 ui.set_send_listening_data(bool_val);
-                let has_session = self.watch_session.borrow().is_some();
-                let saved_tracking = self.current_playback_tracking.borrow().clone();
                 if !bool_val || !self.watch_tracking_active() {
                     *self.watch_session.borrow_mut() = None;
-                } else if !has_session && self.last_is_playing {
-                    if let Some((tracking, itag)) = saved_tracking {
-                        self.start_watch_session(
-                            tracking,
-                            itag,
-                            (self.current_time.max(0.0) * 1000.0).round() as i64,
-                        );
-                    }
                 }
             }
             "explicit-enabled" => self.settings.content.explicit_content_enabled = bool_val,
@@ -10439,12 +10466,6 @@ impl AppState {
                 self.settings.appearance.select_wallpaper("");
                 self.reload_background(ui);
                 sync_studio_to_ui(ui, &self.settings);
-            }
-            "blur-player-background" => {
-                self.settings.appearance.blur_player_background = bool_val;
-            }
-            "blur-fullscreen-lyrics" => {
-                self.settings.appearance.blur_fullscreen_lyrics = bool_val;
             }
             "crossfade-duration" => {
                 let ms = if value.eq_ignore_ascii_case("auto") {
@@ -10669,6 +10690,11 @@ impl AppState {
                 apply_theme_to_ui(ui, &self.settings);
                 self.sync_island();
             }
+            "island-hide-fullscreen" => {
+                self.settings.desktop.mini_player.island_hide_fullscreen = bool_val;
+                self.island_fullscreen_check = None;
+                self.sync_island_visibility();
+            }
             "island-expand-on-hover" => {
                 self.settings.desktop.mini_player.island_expand_on_hover = bool_val;
                 let _ = self.store.set_setting(
@@ -10784,9 +10810,14 @@ impl AppState {
             }
             "listenbrainz-enabled" => {
                 self.settings.scrobbling.listen_brainz.enabled = bool_val;
+                if let Some(manager) = self.scrobble.clone() {
+                    self.runtime.spawn(async move {
+                        manager.lock().await.set_listenbrainz_enabled(bool_val);
+                    });
+                }
             }
             "listenbrainz-token" if value != "edit" => {
-                self.settings.scrobbling.listen_brainz.token = value.to_string();
+                self.settings.scrobbling.listen_brainz.token = value.trim().to_string();
             }
             "listenbrainz" if value == "connect" => {
                 self.settings.scrobbling.listen_brainz.enabled = true;
@@ -11084,10 +11115,11 @@ impl AppState {
     }
 
     fn publish_pinned(&mut self, ui: &AppWindow) {
-        let entries = self.settings.content.pinned_items.clone();
+        self.pinned_cover_keys.clear();
+        let entries = &self.settings.content.pinned_items;
         let mut out: Vec<PinnedItem> = Vec::with_capacity(entries.len());
         for item in entries {
-            let (cover, _) = Self::cover_for_priority(
+            let (cover, key) = Self::cover_for_priority(
                 &mut self.image_cache,
                 &mut self.requested_images,
                 &self.image_tx,
@@ -11097,9 +11129,9 @@ impl AppState {
                     Some(item.thumbnail.as_str())
                 },
                 96,
-                false,
                 1,
             );
+            self.pinned_cover_keys.push(key);
             out.push(PinnedItem {
                 id: item.id.clone().into(),
                 kind: item.kind.clone().into(),
@@ -11527,7 +11559,7 @@ impl AppState {
         if list == "home-quick" {
             return Some(&mut self.quick);
         }
-        if let Some(i) = parse_numbered_row_key(list, "home-row", MAX_HOME_ROWS) {
+        if let Some(i) = parse_numbered_row_key(list, "home-row", self.rows.len()) {
             return Some(&mut self.rows[i]);
         }
         if let Some(i) = parse_numbered_row_key(list, "home-overlay-row", MAX_HOME_ROWS) {
@@ -11561,7 +11593,7 @@ impl AppState {
     fn row_track(&self, list: &str, idx: usize) -> Option<Track> {
         let cl = if list == "home-quick" {
             &self.quick
-        } else if let Some(i) = parse_numbered_row_key(list, "home-row", MAX_HOME_ROWS) {
+        } else if let Some(i) = parse_numbered_row_key(list, "home-row", self.rows.len()) {
             &self.rows[i]
         } else if let Some(i) = parse_numbered_row_key(list, "home-overlay-row", MAX_HOME_ROWS) {
             &self.home_overlay_rows[i]
@@ -11764,6 +11796,7 @@ impl AppState {
     /// Responses are guarded by `song_info_seq`; session cache hits apply
     /// immediately without another network round trip.
     fn request_song_info(&mut self, ui: &AppWindow, track: &Track) {
+        self.sync_current_credits(ui, track);
         let track_id = track.id.trim().to_string();
         if track_id.is_empty() {
             return;
@@ -11779,10 +11812,10 @@ impl AppState {
                 &self.image_tx,
                 info.author_thumbnail.as_deref(),
                 AUTHOR_THUMB_SIZE,
-                false,
             );
             self.now_author_key = key;
             apply_song_info_metadata(ui, &info, thumb, artist_unknown);
+            self.receive_credits(ui, &info);
             return;
         }
         let catalog = self.catalog.clone();
@@ -11873,12 +11906,9 @@ impl AppState {
             };
             ui.set_now_description(desc.into());
         }
-        if let Some((list, idx)) = self.track_menu_origin.clone() {
-            if let Some(track) = self.row_track(&list, idx) {
-                ui.set_track_menu_title(track.title.clone().into());
-                ui.set_track_menu_subtitle(track.artists.clone().into());
-                self.sync_track_menu_album(ui, &track);
-            }
+        if let Some(track) = self.track_menu_target.as_ref().filter(|t| t.id == track_id) {
+            self.sync_track_menu_album(ui, track);
+            let _ = self.store.remember_track_album(track);
         }
         self.persist_queue_state();
     }
@@ -12167,12 +12197,22 @@ impl AppState {
         });
     }
 
+    fn save_user_rating(&self, track: &Track, rating: LikeStatus) -> bool {
+        let previous = self.store.rating_of(&track.id);
+        if previous == rating || self.store.set_rating(track, rating).is_err() {
+            return false;
+        }
+        if let Some(event) = scrobbling::Feedback::new(&self.settings.scrobbling, track, previous, rating) {
+            let _ = self.feedback_tx.send(event);
+        }
+        true
+    }
+
     /// Persist a rating locally, refresh every visible like/dislike control and
     /// queue the same state to YouTube Music through the durable outbox.
     fn apply_track_rating(&mut self, ui: &AppWindow, track: &Track, rating: LikeStatus) {
-        let changed = self.store.rating_of(&track.id) != rating;
+        let changed = self.save_user_rating(track, rating);
         if changed {
-            let _ = self.store.set_rating(track, rating);
             if self.account_has_cookie() {
                 // Keep the remote "saved songs" library view optimistic with the click.
                 let _ = self
@@ -12270,7 +12310,7 @@ impl AppState {
         let action = RemoteAction::from_like_status(target);
         let mut queued = false;
         for track in &tracks {
-            let _ = self.store.set_rating(track, target);
+            self.save_user_rating(track, target);
             if self.account_has_cookie() {
                 let _ = self
                     .store
@@ -12430,8 +12470,27 @@ impl AppState {
         }
     }
 
+    fn track_menu_queue_index(&self, queue_only: bool) -> Option<usize> {
+        let track = self.track_menu_target.as_ref()?;
+        let (list, idx) = self.track_menu_origin.as_ref()?;
+        if list == "queue" || list == "current" {
+            // Do not redirect a stale queue action to the first duplicate.
+            return self.queue.get(*idx).filter(|row| row.id == track.id).map(|_| *idx);
+        }
+        if queue_only {
+            return None;
+        }
+        self.queue.iter().position(|row| row.id == track.id)
+    }
+
     fn show_track_menu(&mut self, ui: &AppWindow, list: &str, idx: usize) {
-        let Some(mut track) = self.row_track(list, idx) else { return; };
+        let (mut track, idx) = if list == "current" {
+            let Some(track) = self.current_track.clone() else { return; };
+            (track, self.queue_index.unwrap_or(usize::MAX))
+        } else {
+            let Some(track) = self.row_track(list, idx) else { return; };
+            (track, idx)
+        };
         // Rows coming from old persisted state or video-only renderers may miss the album;
         // fill it from the local track->album map before showing the sheet.
         self.store.hydrate_track_album(&mut track);
@@ -12439,20 +12498,20 @@ impl AppState {
         let disliked = self.store.is_disliked(&track.id);
         let in_queue = self.queue.iter().any(|t| t.id == track.id);
         let local_detail = list == "detail" && self.detail_local_id.is_some();
-        let from_queue = list == "queue";
+        let from_queue = list == "queue"
+            || (list == "current" && self.queue.get(idx).is_some_and(|row| row.id == track.id));
         let (cover, cover_key) = Self::cover_for(
             &mut self.image_cache,
             &mut self.requested_images,
             &self.image_tx,
             track.thumbnail.as_deref(),
             96,
-            false,
         );
         self.track_menu_target = Some(track.clone());
         self.track_menu_origin = Some((list.to_string(), idx));
         self.track_menu_cover_key = cover_key;
         ui.set_track_menu_title(track.title.clone().into());
-        ui.set_track_menu_subtitle(track.artists.clone().into());
+        self.prepare_menu_credits(ui, &track);
         ui.set_track_menu_cover(cover);
         self.sync_track_menu_album(ui, &track);
         ui.set_track_menu_liked(liked);
@@ -12460,8 +12519,12 @@ impl AppState {
         ui.set_track_menu_in_queue(in_queue);
         ui.set_track_menu_local(local_detail);
         ui.set_track_menu_from_queue(from_queue);
-        ui.set_track_menu_can_up(local_detail && idx > 0);
-        ui.set_track_menu_can_down(local_detail && idx + 1 < self.detail_tracks.entries.len());
+        ui.set_track_menu_current(list == "current");
+        ui.set_track_menu_can_up((local_detail || from_queue) && idx > 0);
+        ui.set_track_menu_can_down(
+            (local_detail && idx + 1 < self.detail_tracks.entries.len())
+                || (from_queue && idx + 1 < self.queue.len()),
+        );
         let download_state = if self.store.is_downloaded(&track.id) {
             "downloaded"
         } else if self.downloading.contains(&track.id) {
@@ -12557,6 +12620,7 @@ impl AppState {
         ui.set_show_track_menu(false);
         ui.set_track_menu_local(false);
         ui.set_track_menu_from_queue(false);
+        ui.set_track_menu_current(false);
         ui.set_track_menu_can_up(false);
         ui.set_track_menu_can_down(false);
         ui.set_track_menu_album("".into());
@@ -12565,6 +12629,8 @@ impl AppState {
         self.track_menu_target = None;
         self.track_menu_origin = None;
         self.track_menu_cover_key = None;
+        ui.set_menu_track_id("".into());
+        ui.set_menu_credits(ModelRc::default());
     }
 
     fn insert_track_after_current(&mut self, ui: &AppWindow, track: Track, play_next: bool) {
@@ -12600,10 +12666,7 @@ impl AppState {
                 }
             }
         } else {
-            if self.queue.iter().any(|t| t.id == track.id) {
-                ui.set_status_text(self.tr("already_in_queue").into());
-                return;
-            }
+            // Explicit Add appends an occurrence, even if the song is already playing.
             let old_len = self.queue.len();
             self.queue.push(track);
             if self.shuffle_on && !append_shuffle_index(&mut self.shuffle_order, old_len, old_len) {
@@ -12623,6 +12686,7 @@ impl AppState {
         ui.set_home_shortcut_id("".into());
         self.home_more_seq = self.home_more_seq.wrapping_add(1);
         self.home_loading_more = false;
+        self.home_more_failed = false;
         self.reset_home_overlay(ui);
         // Pull-to-refresh / refresh button must bypass the short Home TTL cache.
         self.catalog.invalidate_home_cache();
@@ -12798,16 +12862,25 @@ impl AppState {
         self.begin_home_browse_view(ui, &shortcut);
     }
 
-    fn load_more_home(&mut self, ui: &AppWindow) {
-        if self.home_loading_more || self.home_overlay_active() {
+    fn load_more_home(&mut self, ui: &AppWindow, retry: bool) {
+        if self.home_loading_more || self.home_overlay_active()
+            || ui.get_home_refreshing() || ui.get_is_loading()
+            || (self.home_more_failed && !retry)
+        {
             return;
         }
         let Some(token) = self.home_continuation.clone() else {
             return;
         };
+        if self.home_loaded_tokens.contains(&token) {
+            self.home_continuation = None;
+            sync_home_rows_ui(ui, self);
+            return;
+        }
         self.home_more_seq = self.home_more_seq.wrapping_add(1);
         let seq = self.home_more_seq;
         self.home_loading_more = true;
+        self.home_more_failed = false;
         sync_home_rows_ui(ui, self);
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
@@ -12875,7 +12948,6 @@ impl AppState {
         queue: &Arc<ImageQueue>,
         url: Option<&str>,
         size: u32,
-        blur: bool,
     ) -> (Image, Option<String>) {
         Self::cover_for_ex(
             cache,
@@ -12883,7 +12955,7 @@ impl AppState {
             queue,
             url,
             size,
-            ImageRequestKind::Cover { blur, priority: 2 },
+            ImageRequestKind::Cover { priority: 2 },
         )
     }
 
@@ -12893,7 +12965,6 @@ impl AppState {
         queue: &Arc<ImageQueue>,
         url: Option<&str>,
         size: u32,
-        blur: bool,
         priority: u8,
     ) -> (Image, Option<String>) {
         Self::cover_for_ex(
@@ -12902,7 +12973,7 @@ impl AppState {
             queue,
             url,
             size,
-            ImageRequestKind::Cover { blur, priority },
+            ImageRequestKind::Cover { priority },
         )
     }
 
@@ -12932,9 +13003,9 @@ impl AppState {
         size: u32,
         kind: ImageRequestKind<'_>,
     ) -> (Image, Option<String>) {
-        let (avatar, blur, cookie, priority) = match kind {
-            ImageRequestKind::Cover { blur, priority } => (false, blur, None, priority),
-            ImageRequestKind::Avatar { cookie } => (true, false, cookie, 1),
+        let (avatar, cookie, priority) = match kind {
+            ImageRequestKind::Cover { priority } => (false, None, priority),
+            ImageRequestKind::Avatar { cookie } => (true, cookie, 1),
         };
         let normalized = match url {
             Some(raw) if avatar => ratings::clean_avatar_url(raw).unwrap_or_default(),
@@ -12947,7 +13018,7 @@ impl AppState {
         let key = if avatar {
             format!("avatar:{size}:{normalized}")
         } else {
-            format!("{size}:{blur}:{normalized}")
+            format!("{size}:false:{normalized}")
         };
         if let Some(img) = cache.get(&key) {
             return (img.clone(), Some(key));
@@ -12964,7 +13035,6 @@ impl AppState {
                 url: primary,
                 fallback_url,
                 size,
-                blur,
                 avatar,
                 cookie: if avatar {
                     cookie
@@ -13010,13 +13080,12 @@ impl AppState {
         cache: &mut ImageCache,
         url: Option<&str>,
         size: u32,
-        blur: bool,
     ) -> (Image, Option<String>) {
         let normalized = url.map(str::trim).filter(|s| !s.is_empty());
         let Some(normalized) = normalized else {
             return (Image::default(), None);
         };
-        let key = format!("{size}:{blur}:{normalized}");
+        let key = format!("{size}:false:{normalized}");
         if let Some(img) = cache.get(&key) {
             (img.clone(), Some(key))
         } else {
@@ -13041,13 +13110,11 @@ impl AppState {
                     &self.image_tx,
                     card.thumbnail.as_deref(),
                     size,
-                    false,
                 ),
                 CoverFetch::CacheOnly => Self::cover_cached_only(
                     &mut self.image_cache,
                     card.thumbnail.as_deref(),
                     size,
-                    false,
                 ),
                 CoverFetch::None => (Image::default(), None),
             };
@@ -13111,7 +13178,7 @@ impl AppState {
         let (items, keys) = self.build_cards(cards, size, ratings, cover_mode);
         let target = match which {
             ListRef::Quick => &mut self.quick,
-            ListRef::Row(i) if i < MAX_HOME_ROWS => &mut self.rows[i],
+            ListRef::Row(i) if i < self.rows.len() => &mut self.rows[i],
             ListRef::OverlayRow(i) if i < MAX_HOME_ROWS => &mut self.home_overlay_rows[i],
             ListRef::AccountMixes => &mut self.account_mixes,
             ListRef::Search => &mut self.search,
@@ -13133,7 +13200,7 @@ impl AppState {
             ListRef::LocalMix => &mut self.local_mix,
             ListRef::MoreAlbums => &mut self.more_albums,
             ListRef::DetailTracks => &mut self.detail_tracks,
-            ListRef::DetailCards(i) if i < 3 => &mut self.detail_cards[i],
+            ListRef::DetailCards(i) if i < 5 => &mut self.detail_cards[i],
             ListRef::StatsArtists => &mut self.stats_artists,
             ListRef::StatsAlbums => &mut self.stats_albums,
             ListRef::StatsTracks => &mut self.stats_tracks,
@@ -13182,34 +13249,27 @@ impl AppState {
         ui.set_active_page("local-mix".into());
     }
 
-    /// Open the old MoreAlbumsScreen for the current artist detail page.
-    fn open_more_albums(&mut self, ui: &AppWindow, kind: &str) {
-        let Some(artist_id) = self.detail_artist_id.clone() else {
-            ui.set_status_text(self.tr("error_load_more_albums").into());
-            return;
+    fn open_more_albums(&mut self, ui: &AppWindow, section: &str) {
+        let Some(artist_id) = self.detail_artist_id.clone() else { return };
+        let (kind_key, preview) = match section {
+            "tracks" => ("track", self.detail_tracks.entries.clone()),
+            "a" | "b" | "c" | "d" | "e" => {
+                let i = (section.as_bytes()[0] - b'a') as usize;
+                (self.artist_shelves[i], self.detail_cards[i].entries.clone())
+            }
+            _ => return,
         };
-        let kind_key = if kind.eq_ignore_ascii_case("single") || kind.eq_ignore_ascii_case("singles")
-        {
-            "single"
-        } else {
-            "album"
-        };
+        if kind_key.is_empty() || self.current_page != "detail" { return; }
         self.more_albums_seq = self.more_albums_seq.wrapping_add(1);
         let seq = self.more_albums_seq;
-        self.more_albums_kind = kind_key.to_string();
-        if self.current_page != "more-albums" {
-            self.page_stack.push(self.current_page.clone());
-        }
+        self.page_stack.push(self.current_page.clone());
         self.forward_stack.clear();
         self.current_page = "more-albums".into();
-        let title_key = if kind_key == "single" {
-            "more_singles_title"
-        } else {
-            "more_albums_title"
-        };
-        ui.set_more_albums_title(self.tr(title_key).into());
-        ui.set_more_albums_items(model_rc(Vec::new()));
-        ui.set_is_loading(true);
+        let label = self.tr(&format!("artist_{kind_key}"));
+        ui.set_more_albums_title(format!("{} · {label}", ui.get_detail_title()).into());
+        ui.set_more_albums_error("".into());
+        self.set_card_list(ListRef::MoreAlbums, &preview, COVER_SIZE);
+        ui.set_artist_section_loading(true);
         ui.set_active_page("more-albums".into());
 
         let catalog = self.catalog.clone();
@@ -13407,7 +13467,6 @@ impl AppState {
         self.lyrics_cache_bytes = 0;
         self.clear_image_cache();
         ui.set_now_cover(Image::default());
-        ui.set_now_backdrop(Image::default());
         self.request_now_images(ui);
         self.sync_cache_ui(ui);
         ui.set_status_text(format!("Cache cleared ({})", format_cache_bytes(freed)).into());
@@ -13654,6 +13713,7 @@ impl AppState {
         self.playlist_sync_flushing = false;
         self.playlist_sync_pending = false;
         self.settings.account.logged_in = true;
+        self.reset_watch_account();
         self.settings.account.cookie = acc.cookie.clone();
         self.settings.account.page_id = acc.page_id.clone();
         self.settings.account.account_name = acc.name.clone();
@@ -13678,6 +13738,7 @@ impl AppState {
     }
 
     fn switch_to_guest(&mut self, ui: &AppWindow) {
+        self.reset_watch_account();
         self.profile_seq = self.profile_seq.wrapping_add(1);
         let _ = self.store.set_used_google_account(None);
         let _ = self.store.clear_remote_writes(None);
@@ -13721,6 +13782,7 @@ impl AppState {
                 repeat_mode: self.repeat_mode.clone(),
                 playlist_id: self.queue_playlist_id.clone(),
                 continuation: self.queue_continuation.clone(),
+                context_title: self.queue_context.clone(),
                 allow_disliked: self.queue_access.allows_disliked(),
             })
         }
@@ -13807,43 +13869,64 @@ impl AppState {
             &self.image_tx,
             url.as_deref(),
             NOW_COVER_SIZE,
-            false,
             0,
-        );
-        let (backdrop, backdrop_key) = Self::cover_for_priority(
-            &mut self.image_cache,
-            &mut self.requested_images,
-            &self.image_tx,
-            url.as_deref(),
-            BACKDROP_SIZE,
-            true,
-            1,
         );
         // Keep the previously displayed art while a fresh download is in flight instead of
         // flashing a blank artwork placeholder; clear only when there is no cover URL at all.
         let had_cover = ui.get_now_cover().size().width > 0;
-        let had_backdrop = ui.get_now_backdrop().size().width > 0;
         if cover.size().width > 0 || cover_key.is_none() || !had_cover {
             ui.set_now_cover(cover);
         }
-        if backdrop.size().width > 0 || backdrop_key.is_none() || !had_backdrop {
-            ui.set_now_backdrop(backdrop);
-        }
         self.now_cover_key = cover_key;
-        self.now_backdrop_key = backdrop_key;
-        if self.now_cover_key.is_none() {
-            ui.set_now_glow_color(slint_color(theme_from_settings(&self.settings).colors.primary));
-        }
     }
 
     fn clear_detail_sections(&mut self, ui: &AppWindow) {
-        for i in 0..3 {
+        ui.set_detail_more_tracks(false);
+        for i in 0..self.detail_cards.len() {
             self.set_card_list(ListRef::DetailCards(i), &[], COVER_SIZE);
-            match i {
-                0 => ui.set_detail_title_a("".into()),
-                1 => ui.set_detail_title_b("".into()),
-                _ => ui.set_detail_title_c("".into()),
+            self.set_shelf_header(ui, i, "", false);
+        }
+    }
+
+    fn set_shelf_header(&mut self, ui: &AppWindow, i: usize, title: &str, artist: bool) {
+        let kind = match title {
+            "Albums" => "album",
+            "Singles" => "single",
+            "Playlists" => "playlist",
+            "Similar artists" => "artist",
+            "Videos" => "video",
+            _ => "",
+        };
+        self.artist_shelves[i] = if artist { kind } else { "" };
+        let more = artist && !kind.is_empty() && self.detail_artist_id.as_deref()
+            .is_some_and(|id| self.catalog.artist_has_more(id, kind));
+        let label = if artist && !kind.is_empty() {
+            self.tr(&format!("artist_{kind}"))
+        } else {
+            title.to_owned()
+        };
+        match i {
+            0 => {
+                ui.set_detail_title_a(label.into());
+                ui.set_detail_more_a(more);
             }
+            1 => {
+                ui.set_detail_title_b(label.into());
+                ui.set_detail_more_b(more);
+            }
+            2 => {
+                ui.set_detail_title_c(label.into());
+                ui.set_detail_more_c(more);
+            }
+            3 => {
+                ui.set_detail_title_d(label.into());
+                ui.set_detail_more_d(more);
+            }
+            4 => {
+                ui.set_detail_title_e(label.into());
+                ui.set_detail_more_e(more);
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -13991,7 +14074,6 @@ impl AppState {
             &self.image_tx,
             cover.as_deref(),
             DETAIL_COVER_SIZE,
-            false,
             0,
         );
         self.detail_cover_key = key;
@@ -14001,16 +14083,14 @@ impl AppState {
         }
         self.set_track_list(ListRef::DetailTracks, &tracks, ROW_COVER_SIZE);
         self.hydrate_detail_covers();
-        for i in 0..3 {
+        ui.set_detail_more_tracks(self.detail_artist_id.as_deref()
+            .is_some_and(|id| self.catalog.artist_has_more(id, "track")));
+        for i in 0..self.detail_cards.len() {
             let section = sections.get(i);
-            let title = section.map(|s| s.title.clone()).unwrap_or_default();
-            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
-            match i {
-                0 => ui.set_detail_title_a(title.into()),
-                1 => ui.set_detail_title_b(title.into()),
-                _ => ui.set_detail_title_c(title.into()),
-            }
-            self.set_card_list(ListRef::DetailCards(i), &cards, COVER_SIZE);
+            let title = section.map(|s| s.title.as_str()).unwrap_or_default();
+            let cards = section.map(|s| s.cards.as_slice()).unwrap_or_default();
+            self.set_shelf_header(ui, i, title, kind == CardKind::Artist);
+            self.set_card_list(ListRef::DetailCards(i), cards, COVER_SIZE);
         }
         self.refresh_detail_liked(ui);
         self.refresh_detail_pinned(ui);
@@ -14053,7 +14133,7 @@ impl AppState {
         index: usize,
     ) {
         let source = self.detail_queue_source();
-        self.play_track_with_source(ui, track, queue, index, Some(source));
+        self.play_track_with_source(ui, track, queue, index, Some(source), ui.get_detail_title().to_string());
     }
 
     /// Append every track of the opened album / playlist / local playlist to the end of the
@@ -14173,6 +14253,12 @@ impl AppState {
         if kind == CardKind::Track {
             return;
         }
+        // A destination chosen from lyrics, Zen or the expanded player must be visible.
+        ui.set_show_fullscreen_lyrics(false);
+        if ui.get_app_fullscreen() {
+            ui.invoke_exit_fullscreen();
+        }
+        ui.set_now_maximized(false);
         if self.current_page != "detail" {
             self.back_page = self.current_page.clone();
         }
@@ -14373,7 +14459,6 @@ impl AppState {
             &self.image_tx,
             cover.as_deref(),
             DETAIL_COVER_SIZE,
-            false,
             0,
         );
         self.detail_cover_key = key;
@@ -14434,7 +14519,7 @@ impl AppState {
     fn activate_list(&mut self, ui: &AppWindow, list: ListRef, index: usize) {
         let entries: Vec<Card> = match list {
             ListRef::Quick => self.quick.entries.clone(),
-            ListRef::Row(i) if i < MAX_HOME_ROWS => self.rows[i].entries.clone(),
+            ListRef::Row(i) if i < self.rows.len() => self.rows[i].entries.clone(),
             ListRef::OverlayRow(i) if i < MAX_HOME_ROWS => {
                 self.home_overlay_rows[i].entries.clone()
             }
@@ -14458,7 +14543,7 @@ impl AppState {
             ListRef::LocalMix => self.local_mix.entries.clone(),
             ListRef::MoreAlbums => self.more_albums.entries.clone(),
             ListRef::DetailTracks => self.detail_tracks.entries.clone(),
-            ListRef::DetailCards(i) if i < 3 => self.detail_cards[i].entries.clone(),
+            ListRef::DetailCards(i) if i < 5 => self.detail_cards[i].entries.clone(),
             ListRef::StatsArtists => self.stats_artists.entries.clone(),
             ListRef::StatsAlbums => self.stats_albums.entries.clone(),
             ListRef::StatsTracks => self.stats_tracks.entries.clone(),
@@ -14472,12 +14557,29 @@ impl AppState {
                 return;
             };
             let tracks: Vec<Track> = entries.iter().filter_map(|c| c.track.clone()).collect();
-            let start = tracks.iter().position(|t| t.id == track.id).unwrap_or(index);
+            let start = entries[..index].iter().filter(|row| row.track.is_some()).count();
             if !tracks.is_empty() {
                 if matches!(list, ListRef::DetailTracks) {
                     self.play_detail_queue(ui, track, tracks, start);
                 } else {
-                    self.play_track(ui, track, tracks, start);
+                    let title = match list {
+                        ListRef::Quick => ui.get_quick_title().to_string(),
+                        ListRef::Row(i) => self.home_row_titles[i].clone(),
+                        ListRef::OverlayRow(i) => self.home_overlay_row_titles[i].clone(),
+                        ListRef::DetailCards(_) => ui.get_detail_title().to_string(),
+                        ListRef::MoreAlbums => ui.get_more_albums_title().to_string(),
+                        ListRef::Liked => self.tr("context_liked"),
+                        ListRef::Disliked => self.tr("context_disliked"),
+                        ListRef::Recent => self.tr("context_recent"),
+                        ListRef::SavedTracks => self.tr("context_saved"),
+                        ListRef::DownloadedTracks => self.tr("context_downloads"),
+                        ListRef::LocalMix | ListRef::AccountMixes => self.tr("context_mix"),
+                        ListRef::Search | ListRef::SearchVideos | ListRef::SearchSuggestions => self.tr("context_search"),
+                        ListRef::StatsTracks => self.tr("context_top"),
+                        ListRef::Queue => return self.play_track(ui, track, tracks, start),
+                        _ => String::new(),
+                    };
+                    self.play_track_with_source(ui, track, tracks, start, Some(QueueSource::Other), title);
                 }
             }
         } else {
@@ -14500,31 +14602,41 @@ impl AppState {
         let Some(track) = self.current_track.clone() else {
             return;
         };
+        if self.stream_retry_count >= VIDEO_RECOVERY_MAX_ATTEMPTS {
+            self.finish_video_recovery_failure(ui);
+            return;
+        }
         let max_pos = if self.duration > 0.5 { self.duration } else { f64::MAX };
         let target = position_secs.clamp(0.0, max_pos);
         let now = Instant::now();
         playback_log::log(
             "recovery.begin",
             &format!(
-                "track_id={} title={:?} reason={} position_ms={} duration_ms={} video_mode={} attempt=0",
+                "track_id={} title={:?} reason={} position_ms={} duration_ms={} video_mode={} attempt={}",
                 track.id,
                 playback_log::sanitize_text(&track.title),
                 reason,
                 (target * 1000.0) as u64,
                 (self.duration.max(0.0) * 1000.0) as u64,
-                self.player_video_mode
+                self.player_video_mode,
+                self.stream_retry_count
             ),
         );
         self.video_recovery = Some(VideoRecoveryState {
             track_id: track.id,
             title: track.title,
             position_secs: target,
-            attempt: 0,
+            attempt: self.stream_retry_count,
             phase: VideoRecoveryPhase::WaitingToResolve,
-            next_action_at: now + Duration::from_millis(video_recovery_backoff_ms(0)),
+            next_action_at: now + Duration::from_millis(video_recovery_backoff_ms(self.stream_retry_count.saturating_sub(1))),
             reloaded_at: None,
-            audio_only_fallback: false,
+            audio_only_fallback: !video_recovery_include_video(
+                self.stream_retry_count.saturating_sub(1),
+                self.settings.playback.watch_video_instead_of_playing_audio,
+            ),
             video_requested: self.settings.playback.watch_video_instead_of_playing_audio,
+            progress_from: None,
+            corrective_seek_sent: false,
         });
         self.ended = false;
         self.stalled_since = None;
@@ -14545,25 +14657,25 @@ impl AppState {
         let Some(rec) = self.video_recovery.as_ref() else {
             return;
         };
-        let next_attempt = rec.attempt + 1;
-        if next_attempt >= VIDEO_RECOVERY_MAX_ATTEMPTS {
+        let Some(next_attempt) = next_recovery_attempt(rec.attempt) else {
             playback_log::log(
                 "recovery.exhausted",
                 &format!(
                     "track_id={} title={:?} attempts={} position_ms={} reason={} final=playback_failed",
                     rec.track_id,
                     playback_log::sanitize_text(&rec.title),
-                    next_attempt,
+                    rec.attempt + 1,
                     (rec.position_secs * 1000.0) as u64,
                     reason
                 ),
             );
             self.finish_video_recovery_failure(ui);
             return;
-        }
+        };
         let now = Instant::now();
-        let backoff_ms = video_recovery_backoff_ms(next_attempt);
-        let audio_only_fallback = !video_recovery_include_video(next_attempt, rec.video_requested);
+        let backoff_ms = video_recovery_backoff_ms(next_attempt.saturating_sub(1));
+        let audio_only_fallback =
+            !video_recovery_include_video(next_attempt.saturating_sub(1), rec.video_requested);
         playback_log::log(
             "recovery.retry_scheduled",
             &format!(
@@ -14582,12 +14694,15 @@ impl AppState {
             rec.next_action_at = now + Duration::from_millis(backoff_ms);
             rec.reloaded_at = None;
             rec.audio_only_fallback = audio_only_fallback;
+            rec.progress_from = None;
         }
     }
 
     /// All recovery attempts failed: only now surface the playback error, keeping the track
     /// visible/retryable like other playback failures.
     fn finish_video_recovery_failure(&mut self, ui: &AppWindow) {
+        self.resolve_started_at = None;
+        self.finish_watch_session(false, None);
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
@@ -14605,6 +14720,35 @@ impl AppState {
         ui.set_is_playing(false);
         ui.set_is_loading(false);
         ui.set_status_text(self.tr("playback_failed").into());
+        self.skip_failed_playback(ui);
+    }
+
+    /// Failure traversal does not advance to radio or wait for continuation pages. Its
+    /// eligible ids are frozen on the first failure, even if background prefetch adds tracks.
+    fn skip_failed_playback(&mut self, ui: &AppWindow) {
+        if let Some(track) = &self.current_track {
+            self.failed_playback_tracks.record_failure(
+                &track.id, self.queue.iter().map(|track| track.id.clone()),
+            );
+        }
+        let Some(current) = self.queue_index else { return };
+        let order = (self.shuffle_on && self.shuffle_order.len() == self.queue.len())
+            .then_some(self.shuffle_order.as_slice());
+        let next = next_failed_playback_index(
+            self.queue.len(), current, order, self.repeat_mode == "all", |index| {
+            let track = &self.queue[index];
+            self.failed_playback_tracks.eligible(&track.id)
+                && !explicit_track_blocked(&self.settings, track)
+                && (self.queue_access != QueueAccess::Auto || !self.store.is_disliked(&track.id))
+        });
+        if let Some(index) = next {
+            let failures = std::mem::take(&mut self.failed_playback_tracks);
+            let track = self.queue[index].clone();
+            self.play_track(ui, track, self.queue.clone(), index);
+            self.failed_playback_tracks = failures;
+            // play_track updates metadata/loading; leave a visible explanation for the skip.
+            ui.set_status_text(self.tr("playback_failed").into());
+        }
     }
 
     /// Request a fresh stream URL for the same track during recovery. Preloaded entries are
@@ -14618,10 +14762,20 @@ impl AppState {
                 return;
             }
             rec.phase = VideoRecoveryPhase::Resolving;
+            self.stream_retry_count = attempt + 1;
         } else {
             return;
         }
         let seq = self.play_seq;
+        if let Some(record) = self.store.download_record(&track_id).ok().flatten()
+            .filter(|record| Path::new(&record.file_path).exists())
+        {
+            let media = downloaded_playback_media(&track_id, record.file_path);
+            let _ = self.event_tx.send(UiEvent::StreamRecovered {
+                seq, track_id, attempt, audio_only_fallback: true, result: Ok(media),
+            });
+            return;
+        }
         let catalog = self.catalog.clone();
         let tx = self.event_tx.clone();
         let quality = self.audio_quality.clone();
@@ -14840,6 +14994,11 @@ impl AppState {
             self.advance_video_recovery(ui, "reload_load_error");
             return;
         }
+        if !self.playback_start_recorded {
+            if let Some(track) = self.current_track.clone() {
+                self.record_playback_start(ui, &track, media);
+            }
+        }
         let now = Instant::now();
         if let Some(player) = &self.player {
             let _ = player.set_paused(false);
@@ -14860,15 +15019,19 @@ impl AppState {
         self.playback_started = true;
         self.ended = false;
         self.stalled_since = None;
-        self.pending_seek_secs = Some(resume);
+        // loadfile already includes start=. Let recovery issue one corrective seek only
+        // if the stream actually starts behind the target.
+        self.pending_seek_secs = None;
         self.seek_hold_until = now + Duration::from_millis(1400);
         self.current_time = resume;
         self.last_playing_pos = resume;
         self.wave_clock.seek(resume, now);
         if let Some(rec) = self.video_recovery.as_mut() {
             rec.phase = VideoRecoveryPhase::Reloading;
+            rec.corrective_seek_sent = false;
             rec.reloaded_at = Some(now);
             rec.audio_only_fallback = fallback_used || audio_only_fallback;
+            rec.progress_from = None;
         }
         self.playback_attempt.resolved_playing();
         self.sync_video_surface(ui);
@@ -14896,11 +15059,16 @@ impl AppState {
                     .reloaded_at
                     .map(|t| t.elapsed().as_secs_f64())
                     .unwrap_or(0.0);
-                if playing
-                    && rec.position_secs >= 1.0
-                    && ps.time + 2.5 < rec.position_secs
-                    && elapsed >= 1.0
-                {
+                let action = rec.reload_action(elapsed, playing, ps.time);
+                if let RecoveryReloadAction::Observe(time) = action {
+                    if let Some(active) = self.video_recovery.as_mut() {
+                        active.progress_from = Some(time);
+                    }
+                } else if action == RecoveryReloadAction::Seek {
+                    if let Some(active) = self.video_recovery.as_mut() {
+                        active.corrective_seek_sent = true;
+                        active.progress_from = None;
+                    }
                     // `start=`/pending seek did not take effect: seek explicitly instead of
                     // letting the track continue from zero.
                     if let Some(player) = &self.player {
@@ -14910,9 +15078,7 @@ impl AppState {
                     self.seek_hold_until = now + Duration::from_millis(1400);
                     self.current_time = rec.position_secs;
                     self.wave_clock.seek(rec.position_secs, now);
-                } else if playing
-                    && (ps.time + 2.5 >= rec.position_secs || rec.position_secs < 1.0)
-                {
+                } else if action == RecoveryReloadAction::Resumed {
                     playback_log::log(
                         "recovery.resumed",
                         &format!(
@@ -14926,6 +15092,7 @@ impl AppState {
                         ),
                     );
                     self.video_recovery = None;
+                    self.pending_seek_secs = None;
                     self.playback_started = true;
                     self.stalled_since = None;
                     self.ended = false;
@@ -14934,8 +15101,7 @@ impl AppState {
                     self.last_is_playing = true;
                     ui.set_is_playing(true);
                     ui.set_is_loading(false);
-                } else if elapsed >= VIDEO_RECOVERY_LOAD_GRACE_SECS && !playing && ps.time <= 0.5
-                {
+                } else if action == RecoveryReloadAction::Retry {
                     playback_log::log(
                         "recovery.reload_timeout",
                         &format!(
@@ -14956,6 +15122,7 @@ impl AppState {
     }
 
     fn fail_playback(&mut self, ui: &AppWindow, message_key: &str) {
+        let resume_position = self.pending_seek_secs.unwrap_or(self.current_time).max(0.0);
         playback_log::log(
             "playback.failed",
             &format!(
@@ -14977,7 +15144,6 @@ impl AppState {
         self.stalled_since = None;
         self.loaded_at = None;
         self.playback_started = false;
-        self.stream_retry_count = 0;
         self.video_recovery = None;
         self.current_stream_video_mode = false;
         self.last_playing_pos = 0.0;
@@ -14991,18 +15157,53 @@ impl AppState {
         ui.set_now_track_id(retained_now_track_id(self.current_track.as_ref()).into());
         let message = self.tr(message_key);
         ui.set_status_text(message.into());
+        self.begin_video_recovery(ui, resume_position, message_key);
+    }
+
+    /// Preserve normal first-load history/telemetry/scrobbling when an initial retry succeeds,
+    /// without counting a mid-track reload as a new play.
+    fn record_playback_start(&mut self, ui: &AppWindow, track: &Track, media: &ResolvedMedia) {
+        self.playback_start_recorded = true;
+        if self.settings.privacy.local_tracking_enabled {
+            let _ = self.store.record_play(track, 0);
+        } else {
+            let _ = self.store.add_recent(track);
+        }
+        self.finish_watch_session(true, None);
+        // Stream resolvers use anonymous/cookie-only player responses, whose telemetry URLs
+        // are not bound to the signed-in account; downloads have no tracking block at all.
+        // Seed only the play's format; the signed-in Music player supplies a fresh
+        // account-bound tracking block when the first playing tick starts telemetry.
+        *self.current_playback_tracking.borrow_mut() =
+            aira_core::watch_tracking::playback_seed(&track.id, media.audio_itag);
+        self.on_play_recorded(ui);
+        self.discord_key.clear();
+        if let Some(manager) = self.scrobble.clone() {
+            let scrobble_track = ScrobbleTrack::from_track(track);
+            self.runtime.spawn(async move {
+                let mut guard = manager.lock().await;
+                let _ = guard.update_now_playing(&scrobble_track).await;
+            });
+        }
     }
 
     fn handle_event(&mut self, ui: &AppWindow, event: UiEvent) {
         match event {
+            UiEvent::MusicTracking { generation, tracking, itag } => {
+                if generation == self.watch_generation.get() {
+                    *self.current_playback_tracking.borrow_mut() = Some((tracking, itag));
+                }
+            }
             UiEvent::Home(result) => {
                 ui.set_is_loading(false);
                 ui.set_home_refreshing(false);
                 match result {
                     Ok(feed) => {
-                        // A fresh first page supersedes any in-flight Load more or in-place filter.
+                        // A fresh first page supersedes any in-flight continuation or in-place filter.
                         self.home_more_seq = self.home_more_seq.wrapping_add(1);
                         self.home_loading_more = false;
+                        self.home_more_failed = false;
+                        self.home_loaded_tokens.clear();
                         self.home_view_seq = self.home_view_seq.wrapping_add(1);
                         self.home_overlay_kind.clear();
                         self.home_overlay_title.clear();
@@ -15020,12 +15221,16 @@ impl AppState {
                             feed.quick_title.clone()
                         };
                         ui.set_quick_title(quick_title.into());
-                        for i in 0..MAX_HOME_ROWS {
-                            let section = feed.sections.get(i);
-                            let title = section.map(|s| s.title.clone()).unwrap_or_default();
-                            let cards = section.map(|s| s.cards.clone()).unwrap_or_default();
-                            self.home_row_titles[i] = title;
-                            self.set_card_list(ListRef::Row(i), &cards, COVER_SIZE);
+                        self.rows.clear();
+                        self.home_row_titles.clear();
+                        for section in &feed.sections {
+                            if section.cards.is_empty() {
+                                continue;
+                            }
+                            let i = self.rows.len();
+                            self.rows.push(CardList::new());
+                            self.home_row_titles.push(section.title.clone());
+                            self.set_card_list(ListRef::Row(i), &section.cards, COVER_SIZE);
                         }
                         self.home_shortcuts = feed.explore_shortcuts.clone();
                         self.home_continuation = feed
@@ -15073,20 +15278,24 @@ impl AppState {
                 self.home_loading_more = false;
                 match result {
                     Ok(feed) => {
-                        let old_token = self.home_continuation.clone();
+                        if let Some(token) = self.home_continuation.clone() {
+                            self.home_loaded_tokens.insert(token);
+                        }
                         let mut added = 0usize;
-                        let mut next_slot = (0..MAX_HOME_ROWS)
-                            .find(|&i| self.rows[i].entries.is_empty());
                         for section in &feed.sections {
-                            let Some(slot) = next_slot else { break };
-                            if section.cards.is_empty() {
+                            if section.cards.is_empty() || self.rows.iter().enumerate().any(|(i, row)| {
+                                self.home_row_titles[i] == section.title
+                                    && row.entries.len() == section.cards.len()
+                                    && row.entries.iter().zip(&section.cards)
+                                        .all(|(a, b)| a.kind == b.kind && a.id == b.id)
+                            }) {
                                 continue;
                             }
-                            self.home_row_titles[slot] = section.title.clone();
+                            let slot = self.rows.len();
+                            self.rows.push(CardList::new());
+                            self.home_row_titles.push(section.title.clone());
                             self.set_card_list(ListRef::Row(slot), &section.cards, COVER_SIZE);
                             added += 1;
-                            next_slot = (slot + 1..MAX_HOME_ROWS)
-                                .find(|&i| self.rows[i].entries.is_empty());
                         }
                         if self.quick.entries.is_empty() && !feed.quick_picks.is_empty() {
                             self.set_card_list(
@@ -15095,22 +15304,16 @@ impl AppState {
                                 ROW_COVER_SIZE,
                             );
                         }
-                        if next_slot.is_none() {
-                            self.home_continuation = None;
-                        } else {
-                            let next_token = feed
-                                .continuation
-                                .filter(|token| !token.trim().is_empty());
-                            if added == 0 && next_token == old_token {
-                                self.home_continuation = None;
-                            } else {
-                                self.home_continuation = next_token;
-                            }
-                        }
+                        self.home_continuation = feed.continuation.filter(|token| {
+                            !token.trim().is_empty() && !self.home_loaded_tokens.contains(token)
+                        });
+                        // A page with no new shelves must not cause an automatic request loop.
+                        // Keep a fresh token available for an explicit retry.
+                        self.home_more_failed = added == 0 && self.home_continuation.is_some();
                         sync_home_rows_ui(ui, self);
                     }
                     Err(e) => {
-                        self.home_continuation = None;
+                        self.home_more_failed = true;
                         sync_home_rows_ui(ui, self);
                         ui.set_status_text(format!("{}: {e}", self.tr("error_load")).into());
                     }
@@ -15233,6 +15436,7 @@ impl AppState {
                 match result {
                     Ok(()) => {
                         if let Some(cookie) = cookie {
+                            self.reset_watch_account();
                             self.settings.account.cookie = cookie;
                         }
                         self.settings.account.logged_in = true;
@@ -15253,17 +15457,6 @@ impl AppState {
                         self.spawn_account_profile_refresh(false);
                         if let Some(track) = self.current_track.clone() {
                             self.request_remote_rating(&track);
-                        }
-                        let needs_session = self.watch_session.borrow().is_none() && self.last_is_playing;
-                        let saved_tracking = self.current_playback_tracking.borrow().clone();
-                        if needs_session {
-                            if let Some((tracking, itag)) = saved_tracking {
-                                self.start_watch_session(
-                                    tracking,
-                                    itag,
-                                    (self.current_time.max(0.0) * 1000.0).round() as i64,
-                                );
-                            }
                         }
                     }
                     Err(e) => {
@@ -15291,8 +15484,7 @@ impl AppState {
                 self.settings.account.visitor_data.clear();
                 self.settings.account.account_name.clear();
                 self.settings.account.account_thumb_url.clear();
-                *self.watch_session.borrow_mut() = None;
-                *self.current_playback_tracking.borrow_mut() = None;
+                self.finish_watch_session(false, None);
                 let _ = self.store.clear_google_accounts();
                 let _ = self.store.clear_remote_writes(None);
                 let _ = self.store.clear_playlist_sync_data();
@@ -15659,7 +15851,6 @@ impl AppState {
                             &self.image_tx,
                             info.author_thumbnail.as_deref(),
                             AUTHOR_THUMB_SIZE,
-                            false,
                         );
                         self.now_author_key = key;
                         let artist_unknown = self
@@ -15668,6 +15859,7 @@ impl AppState {
                             .map(|t| t.artists.trim().is_empty())
                             .unwrap_or(false);
                         apply_song_info_metadata(ui, &info, thumb, artist_unknown);
+                        self.receive_credits(ui, &info);
                         self.apply_song_info_album(ui, &track_id, &info);
                         if self.song_info_cache.len() >= 256
                             && !self.song_info_cache.contains_key(&track_id)
@@ -15679,6 +15871,7 @@ impl AppState {
                     Err(e) => eprintln!("[songinfo] {track_id}: {e}"),
                 }
             }
+            UiEvent::TrackByline(info) => self.handle_byline(ui, info),
             UiEvent::TrackAlbumResolved {
                 track_id,
                 album,
@@ -15737,7 +15930,9 @@ impl AppState {
                         let store = &self.store;
                         let tracks = filter_disliked_tracks(tracks, |id| store.is_disliked(id));
                         if let Some(first) = tracks.first().cloned() {
-                            self.play_track(ui, first, tracks, 0);
+                            let title = if home_genre_feed { self.home_overlay_title.clone() }
+                                else { ui.get_detail_title().to_string() };
+                            self.play_track_with_source(ui, first, tracks, 0, Some(QueueSource::Other), title);
                         } else {
                             ui.set_status_text(self.tr("genre_mix_not_available").into());
                         }
@@ -15753,30 +15948,12 @@ impl AppState {
                 if seq != self.more_albums_seq {
                     return;
                 }
-                ui.set_is_loading(false);
-                if self.current_page != "more-albums" {
-                    return;
-                }
+                ui.set_artist_section_loading(false);
                 match result {
-                    Ok(page) => {
-                        let fallback = if self.more_albums_kind == "single" {
-                            self.tr("more_singles_title")
-                        } else {
-                            self.tr("more_albums_title")
-                        };
-                        let title = if page.title.trim().is_empty() {
-                            fallback
-                        } else {
-                            page.title
-                        };
-                        ui.set_more_albums_title(title.into());
+                    Ok(page) if !page.cards.is_empty() => {
                         self.set_card_list(ListRef::MoreAlbums, &page.cards, COVER_SIZE);
                     }
-                    Err(e) => {
-                        ui.set_status_text(
-                            format!("{}: {e}", self.tr("error_load_more_albums")).into(),
-                        );
-                    }
+                    _ => ui.set_more_albums_error(self.tr("artist_section_error").into()),
                 }
             }
             UiEvent::Detail { seq, result } => {
@@ -15933,6 +16110,7 @@ impl AppState {
                         vec![track],
                         0,
                         Some(QueueSource::SingleTrack),
+                        String::new(),
                     );
                 }
                 Err(e) => {
@@ -15988,6 +16166,7 @@ impl AppState {
                                 tracks,
                                 0,
                                 Some(QueueSource::Other),
+                                self.tr("context_radio"),
                             );
                             ui.set_np_tab("queue".into());
                         } else {
@@ -16000,7 +16179,9 @@ impl AppState {
                 }
             }
             UiEvent::StreamResolved { seq, track, result } => {
-                if seq != self.play_seq {
+                if !playback_result_is_current(
+                    self.play_seq, seq, self.current_track.as_ref().map(|t| t.id.as_str()), &track.id,
+                ) {
                     return;
                 }
                 let resolve_elapsed_ms = self
@@ -16191,21 +16372,7 @@ impl AppState {
                             media.video_height,
                             want_video_window
                         );
-                        if self.settings.privacy.local_tracking_enabled {
-                            let _ = self.store.record_play(&track, 0);
-                        } else {
-                            let _ = self.store.add_recent(&track);
-                        }
-                        // Start a fresh YouTube playback-telemetry session (new CPN) when the
-                        // resolved stream carries `playbackTracking` and the account qualifies.
-                        self.finish_watch_session(true, None);
-                        if let Some(tracking) = media.playback_tracking.clone() {
-                            self.start_watch_session(tracking, media.audio_itag, 0);
-                        } else {
-                            *self.current_playback_tracking.borrow_mut() = None;
-                            *self.watch_session.borrow_mut() = None;
-                        }
-                        self.on_play_recorded(ui);
+                        self.record_playback_start(ui, &track, &media);
                         self.loaded_at = Some(Instant::now());
                         self.playback_started = false;
                         self.last_playing_pos = self.pending_seek_secs.unwrap_or(0.0).max(0.0);
@@ -16218,14 +16385,6 @@ impl AppState {
                         }
                         ui.set_is_playing(true);
                         self.sync_video_surface(ui);
-                        self.discord_key.clear();
-                        if let Some(manager) = self.scrobble.clone() {
-                            let scrobble_track = ScrobbleTrack::from_track(&track);
-                            self.runtime.spawn(async move {
-                                let mut guard = manager.lock().await;
-                                let _ = guard.update_now_playing(&scrobble_track).await;
-                            });
-                        }
                     }
                     Err(e) => {
                         playback_log::log(
@@ -16256,7 +16415,9 @@ impl AppState {
                 audio_only_fallback,
                 result,
             } => {
-                if seq != self.play_seq {
+                if !playback_result_is_current(
+                    self.play_seq, seq, self.current_track.as_ref().map(|t| t.id.as_str()), &track_id,
+                ) {
                     playback_log::log(
                         "recovery.stale",
                         &format!("track_id={track_id} attempt={attempt} reason=play_seq_changed"),
@@ -16266,11 +16427,7 @@ impl AppState {
                 let matches_recovery = self
                     .video_recovery
                     .as_ref()
-                    .map(|r| {
-                        r.track_id == track_id
-                            && r.attempt == attempt
-                            && r.phase == VideoRecoveryPhase::Resolving
-                    })
+                    .map(|r| r.matches_result(&track_id, attempt))
                     .unwrap_or(false);
                 if !matches_recovery {
                     playback_log::log(
@@ -16279,6 +16436,7 @@ impl AppState {
                     );
                     return;
                 }
+                self.resolve_started_at = None;
                 match result {
                     Ok(media) => {
                         playback_log::log(
@@ -16540,6 +16698,7 @@ impl AppState {
                             self.runtime.spawn(async move {
                                 let mut guard = manager.lock().await;
                                 guard.set_lastfm_session(user, key);
+                                guard.set_lastfm_enabled(true);
                             });
                         }
                     }
@@ -16630,18 +16789,18 @@ impl AppState {
                 key,
                 buffer,
                 bytes,
-                glow,
             } => {
                 let image = Image::from_rgba8(buffer);
-                if self.now_cover_key.as_deref() == Some(key.as_str())
-                    || self.now_backdrop_key.as_deref() == Some(key.as_str())
-                {
-                    if let Some(glow) = glow {
-                        ui.set_now_glow_color(slint_color(glow));
+                self.image_cache.insert(key.clone(), image.clone(), bytes);
+                for (idx, pin_key) in self.pinned_cover_keys.iter().enumerate() {
+                    if pin_key.as_deref() == Some(key.as_str()) {
+                        let pins = ui.get_pinned_items();
+                        if let Some(mut item) = pins.row_data(idx) {
+                            item.cover = image.clone();
+                            pins.set_row_data(idx, item);
+                        }
                     }
                 }
-                self.image_cache.insert(key.clone(), image.clone(), bytes);
-                self.publish_pinned(ui);
                 let limit_bytes = image_cache_byte_limit(self.settings.storage.max_song_cache_size_mb);
                 // LRU-trim instead of dropping all decoded artwork at the 400-entry mark.
                 self.evict_image_cache_lru(limit_bytes);
@@ -16663,6 +16822,12 @@ impl AppState {
                 self.search_artists.apply_image(&key, &image);
                 self.search_playlists.apply_image(&key, &image);
                 self.liked.apply_image(&key, &image);
+                self.disliked.apply_image(&key, &image);
+                self.saved_albums.apply_image(&key, &image);
+                self.saved_playlists.apply_image(&key, &image);
+                self.saved_tracks.apply_image(&key, &image);
+                self.local_mix.apply_image(&key, &image);
+                self.more_albums.apply_image(&key, &image);
                 self.recent.apply_image(&key, &image);
                 self.followed_artists.apply_image(&key, &image);
                 self.downloaded_tracks.apply_image(&key, &image);
@@ -16698,9 +16863,6 @@ impl AppState {
                 }
                 if self.track_menu_cover_key.as_deref() == Some(key.as_str()) {
                     ui.set_track_menu_cover(image.clone());
-                }
-                if self.now_backdrop_key.as_deref() == Some(key.as_str()) {
-                    ui.set_now_backdrop(image);
                 }
             }
             ImageEvent::Failed { key } => {
@@ -16854,12 +17016,10 @@ impl AppState {
             && !ui.get_np_description_tab()
             && ui.get_np_tab().as_str() != "lyrics"
             && (!ui.get_now_maximized() || !ui.get_np_side_collapsed());
-        let range = Self::queue_cover_range(
-            active,
-            self.queue_range_signal.get(),
-            self.queue_list.entries.len(),
-        );
-        if range != self.queue_visible_range {
+        let view = ui.get_queue_results();
+        let range = Self::queue_cover_range(active, self.queue_range_signal.get(), view.row_count());
+        if range != self.queue_visible_range || view != self.queue_cover_view {
+            self.queue_cover_view = view;
             self.queue_visible_range = range;
             self.queue_covers_dirty = true;
         }
@@ -16868,14 +17028,20 @@ impl AppState {
         }
         self.queue_covers_dirty = false;
         if let Some((start, end)) = self.queue_visible_range {
-            self.queue_list.hydrate_covers_range(
-                &mut self.image_cache,
-                &mut self.requested_images,
-                &self.image_tx,
-                start,
-                end,
-                QUEUE_VISIBLE_COVER_PRIORITY,
-            );
+            // A filtered viewport can span a sparse set of original rows. Hydrating the
+            // enclosing range would also download every hidden cover between two matches.
+            for row in start..end {
+                if let Some(index) = aira_ui::local_search::source_index(&self.queue_cover_view, row) {
+                    self.queue_list.hydrate_covers_range(
+                        &mut self.image_cache,
+                        &mut self.requested_images,
+                        &self.image_tx,
+                        index,
+                        index + 1,
+                        QUEUE_VISIBLE_COVER_PRIORITY,
+                    );
+                }
+            }
         }
     }
 
@@ -16898,8 +17064,10 @@ impl AppState {
             };
         }
         sync_one!(ListRef::Quick, self.quick);
-        for i in 0..MAX_HOME_ROWS {
+        for i in 0..self.rows.len() {
             sync_one!(ListRef::Row(i), self.rows[i]);
+        }
+        for i in 0..MAX_HOME_ROWS {
             sync_one!(ListRef::OverlayRow(i), self.home_overlay_rows[i]);
         }
         sync_one!(ListRef::AccountMixes, self.account_mixes);
@@ -16933,7 +17101,7 @@ impl AppState {
         sync_one!(ListRef::LocalMix, self.local_mix);
         sync_one!(ListRef::MoreAlbums, self.more_albums);
         sync_one!(ListRef::DetailTracks, self.detail_tracks);
-        for i in 0..3 {
+        for i in 0..self.detail_cards.len() {
             sync_one!(ListRef::DetailCards(i), self.detail_cards[i]);
         }
         sync_one!(ListRef::StatsArtists, self.stats_artists);
@@ -17038,7 +17206,8 @@ impl AppState {
                 ui.set_library_refreshing(false);
             }
         }
-        if self.island.is_some() && self.island_open {
+        self.sync_island_visibility();
+        if self.island.is_some() && self.island_open && !self.island_suppressed {
             self.sync_island();
         }
         self.sync_island_wave_timer();
@@ -17083,6 +17252,9 @@ impl AppState {
         }
         if let Some(deadline) = self.sleep_deadline {
             if now >= deadline {
+                if self.video_recovery.is_some() || self.playback_attempt.resolving {
+                    self.cancel_playback_recovery(ui);
+                }
                 if let Some(player) = &self.player {
                     let _ = player.set_paused(true);
                 }
@@ -17347,30 +17519,15 @@ impl AppState {
     }
 
     fn toggle_play_pause(&mut self, ui: &AppWindow) {
+        if self.video_recovery.is_some() || self.playback_attempt.resolving {
+            self.cancel_playback_recovery(ui);
+            return;
+        }
         if let Some(player) = &self.player {
             let ps = player.state();
-            if self.video_recovery.is_some() {
-                // Explicit user pause/play during recovery cancels the automatic recovery so
-                // the user's intent wins; the track and position stay intact.
-                let pause = !ps.paused;
-                let _ = player.set_paused(pause);
-                playback_log::log(
-                    "recovery.cancelled_by_user",
-                    &format!(
-                        "track_id={} paused={} position_ms={}",
-                        self.video_recovery.as_ref().map(|r| r.track_id.as_str()).unwrap_or(""),
-                        pause,
-                        (self.current_time.max(0.0) * 1000.0) as u64
-                    ),
-                );
-                self.video_recovery = None;
-                self.last_is_playing = !pause;
-                ui.set_is_playing(!pause);
-                return;
-            }
             // `core-idle` is also true while mpv is paused, so a paused player
             // must still be toggled instead of being recreated.
-            if !ps.eof && (!ps.idle || ps.paused) {
+            if !ps.eof && (!ps.idle || ps.paused || ps.buffering) {
                 let _ = player.toggle_pause();
                 // Let the wave bars start their pause fade / resume immediately instead of
                 // waiting for the next 100 ms poll (the poll still feeds the authoritative time).
@@ -17385,6 +17542,16 @@ impl AppState {
                     now,
                 );
                 self.update_wave(ui);
+                return;
+            }
+            // A click during the brief idle window before the stall detector fires
+            // must not turn a recoverable interruption into a restart from zero.
+            if self.playback_started && !self.ended
+                && !idle_at_track_end(ps.time, self.last_playing_pos, self.duration)
+                && (!ps.eof || self.duration > 0.5)
+            {
+                let position = interrupted_position(ps.time, self.last_playing_pos);
+                self.begin_video_recovery(ui, position, "resume_interruption");
                 return;
             }
             self.player = None;
@@ -17404,6 +17571,35 @@ impl AppState {
             let queue = self.queue.clone();
             self.play_track(ui, track, queue, 0);
         }
+    }
+
+    fn cancel_playback_recovery(&mut self, ui: &AppWindow) {
+        playback_log::log("recovery.cancelled_by_user", &format!(
+            "track_id={} position_ms={}",
+            self.current_track.as_ref().map(|track| track.id.as_str()).unwrap_or(""),
+            (self.current_time.max(0.0) * 1000.0) as u64,
+        ));
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.video_recovery = None;
+        self.resolve_started_at = None;
+        self.playback_attempt.reset();
+        self.failed_playback_tracks.clear();
+        self.pending_queue_advance = false;
+        self.radio_seq = self.radio_seq.wrapping_add(1);
+        self.resume_candidate = self.current_track.as_ref()
+            .map(|track| (track.id.clone(), self.current_time.max(0.0)));
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.player = None;
+        self.player_video_mode = false;
+        self.player_video_embedded = false;
+        self.ended = true;
+        self.loaded_at = None;
+        self.stalled_since = None;
+        self.last_is_playing = false;
+        ui.set_is_playing(false);
+        ui.set_is_loading(false);
     }
 
     fn toggle_like_current(&mut self, ui: &AppWindow) {
@@ -17509,6 +17705,7 @@ impl AppState {
             return;
         }
         let target = target.clamp(0.0, self.duration);
+        self.note_playback_seek(target);
         if let Some(player) = &self.player {
             let _ = player.seek_absolute(target);
         }
@@ -17522,6 +17719,17 @@ impl AppState {
         ui.set_position_text(text.into());
         self.wave_clock.seek(target, Instant::now());
         self.media_last_publish = None;
+    }
+
+    fn note_playback_seek(&mut self, target: f64) {
+        self.last_playing_pos = target;
+        self.stalled_since = None;
+        if let Some(rec) = self.video_recovery.as_mut() {
+            rec.position_secs = target;
+            rec.progress_from = None;
+            rec.corrective_seek_sent = false;
+            self.pending_seek_secs = Some(target);
+        }
     }
 
     /// Lazily opens the Windows media session once the main window has a native handle. The
@@ -17588,14 +17796,21 @@ impl AppState {
         }
         let (can_go_next, can_go_previous) = self.media_navigation_availability();
         let repeat = media_session::MediaRepeat::from_app_str(&self.repeat_mode);
-        let track = self.current_track.as_ref();
+        // A loadfile command and the optimistic UI state do not imply decoded playback.
+        // Keep the confirmed load through pause, invalidate it on retry or track change.
+        let ready = media_load_ready(self.media_ready_load, self.play_seq, self.loaded_at,
+            self.ended || self.video_recovery.is_some() || self.player.is_none());
+        let track = self.current_track.as_ref().filter(|_| ready);
+        if track.is_none() && self.media_publish_key.as_ref().is_some_and(|k| k.track_id.is_none()) {
+            return;
+        }
         let title = track.map(|t| t.title.clone());
         let artist = track.map(|t| t.artists.clone());
         let album = track.and_then(|t| t.album.clone());
         let artwork_uri = track.and_then(|t| t.thumbnail.clone());
         let duration_ms = (self.duration.max(0.0) * 1000.0).round() as i64;
         let position_ms = (self.current_time.max(0.0) * 1000.0).round() as i64;
-        let is_playing = self.last_is_playing;
+        let is_playing = ready && self.last_is_playing;
         let key = MediaPublishKey {
             track_id: track.map(|t| t.id.clone()),
             title: title.clone().unwrap_or_default(),
@@ -17652,7 +17867,7 @@ impl AppState {
                 }
             }
             MediaCommand::Pause => {
-                if self.last_is_playing {
+                if self.last_is_playing || self.playback_attempt.resolving || self.video_recovery.is_some() {
                     self.toggle_play_pause(ui);
                 }
             }
@@ -17692,6 +17907,14 @@ impl AppState {
     /// Kotlin `PlayerEvent.Stop`: stops playback and clears the current track/now-playing
     /// state, which makes the media session disable and clear its display.
     fn stop_from_media_session(&mut self, ui: &AppWindow) {
+        self.finish_watch_session(true, None);
+        self.now_cover_key = None;
+        self.media_ready_load = None;
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.failed_playback_tracks.clear();
+        self.pending_queue_advance = false;
+        self.radio_seq = self.radio_seq.wrapping_add(1);
+        self.resume_candidate = None;
         if let Some(player) = &self.player {
             let _ = player.stop();
         }
@@ -17732,7 +17955,6 @@ impl AppState {
         ui.set_liked(false);
         ui.set_disliked(false);
         ui.set_now_cover(Image::default());
-        ui.set_now_backdrop(Image::default());
         self.media_publish_key = None;
         self.media_last_publish = None;
         self.restore_default_theme(ui);
@@ -17879,6 +18101,7 @@ impl AppState {
     }
 
     fn clear_queue_source(&mut self) {
+        self.queue_context.clear();
         self.queue_playlist_id = None;
         self.queue_continuation = None;
         self.queue_local_source = false;
@@ -17997,7 +18220,7 @@ impl AppState {
     }
 
     fn play_track(&mut self, ui: &AppWindow, track: Track, queue: Vec<Track>, index: usize) {
-        self.play_track_with_source(ui, track, queue, index, None);
+        self.play_track_with_source(ui, track, queue, index, None, String::new());
     }
 
     fn play_track_with_source(
@@ -18007,7 +18230,13 @@ impl AppState {
         queue: Vec<Track>,
         index: usize,
         source: Option<QueueSource>,
+        context: String,
     ) {
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.video_recovery = None;
+        self.pending_queue_advance = false;
+        self.radio_seq = self.radio_seq.wrapping_add(1);
+        self.failed_playback_tracks.clear();
         // "Play explicit content" off: skip tracks whose title/album carries explicit markers,
         // wrapping forward to the next allowed queue entry instead of starting playback.
         if explicit_track_blocked(&self.settings, &track) {
@@ -18024,7 +18253,7 @@ impl AppState {
             }
             if let Some(idx) = replacement {
                 let next = queue[idx].clone();
-                return self.play_track_with_source(ui, next, queue, idx, source);
+                return self.play_track_with_source(ui, next, queue, idx, source, context);
             }
             if let Some(player) = &self.player {
                 let _ = player.stop();
@@ -18051,7 +18280,8 @@ impl AppState {
         self.finish_watch_session(true, None);
         self.fade_stage = playback_effects::FadeStage::None;
         self.fade_in_started = None;
-        self.stream_retry_count = 0;
+        self.stream_retry_count = 1;
+        self.playback_start_recorded = false;
         self.video_recovery = None;
         self.current_stream_video_mode = false;
         self.last_playing_pos = 0.0;
@@ -18090,6 +18320,12 @@ impl AppState {
         if queue_changed {
             self.clear_queue_source();
         }
+        if source.is_some() {
+            self.queue_context = context;
+        } else if queue_changed && queue.len() > 1 {
+            self.queue_context = self.tr("context_queue");
+        }
+        ui.set_now_context(self.queue_context.clone().into());
         self.queue = queue;
         self.queue_index = Some(index);
         if let Some(source) = source {
@@ -18126,7 +18362,6 @@ impl AppState {
                 effective_access
             ),
         );
-        self.play_seq += 1;
         self.playback_attempt.begin_resolve();
         let seq = self.play_seq;
         ui.set_now_title(track.title.clone().into());
@@ -18242,39 +18477,11 @@ impl AppState {
             .flatten()
             .filter(|r| Path::new(&r.file_path).exists())
         {
-            let file_path = record.file_path;
-            let audio_mime = if Path::new(&file_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4"))
-                .unwrap_or(false)
-            {
-                "audio/mp4"
-            } else {
-                "audio/webm"
-            };
+            let media = downloaded_playback_media(&record.track.id, record.file_path);
             let _ = self.event_tx.send(UiEvent::StreamResolved {
                 seq,
                 track,
-                result: Ok(ResolvedMedia {
-                    video_id: record.track.id.clone(),
-                    audio_url: file_path,
-                    audio_mime: audio_mime.into(),
-                    audio_content_length: None,
-                    audio_itag: 0,
-                    audio_bitrate: 0,
-                    video_url: None,
-                    video_mime: None,
-                    video_content_length: None,
-                    video_muxed: false,
-                    video_itag: None,
-                    video_height: None,
-                    hls_url: None,
-                    is_video_track: false,
-                    source: "download".into(),
-                    captions: Vec::new(),
-                    playback_tracking: None,
-                }),
+                result: Ok(media),
             });
             return;
         }
@@ -18425,10 +18632,13 @@ impl AppState {
             ),
         );
         self.runtime.spawn(async move {
-            let result = catalog
-                .resolve_media(&track_id, &quality, &video_quality, include_video)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let result = match tokio::time::timeout(
+                Duration::from_secs(VIDEO_RECOVERY_RESOLVE_TIMEOUT_SECS),
+                catalog.resolve_media(&track_id, &quality, &video_quality, include_video),
+            ).await {
+                Ok(result) => result.map_err(|e| format!("{e:#}")),
+                Err(_) => Err(format!("resolve timed out after {VIDEO_RECOVERY_RESOLVE_TIMEOUT_SECS}s")),
+            };
             let _ = tx.send(UiEvent::StreamResolved { seq, track, result });
         });
     }
@@ -18684,6 +18894,7 @@ impl AppState {
             repeat_mode: self.repeat_mode.clone(),
             playlist_id: self.queue_playlist_id.clone(),
             continuation: self.queue_continuation.clone(),
+            context_title: self.queue_context.clone(),
             allow_disliked: self.queue_access.allows_disliked(),
         };
         if let Ok(json) = serde_json::to_string(&state) {
@@ -19263,6 +19474,7 @@ impl AppState {
                 // Old desktop restore replaced the DataStore + DB and restarted the app.
                 // This client applies the restored state in-process, so every persisted setting
                 // and the restored queue must be re-applied to the live UI/catalog/playback.
+                self.reset_watch_account();
                 self.settings = AppSettings::load(&self.store);
                 self.theme_binding_active_source = None;
                 self.theme_binding_manual = false;
@@ -19333,6 +19545,8 @@ impl AppState {
 
                 if let Some(queue) = summary.queue {
                     let restored_access = saved_queue_access(&queue);
+                    self.queue_context = queue.context_title;
+                    ui.set_now_context(self.queue_context.clone().into());
                     self.queue = queue.queue;
                     self.queue_index = queue
                         .index
@@ -19427,7 +19641,6 @@ impl AppState {
                         ui.set_liked(false);
                         ui.set_disliked(false);
                         ui.set_now_cover(Image::default());
-                        ui.set_now_backdrop(Image::default());
                     }
                     self.persist_queue_state();
                 } else {
@@ -19450,7 +19663,6 @@ impl AppState {
                     ui.set_liked(false);
                     ui.set_disliked(false);
                     ui.set_now_cover(Image::default());
-                    ui.set_now_backdrop(Image::default());
                 }
                 self.refresh_queue(ui);
                 self.sync_island();
@@ -19510,6 +19722,10 @@ impl AppState {
     }
 
     fn stop_queue_end(&mut self, ui: &AppWindow) {
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.video_recovery = None;
+        self.playback_attempt.reset();
+        self.pending_queue_advance = false;
         self.ended = true;
         self.stalled_since = None;
         self.finish_watch_session(true, None);
@@ -19588,6 +19804,13 @@ impl AppState {
         true
     }
 
+    fn reset_watch_account(&self) {
+        let previous = self.current_playback_tracking.borrow_mut().take();
+        self.finish_watch_session(false, None);
+        // Never carry another account's tracking URLs, nonce or elapsed time forward.
+        *self.current_playback_tracking.borrow_mut() = previous.map(|(_, itag)| (Default::default(), itag));
+    }
+
     fn watch_tracking_active(&self) -> bool {
         self.settings.privacy.send_back_to_google_enabled() && self.account_has_cookie()
     }
@@ -19614,14 +19837,12 @@ impl AppState {
         let inflight = inflight.clone();
         self.runtime.spawn(async move {
             let result = catalog.send_watch_ping(&ping.url, &cookie).await;
+            let status = result.map(|code| code.to_string()).unwrap_or_else(|_| "failed".into());
+            if ping.kind != "watchtime" || !status.starts_with('2') {
+                playback_log::log("ytm.history", &format!("kind={} status={status}", ping.kind));
+            }
             if std::env::var_os("AIRA_WATCH_DEBUG").is_some() {
-                match result {
-                    Ok(status) if (200..300).contains(&status) => {
-                        eprintln!("[watch] {} -> HTTP {status}", ping.kind);
-                    }
-                    Ok(status) => eprintln!("[watch] {} -> HTTP {status}", ping.kind),
-                    Err(e) => eprintln!("[watch] {} failed: {e:#}", ping.kind),
-                }
+                eprintln!("[watch] {} -> {status}", ping.kind);
             }
             inflight.fetch_sub(1, Ordering::Relaxed);
         });
@@ -19634,11 +19855,28 @@ impl AppState {
         start_ms: i64,
     ) {
         use aira_core::watch_tracking;
-        *self.current_playback_tracking.borrow_mut() = Some((tracking.clone(), format_itag));
-        if !self.watch_tracking_active() || !watch_tracking::is_valid_tracking(&tracking) {
-            *self.watch_session.borrow_mut() = None;
+        if !self.watch_tracking_active() {
             return;
         }
+        if !watch_tracking::is_valid_tracking(&tracking) {
+            let Some(track) = self.current_track.as_ref() else { return };
+            let video_id = track.id.clone();
+            let generation = self.watch_generation.get();
+            let catalog = self.catalog.clone();
+            let cookie = self.settings.account.cookie.trim().to_owned();
+            let tx = self.event_tx.clone();
+            self.runtime.spawn(async move {
+                if let Ok(tracking) = catalog.music_tracking(&video_id, &cookie).await {
+                    if watch_tracking::is_valid_tracking(&tracking) {
+                        let _ = tx.send(UiEvent::MusicTracking { generation, tracking, itag: format_itag });
+                        return;
+                    }
+                }
+                playback_log::log("ytm.history", "kind=lookup status=failed");
+            });
+            return;
+        }
+        *self.current_playback_tracking.borrow_mut() = Some((tracking.clone(), format_itag));
         let cpn = watch_tracking::new_cpn();
         let start_ms = start_ms.max(0);
         let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -19647,7 +19885,6 @@ impl AppState {
         *self.watch_session.borrow_mut() = Some(WatchTelemetrySession {
             cpn,
             tracking,
-            format_itag,
             period_start_ms: start_ms,
             last_position_ms: start_ms,
             last_emit_position_ms: start_ms,
@@ -19660,10 +19897,11 @@ impl AppState {
     /// `videostatsWatchtimeUrl` request (`final=1`) is queued before releasing it.
     fn finish_watch_session(&self, final_ping: bool, position_override_ms: Option<i64>) {
         use aira_core::watch_tracking;
+        self.watch_generation.set(self.watch_generation.get().wrapping_add(1));
+        *self.current_playback_tracking.borrow_mut() = None;
         let Some(session) = self.watch_session.borrow_mut().take() else {
             return;
         };
-        *self.current_playback_tracking.borrow_mut() = None;
         if !final_ping || !self.watch_tracking_active() {
             return;
         }
@@ -19685,6 +19923,12 @@ impl AppState {
     fn update_watch_telemetry(&self, playing: bool, time: f64, duration: f64) {
         use aira_core::watch_tracking;
         if self.watch_session.borrow().is_none() {
+            if playing && self.watch_tracking_active() {
+                let pending = self.current_playback_tracking.borrow_mut().take();
+                if let Some((tracking, itag)) = pending {
+                    self.start_watch_session(tracking, itag, (time.max(0.0) * 1000.0).round() as i64);
+                }
+            }
             return;
         }
         if !self.watch_tracking_active() {
@@ -19740,7 +19984,12 @@ impl AppState {
                     session.last_position_ms = pos_ms;
                 }
                 let current = session.last_position_ms;
-                if current - session.last_emit_position_ms >= WATCH_HEARTBEAT_MS
+                let interval = if session.last_emit_position_ms < WATCH_FIRST_REPORT_MS {
+                    WATCH_FIRST_REPORT_MS
+                } else {
+                    WATCH_HEARTBEAT_MS
+                };
+                if current - session.last_emit_position_ms >= interval
                     && current - session.period_start_ms >= 1000
                 {
                     ping = watch_tracking::watchtime_ping(
@@ -19763,7 +20012,17 @@ impl AppState {
     }
 
     fn poll_player(&mut self, ui: &AppWindow) {
+        if self.loaded_at.is_none() || self.video_recovery.is_some() || self.player.is_none() {
+            self.media_ready_load = None;
+        }
         let Some(ps) = self.player.as_ref().map(|p| p.state()) else {
+            if self.video_recovery.is_some() {
+                self.tick_video_recovery(ui, &aira_player::PlaybackState {
+                    idle: true,
+                    ..Default::default()
+                });
+                return;
+            }
             if self.last_is_playing {
                 self.last_is_playing = false;
                 ui.set_is_playing(false);
@@ -19791,9 +20050,12 @@ impl AppState {
         }
         let playing = !ps.paused && !ps.idle && !ps.eof;
         let recovery_active = self.video_recovery.is_some();
+        if playing && !recovery_active && ps.time > 0.0 && ps.time.is_finite() {
+            self.media_ready_load = self.loaded_at.map(|at| (self.play_seq, at));
+        }
         // While recovering mid-track keep the UI in the playing state instead of flipping to
         // paused/loading between the interruption and the resumed playback.
-        let ui_playing = playing || (recovery_active && !ps.paused && !self.ended);
+        let ui_playing = playing || ((recovery_active || ps.buffering) && !ps.paused && !self.ended);
         if ui_playing != self.last_is_playing {
             self.last_is_playing = ui_playing;
             ui.set_is_playing(ui_playing);
@@ -19823,10 +20085,18 @@ impl AppState {
             }
         }
         let previous_time = self.current_time;
-        let mut time = ps.time.max(0.0);
-        if let Some(target) = self.pending_seek_secs {
+        let mut time = if ps.idle && !ps.paused && self.playback_started {
+            interrupted_position(ps.time, self.last_playing_pos)
+        } else {
+            ps.time.max(0.0)
+        };
+        if let Some(rec) = &self.video_recovery {
+            // Never send a pending seek to the expired stream or publish a transient
+            // zero to lyrics, progress and telemetry while resolving its replacement.
+            time = rec.position_secs;
+        } else if let Some(target) = self.pending_seek_secs {
             let ready = self.loaded_at.map(|t| t.elapsed() >= Duration::from_millis(120)).unwrap_or(false);
-            if ready && ps.duration > 0.5 {
+            if ready && (ps.duration > 0.5 || playing) {
                 if let Some(player) = &self.player {
                     let _ = player.seek_absolute(target);
                 }
@@ -19837,20 +20107,9 @@ impl AppState {
                 time = self.current_time;
             }
         }
-        // Hold the resume position in the UI while a recovery reload is still starting.
-        if let Some(rec) = &self.video_recovery {
-            if !playing && rec.phase != VideoRecoveryPhase::Resolving && rec.phase != VideoRecoveryPhase::WaitingToResolve {
-                time = rec.position_secs;
-            } else if !playing && self.pending_seek_secs.is_some() {
-                time = rec.position_secs;
-            }
-        }
-        let recovery_reloading_early = self
-            .video_recovery
-            .as_ref()
-            .map(|r| r.phase == VideoRecoveryPhase::Reloading && ps.time + 2.5 < r.position_secs)
-            .unwrap_or(false);
-        if playing && !ps.eof && !recovery_reloading_early {
+        if playing && !recovery_active
+            && Instant::now() >= self.seek_hold_until && !self.wave_clock.scrubbing()
+        {
             self.last_playing_pos = time;
         }
         self.current_time = time;
@@ -19981,6 +20240,7 @@ impl AppState {
             ) {
                 match action {
                     SkipAction::Seek(target) => {
+                        self.note_playback_seek(target);
                         if let Some(player) = &self.player {
                             let _ = player.seek_absolute(target);
                         }
@@ -20008,6 +20268,11 @@ impl AppState {
             return;
         }
         let video_playback = self.player_video_mode || self.current_stream_video_mode;
+        if (self.playback_started && self.pending_seek_secs.is_some()) || self.wave_clock.scrubbing()
+            || Instant::now() < self.seek_hold_until
+        {
+            return;
+        }
         if !self.ended && ps.eof {
             if let Some(pos) = video_playback_ended_prematurely(
                 video_playback,
@@ -20049,8 +20314,7 @@ impl AppState {
             && should_retry_initial_load_stall(
                 self.playback_started,
                 load_elapsed,
-                ps.idle,
-                time,
+                ps.idle || ps.eof,
                 ps.paused,
             )
         {
@@ -20063,89 +20327,40 @@ impl AppState {
                     self.stream_retry_count + 1
                 ),
             );
-            if self.stream_retry_count < 2 {
-                self.stream_retry_count += 1;
-                let retry = self.stream_retry_count;
-                if let (Some(track), Some(idx)) = (self.current_track.clone(), self.queue_index) {
-                    let queue = self.queue.clone();
-                    self.play_track(ui, track, queue, idx);
-                    self.stream_retry_count = retry;
-                }
-                return;
-            }
-            self.ended = true;
-            self.player = None;
-            self.player_video_mode = false;
-            self.player_video_embedded = false;
-            self.playback_attempt.failed("playback_failed");
-            ui.set_is_playing(false);
-            ui.set_status_text(self.tr("playback_failed").into());
+            self.begin_video_recovery(ui, self.last_playing_pos, "initial_load_stall");
             return;
         }
 
         let loaded_long_enough = load_elapsed >= 1.5;
         let dur = self.duration;
-        let near_end = dur <= 0.5 || time >= dur - 2.0;
-        // mpv error state sometimes goes idle without eof-reached and resets time-pos to 0;
-        // remember the last real position so a video track can still resume mid-track.
-        let lost_position_idle = video_playback
-            && self.playback_started
-            && !self.ended
-            && dur > PREMATURE_EOF_MIN_REMAINING_SECS
-            && time <= 0.5
-            && self.last_playing_pos >= 0.5
-            && dur - self.last_playing_pos >= PREMATURE_EOF_MIN_REMAINING_SECS;
-        let stalled_mid_stream = !self.ended
-            && loaded_long_enough
-            && ps.idle
-            && !ps.paused
-            && !ps.eof
-            && dur > 0.5
-            && ((time > 0.5 && !near_end) || lost_position_idle);
+        let stalled_mid_stream = loaded_long_enough && playback_stall_candidate(
+            self.playback_started, ps.paused, ps.eof, self.ended,
+            self.pending_seek_secs.is_some() || self.wave_clock.scrubbing()
+                || Instant::now() < self.seek_hold_until,
+            time, previous_time, self.last_playing_pos,
+            // Only a genuinely idle player may use the near-end heuristic. A frozen
+            // active clock or a cache wait can also happen in the final seconds.
+            if ps.idle && !ps.buffering { dur } else { 0.0 },
+        );
         if stalled_mid_stream {
             let since = *self.stalled_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_millis(1200) {
+            let grace = if ps.idle && !ps.buffering { 1.2 } else { VIDEO_RECOVERY_LOAD_GRACE_SECS };
+            if since.elapsed().as_secs_f64() >= grace {
                 self.stalled_since = None;
-                if video_playback {
-                    let resume_pos = if time > 0.5 { time } else { self.last_playing_pos };
-                    playback_log::log(
-                        "mpv.stalled",
-                        &format!(
-                            "track_id={} classification=mid_stream_interruption mpv_time_ms={} last_position_ms={} duration_ms={} resuming_at_ms={}",
-                            self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
-                            (time.max(0.0) * 1000.0) as u64,
-                            (self.last_playing_pos.max(0.0) * 1000.0) as u64,
-                            (dur.max(0.0) * 1000.0) as u64,
-                            (resume_pos.max(0.0) * 1000.0) as u64
-                        ),
-                    );
-                    self.begin_video_recovery(ui, resume_pos, "stalled_mid_stream");
-                    self.tick_video_recovery(ui, &ps);
-                    return;
-                }
-                if self.stream_retry_count < 2 {
-                    self.stream_retry_count += 1;
-                    let retry = self.stream_retry_count;
-                    if let (Some(track), Some(idx)) =
-                        (self.current_track.clone(), self.queue_index)
-                    {
-                        let queue = self.queue.clone();
-                        self.play_track(ui, track, queue, idx);
-                        self.stream_retry_count = retry;
-                    }
-                    return;
-                }
-                self.ended = true;
-                if let Some(player) = &self.player {
-                    let _ = player.stop();
-                }
-                self.player = None;
-                self.player_video_mode = false;
-                self.player_video_embedded = false;
-                self.playback_attempt.failed("playback_failed");
-                ui.set_is_playing(false);
-                ui.set_is_loading(false);
-                ui.set_status_text(self.tr("playback_failed").into());
+                let resume_pos = interrupted_position(time, self.last_playing_pos);
+                playback_log::log(
+                    "mpv.stalled",
+                    &format!(
+                        "track_id={} classification=mid_stream_interruption mpv_time_ms={} last_position_ms={} duration_ms={} resuming_at_ms={}",
+                        self.current_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                        (time.max(0.0) * 1000.0) as u64,
+                        (self.last_playing_pos.max(0.0) * 1000.0) as u64,
+                        (dur.max(0.0) * 1000.0) as u64,
+                        (resume_pos.max(0.0) * 1000.0) as u64
+                    ),
+                );
+                self.begin_video_recovery(ui, resume_pos, "stalled_mid_stream");
+                self.tick_video_recovery(ui, &ps);
                 return;
             }
         } else {
@@ -20153,13 +20368,9 @@ impl AppState {
         }
         // `core-idle` is true when playback is merely paused; only treat idle
         // as end-of-track when the player is not paused and playback reached the end.
-        let reached_end = ps.eof
-            || (ps.idle
-                && !ps.paused
-                && ((dur > 0.5
-                    && (time >= dur - 2.0
-                        || (time <= 0.5 && previous_time >= dur - 2.0)))
-                    || (dur <= 0.5 && time > 0.5)));
+        let reached_end = !ps.paused && self.playback_started
+            && (ps.eof || (ps.idle && !ps.buffering
+                && idle_at_track_end(time, self.last_playing_pos, dur)));
         if !self.ended && loaded_long_enough && reached_end {
             self.ended = true;
             self.finish_watch_session(true, Some((dur.max(0.0) * 1000.0).round() as i64));
@@ -20490,6 +20701,7 @@ fn apply_song_info_metadata(
 }
 
 fn clear_now_metadata(ui: &AppWindow) {
+    ui.set_now_credits(ModelRc::default());
     ui.set_now_subtitle("Aira".into());
     ui.set_now_artist("".into());
     ui.set_now_album("".into());
@@ -20914,6 +21126,18 @@ fn reconcile_remote_saved_tracks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smtc_requires_confirmation_for_each_stream_and_track() {
+        let now = Instant::now();
+        let confirmed = Some((7, now));
+        assert!(!media_load_ready(None, 7, Some(now), false));
+        assert!(media_load_ready(confirmed, 7, Some(now), false));
+        assert!(!media_load_ready(confirmed, 8, Some(now), false));
+        assert!(!media_load_ready(confirmed, 7, Some(now + Duration::from_secs(1)), false));
+        assert!(!media_load_ready(confirmed, 7, Some(now), true));
+        assert!(!media_load_ready(confirmed, 7, None, false));
+    }
 
     #[test]
     fn queue_drop_reorders_existing_card_list_in_place() {
@@ -21548,12 +21772,12 @@ mod tests {
     fn finished_track_idle_is_not_retried_as_initial_load_stall() {
         // Long track reached EOF: mpv is idle at time 0, but playback did start earlier, so this
         // must fall through to end-of-track queue handling instead of replaying the same track.
-        assert!(!should_retry_initial_load_stall(true, 180.0, true, 0.0, false));
+        assert!(!should_retry_initial_load_stall(true, 180.0, true, false));
         // A stream that never started playing is still retried after 8 seconds.
-        assert!(should_retry_initial_load_stall(false, 8.5, true, 0.0, false));
+        assert!(should_retry_initial_load_stall(false, 8.5, true, false));
         // Paused idle or not enough elapsed time is not a load stall.
-        assert!(!should_retry_initial_load_stall(false, 8.5, true, 0.0, true));
-        assert!(!should_retry_initial_load_stall(false, 7.9, true, 0.0, false));
+        assert!(!should_retry_initial_load_stall(false, 8.5, true, true));
+        assert!(!should_retry_initial_load_stall(false, 7.9, true, false));
     }
 
     #[test]
@@ -21582,11 +21806,10 @@ mod tests {
             video_playback_ended_prematurely(true, true, false, true, 177.2, 177.2, 180.0),
             None
         );
-        // Audio-only playback, paused player, never-started playback and unknown duration keep
-        // the existing behaviour (no premature recovery).
+        // Audio-only streams use the same position-preserving recovery.
         assert_eq!(
             video_playback_ended_prematurely(false, true, false, true, 42.0, 0.0, 180.0),
-            None
+            Some(42.0)
         );
         assert_eq!(
             video_playback_ended_prematurely(true, true, true, true, 42.0, 0.0, 180.0),
@@ -21605,10 +21828,10 @@ mod tests {
             video_playback_ended_prematurely(true, true, false, false, 42.0, 42.0, 180.0),
             None
         );
-        // Degenerate position at the very start is ignored.
+        // A stream that dies immediately after starting still gets the bounded retry budget.
         assert_eq!(
             video_playback_ended_prematurely(true, true, false, true, 0.2, 0.0, 180.0),
-            None
+            Some(0.2)
         );
     }
 
@@ -21624,6 +21847,151 @@ mod tests {
         assert!(!video_recovery_include_video(1, true));
         assert!(!video_recovery_include_video(2, true));
         assert!(!video_recovery_include_video(0, false));
+    }
+
+    fn playback_recovery_fixture(position_secs: f64) -> VideoRecoveryState {
+        VideoRecoveryState {
+            track_id: "fixture".into(),
+            title: "Fixture".into(),
+            position_secs,
+            attempt: 1,
+            phase: VideoRecoveryPhase::Reloading,
+            next_action_at: Instant::now(),
+            reloaded_at: None,
+            audio_only_fallback: false,
+            video_requested: true,
+            progress_from: None,
+            corrective_seek_sent: false,
+        }
+    }
+
+    #[test]
+    fn playback_recovery_reload_trace_requires_progress_and_bounds_frozen_players() {
+        let mut recovery = playback_recovery_fixture(42.0);
+        assert_eq!(recovery.reload_action(0.1, false, 0.0), RecoveryReloadAction::Wait);
+        assert_eq!(recovery.reload_action(1.0, true, 0.0), RecoveryReloadAction::Seek);
+        recovery.corrective_seek_sent = true;
+        assert_eq!(recovery.reload_action(1.05, true, 0.0), RecoveryReloadAction::Wait);
+        assert_eq!(recovery.reload_action(1.1, true, 42.0), RecoveryReloadAction::Observe(42.0));
+        recovery.progress_from = Some(42.0);
+        assert_eq!(recovery.reload_action(1.2, true, 42.0), RecoveryReloadAction::Wait);
+        assert_eq!(recovery.reload_action(1.3, true, 42.1), RecoveryReloadAction::Resumed);
+        // Frozen mpv may report playing or idle, at zero OR a nonzero resume position.
+        for (playing, time) in [(true, 42.0), (false, 42.0), (true, 0.0), (false, 0.0)] {
+            assert_eq!(recovery.reload_action(8.0, playing, time), RecoveryReloadAction::Retry);
+        }
+        // Initial retry starts at zero but still requires actual progress before success.
+        let mut initial = playback_recovery_fixture(0.0);
+        assert_eq!(initial.reload_action(0.1, true, 0.0), RecoveryReloadAction::Observe(0.0));
+        initial.progress_from = Some(0.0);
+        assert_eq!(initial.reload_action(0.2, true, 0.2), RecoveryReloadAction::Resumed);
+    }
+
+    #[test]
+    fn playback_recovery_attempt_budget_covers_initial_error_and_repeated_interruptions() {
+        // Attempt zero is the initial resolve/load; failures/timeouts consume the same budget.
+        let mut attempt = 0;
+        let mut attempts = vec![attempt];
+        while let Some(next) = next_recovery_attempt(attempt) {
+            attempt = next;
+            attempts.push(attempt);
+        }
+        assert_eq!(attempts, vec![0, 1, 2]);
+        assert_eq!(next_recovery_attempt(u32::MAX), None);
+        // The first fresh resolve preserves video; only the last falls back to audio.
+        assert!(video_recovery_include_video(1_u32.saturating_sub(1), true));
+        assert!(!video_recovery_include_video(2_u32.saturating_sub(1), true));
+    }
+
+    #[test]
+    fn playback_recovery_ignores_cancelled_switched_and_superseded_results() {
+        assert!(playback_result_is_current(7, 7, Some("fixture"), "fixture"));
+        // Pause/stop increments the generation, including when there is no mpv instance.
+        assert!(!playback_result_is_current(8, 7, Some("fixture"), "fixture"));
+        assert!(!playback_result_is_current(7, 7, Some("other"), "fixture"));
+        assert!(!playback_result_is_current(7, 7, None, "fixture"));
+        let mut recovery = playback_recovery_fixture(42.0);
+        recovery.phase = VideoRecoveryPhase::Resolving;
+        assert!(recovery.matches_result("fixture", 1));
+        assert!(!recovery.matches_result("fixture", 0));
+        assert!(!recovery.matches_result("other", 1));
+        recovery.phase = VideoRecoveryPhase::WaitingToResolve;
+        assert!(!recovery.matches_result("fixture", 1));
+    }
+
+    #[test]
+    fn recovery_idle_tail_and_stall_have_no_gap_after_clock_reset() {
+        for (last, end) in [(42.0, false), (177.0, false), (177.5, true), (179.9, true)] {
+            assert_eq!(interrupted_position(0.0, last), last);
+            assert_eq!(idle_at_track_end(0.0, last, 180.0), end);
+            assert_eq!(playback_stall_candidate(
+                true, false, false, false, false, 0.0, 0.0, last, 180.0,
+            ), !end);
+        }
+        assert!(!idle_at_track_end(0.0, 0.0, 2.0));
+        assert!(!idle_at_track_end(0.0, 42.0, 0.0));
+    }
+
+    #[test]
+    fn playback_recovery_stall_traces_respect_pause_seek_progress_and_unknown_duration() {
+        let stall = |paused, eof, seeking, time, previous, duration| playback_stall_candidate(
+            true, paused, eof, false, seeking, time, previous, 42.0, duration,
+        );
+        assert!(stall(false, false, false, 42.0, 42.0, 180.0));
+        assert!(stall(false, false, false, 0.0, 0.0, 180.0));
+        assert!(stall(false, false, false, 42.0, 42.0, 0.0));
+        assert!(!stall(true, false, false, 42.0, 42.0, 180.0));
+        assert!(!stall(false, true, false, 42.0, 42.0, 180.0));
+        assert!(!stall(false, false, true, 42.0, 42.0, 180.0));
+        assert!(!stall(false, false, false, 42.025, 42.0, 180.0));
+        assert!(!playback_stall_candidate(true, false, false, false, false,
+            179.0, 179.0, 179.0, 180.0));
+    }
+
+    #[test]
+    fn playback_recovery_failure_traversal_is_finite_with_shuffle_repeat_and_duplicates() {
+        let ids = ["a", "b", "a", "c"];
+        let order = [2, 0, 3, 1];
+        let mut failures = PlaybackFailureTraversal::default();
+        failures.record_failure("a", ids.iter().map(|id| id.to_string()));
+        let mut current = 0;
+        let mut visited = Vec::new();
+        while let Some(next) = next_failed_playback_index(4, current, Some(&order), true,
+            |index| failures.eligible(ids[index]))
+        {
+            visited.push(next);
+            failures.record_failure(ids[next], ids.iter().map(|id| id.to_string()));
+            current = next;
+        }
+        assert_eq!(visited, vec![3, 1]);
+        // A newly prefetched page cannot extend this exhausted traversal.
+        failures.record_failure("c", ["a", "b", "c", "new-page-track"].into_iter().map(str::to_string));
+        assert!(!failures.eligible("new-page-track"));
+        failures.clear(); // manual selection starts a new traversal
+        failures.record_failure("a", ["a", "new-page-track"].into_iter().map(str::to_string));
+        assert!(failures.eligible("new-page-track"));
+        // Repeat-one behaves like repeat-off for failure skipping, not a replay of the failure.
+        assert_eq!(next_failed_playback_index(3, 0, None, false, |_| true), Some(1));
+        assert_eq!(next_failed_playback_index(3, 2, None, false, |_| true), None);
+        for repeat_all in [false, true] {
+            assert_eq!(next_failed_playback_index(1, 0, None, repeat_all, |_| true), None);
+            let mut inspected = 0;
+            assert_eq!(next_failed_playback_index(4, 0, Some(&order), repeat_all, |_| {
+                inspected += 1; false // explicit/disliked or previously failed
+            }), None);
+            assert!(inspected <= 3);
+        }
+    }
+
+    #[test]
+    fn playback_recovery_download_fixture_uses_local_source_without_network() {
+        let media = downloaded_playback_media("offline", "fixture.M4A".into());
+        assert_eq!(media.video_id, "offline");
+        assert_eq!(media.audio_url, "fixture.M4A");
+        assert_eq!(media.audio_mime, "audio/mp4");
+        assert_eq!(media.source, "download");
+        assert!(!media.is_video_track);
+        assert!(media.playback_tracking.is_none());
     }
 
     #[test]
@@ -22072,7 +22440,6 @@ mod tests {
             url: format!("https://example.invalid/{key}.jpg"),
             fallback_url: None,
             size: 96,
-            blur: false,
             avatar: false,
             cookie: None,
             priority,
@@ -22131,11 +22498,11 @@ mod tests {
         assert!(shell_integration_allowed_for(None, None));
         assert!(shell_integration_allowed_for(
             None,
-            Some(r"H:\Git-Repos\Wavora-fork\rust\target\release\aira-desktop.exe")
+            Some(r"C:\dev\Aira\rust\target\release\aira-desktop.exe")
         ));
         assert!(!shell_integration_allowed_for(
             None,
-            Some(r"G:\aira-target-perf3\release\aira-desktop.exe")
+            Some(r"G:\aira-target-ci\release\aira-desktop.exe")
         ));
         assert!(!shell_integration_allowed_for(
             None,
@@ -22264,7 +22631,6 @@ mod tests {
             &queue,
             Some(source),
             96,
-            false,
         );
         assert_eq!(key.as_deref(), Some("96:false:https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg?sqp=abc&rs=def"));
         assert_eq!(queue.pending_len(), 1);
@@ -22280,7 +22646,6 @@ mod tests {
             &queue,
             Some(source),
             96,
-            false,
         );
         assert_eq!(key2, key);
         assert_eq!(queue.pending_len(), 0);
@@ -22293,7 +22658,6 @@ mod tests {
             &queue,
             Some("https://i.ytimg.com/vi/abcDEF12345/sddefault.jpg"),
             320,
-            false,
             0,
         );
         let job = queue.pop();
@@ -22306,7 +22670,6 @@ mod tests {
             &queue,
             Some("https://i.ytimg.com/vi/abcDEF12345/sddefault.jpg"),
             360,
-            false,
             0,
         );
         let job = queue.pop();
@@ -22326,7 +22689,7 @@ mod tests {
 
     #[test]
     fn image_retry_classifies_decode_errors_as_permanent_and_network_as_transient() {
-        let decode_err = decode_image_job(b"not an image", 96, false).unwrap_err();
+        let decode_err = decode_image_job(b"not an image", 96).unwrap_err();
         assert!(!is_retryable_image_error(&decode_err));
         let network_err = anyhow::anyhow!("connection reset by peer");
         assert!(is_retryable_image_error(&network_err));
@@ -23108,13 +23471,13 @@ mod tests {
             "background: root.bar-bg.with-alpha(clamp(root.bar-opacity, 0.0, 1.0));"
         ));
         assert!(src.contains(
-            "background: Theme.surface.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));"
+            "background: Theme.player-panel.with-alpha(clamp(root.pane-opacity, 0.0, 1.0));"
         ));
         // Element opacity sliders moved into the Theme Studio editor's Opacity group.
         assert!(src.contains("component StudioSliderRow inherits Rectangle"));
         assert!(src.contains("label: @tr(\"Left panel opacity\");"));
         assert!(src.contains("label: @tr(\"Bottom player bar opacity\");"));
-        assert!(src.contains("label: @tr(\"Right panel opacity (full player)\");"));
+        assert!(src.contains("label: @tr(\"Player panel and navigation opacity\");"));
         assert!(src.contains("label: @tr(\"Chips opacity\");"));
         assert!(src.contains("label: @tr(\"Cards opacity\");"));
         assert!(src.contains("label: @tr(\"Dialogs opacity\");"));
@@ -23187,16 +23550,13 @@ mod tests {
         assert!(vinyl.contains("image-fit: ImageFit.cover;"));
         assert!(vinyl.contains("name: \"note\";"));
 
-        // Compact and expanded both embed the spinning disc in place of static artwork/bars.
-        assert_eq!(island.matches("VinylDisc {").count(), 2);
+        // Only the compact island spins. The expanded player shows square artwork.
+        assert_eq!(island.matches("VinylDisc {").count(), 1);
         assert!(island.contains("disc-size: 24px;"));
-        assert!(island.contains("disc-size: 64px;"));
-        assert_eq!(
-            island
-                .matches("playing: root.is-playing && root.has-track && !root.loading && root.shown;")
-                .count(),
-            2
-        );
+        assert!(!island.contains("disc-size: 64px;"));
+        assert!(island.contains("Image { source: root.cover;"));
+        assert!(island.contains("volume-wheel: true;"));
+        assert!(island.contains("playing: root.is-playing && root.has-track && !root.loading && root.shown;"));
         // The lower silhouette edge itself is the filled waveform; there is no separate
         // stroked wave/bar component anymore (user-approved downward-bending contour).
         assert!(!src.contains("component IslandWave inherits Rectangle"));
@@ -23209,7 +23569,7 @@ mod tests {
         assert!(island.contains("viewbox-width: 424.0; viewbox-height: 202.0;"));
         assert!(!island.contains("IslandWave {"));
         // Explicit metadata/header layout: title and artist use the full width next to the
-        // 64 px vinyl (the old header action column was moved to the transport row).
+        // 64 px cover (the old header action column was moved to the transport row).
         assert!(!island.contains("VerticalLayout"));
         assert!(island.contains("x: 76px; y: 11px;"));
         assert!(island.contains("width: parent.width - 76px; height: 22px;"));
@@ -23220,14 +23580,14 @@ mod tests {
         assert!(island.contains("width: 160px; height: 36px;"));
         assert!(island.contains("x: 219px; y: 6px;"));
         // User batch: close X removed, Click/Hover moved to Settings, volume moved to the left
-        // slot and like/dislike to the right (former volume) slot.
+        // slot and ratings flank the progress bar.
         assert!(!island.contains("close-island"));
         assert!(!island.contains("mode-changed"));
         assert!(!island.contains("mode-label"));
         assert!(!island.contains("name: \"close\""));
         assert!(island.contains("changed hover-mode =>"));
         assert!(island.contains("// Volume control (moved into the former mode-pill slot)."));
-        assert!(island.contains("x: parent.width - 23px - 60px; y: 8px;"));
+        assert!(island.contains("width: parent.width - 46px; height: 28px;"));
         assert!(island.contains("x: 23px; y: 13px;"));
         assert!(island.contains("width: 82px; height: 20px;"));
         // Localized empty state retained (Kotlin island_nothing_playing).
@@ -23238,12 +23598,12 @@ mod tests {
         assert!(!island.contains("width: 18px; height: 16px"));
         assert!(!island.contains("Live waveform"));
         assert!(!island.contains("Math.mod(root.phase"));
-        // Expanded panel keeps Kotlin layout values.
-        assert!(island.contains("x: 23px; y: 12px;"));
+        // Expanded artwork, progress and transport rows.
+        assert!(island.contains("x: 23px; y: 6px;"));
         assert!(island.contains("width: parent.width - 46px; height: 64px;"));
-        assert!(!island.contains("width: 64px; height: 64px;"));
-        assert!(island.contains("x: 23px; y: 86px;"));
-        assert!(island.contains("x: 0; y: 114px; width: 100%; height: 46px;"));
+        assert!(island.contains("width: 64px; height: 64px;"));
+        assert!(island.contains("x: 23px; y: 72px;"));
+        assert!(island.contains("x: 0; y: 104px; width: 100%; height: 46px;"));
         // App Settings owns the hover/click preference and persists/localizes it.
         let app_src = include_str!("../../../crates/ui/ui/app.slint");
         assert!(app_src.contains("in-out property <bool> island-expand-on-hover: true;"));

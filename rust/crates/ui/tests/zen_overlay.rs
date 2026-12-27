@@ -40,6 +40,7 @@ fn zen_overlay_is_opaque_full_window_blocks_clicks_and_auto_hides() {
 
     let ui = AppWindow::new().expect("create AppWindow");
     ui.set_active_page("home".into());
+    ui.set_theme_background(slint::Color::from_rgb_u8(19, 24, 31));
     // Reproduce the desktop-leak setup: custom photo background makes the normal window clear
     // transparent and pages render transparent over it.
     ui.set_background_image_enabled(true);
@@ -89,7 +90,7 @@ fn zen_overlay_is_opaque_full_window_blocks_clicks_and_auto_hides() {
         "controls start visible in Zen"
     );
 
-    // The full window must be opaque (alpha 255 everywhere) and the corners solid black: no
+    // The full window must be opaque (alpha 255 everywhere) and the corners match the theme: no
     // desktop alpha, no ghosted Home/settings shell under the Zen backdrop.
     let shot = ui.window().take_snapshot().expect("render Zen snapshot");
     let width = shot.width();
@@ -107,8 +108,8 @@ fn zen_overlay_is_opaque_full_window_blocks_clicks_and_auto_hides() {
         let px = bytes[(y * width + x) as usize];
         assert_eq!(
             (px.r, px.g, px.b, px.a),
-            (0, 0, 0, 255),
-            "corner ({x},{y}) must be the opaque black Zen backdrop"
+            (19, 24, 31, 255),
+            "corner ({x},{y}) must be the opaque theme backdrop"
         );
     }
 
@@ -149,6 +150,21 @@ fn zen_overlay_is_opaque_full_window_blocks_clicks_and_auto_hides() {
         "double-tap on the left Zen half must seek backward 5 s"
     );
     assert!(!played_quick.get());
+
+    // Nested lyrics should return to Zen before Escape exits the window.
+    let weak = ui.as_weak();
+    ui.on_close_fullscreen_lyrics(move || weak.unwrap().set_show_fullscreen_lyrics(false));
+    ui.set_show_fullscreen_lyrics(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert!(!ui.get_show_fullscreen_lyrics());
+    assert!(ui.get_app_fullscreen() && !exited.get());
+    assert!(ui.get_zen_controls_visible());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(3100));
+    assert!(!ui.get_zen_controls_visible());
 
     // Esc exits Zen even while controls are hidden.
     ui.window().dispatch_event(WindowEvent::KeyPressed {

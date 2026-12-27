@@ -151,18 +151,7 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
     // The position editor canvas is located through its accessible label (the wallpaper tab
     // also hosts the library strip, toolbar and sliders above/below it). The 1:1 sample photo is
     // centered in the cover-fitted canvas, so scan the centered square inside the canvas.
-    let preview = ElementQuery::from_root(&ui)
-        .match_accessible_role(AccessibleRole::Button)
-        .match_predicate(|h| {
-            h.accessible_label()
-                .map(|l| {
-                    l.starts_with("Wallpaper position preview")
-                        || l.starts_with("Превью положения обоев")
-                })
-                .unwrap_or(false)
-        })
-        .find_first()
-        .expect("wallpaper position preview canvas exists");
+    let preview = wallpaper_preview(&ui);
     let preview_pos = preview.absolute_position();
     let preview_size = preview.size();
     let side = preview_size.height.min(preview_size.width);
@@ -240,6 +229,56 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
         .iter()
         .any(|(s, v)| s == "background-mirror-x" && v == "false"));
 
+    // The draggable position preview locks to the wallpaper aspect ratio and keeps its height
+    // when the window is resized instead of stretching with the available width.
+    ui.set_background_image_aspect(2.0);
+    advance(120);
+    let before = wallpaper_preview(&ui).size();
+    assert!(
+        (before.width / before.height - 2.0).abs() < 0.05,
+        "preview should match a 2:1 wallpaper aspect, got {}x{}",
+        before.width,
+        before.height
+    );
+    assert!(
+        (before.height - 236.0).abs() <= 1.0,
+        "preview should fill the 236px editor slot, got {}x{}",
+        before.width,
+        before.height
+    );
+    ui.window().set_size(LogicalSize::new(1500.0, 900.0));
+    advance(300);
+    let after = wallpaper_preview(&ui).size();
+    assert!(
+        (after.width / after.height - 2.0).abs() < 0.05,
+        "resized preview should keep the 2:1 aspect, got {}x{}",
+        after.width,
+        after.height
+    );
+    assert!(
+        (after.width - before.width).abs() <= 1.0 && (after.height - before.height).abs() <= 1.0,
+        "resize must not stretch the preview (before {}x{}, after {}x{})",
+        before.width,
+        before.height,
+        after.width,
+        after.height
+    );
+
+    // Uncovered areas and transparent pixels must reveal the theme background, not black.
+    ui.set_theme_background(slint::Color::from_rgb_u8(255, 0, 255));
+    ui.set_background_fit("contain".into());
+    ui.set_background_image_opacity(1.0);
+    ui.set_background_image_aspect(1.0);
+    advance(160);
+    let shot3 = ui.window().take_snapshot().expect("snapshot contain");
+    dump_ppm(&shot3, "settings-contain.ppm");
+    let px = shot3.as_slice()[(600 * shot3.width() + (shot3.width() - 8)) as usize];
+    assert_eq!(
+        (px.r, px.g, px.b),
+        (255, 0, 255),
+        "uncovered area of a contain-fitted wallpaper must show the theme background"
+    );
+
     // The mirror rows are only shown while a custom background is present.
     ui.set_background_image_enabled(false);
     advance(120);
@@ -247,6 +286,21 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
         find_label(&ui, MIRROR_X).is_none(),
         "mirror switches hide together with the rest of the background section"
     );
+}
+
+fn wallpaper_preview(ui: &AppWindow) -> i_slint_backend_testing::ElementHandle {
+    ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Button)
+        .match_predicate(|h| {
+            h.accessible_label()
+                .map(|l| {
+                    l.starts_with("Wallpaper position preview")
+                        || l.starts_with("Превью положения обоев")
+                })
+                .unwrap_or(false)
+        })
+        .find_first()
+        .expect("wallpaper position preview canvas exists")
 }
 
 fn scan_preview(

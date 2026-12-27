@@ -525,6 +525,9 @@ extern "system" {
     fn GetWindowLongPtrW(hwnd: WinHwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: WinHwnd, index: i32, value: isize) -> isize;
     fn GetForegroundWindow() -> WinHwnd;
+    fn GetClientRect(hwnd: WinHwnd, rect: *mut Rect) -> i32;
+    fn ClientToScreen(hwnd: WinHwnd, point: *mut Point) -> i32;
+    fn GetClassNameW(hwnd: WinHwnd, buf: *mut u16, len: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: WinHwnd, pid: *mut u32) -> u32;
     fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
     fn GetWindowRect(hwnd: WinHwnd, rect: *mut Rect) -> i32;
@@ -2371,6 +2374,48 @@ pub fn restore_window_state_on_display(state: &WindowState) -> WindowState {
 pub fn restore_window_state() -> WindowState {
     let state = load_window_state().unwrap_or_default();
     restore_window_state_on_display(&state)
+}
+
+// The island is anchored to the primary display. Check client bounds so a
+// maximized window with non-client chrome does not count as fullscreen.
+#[cfg(any(windows, test))]
+fn covers_primary(x: i32, y: i32, w: i32, h: i32, screen_w: i32, screen_h: i32) -> bool {
+    screen_w > 0 && screen_h > 0 && x <= 0 && y <= 0
+        && x.saturating_add(w) >= screen_w && y.saturating_add(h) >= screen_h
+}
+
+#[cfg(windows)]
+pub fn fullscreen_on_island_display() -> bool {
+    // All buffers below are stack-owned and valid for each synchronous Win32 call.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if n <= 0 || ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+            .iter().any(|name| name.encode_utf16().eq(class[..n as usize].iter().copied()))
+        {
+            return false;
+        }
+        let mut bounds = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut origin = Point { x: 0, y: 0 };
+        GetClientRect(hwnd, &mut bounds) != 0 && ClientToScreen(hwnd, &mut origin) != 0
+            && covers_primary(origin.x, origin.y, bounds.right, bounds.bottom,
+                GetSystemMetrics(0), GetSystemMetrics(1))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fullscreen_on_island_display() -> bool { false }
+
+#[test]
+fn island_detects_fullscreen_only_on_its_own_display() {
+    assert!(covers_primary(0, 0, 1920, 1080, 1920, 1080));
+    assert!(!covers_primary(0, 30, 1920, 1050, 1920, 1080));
+    assert!(!covers_primary(1920, 0, 2560, 1440, 1920, 1080));
+    assert!(!covers_primary(-1920, 0, 1920, 1080, 1920, 1080));
 }
 
 /// Width of the primary monitor in physical pixels (used to center the Dynamic Island).

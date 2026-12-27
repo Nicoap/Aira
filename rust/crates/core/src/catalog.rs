@@ -133,6 +133,7 @@ pub struct Catalog {
     tv_player: Mutex<Option<TvPlayerJs>>,
     web_player: Mutex<Option<TvPlayerJs>>,
     auth_cookie: Mutex<Option<String>>,
+    artist_targets: Mutex<std::collections::BTreeMap<String, ArtistTargets>>,
     session_scope: Mutex<Option<(String, SessionScope)>>,
     /// Active Google account page id (`settings.account.page_id` / saved account row) applied
     /// as `X-Goog-PageId` on WEB_REMIX user-data requests so switching accounts uses the right
@@ -215,6 +216,7 @@ impl Catalog {
             tv_player: Mutex::new(None),
             web_player: Mutex::new(None),
             auth_cookie: Mutex::new(None),
+            artist_targets: Mutex::default(),
             session_scope: Mutex::new(None),
             page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
@@ -260,6 +262,7 @@ impl Catalog {
             tv_player: Mutex::new(None),
             web_player: Mutex::new(None),
             auth_cookie: Mutex::new(None),
+            artist_targets: Mutex::default(),
             session_scope: Mutex::new(None),
             page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
@@ -1104,6 +1107,19 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Look up a single chosen artist without splitting punctuation inside the name.
+    pub async fn find_credit(&self, name: &str) -> Result<Option<String>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let result = self.rp.query().music_search_artists(name).await.map_err(|e| anyhow!("{e}"))?;
+        let artists = &result.items.items;
+        let needle = name.to_lowercase();
+        Ok(artists.iter().find(|artist| artist.name.trim().to_lowercase() == needle)
+            .or_else(|| artists.first()).map(|artist| artist.id.clone()))
+    }
+
     /// Resolve a free-form artist credit (from a track/card row) to an artist card via search.
     /// Track substrings are joined as "A, B" and videos may use "A feat. B"; split those credits'
     /// search candidates first so the first credited artist is opened instead of an unrelated first
@@ -1632,29 +1648,51 @@ impl Catalog {
             .map(str::to_string)
     }
 
+    /// TV and legacy stream resolvers do not return tracking metadata.
+    pub async fn music_tracking(&self, video_id: &str, cookie: &str) -> Result<crate::watch_tracking::PlaybackTracking> {
+        let scope = self.ensure_session_scope(cookie).await?;
+        if !scope.logged_in {
+            return Err(anyhow!("Music session expired"));
+        }
+        let body = serde_json::json!({
+            "context": ratings::build_context(&self.hl, &self.gl, &scope),
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+        let root: serde_json::Value = self.music_web_request(yt_media::MUSIC_PLAYER_URL, cookie, &scope, &body)?
+            .timeout(Duration::from_secs(10)).send().await?.error_for_status()?.json().await?;
+        if root.pointer("/videoDetails/videoId").and_then(|v| v.as_str()) != Some(video_id) {
+            return Err(anyhow!("Music player returned no matching video"));
+        }
+        Ok(crate::watch_tracking::PlaybackTracking::from_player_response(&root))
+    }
+
     /// Send one YouTube playback-telemetry (`videostatsPlaybackUrl` /
     /// `videostatsWatchtimeUrl`) GET with the signed-in browser cookie. The URL
     /// host is validated first so the cookie is never sent to a non-YouTube host.
     pub async fn send_watch_ping(&self, url: &str, cookie: &str) -> Result<u16> {
-        if !crate::watch_tracking::is_trusted_stats_url(url) {
+        if !crate::watch_tracking::is_trusted_stats_url(url)
+            || !url.starts_with("https://music.youtube.com/api/stats/") {
             return Err(anyhow!("untrusted playback-tracking URL"));
         }
         let cookie = cookie.trim();
         if cookie.is_empty() {
             return Err(anyhow!("no browser cookie"));
         }
-        let response = self
-            .http
-            .get(url)
-            .header("Cookie", cookie)
-            .header("User-Agent", ratings::WEB_USER_AGENT)
-            .header("Accept-Language", "en-US,en;q=0.8")
-            .header("Origin", ratings::MUSIC_ORIGIN)
-            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
+        let scope = self.ensure_session_scope(cookie).await?;
+        if !scope.logged_in {
+            return Err(anyhow!("Music session expired"));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis().to_string();
+        let response = Self::signed_music_request(self.http.get(url), cookie, &scope)?
+            .header("X-Goog-Event-Time", &now)
+            .header("X-Goog-Request-Time", now)
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| anyhow!("playback tracking request failed: {e}"))?;
+            .map_err(|e| anyhow!("playback tracking request failed: {}", e.without_url()))?;
         Ok(response.status().as_u16())
     }
 
@@ -1705,15 +1743,21 @@ impl Catalog {
         scope: &SessionScope,
         body: &serde_json::Value,
     ) -> Result<reqwest::RequestBuilder> {
+        Ok(Self::signed_music_request(self.http.post(url), cookie, scope)?.json(body))
+    }
+
+    fn signed_music_request(
+        request: reqwest::RequestBuilder,
+        cookie: &str,
+        scope: &SessionScope,
+    ) -> Result<reqwest::RequestBuilder> {
         let auth = ratings::sapisid_hash_header(
             cookie,
             ratings::MUSIC_ORIGIN,
             ratings::now_unix_secs(),
         )
         .ok_or_else(|| anyhow!("YouTube cookie has no SAPISID family value"))?;
-        let mut req = self
-            .http
-            .post(url)
+        let mut req = request
             .header("Cookie", cookie)
             .header("Authorization", auth)
             .header("X-Origin", ratings::MUSIC_ORIGIN)
@@ -1735,7 +1779,7 @@ impl Catalog {
         {
             req = req.header("X-Goog-Visitor-Id", visitor);
         }
-        Ok(req.json(body))
+        Ok(req)
     }
 
     async fn ensure_write_scope(&self, sign_in_message: &str) -> Result<(String, SessionScope)> {
@@ -2172,7 +2216,7 @@ impl Catalog {
 
         let (next_result, ytm_album_result, ryd_result) = tokio::join!(
             self.fetch_web_next_song_info(video_id),
-            self.fetch_ytm_track_album(video_id),
+            self.track_byline(video_id),
             self.fetch_ryd_counts(video_id)
         );
         match next_result {
@@ -2180,14 +2224,7 @@ impl Catalog {
             Err(e) => errors.push(format!("next: {e}")),
         }
         match ytm_album_result {
-            Ok((album, album_id)) => {
-                if album.is_some() {
-                    info.album = album;
-                }
-                if album_id.is_some() {
-                    info.album_id = album_id;
-                }
-            }
+            Ok(byline) => info.merge_missing(byline),
             Err(e) => errors.push(format!("ytm album: {e}")),
         }
         match ryd_result {
@@ -2349,10 +2386,23 @@ impl Catalog {
         Ok(pick_track_album(&target_title, artist, &candidates))
     }
 
+    /// Track sheets avoid fetching counters, descriptions or streaming data.
+    /// A video without music credits can still name its uploader in the web byline.
+    pub async fn menu_byline(&self, video_id: &str, artist_missing: bool) -> song_info::SongInfo {
+        let mut info = self.track_byline(video_id).await.unwrap_or_else(|_| song_info::SongInfo::new(video_id));
+        if artist_missing && info.artists.is_empty() {
+            if let Ok(web) = self.fetch_web_next_song_info(video_id).await {
+                info.author = web.author;
+                info.author_id = web.author_id;
+            }
+        }
+        info
+    }
+
     /// Read the album name/id of `video_id` from the YouTube Music WEB_REMIX `next`
     /// watch-next byline. This fills the album for tracks that entered the app from
     /// video search / radio / old persisted rows where the list parser had no album.
-    async fn fetch_ytm_track_album(&self, video_id: &str) -> Result<(Option<String>, Option<String>)> {
+    async fn track_byline(&self, video_id: &str) -> Result<song_info::SongInfo> {
         let body = song_info::build_ytm_next_body(&self.hl, &self.gl, video_id);
         let mut req = self
             .http
@@ -2383,11 +2433,7 @@ impl Catalog {
         }
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| anyhow!("YouTube Music next response was not JSON: {e}"))?;
-        let (album, album_id) = song_info::parse_ytm_next_album(&value, video_id);
-        if album.is_none() && album_id.is_none() {
-            return Err(anyhow!("no album link for {video_id}"));
-        }
-        Ok((album, album_id))
+        Ok(song_info::parse_ytm_byline(&value, video_id))
     }
 
     async fn fetch_ryd_counts(&self, video_id: &str) -> Result<Option<song_info::RydCounts>> {
@@ -3364,24 +3410,53 @@ impl Catalog {
 
     pub async fn artist_details(&self, artist_id: &str) -> Result<DetailPage> {
         let artist = self.rp.query().music_artist(artist_id, false).await.map_err(|e| anyhow!("{e}"))?;
-        let tracks: Vec<Track> = artist.tracks.iter().map(track_from_item).collect();
+        use rustypipe::model::{AlbumType, MusicItemType, TrackType};
+        let single = |ty: AlbumType| matches!(ty, AlbumType::Single | AlbumType::Ep);
+        let mut targets = ArtistTargets::new();
+        for (ty, release, id, params) in &artist.more_sections {
+            let key = match ty {
+                MusicItemType::Album if single(*release) => "single",
+                MusicItemType::Album => "album",
+                MusicItemType::Playlist => "playlist",
+                MusicItemType::Artist => "artist",
+                MusicItemType::Track => "video",
+                _ => continue,
+            };
+            if !id.is_empty() {
+                if matches!(key, "album" | "single") && id.starts_with("MPAD") {
+                    // The discography endpoint supports both filters even when
+                    // only one release shelf has an overflow button.
+                    targets.insert("album", (id.clone(), params.clone()));
+                    targets.insert("single", (id.clone(), params.clone()));
+                }
+                targets.insert(key, (id.clone(), params.clone()));
+            }
+        }
+        for (key, playlist) in [("track", &artist.tracks_playlist_id), ("video", &artist.videos_playlist_id)] {
+            if let Some(id) = playlist.as_ref().filter(|id| !id.is_empty()) {
+                targets.entry(key).or_insert_with(|| (id.clone(), String::new()));
+            }
+        }
+        if let Ok(mut cache) = self.artist_targets.lock() {
+            if cache.len() >= 128 { cache.pop_first(); }
+            cache.insert(artist.id.clone(), targets);
+        }
+        let tracks = artist.tracks.iter().filter(|t| t.track_type != TrackType::Video).map(track_from_item).collect();
         let subtitle = match artist.subscriber_count {
             Some(n) if n > 0 => format!("{} subscribers", compact_number(n)),
             _ => "Artist".into(),
         };
         let mut sections = Vec::new();
-        let albums: Vec<Card> = artist.albums.iter().map(album_card).collect();
-        if !albums.is_empty() {
-        sections.push(HomeSection { title: "Albums".into(), cards: albums });
-        }
-        let playlists: Vec<Card> = artist.playlists.iter().map(playlist_card).collect();
-        if !playlists.is_empty() {
-        sections.push(HomeSection { title: "Playlists".into(), cards: playlists });
-        }
-        let similar: Vec<Card> = artist.similar_artists.iter().filter(|a| a.id != artist.id).map(artist_card).collect();
-        if !similar.is_empty() {
-        sections.push(HomeSection { title: "Similar artists".into(), cards: similar });
-        }
+        let mut push = |title: &str, cards: Vec<Card>| {
+            if !cards.is_empty() {
+                sections.push(HomeSection { title: title.into(), cards });
+            }
+        };
+        push("Albums", artist.albums.iter().filter(|a| !single(a.album_type)).map(album_card).collect());
+        push("Singles", artist.albums.iter().filter(|a| single(a.album_type)).map(album_card).collect());
+        push("Videos", artist.tracks.iter().filter(|t| t.track_type == TrackType::Video).map(track_card).collect());
+        push("Playlists", artist.playlists.iter().map(playlist_card).collect());
+        push("Similar artists", artist.similar_artists.iter().filter(|a| a.id != artist.id).map(artist_card).collect());
         Ok(DetailPage {
             kind: CardKind::Artist,
             id: artist.id.clone(),
@@ -3455,68 +3530,57 @@ impl Catalog {
         Ok(self.artist_details(artist_id).await?.tracks)
     }
 
-    /// Fetch the "More albums" / "More singles" list for an artist through the
-    /// raw WEB_REMIX browse endpoint (`MPAD<channelId>` + old album/single params).
+    pub fn artist_has_more(&self, artist_id: &str, kind: &str) -> bool {
+        self.artist_targets.lock().ok()
+            .and_then(|cache| cache.get(artist_id).map(|row| row.contains_key(kind)))
+            .unwrap_or(false)
+    }
+
     pub async fn album_more(&self, artist_id: &str, kind: &str) -> Result<MoreAlbumsPage> {
-        let more_kind = crate::browse::AlbumMoreKind::parse(kind);
-        let browse_id = crate::browse::browse_id_for_artist(artist_id);
-        if browse_id == "MPAD" {
-            return Err(anyhow!("Cannot load more albums without an artist id"));
+        let (id, params) = self.artist_targets.lock().ok()
+            .and_then(|cache| cache.get(artist_id)?.get(kind).cloned())
+            .ok_or_else(|| anyhow!("Artist section unavailable"))?;
+        if matches!(kind, "album" | "single") && id.starts_with("MPAD") {
+            use rustypipe::param::AlbumFilter;
+            let filter = if kind == "single" { AlbumFilter::Singles } else { AlbumFilter::Albums };
+            let items = self.rp.query().music_artist_albums(artist_id, Some(filter), None).await
+                .map_err(|e| anyhow!("{e}"))?;
+            return Ok(MoreAlbumsPage { title: String::new(), cards: items.iter().map(album_card).collect() });
         }
-        let visitor_data = self.session_scope.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .and_then(|(_, scope)| scope.visitor_data.clone())
-        });
-        let body = crate::browse::build_browse_body(
-            &self.hl,
-            &self.gl,
-            &browse_id,
-            Some(more_kind.params()),
-            None,
-            visitor_data.as_deref(),
-        );
-        let url = format!("{}/browse?prettyPrint=false", ratings::MUSIC_API_BASE);
-        let mut request = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Origin", ratings::MUSIC_ORIGIN)
-            .header("Referer", format!("{}/", ratings::MUSIC_ORIGIN))
-            .header("User-Agent", ratings::WEB_USER_AGENT)
-            .header("Accept-Language", "en-US,en;q=0.8")
-            .header("X-YouTube-Client-Name", ratings::WEB_REMIX_CLIENT_ID)
-            .header("X-YouTube-Client-Version", ratings::WEB_REMIX_CLIENT_VERSION)
-            .header("X-Goog-Api-Format-Version", "1");
-        if let Some(cookie) = self.current_auth_cookie() {
-            request = request.header("Cookie", cookie);
+        if matches!(kind, "track" | "video") && (id.starts_with("VL") || id.starts_with("OLAK") || id.starts_with("PL")) {
+            let (title, tracks) = self.playlist_all_tracks(&id).await?;
+            return Ok(MoreAlbumsPage { title, cards: tracks.into_iter().map(card_from_track).collect() });
         }
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| anyhow!("YouTube Music browse request failed: {e}"))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| anyhow!("YouTube Music browse response read failed: {e}"))?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            anyhow!("YouTube Music browse response was not JSON (HTTP {status}): {e}")
-        })?;
-        if let Some(message) = ratings::parse_error_message(&value) {
-            return Err(anyhow!("YouTube Music browse error: {message}"));
+        let value = self.fetch_web_browse(Some(&id), (!params.is_empty()).then_some(params.as_str()), None, false).await?;
+        let mut page = crate::browse::parse_album_more(&value);
+        let mut next = crate::browse::artist_continuation(&value).map(str::to_owned);
+        let mut visited = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<_> = page.cards.iter().map(|c| c.key.clone()).collect();
+        while let Some(token) = next.take() {
+            if visited.len() >= LIBRARY_SYNC_MAX_PAGES || seen.len() >= LIBRARY_SYNC_ITEM_LIMIT
+                || !visited.insert(token.clone()) {
+                break;
+            }
+            let response = self.fetch_web_browse(None, None, Some(&token), false).await?;
+            next = crate::browse::artist_continuation(&response).map(str::to_owned);
+            let more = crate::browse::parse_album_more(&response);
+            page.cards.extend(more.cards.into_iter().filter(|c| seen.insert(c.key.clone())));
         }
-        if !status.is_success() {
-            return Err(anyhow!("YouTube Music browse request returned HTTP {status}"));
-        }
-        let page = crate::browse::parse_album_more(&value);
+        let expected = match kind {
+            "album" | "single" => CardKind::Album,
+            "playlist" => CardKind::Playlist,
+            "artist" => CardKind::Artist,
+            _ => CardKind::Track,
+        };
+        page.cards.retain(|card| card.kind == expected);
         if page.cards.is_empty() {
-            return Err(anyhow!("YouTube Music returned no albums"));
+            return Err(anyhow!("Empty artist section"));
         }
         Ok(page)
     }
 }
+
+type ArtistTargets = std::collections::BTreeMap<&'static str, (String, String)>;
 
 fn parse_web_browse_text(status: reqwest::StatusCode, text: &str) -> Result<serde_json::Value> {
     let parsed: Option<serde_json::Value> = serde_json::from_str(text).ok();
@@ -3980,6 +4044,28 @@ mod tests {
         assert_ne!(playlist_subtitle(None), "Album");
         assert_eq!(album_type_label(AlbumType::Ep), "EP");
         assert_eq!(album_type_label(AlbumType::Single), "Single");
+    }
+
+    #[test]
+    fn watch_tracking_get_uses_signed_music_account() {
+        let scope = SessionScope {
+            logged_in: true,
+            auth_user: "2".into(),
+            page_id: Some("selected-channel".into()),
+            ..Default::default()
+        };
+        let request = Catalog::signed_music_request(
+            reqwest::Client::new().get("https://music.youtube.com/api/stats/playback"),
+            "SAPISID=test",
+            &scope,
+        ).unwrap().build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert!(request.body().is_none());
+        let headers = request.headers();
+        assert!(headers.contains_key("authorization"));
+        assert_eq!(headers["x-goog-authuser"], "2");
+        assert_eq!(headers["x-goog-pageid"], "selected-channel");
+        assert_eq!(headers["x-youtube-client-name"], "67");
     }
 
     #[test]

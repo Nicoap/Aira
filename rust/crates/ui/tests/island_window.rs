@@ -244,18 +244,18 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         text_right > 250,
         "title/artist text missing from expanded header (bright pixels={text_right})"
     );
-    // Like + dislike now sit in the transport row's right (former volume) slot around
-    // x 341..401, y 122..152. Toggling liked changes those pixels.
+    // Like sits at the right edge of the seek row, after the duration timecode.
+    // Dislike is at the opposite edge; neither belongs to the transport row.
     island.set_liked(true);
     host.sync_state(state(true));
     for _ in 0..9 {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
     }
     let (_, _, liked_shot) = snapshot(&island);
-    let like_diff = region_diff(w, &expanded_playing, &liked_shot, 341, 120, 401, 154);
+    let like_diff = region_diff(w, &expanded_playing, &liked_shot, 373, 72, 401, 100);
     assert!(
         like_diff > 20,
-        "like/dislike buttons were not rendered in the transport row right slot (diff={like_diff})"
+        "like button was not rendered at the seek row's right edge (diff={like_diff})"
     );
     // The shared motion engine keeps the dislike button hidden while the track stays liked.
     for _ in 0..80 {
@@ -276,9 +276,9 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         0.0,
         "island dislike button returns after unlike"
     );
-    // Volume now sits in the transport row's left slot x 23..105, y 122..152; changing volume
+    // Volume sits in the transport row's left slot x 23..105, y 117..137; changing volume
     // updates the slider fill there (and the left-side volume icon/slider pixels).
-    let vol_pixels = bright_pixels(w, &expanded_playing, 23, 122, 105, 152, 90);
+    let vol_pixels = bright_pixels(w, &expanded_playing, 23, 114, 105, 142, 90);
     assert!(
         vol_pixels > 10,
         "volume control missing from the transport row left slot (pixels={vol_pixels})"
@@ -286,7 +286,7 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     island.set_volume(0.1);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
     let (_, _, low_vol) = snapshot(&island);
-    let vol_diff = region_diff(w, &expanded_playing, &low_vol, 23, 120, 105, 154);
+    let vol_diff = region_diff(w, &expanded_playing, &low_vol, 23, 114, 105, 142);
     assert!(
         vol_diff > 10,
         "volume slider did not redraw in the left transport slot (diff={vol_diff})"
@@ -317,18 +317,25 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
         "silhouette bottom edge did not change between playing and paused (diff={wave_diff})"
     );
 
-    // Spinning vinyl disc keeps animating while playing (disc area x 23..87, y 12..76).
+    // Expanded artwork stays still even during playback.
     island.set_is_playing(true);
     set_wave(&island, true, true, 0.8);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
-    let (_, _, disc_a) = snapshot(&island);
+    let (_, _, cover_a) = snapshot(&island);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(220));
-    let (_, _, disc_b) = snapshot(&island);
-    let disc_diff = region_diff(w, &disc_a, &disc_b, 23, 12, 87, 76);
-    assert!(
-        disc_diff > 20,
-        "spinning vinyl disc did not animate (diff={disc_diff})"
-    );
+    let (_, _, cover_b) = snapshot(&island);
+    assert_eq!(region_diff(w, &cover_a, &cover_b, 23, 6, 87, 70), 0);
+
+    // Wheel input requires no click or focus.
+    island.set_volume(0.5);
+    let weak = island.as_weak();
+    island.on_set_volume(move |v| weak.unwrap().set_volume(v));
+    let position = LogicalPosition::new(72.0, 127.0);
+    island.window().dispatch_event(WindowEvent::PointerMoved { position });
+    island.window().dispatch_event(WindowEvent::PointerScrolled {
+        position, delta_x: 0.0, delta_y: -120.0,
+    });
+    assert!((island.get_volume() - 0.55).abs() < 0.001);
 
     // Hover marquee scrolls an overflowing title (keeps metadata readable on hover).
     let (_, _, before_hover) = snapshot(&island);
@@ -360,6 +367,10 @@ fn island_window_renders_metadata_marquee_wave_and_localized_labels() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let (cw, ch, compact) = snapshot(&island);
     assert_eq!((cw, ch), (264, 60));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(220));
+    let (_, _, rotated) = snapshot(&island);
+    assert!(region_diff(cw, &compact, &rotated, 219, 6, 243, 30) > 5,
+        "compact disc must rotate during playback");
     let compact_title = bright_pixels(cw, &compact, 50, 4, 210, 32, 110);
     assert!(
         compact_title > 80,

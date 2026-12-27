@@ -92,7 +92,7 @@ fn build_ui(with_background: bool) -> AppWindow {
     ui.set_np_tab("queue".into());
     ui.set_queue_items(ModelRc::new(VecModel::from(long_queue())));
     ui.set_is_playing(true);
-    ui.set_position(42.0);
+    ui.set_position(0.42);
     ui.set_position_text("1:23".into());
     ui.set_duration_text("4:56".into());
     ui.set_volume(0.48);
@@ -393,14 +393,14 @@ fn maximized_now_playing_layout_and_opaque_backgrounds() {
         0,
         "maximized frame with custom background must still be fully opaque"
     );
-    // The 56dp gap between the left player and the right SidePane shows the scrimmed custom photo
+    // The 56dp gap between the left player and the right SidePane shows the original custom photo
     // over the opaque Theme.background base, and not the search page underneath.
     let gap_x = (right_left - 28) as u32;
     let gap = at(&px2, w2, gap_x, 200);
     println!("max bg: gap pixel at ({gap_x},200) = {gap:?}");
     assert!(
-        gap.a == 255 && gap.r > gap.b + 30 && gap.r >= 80 && gap.r <= 160,
-        "gap must show the red custom background blended with the dark scrim, got {gap:?}"
+        gap.a == 255 && gap.r.abs_diff(224) <= 2 && gap.g.abs_diff(48) <= 2 && gap.b.abs_diff(64) <= 2,
+        "gap must retain the wallpaper colors, got {gap:?}"
     );
     // Right pane and artwork geometry stay identical with the background enabled.
     let (surf_min_x2, surf_max_x2, _, _) =
@@ -436,6 +436,18 @@ fn maximized_now_playing_layout_and_opaque_backgrounds() {
         mid_photo.a == 255 && mid_photo.r > mid_photo.b + 30,
         "contain fit must still show the photo in the centre, got {mid_photo:?}"
     );
+    // A black fallback also passes the dark-theme check. Switch to a saturated
+    // theme and verify the uncovered band independently of the opaque image.
+    let original_bg = ui.get_theme_background();
+    ui.set_theme_background(slint::Color::from_rgb_u8(214, 47, 92));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    dump(&ui, "pink-wallpaper-bands.png");
+    let (wp, _, pink) = snapshot(&ui);
+    let band = at(&pink, wp, gap_x, 6);
+    let photo = at(&pink, wp, gap_x, 200);
+    assert_eq!((band.r, band.g, band.b), (214, 47, 92));
+    assert_eq!((photo.r, photo.g, photo.b), (mid_photo.r, mid_photo.g, mid_photo.b));
+    ui.set_theme_background(original_bg);
     ui.set_background_fit("cover".into());
     ui.set_background_image_opacity(0.45);
     // The rendered opacity eases over 80 ms; let the mock clock settle the transition.
@@ -499,6 +511,7 @@ fn maximized_now_playing_layout_and_opaque_backgrounds() {
 
     // ---- 4. Zen/fullscreen: opaque base, custom photo layered on top, no shell leak. ----
     ui.set_background_image_enabled(false);
+    ui.set_theme_background(slint::Color::from_rgb_u8(19, 24, 31));
     ui.set_app_fullscreen(true);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
     dump(&ui, "zen_no_bg.png");
@@ -512,8 +525,8 @@ fn maximized_now_playing_layout_and_opaque_backgrounds() {
         let corner = at(&px4, w4, x, y);
         assert_eq!(corner.a, 255, "Zen corner ({x},{y}) must stay opaque");
         assert!(
-            corner.r <= 20 && corner.g <= 20 && corner.b <= 20,
-            "Zen corner ({x},{y}) stays near-black when no custom background is set, got {corner:?}"
+            (corner.r, corner.g, corner.b) == (19, 24, 31),
+            "Zen corner ({x},{y}) must match the theme when no custom background is set, got {corner:?}"
         );
     }
 
@@ -527,14 +540,19 @@ fn maximized_now_playing_layout_and_opaque_backgrounds() {
         "Zen frame with custom bg must be opaque"
     );
     let corner = at(&px5, w5, 10, 10);
-    let center = at(&px5, w5, w5 / 2, h5 / 2);
-    println!("zen bg: corner(10,10)={corner:?} center={center:?}");
+    // The responsive artwork covers the window centre. Probe beside it,
+    // away from both the header and the bottom controls/readability gradient.
+    let background = at(&px5, w5, w5 / 4, h5 / 2);
+    println!("zen bg: corner(10,10)={corner:?} side-background={background:?}");
     assert!(
-        corner.a == 255 && corner.r > corner.b + 5 && corner.r < 90,
+        corner.a == 255 && u16::from(corner.r) > u16::from(corner.b) + 5 && corner.r < 90,
         "Zen corner must be the dark-scrimmed custom photo over the opaque base, got {corner:?}"
     );
     assert!(
-        center.a == 255 && center.r > center.b + 15 && center.r > corner.r,
-        "Zen center must show the custom background photo through the readability layers, got {center:?} vs corner {corner:?}"
+        background.a == 255
+            && background.r.abs_diff(224) <= 2
+            && background.g.abs_diff(48) <= 2
+            && background.b.abs_diff(64) <= 2,
+        "Zen background beside the artwork must preserve the custom photo colors, got {background:?} vs corner {corner:?}"
     );
 }

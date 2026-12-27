@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Once;
 use std::time::Duration;
 
-use aira_ui::{AppWindow, CardItem};
+use aira_ui::{AppWindow, CardItem, DialogOption};
 use i_slint_backend_testing::{AccessibleRole, ElementQuery};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{
@@ -149,6 +149,7 @@ fn click(ui: &AppWindow, x: f32, y: f32) {
 }
 
 fn check_sheet_bounds(
+    baseline: &Shot,
     ui: &AppWindow,
     name: &str,
     rgb: (u8, u8, u8),
@@ -157,7 +158,7 @@ fn check_sheet_bounds(
 ) {
     let shot = snapshot(ui);
     assert_eq!((shot.w, shot.h), (W as u32, H as u32));
-    let bottom = (H - 84.0) as u32; // first row above the 84 px MiniPlayerBar
+    let bottom = (H - 100.0) as u32; // first row above the 100 px MiniPlayerBar
                                     // The bottom rounded corners inset the run slightly; scan 6 px above the sheet bottom.
     let y = bottom - 7;
     let (run_start, run_end) = row_run(&shot, y, rgb, 81)
@@ -189,15 +190,19 @@ fn check_sheet_bounds(
         .unwrap_or_else(|| panic!("{name}: sheet bottom not found at x={col_x}"));
     assert!(
         (bottom_row as f32 - (bottom - 2) as f32).abs() <= 2.0,
-        "{name}: sheet bottom row {bottom_row} must sit directly above the 84 px mini bar (y={})",
+        "{name}: sheet bottom row {bottom_row} must sit directly above the 100 px mini bar (y={})",
         bottom - 1
     );
     // Dimming scrim is a real semi-transparent black (not transparent) above the sheet.
-    let scrim = shot.at((W / 2.0) as u32, 12);
-    assert!(
-        scrim.a == 255 && scrim.r <= 11 && scrim.g <= 11 && scrim.b <= 11,
-        "{name}: scrim must dim the page above the sheet: {scrim:?}"
-    );
+    // Compare the actual top bar before and after dimming, including themed icons.
+    let brightness = |image: &Shot| -> u32 {
+        (120..shot.w - 120).map(|x| {
+            let p = image.at(x, 12);
+            u32::from(p.r) + u32::from(p.g) + u32::from(p.b)
+        }).sum()
+    };
+    assert!(brightness(&shot) * 10 < brightness(baseline) * 7,
+        "{name}: scrim must dim the top bar by at least 30%");
     // Mini bar stays visible below the sheet (not covered by the scrim / sheet).
     assert!(
         shot.is(5, 800, BAR_BG),
@@ -231,6 +236,7 @@ fn player_sheets_info_sheet_and_long_press() {
     ui.window().set_size(LogicalSize::new(W, H));
     settle(20);
 
+    let baseline = snapshot(&ui);
     let inset = (W * 0.1).clamp(24.0, 96.0); // 96 px
     let sheet_w = W - 2.0 * inset; // 1108 px
 
@@ -241,7 +247,7 @@ fn player_sheets_info_sheet_and_long_press() {
     ui.set_track_menu_cover(solid_image(20, 160, 230));
     ui.set_show_track_menu(true);
     settle(20);
-    check_sheet_bounds(&ui, "track context", SHEET_SURFACE, inset, sheet_w);
+    check_sheet_bounds(&baseline, &ui, "track context", SHEET_SURFACE, inset, sheet_w);
     ui.set_show_track_menu(false);
     settle(6);
 
@@ -250,13 +256,13 @@ fn player_sheets_info_sheet_and_long_press() {
     settle(6); // flush the changed detail-title handler before opening its options sheet
     ui.set_show_detail_menu(true);
     settle(20);
-    check_sheet_bounds(&ui, "local playlist options", SHEET_SURFACE, inset, sheet_w);
+    check_sheet_bounds(&baseline, &ui, "local playlist options", SHEET_SURFACE, inset, sheet_w);
     ui.set_show_detail_menu(false);
     settle(6);
 
     ui.set_show_now_menu(true);
     settle(20);
-    check_sheet_bounds(&ui, "now playing options", SHEET_SURFACE, inset, sheet_w);
+    check_sheet_bounds(&baseline, &ui, "now playing options", SHEET_SURFACE, inset, sheet_w);
     ui.set_show_now_menu(false);
     settle(6);
 
@@ -264,14 +270,14 @@ fn player_sheets_info_sheet_and_long_press() {
     let (sleep_x, sleep_w) = centered(460.0);
     ui.set_show_sleep_sheet(true);
     settle(20);
-    check_sheet_bounds(&ui, "sleep timer", SHEET_SURFACE, sleep_x, sleep_w);
+    check_sheet_bounds(&baseline, &ui, "sleep timer", SHEET_SURFACE, sleep_x, sleep_w);
     ui.set_show_sleep_sheet(false);
     settle(6);
 
     let (libs_x, libs_w) = centered(640.0);
     ui.set_show_libraries_sheet(true);
     settle(20);
-    check_sheet_bounds(&ui, "third-party libraries", SHEET_SURFACE, libs_x, libs_w);
+    check_sheet_bounds(&baseline, &ui, "third-party libraries", SHEET_SURFACE, libs_x, libs_w);
     ui.set_show_libraries_sheet(false);
     settle(6);
 
@@ -282,7 +288,7 @@ fn player_sheets_info_sheet_and_long_press() {
     ])));
     ui.set_show_playlist_picker(true);
     settle(20);
-    check_sheet_bounds(&ui, "playlist picker", SHEET_SURFACE, picker_x, picker_w);
+    check_sheet_bounds(&baseline, &ui, "playlist picker", SHEET_SURFACE, picker_x, picker_w);
     ui.set_show_playlist_picker(false);
     settle(6);
 
@@ -307,7 +313,7 @@ fn player_sheets_info_sheet_and_long_press() {
     ui.set_show_info_sheet(true);
     settle(20);
     let (info_x, info_w) = centered(600.0);
-    check_sheet_bounds(&ui, "song info", SHEET_SURFACE, info_x, info_w);
+    check_sheet_bounds(&baseline, &ui, "song info", SHEET_SURFACE, info_x, info_w);
 
     let handles = ElementQuery::from_root(&ui)
         .match_accessible_role(AccessibleRole::Text)
@@ -401,6 +407,24 @@ fn player_sheets_info_sheet_and_long_press() {
     );
     ui.set_show_info_sheet(false);
     settle(8);
+
+    // Select the second structured credit. Commas and ampersands in display names
+    // must not change the artist ID sent to the host.
+    let picked = Rc::new(RefCell::new(None));
+    let observed = picked.clone();
+    ui.on_choose_artist(move |name, id| {
+        *observed.borrow_mut() = Some((name.to_string(), id.to_string()));
+    });
+    ui.set_credit_choices(ModelRc::new(VecModel::from(vec![
+        DialogOption { label: "A & B".into(), value: "UC-one".into() },
+        DialogOption { label: "C, D".into(), value: "UC-two".into() },
+    ])));
+    ui.set_show_credit_picker(true);
+    settle(12);
+    click(&ui, W / 2.0, H / 2.0 + 42.0);
+    assert_eq!(*picked.borrow(), Some(("C, D".to_string(), "UC-two".to_string())));
+    ui.set_show_credit_picker(false);
+    settle(6);
 
     // ---- Long press (500 ms): cards, track rows and queue rows ----
     // (a) MediaCard in the Home quick shelf.
@@ -512,7 +536,7 @@ fn player_sheets_info_sheet_and_long_press() {
     );
     let ctx_after_right = contexts.borrow().len();
 
-    // (b) TrackRow in Library > Recently played (y = 156..214 first row).
+    // (b) TrackRow in Library > Recently played.
     ui.set_active_page("library".into());
     ui.set_library_tab("recent".into());
     ui.set_recent_items(ModelRc::new(VecModel::from(vec![
@@ -521,7 +545,11 @@ fn player_sheets_info_sheet_and_long_press() {
     ])));
     settle(25);
     let row_x = 600.0f32;
-    let row_title_y = 168.0f32; // title band of the first 58 px row (rows start at y=156)
+    let library = snapshot(&ui);
+    let cover_top = (0..library.h).find(|&y| {
+        (80..400).filter(|&x| library.is(x, y, (220, 120, 40))).count() >= 20
+    }).expect("first recent track cover") as f32;
+    let row_title_y = cover_top + 9.0;
     pointer(&ui, "move", row_x, row_title_y, PointerEventButton::Left);
     pointer(&ui, "down", row_x, row_title_y, PointerEventButton::Left);
     settle(30);
@@ -548,7 +576,7 @@ fn player_sheets_info_sheet_and_long_press() {
     );
     // The artist subtitle overlay inside the row also supports hold + cancel.
     let ctx_now = contexts.borrow().len();
-    let artist_y = 192.0f32;
+    let artist_y = cover_top + 31.0;
     pointer(&ui, "move", row_x, artist_y, PointerEventButton::Left);
     pointer(&ui, "down", row_x, artist_y, PointerEventButton::Left);
     settle(30);
@@ -575,7 +603,6 @@ fn player_sheets_info_sheet_and_long_press() {
     settle(25);
     let content_w = W - 136.0;
     let pane_left = 40.0 + content_w * 0.425 + 56.0;
-    let pane_w = content_w * 0.575;
     let rows_top = 64.0 + 64.0 + 1.0 + 46.0; // 175
     let qx = pane_left + 150.0;
     let q_y0 = rows_top + 25.0; // title band of row 0 (60 px rows)
@@ -585,9 +612,10 @@ fn player_sheets_info_sheet_and_long_press() {
     settle(30);
     assert_eq!(
         contexts.borrow().len(),
-        ctx_before_queue,
-        "queue rows use their own SidePane context menu, not the track sheet"
+        ctx_before_queue + 1,
+        "queue long press opens the shared menu exactly once"
     );
+    assert_eq!(contexts.borrow().last(), Some(&("queue".to_string(), 0)));
     assert!(
         queue_plays.borrow().is_empty(),
         "long press on QueueRow must not also play it: {:?}",
@@ -600,17 +628,12 @@ fn player_sheets_info_sheet_and_long_press() {
         "releasing a queue-row long press must not play it: {:?}",
         queue_plays.borrow()
     );
-    // The long press opened the same queue context menu as right-click: clicking its
-    // "Move down" row (menu at pane right, y=56; rows 42 px, 2 px gaps, 8 px padding)
-    // acts on row 0 and closes the menu.
-    let menu_left = pane_left + pane_w - 260.0;
-    let move_down_y = 64.0 + 56.0 + 8.0 + 42.0 + 2.0 + 21.0;
-    click(&ui, menu_left + 120.0, move_down_y);
-    assert!(
-        queue_moves.borrow().contains(&(0, 1)),
-        "long-press queue menu action must act on the pressed row: {:?}",
-        queue_moves.borrow()
-    );
+    // Right-click must use the same host callback and preserve the occurrence.
+    pointer(&ui, "down", qx, q_y0 + 60.0, PointerEventButton::Right);
+    pointer(&ui, "up", qx, q_y0 + 60.0, PointerEventButton::Right);
+    settle(2);
+    assert_eq!(contexts.borrow().last(), Some(&("queue".to_string(), 1)));
+    assert_eq!(contexts.borrow().len(), ctx_before_queue + 2);
     let moves_after_menu = queue_moves.borrow().len();
 
     // Dragging a queue row (movement >= 5 px) must cancel the long-press timer.

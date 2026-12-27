@@ -238,6 +238,7 @@ pub struct ThemeColors {
     pub shadow: Rgba,
     pub surface_tint: Rgba,
     pub scrim: Rgba,
+    pub player_panel: Rgba,
     pub surface_dim: Rgba,
     pub surface_bright: Rgba,
     pub surface_container_lowest: Rgba,
@@ -285,6 +286,7 @@ impl ThemeColors {
             shadow: Rgba::new(0, 0, 0),
             surface_tint: secondary,
             scrim: Rgba::new(0, 0, 0),
+            player_panel: background,
             surface_dim: background,
             surface_bright: surface,
             surface_container_lowest: background,
@@ -330,6 +332,7 @@ impl ThemeColors {
             shadow: Rgba::new(0, 0, 0),
             surface_tint: primary,
             scrim: Rgba::new(0, 0, 0),
+            player_panel: background,
             surface_dim: background,
             surface_bright: surface,
             surface_container_lowest: background,
@@ -379,10 +382,9 @@ impl Theme {
         };
         let background = parse_theme_color(&input.background, fallback_background);
         let dark = background.luminance() < 0.5;
-        let primary = readable_accent(
-            parse_theme_color(&input.primary, Rgba::new(0xFD, 0xC5, 0xE2)),
-            background,
-        );
+        // Contrast warnings are advisory. Preserve explicit colors in the draft and preview.
+        let primary = parse_optional_theme_color(&input.primary)
+            .unwrap_or_else(|| readable_accent(Rgba::new(0xFD, 0xC5, 0xE2), background));
         let surface = parse_theme_color(
             &input.surface,
             if dark {
@@ -392,10 +394,8 @@ impl Theme {
             },
         );
         let text_color = parse_optional_theme_color(&input.text)
-            .filter(|c| contrast_ratio(*c, background) >= 4.5)
             .unwrap_or_else(|| content_color_for(background));
         let secondary_text_color = parse_optional_theme_color(&input.secondary_text)
-            .filter(|c| contrast_ratio(*c, background) >= 3.5)
             .unwrap_or_else(|| text_color.with_alpha((255.0_f32 * 0.72).round() as u8));
 
         let mut colors = if dark {
@@ -420,6 +420,7 @@ impl Theme {
         colors.background = bg;
         colors.on_background = text_color;
         colors.surface = surface;
+        colors.player_panel = surface;
         colors.on_surface = text_color;
         colors.surface_variant = lerp_color(surface, text_color, 0.16);
         colors.surface_dim = bg;
@@ -525,7 +526,7 @@ pub const CORE_TOKEN_DEFS: [ThemeTokenDef; 4] = [
     tok("text", "token.text", true),
 ];
 
-const ALL_THEME_TOKENS: [ThemeTokenDef; 36] = [
+const ALL_THEME_TOKENS: [ThemeTokenDef; 37] = [
     tok("background", "token.background", true),
     tok("surface", "token.surface", true),
     tok("primary", "token.primary", true),
@@ -534,6 +535,7 @@ const ALL_THEME_TOKENS: [ThemeTokenDef; 36] = [
     tok("on_surface", "token.on_surface", false),
     tok("on_surface_variant", "token.on_surface_variant", false),
     tok("surface_variant", "token.surface_variant", false),
+    tok("player_panel", "token.player_panel", false),
     tok("surface_dim", "token.surface_dim", false),
     tok("surface_bright", "token.surface_bright", false),
     tok(
@@ -588,155 +590,22 @@ const ALL_THEME_TOKENS: [ThemeTokenDef; 36] = [
     tok("surface_tint", "token.surface_tint", false),
 ];
 
-const COMMON_TOKEN_DEFS: [ThemeTokenDef; 9] = [
-    tok("background", "token.background", true),
-    tok("surface", "token.surface", true),
-    tok("primary", "token.primary", true),
-    tok("text", "token.text", true),
-    tok("on_background", "token.on_background", false),
-    tok("on_surface", "token.on_surface", false),
+// Keep the main palette small. Advanced overrides remain editable in All tokens.
+const COMMON_TOKEN_DEFS: [ThemeTokenDef; 6] = [
+    CORE_TOKEN_DEFS[0],
+    CORE_TOKEN_DEFS[1],
+    CORE_TOKEN_DEFS[2],
+    CORE_TOKEN_DEFS[3],
     tok("on_surface_variant", "token.on_surface_variant", false),
-    tok("outline", "token.outline", false),
-    tok("outline_variant", "token.outline_variant", false),
+    tok("player_panel", "token.player_panel", false),
 ];
 
-const SIDEBAR_TOKEN_DEFS: [ThemeTokenDef; 7] = [
-    tok(
-        "surface_container_low",
-        "token.surface_container_low",
-        false,
-    ),
-    tok("surface_container", "token.surface_container", false),
-    tok("surface_variant", "token.surface_variant", false),
-    tok("outline_variant", "token.outline_variant", false),
-    tok("on_surface_variant", "token.on_surface_variant", false),
-    tok("primary", "token.primary", true),
-    tok("on_primary", "token.on_primary", false),
-];
-
-const CARDS_TOKEN_DEFS: [ThemeTokenDef; 8] = [
-    tok("surface_container", "token.surface_container", false),
-    tok(
-        "surface_container_high",
-        "token.surface_container_high",
-        false,
-    ),
-    tok(
-        "surface_container_highest",
-        "token.surface_container_highest",
-        false,
-    ),
-    tok("primary_container", "token.primary_container", false),
-    tok("on_primary_container", "token.on_primary_container", false),
-    tok("secondary_container", "token.secondary_container", false),
-    tok("tertiary_container", "token.tertiary_container", false),
-    tok("outline", "token.outline", false),
-];
-
-const MINI_TOKEN_DEFS: [ThemeTokenDef; 7] = [
-    tok("surface_bright", "token.surface_bright", false),
-    tok("primary", "token.primary", true),
-    tok("on_primary", "token.on_primary", false),
-    tok("inverse_surface", "token.inverse_surface", false),
-    tok("inverse_on_surface", "token.inverse_on_surface", false),
-    tok("on_surface_variant", "token.on_surface_variant", false),
-    tok("text", "token.text", true),
-];
-
-const NOW_PLAYING_TOKEN_DEFS: [ThemeTokenDef; 11] = [
-    tok("background", "token.background", true),
-    tok("surface_dim", "token.surface_dim", false),
-    tok(
-        "surface_container_lowest",
-        "token.surface_container_lowest",
-        false,
-    ),
-    tok("surface_variant", "token.surface_variant", false),
-    tok("primary", "token.primary", true),
-    tok("on_primary", "token.on_primary", false),
-    tok("inverse_primary", "token.inverse_primary", false),
-    tok("tertiary", "token.tertiary", false),
-    tok("on_tertiary", "token.on_tertiary", false),
-    tok("tertiary_container", "token.tertiary_container", false),
-    tok(
-        "on_tertiary_container",
-        "token.on_tertiary_container",
-        false,
-    ),
-];
-
-const SETTINGS_TOKEN_DEFS: [ThemeTokenDef; 8] = [
-    tok("surface", "token.surface", true),
-    tok(
-        "surface_container_low",
-        "token.surface_container_low",
-        false,
-    ),
-    tok("surface_container", "token.surface_container", false),
-    tok("outline", "token.outline", false),
-    tok("outline_variant", "token.outline_variant", false),
-    tok("on_surface", "token.on_surface", false),
-    tok("on_surface_variant", "token.on_surface_variant", false),
-    tok("primary", "token.primary", true),
-];
-
-const DIALOGS_TOKEN_DEFS: [ThemeTokenDef; 9] = [
-    tok(
-        "surface_container_high",
-        "token.surface_container_high",
-        false,
-    ),
-    tok(
-        "surface_container_highest",
-        "token.surface_container_highest",
-        false,
-    ),
-    tok("inverse_surface", "token.inverse_surface", false),
-    tok("inverse_on_surface", "token.inverse_on_surface", false),
-    tok("surface_tint", "token.surface_tint", false),
-    tok("error", "token.error", false),
-    tok("on_error", "token.on_error", false),
-    tok("error_container", "token.error_container", false),
-    tok("on_error_container", "token.on_error_container", false),
-];
-
-/// Left navigation groups of the Theme Studio editor, in display order. Tokens may appear in
-/// several contextual groups; the `all` group lists every token once at the end.
-pub const THEME_TOKEN_GROUPS: [ThemeTokenGroup; 8] = [
+/// Opacity uses the persisted panel settings, independently of color tokens.
+pub const THEME_TOKEN_GROUPS: [ThemeTokenGroup; 2] = [
     ThemeTokenGroup {
         id: "common",
         label_key: "group.common",
         tokens: &COMMON_TOKEN_DEFS,
-    },
-    ThemeTokenGroup {
-        id: "sidebar",
-        label_key: "group.sidebar",
-        tokens: &SIDEBAR_TOKEN_DEFS,
-    },
-    ThemeTokenGroup {
-        id: "cards",
-        label_key: "group.cards",
-        tokens: &CARDS_TOKEN_DEFS,
-    },
-    ThemeTokenGroup {
-        id: "mini",
-        label_key: "group.mini",
-        tokens: &MINI_TOKEN_DEFS,
-    },
-    ThemeTokenGroup {
-        id: "nowplaying",
-        label_key: "group.nowplaying",
-        tokens: &NOW_PLAYING_TOKEN_DEFS,
-    },
-    ThemeTokenGroup {
-        id: "settings",
-        label_key: "group.settings",
-        tokens: &SETTINGS_TOKEN_DEFS,
-    },
-    ThemeTokenGroup {
-        id: "dialogs",
-        label_key: "group.dialogs",
-        tokens: &DIALOGS_TOKEN_DEFS,
     },
     ThemeTokenGroup {
         id: "all",
@@ -761,6 +630,7 @@ fn set_overridable_theme_token(colors: &mut ThemeColors, id: &str, color: Rgba) 
         "on_surface" => &mut colors.on_surface,
         "on_surface_variant" => &mut colors.on_surface_variant,
         "surface_variant" => &mut colors.surface_variant,
+        "player_panel" => &mut colors.player_panel,
         "surface_dim" => &mut colors.surface_dim,
         "surface_bright" => &mut colors.surface_bright,
         "surface_container_lowest" => &mut colors.surface_container_lowest,
@@ -809,6 +679,7 @@ pub fn theme_token_color(theme: &Theme, id: &str) -> Option<Rgba> {
         "on_surface" => c.on_surface,
         "on_surface_variant" => c.on_surface_variant,
         "surface_variant" => c.surface_variant,
+        "player_panel" => c.player_panel,
         "surface_dim" => c.surface_dim,
         "surface_bright" => c.surface_bright,
         "surface_container_lowest" => c.surface_container_lowest,
@@ -858,7 +729,8 @@ pub struct ContrastWarning {
 pub fn theme_contrast_warnings(theme: &Theme) -> Vec<ContrastWarning> {
     let c = &theme.colors;
     let opaque = |color: Rgba| Rgba::new(color.r, color.g, color.b);
-    let checks: [(&'static str, &'static str, Rgba, Rgba, f32); 5] = [
+    let checks: [(&'static str, &'static str, Rgba, Rgba, f32); 6] = [
+        ("token.on_surface", "token.player_panel", opaque(c.on_surface), opaque(c.player_panel), 4.5),
         (
             "token.text",
             "token.background",
@@ -1229,12 +1101,17 @@ mod tests {
     }
 
     #[test]
-    fn low_contrast_text_falls_back_to_content_color() {
+    fn low_contrast_explicit_colors_are_preserved_and_flagged() {
         let theme = Theme::derive(&ThemeInput {
             text: "#101010".into(),
+            secondary_text: "#131313".into(),
+            primary: "#161616".into(),
             ..ThemeInput::default()
         });
-        assert_eq!(theme.colors.on_background.hex(), "#FFFFFF");
+        assert_eq!(theme.colors.on_background.hex(), "#101010");
+        assert_eq!(theme.colors.on_surface_variant.hex(), "#131313");
+        assert_eq!(theme.colors.primary.hex(), "#161616");
+        assert!(!theme_contrast_warnings(&theme).is_empty());
     }
 
     #[test]
@@ -1405,7 +1282,7 @@ mod tests {
         assert_eq!(&common.tokens[..4], &CORE_TOKEN_DEFS[..]);
         let all = THEME_TOKEN_GROUPS.iter().find(|g| g.id == "all").unwrap();
         assert_eq!(all.tokens.len(), ALL_THEME_TOKENS.len());
-        assert_eq!(all.tokens.len(), 36);
+        assert_eq!(all.tokens.len(), 37);
         // Every non-core token can actually be overridden and resolved.
         for token in ALL_THEME_TOKENS.iter().filter(|t| !t.core) {
             let mut overrides = BTreeMap::new();

@@ -123,6 +123,7 @@ pub struct PlaybackState {
     pub duration: f64,
     pub paused: bool,
     pub idle: bool,
+    pub buffering: bool,
     pub eof: bool,
     pub volume: f64,
 }
@@ -605,11 +606,13 @@ impl MpvPlayer {
     }
 
     pub fn state(&self) -> PlaybackState {
+        let idle = self.get_flag("core-idle").unwrap_or(true);
         PlaybackState {
             time: self.get_double("time-pos").unwrap_or(0.0),
             duration: self.get_double("duration").unwrap_or(0.0),
             paused: self.get_flag("pause").unwrap_or(true),
-            idle: self.get_flag("core-idle").unwrap_or(true),
+            idle,
+            buffering: idle && self.get_flag("paused-for-cache").unwrap_or(false),
             eof: self.get_flag("eof-reached").unwrap_or(false),
             volume: self.get_double("volume").unwrap_or(100.0),
         }

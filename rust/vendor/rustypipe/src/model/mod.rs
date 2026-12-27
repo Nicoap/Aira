@@ -1273,6 +1273,9 @@ pub struct MusicArtist {
     pub tracks_playlist_id: Option<String>,
     /// ID of the playlist containging the artist's videos
     pub videos_playlist_id: Option<String>,
+    /// Carousel targets (item type, release type, browse id, params) in page order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_sections: Vec<(MusicItemType, AlbumType, String, String)>,
     /// ID of the artist radio
     pub radio_id: Option<String>,
 }

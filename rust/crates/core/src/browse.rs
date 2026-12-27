@@ -142,7 +142,31 @@ pub fn parse_album_more(value: &Value) -> MoreAlbumsPage {
         }
     }
 
+    for action in value.get("onResponseReceivedActions").and_then(Value::as_array).into_iter().flatten() {
+        push_items(&mut page.cards, &mut seen, action.pointer("/appendContinuationItemsAction/continuationItems"));
+    }
     page
+}
+
+pub(crate) fn artist_continuation(value: &Value) -> Option<&str> {
+    let rows = section_contents(value);
+    rows.into_iter()
+        .flat_map(|row| [row.get("gridRenderer"), row.get("musicShelfRenderer")])
+        .chain([
+            value.pointer("/continuationContents/gridContinuation"),
+            value.pointer("/continuationContents/musicShelfContinuation"),
+            value.pointer("/onResponseReceivedActions/0/appendContinuationItemsAction"),
+        ])
+        .flatten()
+        .find_map(|shelf| {
+            shelf.pointer("/continuations/0/nextContinuationData/continuation").and_then(Value::as_str)
+                .or_else(|| {
+                    let tail = shelf.get("items").or_else(|| shelf.get("contents"))
+                        .or_else(|| shelf.get("continuationItems"))?.as_array()?.last()?;
+                    tail.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")?.as_str()
+                })
+        })
+        .filter(|token| !token.is_empty())
 }
 
 fn section_contents(value: &Value) -> Vec<&Value> {
@@ -404,6 +428,21 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn artist_grid_pagination_reads_both_token_shapes() {
+        let grid = json!({"continuationContents":{"gridContinuation":{
+            "continuations":[{"nextContinuationData":{"continuation":"page-2"}}]
+        }}});
+        assert_eq!(artist_continuation(&grid), Some("page-2"));
+        let action = json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{
+            "continuationItems":[{"continuationItemRenderer":{"continuationEndpoint":{
+                "continuationCommand":{"token":"page-3"}
+            }}}]
+        }}]});
+        assert_eq!(artist_continuation(&action), Some("page-3"));
+        assert_eq!(artist_continuation(&json!({})), None);
     }
 
     #[test]

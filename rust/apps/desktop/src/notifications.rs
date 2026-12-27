@@ -569,7 +569,9 @@ mod tests {
         center.add_local("sync", "sync-error", "Sync failed".into(), "a".into(), None, false, 100);
         center.mark_all_read();
         // Within the quiet window a repeat does not re-alert.
-        assert!(!center.add_local("sync", "sync-error", "Sync failed".into(), "b".into(), None, false, 200));
+        assert!(!center.add_local("sync", "sync-error", "Sync failed".into(), "a".into(), None, false, 200));
+        // Updating the visible body changes the list but keeps the read state.
+        assert!(center.add_local("sync", "sync-error", "Sync failed".into(), "b".into(), None, false, 201));
         assert_eq!(center.unread_count(), 0);
         // After the quiet window it alerts again.
         assert!(center.add_local("sync", "sync-error", "Sync failed".into(), "c".into(), None, false, 100 + DEDUPE_QUIET_SECS + 1));

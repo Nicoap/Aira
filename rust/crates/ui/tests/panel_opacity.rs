@@ -1,6 +1,6 @@
 //! Headless checks for the granular translucent panel backgrounds:
 //! * Theme Studio exposes labeled, accessible 0%..100% sliders for the left navigation rail, the
-//!   bottom MiniPlayerBar and the maximized right Now Playing side pane, wired to
+//!   bottom MiniPlayerBar and the compact/maximized Now Playing side pane, wired to
 //!   `panel-opacity-changed` (host persists in AppSettings.appearance);
 //! * pixel proof that only those panel backgrounds fade (semantic Theme colours with alpha)
 //!   over the theme background and over a custom photo background, while icons/text and the
@@ -199,8 +199,8 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
             "Прозрачность нижней панели плеера",
         ],
         &[
-            "Right panel opacity (full player)",
-            "Прозрачность правой панели в полном плеере",
+            "Player panel and navigation opacity",
+            "Прозрачность панели плеера и навигации",
         ],
         &["Chips opacity", "Прозрачность чипов"],
         &["Cards opacity", "Прозрачность карточек"],
@@ -293,7 +293,7 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
         "RU bottom player bar opacity label is bundled"
     );
     assert!(
-        slider_center(&ui, &["Прозрачность правой панели в полном плеере"]).is_some(),
+        slider_center(&ui, &["Прозрачность панели плеера и навигации"]).is_some(),
         "RU right panel opacity label is bundled"
     );
     for ru in [
@@ -312,16 +312,18 @@ fn scenario_settings_sliders_are_labeled_accessible_and_live() {
     let src = include_str!("../ui/app.slint");
     for needle in [
         "callback panel-opacity-changed(string, float);",
-        "panel-opacity-changed(\"navigation-rail\", v);",
-        "panel-opacity-changed(\"mini-player-bar\", v);",
-        "panel-opacity-changed(\"now-playing-pane\", v);",
-        "panel-opacity-changed(\"chips\", v);",
-        "panel-opacity-changed(\"cards\", v);",
-        "panel-opacity-changed(\"dialogs\", v);",
-        "panel-opacity-changed(\"panels\", v);",
+        "panel-changed(panel, v) => { root.apply-panel-opacity(panel, v); }",
+        "root.panel-opacity-changed(panel, v);",
+        "panel: \"navigation-rail\";",
+        "panel: \"mini-player-bar\";",
+        "panel: \"now-playing-pane\";",
+        "panel: \"chips\";",
+        "panel: \"cards\";",
+        "panel: \"dialogs\";",
+        "panel: \"panels\";",
         "@tr(\"Left panel opacity\")",
         "@tr(\"Bottom player bar opacity\")",
-        "@tr(\"Right panel opacity (full player)\")",
+        "@tr(\"Player panel and navigation opacity\")",
         "@tr(\"Chips opacity\")",
         "@tr(\"Cards opacity\")",
         "@tr(\"Dialogs opacity\")",
@@ -499,16 +501,57 @@ fn scenario_panel_backgrounds_blend_while_content_stays_opaque() {
         tabs_before > 50 && tabs_after + 25 >= tabs_before && tabs_after > 50,
         "right pane tab text stays opaque/readable while only the card background fades: {tabs_before} -> {tabs_after}"
     );
-    // Compact/minimized card is not touched: only the maximized right pane follows this setting.
+    // ---- 4. Compact SidePane below the artwork follows the same setting ----
+    // Probe inside the empty queue pane, rather than the independent MiniPlayerBar.
     ui.set_now_maximized(false);
     settle();
-    let compact = shot(&ui);
+    let compact_x = 1230;
+    let compact_y = 650;
+    let compact_blended = shot(&ui);
     assert!(
-        !close_rgb(compact.at(8, bar_y + 42), expected_pane, 4),
-        "compact layout does not apply the maximized right-pane opacity to the mini bar"
+        close_rgb(compact_blended.at(compact_x, compact_y), expected_pane, 4),
+        "compact pane inherits 50% opacity from the maximized pane: got {:?}, expected {:?}",
+        compact_blended.at(compact_x, compact_y),
+        expected_pane
+    );
+    ui.set_now_playing_pane_opacity(1.0);
+    settle();
+    let compact_base = shot(&ui);
+    assert!(
+        close_rgb(compact_base.at(compact_x, compact_y), SURFACE, 2),
+        "compact pane at 100% shows Theme.surface: {:?}",
+        compact_base.at(compact_x, compact_y)
+    );
+    ui.set_now_playing_pane_opacity(0.0);
+    settle();
+    let compact_zero = shot(&ui);
+    assert!(
+        close_rgb(compact_zero.at(compact_x, compact_y), BG, 4),
+        "compact pane at 0% shows the theme background: {:?}",
+        compact_zero.at(compact_x, compact_y)
+    );
+    // At 1280x800 the compact pane's tab text is above the empty queue body (y=424..444).
+    let compact_text_before =
+        count_color(&compact_base, 900, 420, 1260, 450, (0xF2, 0xF2, 0xF2), 6);
+    let compact_text_after = count_color(&compact_zero, 900, 420, 1260, 450, (0xF2, 0xF2, 0xF2), 6);
+    assert!(
+        compact_text_before > 50 && compact_text_after + 25 >= compact_text_before,
+        "compact pane text stays opaque at 0%: {compact_text_before} -> {compact_text_after}"
+    );
+    assert!(
+        close_rgb(
+            compact_blended.at(8, bar_y + 42),
+            compact_base.at(8, bar_y + 42),
+            1
+        ) && close_rgb(
+            compact_zero.at(8, bar_y + 42),
+            compact_base.at(8, bar_y + 42),
+            1
+        ),
+        "side pane opacity leaves the independent MiniPlayerBar unchanged"
     );
 
-    // ---- 4. Custom photo/GIF background stays visible behind the translucent pane ----
+    // ---- 5. Custom photo/GIF background stays visible behind the translucent pane ----
     ui.set_now_maximized(true);
     ui.set_background_image(solid_image(PHOTO));
     ui.set_background_image_enabled(true);
@@ -538,6 +581,22 @@ fn scenario_panel_backgrounds_blend_while_content_stays_opaque() {
     assert!(
         photo_gap.1 > photo_gap.0 && photo_gap.1 > photo_gap.2,
         "custom background remains green-tinted outside the translucent pane: {photo_gap:?}"
+    );
+    ui.set_now_maximized(false);
+    ui.set_now_playing_pane_opacity(0.0);
+    settle();
+    let compact_photo_under = shot(&ui).at(compact_x, compact_y);
+    assert!(
+        !close_rgb(compact_photo_under, BG, 12) && !close_rgb(compact_photo_under, SURFACE, 12),
+        "custom photo background is rendered behind the compact pane: {compact_photo_under:?}"
+    );
+    ui.set_now_playing_pane_opacity(0.5);
+    settle();
+    let compact_photo = shot(&ui).at(compact_x, compact_y);
+    let expected_compact_photo = blend_over(SURFACE, compact_photo_under, 0.5);
+    assert!(
+        close_rgb(compact_photo, expected_compact_photo, 4),
+        "compact pane blends over the custom photo: got {compact_photo:?}, expected {expected_compact_photo:?}"
     );
 }
 

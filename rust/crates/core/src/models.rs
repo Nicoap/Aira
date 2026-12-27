@@ -468,6 +468,9 @@ pub struct DownloadRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlaybackQueueState {
+    /// Display name captured when playback starts, independent of later navigation.
+    #[serde(default)]
+    pub context_title: String,
     pub queue: Vec<Track>,
     pub index: Option<usize>,
     pub position_secs: f64,
@@ -490,6 +493,7 @@ pub struct PlaybackQueueState {
 impl Default for PlaybackQueueState {
     fn default() -> Self {
         Self {
+            context_title: String::new(),
             queue: Vec::new(),
             index: None,
             position_secs: 0.0,

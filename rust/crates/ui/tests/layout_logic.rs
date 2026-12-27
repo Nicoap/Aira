@@ -106,17 +106,23 @@ fn layout_logic_regressions() {
     let panel_w = 1200.0 * 0.35 - 8.0;
     let title_row_center_y = 64.0 + 240.0 + 16.0 + 30.0;
 
-    // Header kebab (right padding 8, button 38, centered): opens Now Playing options.
+    // The host opens the shared menu for the current queue occurrence.
+    let weak = ui.as_weak();
+    ui.on_row_context(move |list, idx| {
+        assert_eq!(list.as_str(), "current");
+        assert_eq!(idx, 0);
+        weak.unwrap().set_show_track_menu(true);
+    });
     click(&ui, panel_x + panel_w - 8.0 - 19.0, 32.0);
     assert!(
         !ui.get_show_info_sheet(),
         "header kebab must not open the Song info sheet"
     );
     assert!(
-        ui.get_show_now_menu(),
-        "header kebab must still open the Now Playing options sheet"
+        ui.get_show_track_menu(),
+        "header kebab must still open the shared track menu"
     );
-    ui.set_show_now_menu(false);
+    ui.set_show_track_menu(false);
     settle(&ui, 15);
 
     // Title row info button (right padding 16, button 36, centered): opens Song info.
@@ -126,8 +132,8 @@ fn layout_logic_regressions() {
         "info icon in the Now Playing title row must open the Song info sheet"
     );
     assert!(
-        !ui.get_show_now_menu(),
-        "info icon must not open the Now Playing options sheet"
+        !ui.get_show_track_menu(),
+        "info icon must not open the shared track menu"
     );
     let shot = ui.window().take_snapshot().expect("snapshot song info");
     dump_ppm(&shot, "nowplaying-info-sheet.ppm");

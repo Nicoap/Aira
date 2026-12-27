@@ -19,7 +19,7 @@ use aira_ui::{AppWindow, CardItem};
 use i_slint_backend_testing::{AccessibleRole, ElementQuery};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{
-    ComponentHandle, Image, LogicalPosition, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    ComponentHandle, Image, LogicalPosition, LogicalSize, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     VecModel,
 };
 
@@ -101,10 +101,7 @@ fn build_ui(current_index: usize, created: &Rc<Cell<usize>>) -> AppWindow {
     ui.set_now_title("Queue track".into());
     ui.set_now_subtitle("Artist".into());
     ui.set_now_cover(solid_image(0, 210, 255));
-    ui.set_np_tab("queue".into());
-    ui.set_queue_items(ModelRc::new(VecModel::from(queue_items(TRACKS))));
-    ui.set_queue_current_index(current_index as i32);
-    ui.set_queue_revision(1);
+    ui.set_np_tab("lyrics".into());
     ui.set_is_playing(true);
     ui.set_volume(0.48);
     ui.set_volume_popover_open(false);
@@ -272,8 +269,14 @@ fn pointer(ui: &AppWindow, kind: &str, x: f32, y: f32, button: PointerEventButto
 #[test]
 fn large_queue_renders_bounded_rows_scrolls_smoothly_autoscrolls_and_drags() {
     let created = Rc::new(Cell::new(0usize));
-    let build_started = Instant::now();
     let ui = build_ui(0, &created);
+    // Measure switching to the queue in a running player, excluding window startup.
+    let build_started = Instant::now();
+    ui.set_np_tab("queue".into());
+    ui.set_queue_items(ModelRc::new(VecModel::from(queue_items(TRACKS))));
+    ui.set_queue_current_index(0);
+    ui.set_queue_revision(1);
+    advance(300);
     let open_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     let titles = rendered_row_titles(&ui);
     let open_count = titles.len();
@@ -293,6 +296,30 @@ fn large_queue_renders_bounded_rows_scrolls_smoothly_autoscrolls_and_drags() {
         open_count <= MAX_RENDERED_ROWS,
         "queue 650: visible accessible rows must stay bounded, got {open_count}"
     );
+
+    // A title can be accessible even when the artist container has collapsed.
+    // Change only the artist and require a visible change beside the first cover.
+    let (width, height, before) = snapshot(&ui);
+    let bounds = pane_surface_bounds(&before, width, height);
+    let (_, right, top, bottom) = current_cover_bounds(&before, width, bounds, 0)
+        .expect("first row cover");
+    let model = ui.get_queue_items();
+    let mut row = model.row_data(0).expect("first queue item");
+    row.artists = "A noticeably different artist".into();
+    model.set_row_data(0, row);
+    advance(100);
+    let (_, _, after) = snapshot(&ui);
+    let mut changed = 0;
+    for y in (top + bottom) / 2..=bottom {
+        for x in right + 8..(right + 175).min(bounds.1) {
+            let a = at(&before, width, x, y);
+            let b = at(&after, width, x, y);
+            if a.r.abs_diff(b.r) > 24 || a.g.abs_diff(b.g) > 24 || a.b.abs_diff(b.b) > 24 {
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed > 30, "artist must render below the title ({changed} changed pixels)");
 
     // Wheel-scroll across the queue and time the per-frame work.
     let (w, h, px) = snapshot(&ui);

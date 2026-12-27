@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use crate::models::LikeStatus;
 
 /// Default Last.fm REST root (same endpoint as the Kotlin client).
 pub const LASTFM_API_ROOT: &str = "https://ws.audioscrobbler.com/2.0/";
@@ -502,6 +503,26 @@ impl LastFmClient {
             .map(|_| ())
     }
 
+    pub async fn set_loved(
+        &self,
+        session_key: &str,
+        track: &ScrobbleTrack,
+        loved: bool,
+    ) -> Result<(), ScrobbleError> {
+        if !self.is_configured() || blank(session_key) || !track.is_valid() {
+            return Err(ScrobbleError::permanent("Missing Last.fm credentials or track"));
+        }
+        let method = if loved { "track.love" } else { "track.unlove" };
+        let params = BTreeMap::from([
+            ("method".into(), method.into()),
+            ("api_key".into(), self.api_key.clone()),
+            ("sk".into(), session_key.into()),
+            ("artist".into(), track.artist.clone()),
+            ("track".into(), track.title.clone()),
+        ]);
+        self.post_signed(method, params).await.map(|_| ())
+    }
+
     /// `timestamp_seconds` is when the track started playing (epoch UTC).
     pub async fn scrobble(
         &self,
@@ -744,7 +765,7 @@ impl ListenBrainzClient {
                 "track_metadata": listenbrainz_metadata(artist, track, album),
             }],
         });
-        self.submit(user_token, &body, "playing_now").await
+        self.submit(&self.submit_url, user_token, &body, "playing_now").await
     }
 
     pub async fn submit_listen(
@@ -762,11 +783,43 @@ impl ListenBrainzClient {
                 "track_metadata": listenbrainz_metadata(artist, track, album),
             }],
         });
-        self.submit(user_token, &body, "submit-listens").await
+        self.submit(&self.submit_url, user_token, &body, "submit-listens").await
+    }
+
+    pub async fn submit_feedback(
+        &self,
+        user_token: &str,
+        track: &ScrobbleTrack,
+        rating: LikeStatus,
+    ) -> Result<(), ScrobbleError> {
+        if blank(user_token) || !track.is_valid() {
+            return Err(ScrobbleError::permanent("Missing ListenBrainz token or track"));
+        }
+        let root = self.submit_url.trim_end_matches('/').strip_suffix("/submit-listens")
+            .ok_or_else(|| ScrobbleError::permanent("Invalid ListenBrainz submit URL"))?;
+        let response = self.http.get(format!("{root}/metadata/lookup/"))
+            .query(&[("artist_name", &track.artist), ("recording_name", &track.title)])
+            .send().await
+            .map_err(|_| ScrobbleError::transient("ListenBrainz lookup failed"))?;
+        if !response.status().is_success() {
+            return Err(classify_http_status("ListenBrainz", "lookup", response.status()));
+        }
+        let metadata: Value = response.json().await
+            .map_err(|_| ScrobbleError::permanent("Invalid ListenBrainz lookup response"))?;
+        let mbid = metadata["recording_mbid"].as_str().filter(|id| !blank(id))
+            .ok_or_else(|| ScrobbleError::permanent("No matching ListenBrainz recording"))?;
+        let score = match rating {
+            LikeStatus::Like => 1,
+            LikeStatus::Dislike => -1,
+            LikeStatus::None => 0,
+        };
+        let body = json!({"recording_mbid": mbid, "score": score});
+        self.submit(&format!("{root}/feedback/recording-feedback"), user_token, &body, "feedback").await
     }
 
     async fn submit(
         &self,
+        url: &str,
         user_token: &str,
         body: &Value,
         method: &str,
@@ -776,7 +829,7 @@ impl ListenBrainzClient {
         }
         let mut attempt: u32 = 0;
         loop {
-            match self.post_once(user_token, body, method).await {
+            match self.post_once(url, user_token, body, method).await {
                 Ok(()) => return Ok(()),
                 Err(error) if error.is_retryable() && attempt < self.retry.max_retries => {
                     let delay = self.retry.delay_for_attempt(attempt);
@@ -792,13 +845,14 @@ impl ListenBrainzClient {
 
     async fn post_once(
         &self,
+        url: &str,
         user_token: &str,
         body: &Value,
         method: &str,
     ) -> Result<(), ScrobbleError> {
         let response = self
             .http
-            .post(&self.submit_url)
+            .post(url)
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Token {user_token}"),
@@ -1734,6 +1788,51 @@ mod tests {
     }
 
     // ----- Last.fm client -------------------------------------------------
+
+    #[tokio::test]
+    async fn lastfm_feedback_is_signed() {
+        let server = MockServer::start(200, "{}");
+        let client = lastfm_client(&server);
+        for loved in [true, false] {
+            client.set_loved("session", &sample_track(), loved).await.unwrap();
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for (request, method) in requests.iter().zip(["track.love", "track.unlove"]) {
+            assert_eq!(request.method, "POST");
+            let mut params: BTreeMap<_, _> = parse_form(&request.body).into_iter().collect();
+            assert_eq!(params["method"], method);
+            assert_eq!(params["artist"], "Artist");
+            assert_eq!(params["track"], "Title");
+            assert_eq!(params["sk"], "session");
+            assert_eq!(params.remove("api_sig").unwrap(), sign_params("appsecret", &params));
+        }
+    }
+
+    #[tokio::test]
+    async fn listenbrainz_feedback_resolves_recording_and_sends_all_scores() {
+        let server = MockServer::start(200, "{}");
+        let client = listenbrainz_client(&server);
+        for rating in [LikeStatus::Like, LikeStatus::Dislike, LikeStatus::None] {
+            server.push_response(200, r#"{"recording_mbid":"recording"}"#);
+            server.push_response(200, "{}");
+            client.submit_feedback("token", &sample_track(), rating).await.unwrap();
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 6);
+        for (pair, score) in requests.chunks_exact(2).zip([1, -1, 0]) {
+            assert_eq!(pair[0].method, "GET");
+            assert_eq!(pair[0].path, "/1/metadata/lookup/?artist_name=Artist&recording_name=Title");
+            assert!(!pair[0].headers.contains_key("authorization"));
+            assert_eq!(pair[1].method, "POST");
+            assert_eq!(pair[1].path, "/1/feedback/recording-feedback");
+            assert_eq!(pair[1].headers["authorization"], "Token token");
+            assert_eq!(serde_json::from_str::<Value>(&pair[1].body).unwrap(),
+                json!({"recording_mbid":"recording","score":score}));
+        }
+        assert!(client.submit_feedback("token", &sample_track(), LikeStatus::Like).await.is_err());
+        assert_eq!(server.requests().len(), 7);
+    }
 
     #[tokio::test]
     async fn lastfm_auth_now_playing_and_scrobble() {

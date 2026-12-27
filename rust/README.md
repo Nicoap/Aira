@@ -1,75 +1,63 @@
-# Aira Rust — новый лёгкий клиент
+# Aira: разработка Windows-клиента
 
-Экспериментальный кроссплатформенный стек для Windows и Android на общей базе.
-Старое Kotlin Multiplatform/Compose-приложение остаётся в репозитории нетронутым.
+Описание приложения, установка и лицензия: [основной README](../README.md).
+Этот workspace содержит самостоятельный Windows-клиент Aira на Rust и Slint.
 
-## Текущий статус (Windows PoC)
+## Сборка
 
-- **UI:** Slint 1.19.1 (Skia renderer), тёмная тема Aira, Poppins, градиенты, без живого blur.
-- **Каталог:** `rustypipe` 0.11.4 — реальные данные YouTube Music (главная, поиск, альбомы, плейлисты, исполнители, аудиопотоки).
-- **Плеер:** `libmpv` через динамическую загрузку (`libloading`), аудио-режим без окна.
-- **Хранилище:** SQLite (`rusqlite`, bundled) — лайки, недавние треки, настройки (громкость).
-- **Обложки:** 2 фоновых потока загрузки/декодирования, ограниченный кэш, отдельная предразмытая подложка для Now Playing (без live-размытия).
-- **Потоки:** 2 worker-потока tokio, 2 потока изображений; UI-таймер 10 Гц только для событий/позиции.
-
-Измерения release-сборки на Windows (1920x1080/2560x1440, главная загружена, простой):
-
-| Метрика | Значение |
-|---|---|
-| Working Set | ~183–185 МБ |
-| Private Bytes | ~273 МБ (включает GPU/D3D-аллокации) |
-| GPU dedicated (счётчик Windows) | ~156 МБ |
-| Потоки ОС | ~39–49 |
-| CPU в простое | ~0.02 с / 3 с (≈0.7% одного ядра) |
-| Размер exe | 23.5 МБ |
-
-Для сравнения: оптимизированный Kotlin/Compose-клиент — WS 431–443 МБ, Private 503–521 МБ,
-GPU 148 МБ, startup ~3 с. Новый клиент уже укладывается в Working Set <200 МБ;
-Private Bytes ещё можно снизить (см. roadmap).
-
-## Сборка и запуск (Windows)
-
-Требования: Rust 1.95+ (MSVC toolchain), Visual Studio Build Tools.
+Нужны Rust с MSVC toolchain, Visual Studio C++ Build Tools и Windows SDK.
+Команды выполняются из корня репозитория:
 
 ```powershell
-# 1. Скачать libmpv в rust/vendor/mpv/windows-x64 (в .gitignore)
 powershell -ExecutionPolicy Bypass -File rust/scripts/fetch-mpv.ps1
-
-# 2. Собрать и запустить
-cargo run --release --manifest-path rust/Cargo.toml -p aira-desktop
+cargo build --release --manifest-path rust/Cargo.toml -p aira-desktop
+.\rust\target\release\aira-desktop.exe
 ```
 
-Если `libmpv-2.dll` лежит в другом месте — задайте `AIRA_MPV_DLL`.
-Данные нового клиента: `%LOCALAPPDATA%\Aira\rust\` (`music.db`, `rustypipe\`).
+Файл `libmpv-2.dll` должен находиться рядом с исполняемым файлом.
+Для другого расположения можно задать `AIRA_MPV_DLL`.
 
-> В Cargo.lock зафиксированы совместимые с Rust 1.95 версии `parlance 0.1.1` и
-> `prettyplease 0.2.37` — не обновляйте их без проверки сборки `skia-bindings`.
+После сборки установщик создаётся командой:
 
-## Структура workspace
-
-```
-rust/
-  crates/core      — модели, каталог (rustypipe), SQLite-хранилище
-  crates/player    — безопасная обёртка над libmpv (FFI, без JNA/JVM)
-  crates/ui        — Slint-интерфейс и ассеты (шрифты, иконка)
-  apps/desktop     — Windows-хост: tokio, загрузка изображений, события UI
-  scripts          — fetch-mpv.ps1
+```powershell
+powershell -ExecutionPolicy Bypass -File rust/installer/build-installer.ps1
 ```
 
-## Что уже работает
+Результат находится в `dist/`. Локально собранный установщик не следует
+считать подписанным.
 
-- Главная: Quick Picks, топ треки, исполнители, чарты/плейлисты, новые релизы, новые клипы.
-- Клик по треку — запуск; клик по альбому/плейлисту/исполнителю — загрузка списка и старт первого трека.
-- Поиск треков, лайки, недавние треки, очередь, переключение треков, seek, громкость.
-- Now Playing: увеличенная обложка, предразмытый фон, очередь, управление.
+## Last.fm
 
-## Дальше (roadmap)
+Для необязательного скробблинга нужны `LASTFM_API_KEY` и `LASTFM_API_SECRET`.
+Они читаются из переменных окружения, а при локальной сборке — также из
+игнорируемого файла `rust/.env`:
 
-1. Проверить и отполировать Now Playing/поиск/библиотеку в release-сборке.
-2. Снизить Private Bytes: убрать дублирующий TLS-стек (reqwest → native-tls), оценить Skia OpenGL/femtovg,
-   ограничить кэш изображений по байтам, не держать все обложки в памяти.
-3. Общий Rust-core для Android через UniFFI/JNI: SQLite-схема, очередь, каталог, настройки.
-4. Android-оболочка: Kotlin + Media3/ExoPlayer (или libmpv), уведомления, MediaSession, виджет, Cast, эквалайзер.
-5. Windows-интеграции: трей, SMTC, глобальные хоткеи, deep links, автозапуск, WebView2-логин, обновления.
-6. Полный перенос функций: кроссфейд/DJ, лирика, скачивание, плейлисты, радио, синхронизация.
-7. Упаковка: установщик/portable, подпись, автообновление.
+```dotenv
+LASTFM_API_KEY=your_api_key
+LASTFM_API_SECRET=your_api_secret
+```
+
+Без этих данных приложение собирается без встроенных учётных данных Last.fm.
+
+## Структура
+
+| Каталог | Назначение |
+|---|---|
+| `apps/desktop` | Запуск, фоновые задачи и интеграция с Windows |
+| `crates/core` | Каталог, библиотека, настройки и сервисы |
+| `crates/player` | Воспроизведение через libmpv |
+| `crates/ui` | Slint-интерфейс, ресурсы и UI-тесты |
+| `installer` | Установщик и удаление приложения |
+| `scripts` | Вспомогательные скрипты сборки |
+
+## Проверки и данные
+
+```powershell
+cargo check --workspace --manifest-path rust/Cargo.toml
+cargo test --manifest-path rust/Cargo.toml -p aira-core -p aira-player
+cargo test --manifest-path rust/Cargo.toml -p aira-ui --test panel_opacity
+```
+
+Обычный запуск использует `%LOCALAPPDATA%\Aira\rust\`. Для тестов миграции
+и сценариев с изменением данных нужен изолированный профиль, а не рабочая
+библиотека пользователя.

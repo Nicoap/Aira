@@ -6,14 +6,26 @@
 //! nonce) plus `ver=2`, `cmt`, `st`, `et`, `final` and requests those URLs with the signed-in
 //! browser cookies; the server then records watch time / history for the account.
 //!
-//! We capture the block from the same player response already used for stream resolution
-//! (no extra network call) and replay the same query parameters for start, periodic
-//! watch-time heartbeats, pause/seek and end.
+//! The desktop client resolves a fresh tracking block from the signed-in Music player
+//! when playback starts, then sends those URLs with the signed-in browser cookies; the
+//! server then records watch time / history for the account. Stream resolvers use
+//! anonymous or unsigned player responses, so their tracking blocks are not trusted.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+/// Seed pending telemetry for a YouTube video ID. The tracking block stays empty until
+/// the signed-in Music player lookup fills it in; local paths or app-specific row IDs
+/// must never be submitted to the player API.
+pub fn playback_seed(video_id: &str, itag: u32) -> Option<(PlaybackTracking, u32)> {
+    (video_id.len() == 11
+        && video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| (PlaybackTracking::default(), itag))
+}
 
 /// Base URLs from a player response's `playbackTracking` object.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,7 +118,11 @@ pub fn is_trusted_stats_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw) else {
         return false;
     };
-    if url.scheme() != "https" {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return false;
     }
     let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
@@ -139,13 +155,14 @@ fn set_query(base: &str, params: &[(&str, String)]) -> Option<String> {
     Some(url.into())
 }
 
-fn ensure_el(base: &str) -> Option<String> {
-    let url = reqwest::Url::parse(base).ok()?;
-    if url.query_pairs().any(|(k, _)| k == "el") {
-        Some(base.to_string())
-    } else {
-        set_query(base, &[("el", "detailpage".to_string())])
+fn music_stats_url(base: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(base).ok()?;
+    url.set_host(Some("music.youtube.com")).ok()?;
+    let mut params = vec![("c", "WEB_REMIX".to_owned())];
+    if !url.query_pairs().any(|(k, _)| k == "el") {
+        params.push(("el", "detailpage".to_owned()));
     }
+    set_query(url.as_str(), &params)
 }
 
 /// Watchtime beacons require both URLs and a valid CPN.
@@ -174,18 +191,18 @@ pub fn playback_ping(
     if !is_trusted_stats_url(base) {
         return None;
     }
-    let base = ensure_el(base)?;
-    let url = set_query(
-        &base,
-        &[
-            ("cpn", cpn.to_string()),
-            ("ver", "2".to_string()),
-            ("cmt", seconds(position_ms)),
-            ("fmt", format_itag.to_string()),
-            ("rt", "0".to_string()),
-            ("rtn", "0".to_string()),
-        ],
-    )?;
+    let base = music_stats_url(base)?;
+    let mut params = vec![
+        ("cpn", cpn.to_string()),
+        ("ver", "2".to_string()),
+        ("cmt", seconds(position_ms)),
+        ("rt", "0".to_string()),
+        ("rtn", "0".to_string()),
+    ];
+    if format_itag != 0 {
+        params.push(("fmt", format_itag.to_string()));
+    }
+    let url = set_query(&base, &params)?;
     Some(WatchPing {
         kind: "playback",
         url,
@@ -207,7 +224,7 @@ pub fn watchtime_ping(
     if !is_trusted_stats_url(base) {
         return None;
     }
-    let base = ensure_el(base)?;
+    let base = music_stats_url(base)?;
     let position_ms = position_ms.max(0);
     let start_ms = start_ms.max(0).min(position_ms);
     let mut params = vec![
@@ -307,6 +324,50 @@ mod tests {
             1,
             "existing el must not be duplicated"
         );
+    }
+
+    #[test]
+    fn playback_seed_only_accepts_youtube_ids_and_never_reuses_stream_tracking() {
+        let (seed, itag) = playback_seed("Abc_123-xyZ", 0).unwrap();
+        assert!(
+            !is_valid_tracking(&seed),
+            "signed-in lookup must supply account-bound URLs"
+        );
+        assert!(seed.playback_url.is_none());
+        assert_eq!(itag, 0);
+        assert!(playback_seed("C:/song.mp3", 0).is_none());
+        assert!(playback_seed("ambiguous", 0).is_none());
+        let ping = playback_ping(&sample_tracking(), &cpn_from_seed(1), 0, itag).unwrap();
+        assert!(!ping.url.contains("fmt="));
+    }
+
+    #[test]
+    fn both_beacons_target_music_with_one_client_and_one_nonce() {
+        let mut tracking = sample_tracking();
+        tracking
+            .playback_url
+            .as_mut()
+            .unwrap()
+            .push_str("&c=VISIONOS");
+        let cpn = cpn_from_seed(42);
+        for ping in [
+            playback_ping(&tracking, &cpn, 0, 251).unwrap(),
+            watchtime_ping(&tracking, &cpn, 0, 5500, false).unwrap(),
+        ] {
+            let url = reqwest::Url::parse(&ping.url).unwrap();
+            assert_eq!(url.host_str(), Some("music.youtube.com"));
+            for (key, value) in [("c", "WEB_REMIX"), ("cpn", cpn.as_str())] {
+                let values: Vec<_> = url
+                    .query_pairs()
+                    .filter(|(k, _)| k == key)
+                    .map(|(_, v)| v.into_owned())
+                    .collect();
+                assert_eq!(values, [value]);
+            }
+        }
+        assert!(!is_trusted_stats_url(
+            "https://music.youtube.com:8443/api/stats/playback"
+        ));
     }
 
     #[test]

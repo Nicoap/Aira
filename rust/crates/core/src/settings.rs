@@ -873,6 +873,8 @@ pub struct ThemeDefaultSnapshot {
     pub theme_overrides: std::collections::BTreeMap<String, String>,
     pub opacities: ThemeOpacities,
     pub theme_active_preset: String,
+    /// Keep the file identity as library IDs can be reused after deletion.
+    pub wallpaper: Option<Wallpaper>,
     /// Custom mini-player/island theme at snapshot time.
     pub mini_player_theme_enabled: bool,
     pub mini_player_background_color: String,
@@ -894,6 +896,7 @@ impl Default for ThemeDefaultSnapshot {
             theme_overrides: a.theme_overrides,
             opacities,
             theme_active_preset: a.theme_active_preset,
+            wallpaper: None,
             mini_player_theme_enabled: false,
             mini_player_background_color: "auto".to_string(),
             mini_player_accent_color: "auto".to_string(),
@@ -945,10 +948,6 @@ pub struct AppearanceSettings {
     pub liquid_glass: bool,
     /// old `translucent_bottom_bar` (default `true`).
     pub translucent_bottom_bar: bool,
-    /// old `blur_fullscreen_lyrics` (default `true`).
-    pub blur_fullscreen_lyrics: bool,
-    /// old `blur_player_background` (default `true`).
-    pub blur_player_background: bool,
     /// Custom app background image path (photo or animated GIF). Empty = theme color only.
     /// Rust desktop extension (not present in the old DataStore schema).
     pub background_image: String,
@@ -978,7 +977,7 @@ pub struct AppearanceSettings {
     pub navigation_rail_opacity: f32,
     /// Bottom MiniPlayerBar background opacity (`0.0..=1.0`, default `1.0`).
     pub mini_player_bar_opacity: f32,
-    /// Right Lyrics/Queue/Description side pane background opacity in maximized Now Playing
+    /// Shared Lyrics/Queue/Description background opacity in compact and maximized Now Playing
     /// (`0.0..=1.0`, default `1.0`).
     pub now_playing_pane_opacity: f32,
     /// Chips (genre/mood/remix filter chips) background opacity (`0.0..=1.0`, default `1.0`).
@@ -1035,8 +1034,6 @@ impl Default for AppearanceSettings {
             custom_palette: String::new(),
             liquid_glass: false,
             translucent_bottom_bar: true,
-            blur_fullscreen_lyrics: true,
-            blur_player_background: true,
             background_image: String::new(),
             background_brightness: 1.0,
             background_blur: 0.0,
@@ -1607,6 +1604,7 @@ impl AppearanceSettings {
             theme_overrides: self.theme_overrides.clone(),
             opacities: self.opacities(),
             theme_active_preset: self.theme_active_preset.clone(),
+            wallpaper: self.active_wallpaper().cloned(),
             mini_player_theme_enabled: false,
             mini_player_background_color: "auto".to_string(),
             mini_player_accent_color: "auto".to_string(),
@@ -1648,6 +1646,14 @@ impl AppearanceSettings {
             })
             .collect();
         self.set_opacities(snapshot.opacities);
+        // A temporary binding must not resurrect a deleted wallpaper or select a
+        // replacement that happens to have the same ID.
+        let wallpaper_id = snapshot
+            .wallpaper
+            .as_ref()
+            .filter(|saved| self.wallpaper(&saved.id).is_some_and(|w| w.file == saved.file))
+            .map_or("", |saved| saved.id.as_str());
+        self.select_wallpaper(wallpaper_id);
         self.theme_active_preset = snapshot.theme_active_preset.trim().to_string();
         if !self.is_known_theme_preset(&self.theme_active_preset) {
             self.theme_active_preset = "builtin:graphite".to_string();
@@ -2697,6 +2703,8 @@ pub struct MiniPlayerSettings {
     pub open: bool,
     /// old Java Preferences `Aira/MiniPlayer:islandExpandOnHover` (default `true`).
     pub island_expand_on_hover: bool,
+    #[serde(default)]
+    pub island_hide_fullscreen: bool,
     /// old `mini_player_theme_enabled` (default `false`).
     pub theme_enabled: bool,
     /// old `mini_player_background_color` (default `auto`).
@@ -2728,6 +2736,7 @@ impl Default for MiniPlayerSettings {
         Self {
             open: false,
             island_expand_on_hover: true,
+            island_hide_fullscreen: false,
             theme_enabled: false,
             background_color: "auto".to_string(),
             accent_color: "auto".to_string(),
@@ -3378,8 +3387,6 @@ mod tests {
         assert_eq!(s.appearance.custom_palette, "");
         assert!(!s.appearance.liquid_glass);
         assert!(s.appearance.translucent_bottom_bar);
-        assert!(s.appearance.blur_fullscreen_lyrics);
-        assert!(s.appearance.blur_player_background);
 
         assert_eq!(s.content.language, "en-US");
         assert_eq!(s.content.location, "VN");
@@ -4691,6 +4698,31 @@ mod tests {
         assert!(!settings.appearance.restore_theme_binding_default_if_any());
         // Bindings survive restoring the default theme (they stay attached to their sources).
         assert_eq!(settings.appearance.theme_bindings.len(), 3);
+    }
+
+    #[test]
+    fn bound_wallpaper_restores_previous_selection_or_no_wallpaper() {
+        let mut settings = AppSettings::default();
+        let plain = settings.capture_theme_default();
+        let original = settings.appearance.add_wallpaper(
+            "C:/data/bg-1.png".into(),
+            "Sunset".into(),
+            WallpaperMediaKind::Photo,
+        );
+        settings.appearance.theme_binding_default = Some(settings.capture_theme_default());
+        settings.appearance.add_wallpaper(
+            "C:/data/bg-2.gif".into(),
+            "Rain".into(),
+            WallpaperMediaKind::Gif,
+        );
+        let mut restored = AppSettings::from_json(&settings.to_json().unwrap()).unwrap();
+        assert!(restored.restore_theme_binding_default_if_any());
+        assert_eq!(restored.appearance.active_wallpaper_id, original);
+        assert_eq!(restored.appearance.background_image, "C:/data/bg-1.png");
+        restored.restore_theme_default(&plain);
+        assert!(restored.appearance.active_wallpaper_id.is_empty());
+        assert!(restored.appearance.background_image.is_empty());
+        assert_eq!(restored.appearance.wallpapers.len(), 2);
     }
 
     #[test]

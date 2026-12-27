@@ -138,7 +138,6 @@ fn build_ui() -> AppWindow {
         "Очень длинный исполнитель, второй исполнитель и ещё один приглашённый артист".into(),
     );
     ui.set_now_cover(solid_image(0, 210, 255));
-    ui.set_now_backdrop(solid_image(0, 120, 160));
     ui.set_np_tab("lyrics".into());
     ui.set_np_description_tab(false);
     ui.set_is_playing(true);
@@ -147,9 +146,8 @@ fn build_ui() -> AppWindow {
     ui.set_position_text("1:23".into());
     ui.set_duration_text("3:59".into());
     ui.set_show_fullscreen_lyrics(false);
-    ui.set_blur_fullscreen_lyrics(true);
     ui.set_lyrics_loading(false);
-    ui.set_lyrics_meta("Synced · LRCLIB".into());
+    ui.set_lyrics_meta("Synced В· LRCLIB".into());
     ui.set_lyrics_active(-1);
     ui.set_lyrics_time_ms(0);
     ui.set_lyrics_lines(ModelRc::new(VecModel::from(Vec::<LyricLineItem>::new())));
@@ -571,7 +569,7 @@ fn lyrics_and_queue_render_interact_and_drag_reorder_headlessly() {
     advance(ui.window(), 600);
     dump(&ui, "lyrics_fullscreen.png");
     let (wf, hf, px_fs) = snapshot(&ui);
-    let (fs_bright, fs_dim, _) = region_counts(wf, &px_fs, 40, wf - 40, 90, hf - 150);
+    let (fs_bright, fs_dim, _) = region_counts(wf, &px_fs, wf * 46 / 100, wf - 40, 90, hf - 150);
     assert!(
         fs_bright > 30,
         "fullscreen active line must be bright, got {fs_bright}"
@@ -584,24 +582,23 @@ fn lyrics_and_queue_render_interact_and_drag_reorder_headlessly() {
         region_diff(wf, &px_active0, &px_fs, 0, wf, 0, hf) > 20_000,
         "fullscreen lyrics overlay must actually render over the Now Playing view"
     );
-    // Fullscreen header must show the song title/artist and the cover poster (cyan solid).
+    // The full-size album occupies the left column. No artwork may cover the lyrics.
     let mut cyan_pixels = 0usize;
-    for y in 12..81 {
-        for x in 36..wf - 36 {
+    for y in 84..hf - 148 {
+        for x in 0..wf {
             let p = &px_fs[(y * wf + x) as usize];
             if p.r < 10 && p.g > 190 && p.b > 230 {
+                assert!(x < wf * 46 / 100, "album pixels over the lyrics at {x},{y}");
                 cyan_pixels += 1;
             }
         }
     }
-    assert!(
-        cyan_pixels > 500,
-        "fullscreen header must draw the 45 dp cover poster, got {cyan_pixels}"
-    );
-    // Tap a fullscreen lyric line to seek (first line sits under the header).
-    pointer(&ui, "move", 300.0, 120.0, PointerEventButton::Left);
-    pointer(&ui, "down", 300.0, 120.0, PointerEventButton::Left);
-    pointer(&ui, "up", 300.0, 120.0, PointerEventButton::Left);
+    assert!(cyan_pixels > 100_000, "full-size artwork missing: {cyan_pixels}");
+    // First timed line starts below the header in the right column.
+    let line_x = wf as f32 * 0.6;
+    pointer(&ui, "move", line_x, 130.0, PointerEventButton::Left);
+    pointer(&ui, "down", line_x, 130.0, PointerEventButton::Left);
+    pointer(&ui, "up", line_x, 130.0, PointerEventButton::Left);
     advance(ui.window(), 50);
     assert!(
         seek_fs.borrow().contains(&1_000),

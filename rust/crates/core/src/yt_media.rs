@@ -25,7 +25,7 @@ const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleW
 const VISIONOS_CLIENT_VERSION: &str = "1.02";
 const WEB_REMIX_CLIENT_VERSION: &str = "1.20260304.03.00";
 const YOUTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
-const MUSIC_PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
+pub(crate) const MUSIC_PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptionTrack {

@@ -239,7 +239,6 @@ fn build_ui(page: &str) -> AppWindow {
     ui.set_now_visible(false);
     ui.set_is_playing(false);
     ui.set_status_text("".into());
-    ui.set_now_glow_color(slint(GRAPHITE.primary));
     ui.show().expect("show window");
     tick(&ui, 320);
     ui

@@ -81,6 +81,16 @@ pub fn tray_menu_labels(locale: &str) -> TrayMenuLabels {
 /// Host-rendered strings that are not part of the Slint component tree. `{0}`, `{1}`, ... are
 /// substituted by [`host_format`]. Keep English and Russian entries in sync (tests enforce it).
 pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
+    ("context_liked", "Liked songs", "Понравившиеся треки"),
+    ("context_disliked", "Disliked songs", "Непонравившиеся треки"),
+    ("context_recent", "Recently played", "Недавно прослушанные"),
+    ("context_saved", "Saved tracks", "Сохранённые треки"),
+    ("context_downloads", "Downloads", "Скачанное"),
+    ("context_mix", "My mix", "Мой микс"),
+    ("context_search", "Search results", "Результаты поиска"),
+    ("context_radio", "Radio", "Радио"),
+    ("context_top", "Top tracks", "Популярные треки"),
+    ("context_queue", "Queue", "Очередь"),
     ("sleep_timer_off", "Sleep timer off", "Таймер сна отключён"),
     ("sleep_timer_set", "Sleep timer", "Таймер сна"),
     (
@@ -177,6 +187,10 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("confirm_create", "Create", "Создать"),
     ("cancel", "Cancel", "Отмена"),
+    ("apply", "Apply", "Применить"),
+    ("album_theme", "Album theme", "Тема альбома"),
+    ("playlist_theme", "Playlist theme", "Тема плейлиста"),
+    ("playback_theme_hint", "Choose a theme to use during playback.", "Выбери тему для воспроизведения."),
     ("save", "Save", "Сохранить"),
     ("confirm_delete", "Delete", "Удалить"),
     ("confirm_restore", "Restore", "Восстановить"),
@@ -249,6 +263,13 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
         "Микс жанра недоступен",
     ),
     ("more_albums_title", "More albums", "Больше альбомов"),
+    ("artist_album", "Albums", "Альбомы"),
+    ("artist_single", "Singles", "Синглы"),
+    ("artist_track", "Tracks", "Треки"),
+    ("artist_playlist", "Playlists", "Плейлисты"),
+    ("artist_artist", "Similar artists", "Похожие исполнители"),
+    ("artist_video", "Videos", "Клипы"),
+    ("artist_section_error", "Could not load the full list", "Не удалось загрузить полный список"),
     ("more_singles_title", "More singles", "Больше синглов"),
     (
         "error_load_more_albums",
@@ -691,6 +712,7 @@ pub const HOST_STRINGS: &[(&str, &str, &str)] = &[
     ("sb_filler", "Filler tangent", "Заполнитель"),
     // ---- Theme Studio editor: semantic token labels ----
     ("token.background", "Background", "Фон"),
+    ("token.player_panel", "Player panel", "Панель плеера"),
     ("token.surface", "Surface", "Поверхность"),
     ("token.primary", "Accent", "Акцент"),
     ("token.text", "Text", "Текст"),
@@ -946,7 +968,7 @@ mod tests {
                 );
             }
             // Russian text should actually differ from English except for brand-only strings.
-            if !matches!(*key, "youtube_music_account") {
+            if !matches!(*key, "youtube_music_account") && en.chars().any(|c| c.is_alphabetic()) {
                 assert_ne!(en, ru, "Russian host string is still English: {key}");
             }
         }
