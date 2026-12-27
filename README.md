@@ -14,6 +14,8 @@ with a compact player or a floating Dynamic Island.
 | --- | --- |
 | <img src="docs/screenshots/player-standard.png" alt="Aira Now Playing with the standard Graphite theme" width="100%"> | <img src="docs/screenshots/player-themed.png" alt="Aira Now Playing with a light theme and custom wallpaper" width="100%"> |
 
+<img src="docs/screenshots/dynamic-island.png" alt="Aira Dynamic Island: expanded controls and compact capsule" width="100%">
+
 ## English
 
 ### Get started
@@ -35,6 +37,14 @@ shortcut. A separate VLC installation is not required.
   Settings.
 - Save themes with custom colors, opacity and wallpapers, and bind a theme to
   a playback collection.
+
+### Dynamic Island
+
+Dynamic Island is a separate floating player that stays above other windows.
+In its compact state it shows the current track and playback status; hover or
+click to expand it into a full panel with artwork, a seek bar, volume and
+transport controls, plus a live waveform visualizer along the bottom edge.
+Its colors follow the active theme, so it blends with the rest of the player.
 
 Online catalog and streaming availability depend on YouTube and your network.
 Account-dependent features require signing in. Some optional features are still
@@ -98,6 +108,14 @@ Aira — открытый музыкальный плеер для Windows на 
 - Сохранённые темы с собственными цветами, прозрачностью, обоями и привязкой
   к музыкальной коллекции.
 
+### Dynamic Island
+
+Dynamic Island — отдельный плавающий плеер, который остаётся поверх других окон.
+В компактном состоянии он показывает текущий трек и статус воспроизведения;
+при наведении или клике раскрывается в панель с обложкой, шкалой перемотки,
+громкостью, кнопками управления и живой звуковой волной по нижнему краю.
+Цвета следуют активной теме, поэтому остров выглядит частью плеера.
+
 Доступность каталога и потоков зависит от YouTube и сети. Для функций аккаунта
 нужно войти в него. Некоторые дополнительные возможности ещё дорабатываются.
 
@@ -118,6 +136,14 @@ Dynamic Island.
 Ejecute el instalador `.exe` de la última versión. Instala Aira para el usuario
 actual, incluye la biblioteca de reproducción y crea opcionalmente un acceso
 directo en el escritorio. No necesita una instalación separada de VLC.
+
+### Dynamic Island
+
+Dynamic Island es un reproductor flotante independiente que permanece sobre las
+demás ventanas. En su estado compacto muestra la pista actual y el estado de
+reproducción; al pasar el cursor o hacer clic se expande en un panel con
+carátula, barra de búsqueda, volumen, controles de reproducción y un visualizador
+de onda en vivo en el borde inferior. Sus colores siguen el tema activo.
 
 La aplicación ofrece búsqueda, listas de reproducción, favoritos, descargas,
 letras sincronizadas, controles de Windows, Discord Rich Presence, Last.fm y
