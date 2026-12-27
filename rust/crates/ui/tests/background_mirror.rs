@@ -229,14 +229,15 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
         .iter()
         .any(|(s, v)| s == "background-mirror-x" && v == "false"));
 
-    // The draggable position preview locks to the wallpaper aspect ratio and keeps its height
-    // when the window is resized instead of stretching with the available width.
-    ui.set_background_image_aspect(2.0);
+    // The draggable position preview mirrors the app window shape (1280x780) instead of the
+    // wallpaper's own aspect, and keeps its height when the window is resized.
+    let window_aspect = 1280.0 / 780.0;
+    ui.set_background_image_aspect(0.5);
     advance(120);
     let before = wallpaper_preview(&ui).size();
     assert!(
-        (before.width / before.height - 2.0).abs() < 0.05,
-        "preview should match a 2:1 wallpaper aspect, got {}x{}",
+        (before.width / before.height - window_aspect).abs() < 0.05,
+        "preview should keep the app window aspect ({window_aspect:.3}) even for a 0.5 wallpaper, got {}x{}",
         before.width,
         before.height
     );
@@ -250,8 +251,8 @@ fn settings_background_mirror_switches_emit_and_update_preview() {
     advance(300);
     let after = wallpaper_preview(&ui).size();
     assert!(
-        (after.width / after.height - 2.0).abs() < 0.05,
-        "resized preview should keep the 2:1 aspect, got {}x{}",
+        (after.width / after.height - window_aspect).abs() < 0.05,
+        "resized preview should keep the app window aspect, got {}x{}",
         after.width,
         after.height
     );

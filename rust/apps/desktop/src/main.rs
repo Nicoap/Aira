@@ -49,8 +49,10 @@ use aira_core::sponsorblock::{fetch_skip_segments, SkipAction, SkipSegment, Skip
 use aira_core::settings::{
     AudioQuality, AutoBackupFrequency, CustomThemePreset, LocalPlaylistFilter, LyricsProvider,
     PinnedLibraryItem, ProxyType, RepeatMode as SettingsRepeatMode, SettingsLoadStatus,
-    ThemeOpacities, ThemeOverride, UpdateChannel, VideoQuality, Wallpaper, WallpaperMediaKind,
+    ThemeOpacities, UpdateChannel, VideoQuality, Wallpaper, WallpaperMediaKind,
 };
+#[cfg(test)]
+use aira_core::settings::ThemeOverride;
 use aira_core::theme::{
     builtin_preset_input, export_theme_preset_json, find_theme_preset, import_theme_preset_json,
     is_overridable_theme_token, theme_contrast_warnings, theme_token_color,
@@ -1174,6 +1176,7 @@ fn main() -> anyhow::Result<()> {
     if settings.restore_theme_binding_default_if_any() {
         let _ = settings.save(&store);
     }
+    normalize_builtin_active_theme(&mut settings);
     // Migrate values written by early Rust builds before the typed settings store existed.
     if settings_missing {
         if let Some(v) = store
@@ -1199,12 +1202,10 @@ fn main() -> anyhow::Result<()> {
     }
     // Old AppViewModel: reset the counter when the app version changes, then
     // openApp() increments it. First launch after install/update is 1 -> onboarding.
-    let current_app_version = "1.0.5";
+    let current_app_version = env!("CARGO_PKG_VERSION");
     let had_saved_settings = !settings_missing;
     if settings.general.app_version != current_app_version {
-        if had_saved_settings && settings.general.app_version.is_empty() {
-            // Existing early Rust install: adopt the current version without replaying onboarding.
-        } else {
+        if !had_saved_settings {
             settings.general.open_app_time = 0;
         }
         settings.general.app_version = current_app_version.to_string();
@@ -1649,6 +1650,8 @@ fn main() -> anyhow::Result<()> {
         last_position_text: restored_pos_text.clone(),
         last_duration_text: restored_dur_text.clone(),
         last_is_playing: false,
+        last_player_loading: false,
+        last_playback_loading: false,
         current_page: "home".to_string(),
         back_page: "home".to_string(),
         page_stack: Vec::new(),
@@ -2346,10 +2349,10 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_studio_pv_panels_opacity(a.panels_opacity);
 
     let active = a.theme_active_preset.trim().to_string();
-    let (active_name, is_builtin, overridden) = if let Some(id) = active.strip_prefix("custom:") {
+    let (active_name, is_builtin) = if let Some(id) = active.strip_prefix("custom:") {
         match a.find_custom_preset(id) {
-            Some(p) => (p.name.clone(), false, false),
-            None => ("Graphite".to_string(), true, false),
+            Some(p) => (p.name.clone(), false),
+            None => ("Graphite".to_string(), true),
         }
     } else if let Some(base) = active.strip_prefix("builtin:") {
         let name = WAVORA_THEME_PRESETS
@@ -2357,14 +2360,15 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
             .find(|p| p.id == base)
             .map(|p| p.label.to_string())
             .unwrap_or_else(|| "Graphite".to_string());
-        (name, true, a.find_builtin_override(base).is_some())
+        (name, true)
     } else {
-        ("Graphite".to_string(), true, false)
+        ("Graphite".to_string(), true)
     };
     ui.set_studio_active_id(active.clone().into());
     ui.set_studio_active_name(active_name.into());
     ui.set_studio_active_builtin(is_builtin);
-    ui.set_studio_active_overridden(overridden);
+    // Built-in presets are immutable: edits can only be kept by saving a separate custom theme.
+    ui.set_studio_active_overridden(false);
 
     let target = ui.get_studio_dropper_target().to_string();
     let target_label = theme_token_def(&target)
@@ -2373,59 +2377,28 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_studio_dropper_target_label(target_label.into());
 
     // ---- Gallery cards (filtered live by the preset search query) ----
-    // Each card previews the wallpaper referenced by its preset/override (library id, saved
+    // Each custom card previews the wallpaper referenced by its preset (library id, saved
     // snapshot or legacy path) with that wallpaper's fit/scale/offset/opacity; presets without
-    // a wallpaper (or whose asset is missing) show the theme colours only.
+    // a wallpaper (or whose asset is missing) show the theme colours only. Built-in cards are
+    // always rendered from the pristine preset definition and cannot be overridden in place.
     let preset_query = ui.get_studio_preset_query().trim().to_lowercase();
     let mut cards: Vec<ThemePresetCard> = Vec::new();
     for preset in WAVORA_THEME_PRESETS {
         if !preset_query.is_empty() && !preset.label.to_lowercase().contains(&preset_query) {
             continue;
         }
-        let override_entry = a.find_builtin_override(preset.id);
-        let (card_theme, card_overridden) = if let Some(ov) = override_entry {
-            (
-                derived_theme(
-                    ov.theme_mode,
-                    &ov.primary_color,
-                    &ov.background_color,
-                    &ov.surface_color,
-                    &ov.text_color,
-                    &ov.secondary_text_color,
-                    &ov.overrides,
-                ),
-                true,
-            )
-        } else {
-            (
-                Theme::derive(&builtin_preset_input(preset.id).unwrap_or_default()),
-                false,
-            )
-        };
+        let card_theme = Theme::derive(&builtin_preset_input(preset.id).unwrap_or_default());
         let id = format!("builtin:{}", preset.id);
-        let badge = if card_overridden {
-            localization::host_text(lang, "studio_badge_overridden")
-        } else {
-            localization::host_text(lang, "studio_badge_builtin")
-        };
-        let wallpaper = override_entry.and_then(|ov| {
-            preset_card_wallpaper(
-                ui,
-                a,
-                &ov.wallpaper_id,
-                ov.wallpaper_settings.as_ref(),
-                "",
-            )
-        });
+        let badge = localization::host_text(lang, "studio_badge_builtin");
         cards.push(theme_preset_card(
             id.clone(),
             preset.label.to_string(),
             badge,
             true,
             active == id,
-            card_overridden,
+            false,
             &card_theme,
-            wallpaper.as_ref(),
+            None,
         ));
     }
     for preset in &a.theme_presets {
@@ -2534,7 +2507,7 @@ fn sync_studio_to_ui(ui: &AppWindow, settings: &AppSettings) {
     }
 }
 
-/// Built-in preset id that the current draft is based on (used by Restore / Save Override).
+/// Built-in preset id that the current draft is based on (used by Restore and saved copies).
 fn active_base_builtin_id(settings: &AppSettings) -> String {
     let a = &settings.appearance;
     if let Some(base) = a.theme_active_preset.strip_prefix("builtin:") {
@@ -2617,19 +2590,7 @@ fn saved_token_color_for_active(settings: &AppSettings, token: &str) -> Option<S
             &p.overrides,
         )
     } else if let Some(base) = active.strip_prefix("builtin:") {
-        if let Some(ov) = a.find_builtin_override(base) {
-            derived_theme(
-                ov.theme_mode,
-                &ov.primary_color,
-                &ov.background_color,
-                &ov.surface_color,
-                &ov.text_color,
-                &ov.secondary_text_color,
-                &ov.overrides,
-            )
-        } else {
-            Theme::derive(&builtin_preset_input(base)?)
-        }
+        Theme::derive(&builtin_preset_input(base)?)
     } else {
         Theme::derive(&builtin_preset_input("graphite")?)
     };
@@ -2643,25 +2604,17 @@ fn saved_secondary_text_for_active(settings: &AppSettings) -> String {
         if let Some(p) = a.find_custom_preset(id) {
             return p.secondary_text_color.clone();
         }
-    } else if let Some(base) = active.strip_prefix("builtin:") {
-        if let Some(ov) = a.find_builtin_override(base) {
-            return ov.secondary_text_color.clone();
-        }
     }
     "auto".to_string()
 }
 
-/// Saved element opacities of the active theme/preset/override.
+/// Saved element opacities of the active theme/preset (built-ins use pristine defaults).
 fn saved_opacities_for_active(settings: &AppSettings) -> ThemeOpacities {
     let a = &settings.appearance;
     let active = a.theme_active_preset.trim();
     if let Some(id) = active.strip_prefix("custom:") {
         if let Some(p) = a.find_custom_preset(id) {
             return p.opacities;
-        }
-    } else if let Some(base) = active.strip_prefix("builtin:") {
-        if let Some(ov) = a.find_builtin_override(base) {
-            return ov.opacities;
         }
     }
     ThemeOpacities::default()
@@ -2733,47 +2686,49 @@ fn load_builtin_preset_into_draft(settings: &mut AppSettings, base: &str) {
     let Some(preset) = WAVORA_THEME_PRESETS.iter().find(|p| p.id == base) else {
         return;
     };
-    let override_entry = settings.appearance.find_builtin_override(base).cloned();
-    if let Some(ov) = override_entry {
-        let wallpaper_id = ov.wallpaper_id.clone();
-        let wallpaper_settings = ov.wallpaper_settings.clone();
-        let a = &mut settings.appearance;
-        a.theme_mode = ov.theme_mode;
-        a.background_color = ov.background_color;
-        a.surface_color = ov.surface_color;
-        a.text_color = ov.text_color;
-        a.primary_color = ov.primary_color;
-        a.secondary_text_color = ov.secondary_text_color;
-        a.theme_overrides = ov.overrides;
-        a.set_opacities(ov.opacities);
-        a.apply_theme_wallpaper_reference(&wallpaper_id, wallpaper_settings.as_ref(), "");
-        a.custom_palette = pack_custom_palette(a);
-        a.theme_active_preset = format!("builtin:{}", preset.id);
-        let mp = &mut settings.desktop.mini_player;
-        mp.theme_enabled = ov.mini_player_theme_enabled;
-        mp.background_color = ov.mini_player_background_color;
-        mp.accent_color = ov.mini_player_accent_color;
-    } else {
-        // Built-in presets without a saved override carry no wallpaper reference, so the
-        // preview/card shows theme colours only. The wallpaper library itself is untouched.
-        let input = builtin_preset_input(preset.id).unwrap_or_default();
-        let a = &mut settings.appearance;
-        a.theme_mode = input.mode;
-        a.background_color = input.background;
-        a.surface_color = input.surface;
-        a.text_color = input.text;
-        a.primary_color = input.primary;
-        a.secondary_text_color = input.secondary_text;
-        a.theme_overrides.clear();
-        a.set_opacities(ThemeOpacities::default());
-        a.apply_theme_wallpaper_reference("", None, "");
-        a.custom_palette = pack_custom_palette(a);
-        a.theme_active_preset = format!("builtin:{}", preset.id);
-        let mp = &mut settings.desktop.mini_player;
-        mp.theme_enabled = false;
-        mp.background_color = "auto".to_string();
-        mp.accent_color = "auto".to_string();
-    }
+    // Built-in presets are immutable: always load the pristine definition and ignore any
+    // legacy `theme_builtin_overrides` data from older builds. Edits must be saved as a
+    // separate custom preset.
+    let input = builtin_preset_input(preset.id).unwrap_or_default();
+    let a = &mut settings.appearance;
+    a.theme_mode = input.mode;
+    a.background_color = input.background;
+    a.surface_color = input.surface;
+    a.text_color = input.text;
+    a.primary_color = input.primary;
+    a.secondary_text_color = input.secondary_text;
+    a.theme_overrides.clear();
+    a.set_opacities(ThemeOpacities::default());
+    a.apply_theme_wallpaper_reference("", None, "");
+    a.custom_palette = pack_custom_palette(a);
+    a.theme_active_preset = format!("builtin:{}", preset.id);
+    let mp = &mut settings.desktop.mini_player;
+    mp.theme_enabled = false;
+    mp.background_color = "auto".to_string();
+    mp.accent_color = "auto".to_string();
+}
+
+/// Built-in presets are immutable: discard any draft colours/opacities that older builds or
+/// unsaved Theme Studio previews may have persisted while a built-in preset was active.
+/// The wallpaper library/selection and mini-player custom colours remain untouched.
+fn normalize_builtin_active_theme(settings: &mut AppSettings) {
+    let active = settings.appearance.theme_active_preset.trim().to_string();
+    let Some(base) = active.strip_prefix("builtin:") else {
+        return;
+    };
+    let Some(input) = builtin_preset_input(base) else {
+        return;
+    };
+    let a = &mut settings.appearance;
+    a.theme_mode = input.mode;
+    a.background_color = input.background;
+    a.surface_color = input.surface;
+    a.text_color = input.text;
+    a.primary_color = input.primary;
+    a.secondary_text_color = input.secondary_text;
+    a.theme_overrides.clear();
+    a.set_opacities(ThemeOpacities::default());
+    a.custom_palette = pack_custom_palette(a);
 }
 
 fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
@@ -2804,7 +2759,7 @@ fn load_custom_preset_into_draft(settings: &mut AppSettings, id: &str) -> bool {
 }
 
 /// Apply an existing Theme Studio preset by id using the exact same draft-loading path as
-/// selecting it in the gallery (built-in presets honour their saved ThemeOverride; custom
+/// selecting it in the gallery (built-in presets always load their pristine definition; custom
 /// presets apply colours, advanced overrides and opacities). Returns false for deleted/unknown
 /// preset ids so callers can fall back gracefully to the user's default theme.
 fn apply_theme_preset_by_id(settings: &mut AppSettings, preset_id: &str) -> bool {
@@ -5330,7 +5285,8 @@ fn install_callbacks(
     {
         // Color dialog Done / token edits: core tokens update the four key colours, advanced
         // tokens go to the override map. Studio edits are a draft (live preview only); the
-        // runtime theme applies on Tune Theme / Save Override / Save as Preset.
+        // runtime theme applies on Tune Theme / Save theme / Save as Preset. Built-in presets
+        // are never updated in place; their edits can only be saved as a separate custom theme.
         // Live island visualizer sensitivity sliders (master + selected frequency band).
         let w = weak.clone();
         let st = state.clone();
@@ -5539,68 +5495,6 @@ fn install_callbacks(
             s.sync_island();
             s.note_manual_theme_change(&ui);
             ui.set_studio_status(localization::host_text(&lang, "studio_applied").into());
-        });
-    }
-    {
-        let w = weak.clone();
-        let st = state.clone();
-        ui.on_studio_save_override(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let base = active_base_builtin_id(&s.settings);
-            if !s.settings.appearance.theme_active_preset.starts_with("builtin:") {
-                return;
-            }
-            let a = &s.settings.appearance;
-            let (wallpaper_id, wallpaper_settings, _) = a.active_wallpaper_snapshot();
-            let entry = ThemeOverride {
-                base: base.clone(),
-                theme_mode: a.theme_mode,
-                background_color: a.background_color.clone(),
-                surface_color: a.surface_color.clone(),
-                text_color: a.text_color.clone(),
-                primary_color: a.primary_color.clone(),
-                secondary_text_color: a.secondary_text_color.clone(),
-                overrides: a.theme_overrides.clone(),
-                opacities: a.opacities(),
-                wallpaper_id,
-                wallpaper_settings,
-                mini_player_theme_enabled: s.settings.desktop.mini_player.theme_enabled,
-                mini_player_background_color: s
-                    .settings
-                    .desktop
-                    .mini_player
-                    .background_color
-                    .clone(),
-                mini_player_accent_color: s
-                    .settings
-                    .desktop
-                    .mini_player
-                    .accent_color
-                    .clone(),
-            };
-            let overrides = &mut s.settings.appearance.theme_builtin_overrides;
-            if let Some(existing) = overrides.iter_mut().find(|o| o.base == base) {
-                *existing = entry;
-            } else {
-                overrides.push(entry);
-            }
-            s.settings.clamp_in_place();
-            let lang = s.settings.content.language.clone();
-            let name = WAVORA_THEME_PRESETS
-                .iter()
-                .find(|p| p.id == base)
-                .map(|p| p.label.to_string())
-                .unwrap_or_else(|| base.clone());
-            let _ = s.settings.save(&s.store);
-            apply_theme_to_ui(&ui, &s.settings);
-            sync_settings_to_ui(&ui, &s.settings);
-            s.reload_background(&ui);
-            s.sync_island();
-            s.note_manual_theme_change(&ui);
-            ui.set_studio_status(
-                localization::host_format(&lang, "studio_override_saved", &[&name]).into(),
-            );
         });
     }
     {
@@ -5855,8 +5749,16 @@ fn install_callbacks(
         ui.on_studio_token_committed(move |token, hex| {
             let Some(ui) = w.upgrade() else { return };
             let mut s = st.borrow_mut();
+            let token = token.to_string();
             if apply_draft_token_color(&mut s.settings, token.as_str(), hex.as_str()) {
+                remember_recent_color(&mut s.settings, hex.as_str());
+                let _ = s.settings.save(&s.store);
+                apply_theme_to_ui(&ui, &s.settings);
                 sync_settings_to_ui(&ui, &s.settings);
+                if token == "background" {
+                    s.reload_background(&ui);
+                }
+                s.sync_island();
                 ui.set_studio_status("".into());
             } else {
                 let lang = s.settings.content.language.clone();
@@ -6819,7 +6721,7 @@ struct FetchedAccountProfile {
     accounts: Vec<AccountProfileInfo>,
 }
 
-const APP_VERSION: &str = "1.0.5";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -8199,6 +8101,8 @@ struct AppState {
     last_position_text: String,
     last_duration_text: String,
     last_is_playing: bool,
+    last_player_loading: bool,
+    last_playback_loading: bool,
     current_page: String,
     back_page: String,
     page_stack: Vec<String>,
@@ -9046,6 +8950,26 @@ impl AppState {
         }
     }
 
+    /// Push the playback loading state to every play/pause surface (main window, Dynamic
+    /// Island and tray popup) so they all show the in-place spinner while a track resolves or
+    /// buffers.
+    fn sync_playback_loading(&mut self, ui: &AppWindow, loading: bool) {
+        if self.last_playback_loading != loading {
+            self.last_playback_loading = loading;
+            ui.set_playback_loading(loading);
+        }
+        if let Some(island) = self.island.as_ref() {
+            if island.get_loading() != loading {
+                island.set_loading(loading);
+            }
+        }
+        if let Some(popup) = self.tray_popup.as_ref() {
+            if popup.get_loading() != loading {
+                popup.set_loading(loading);
+            }
+        }
+    }
+
     fn sync_island(&mut self) {
         if !self.island_open || self.island_suppressed {
             return;
@@ -9093,7 +9017,7 @@ impl AppState {
         island.set_is_playing(island_playing(self.last_is_playing, has_track));
         let hover_mode = self.settings.desktop.mini_player.island_expand_on_hover;
         island.set_hover_mode(hover_mode);
-        island.set_loading(false);
+        island.set_loading(self.last_playback_loading);
         island.set_position(self.position_frac);
         island.set_position_text(format_duration_short(self.current_time.max(0.0) as u32).into());
         island.set_duration_text(format_duration_short(self.duration.max(0.0) as u32).into());
@@ -9861,6 +9785,7 @@ impl AppState {
         let labels = localization::tray_menu_labels(&self.settings.content.language);
         popup.set_window_visible(visible);
         popup.set_is_playing(self.last_is_playing);
+        popup.set_loading(self.last_playback_loading);
         popup.set_previous_enabled(self.queue_index.map(|i| i > 0).unwrap_or(false));
         popup.set_next_enabled(
             self.queue_index
@@ -9918,6 +9843,7 @@ impl AppState {
         let has_track = self.current_track.is_some();
         popup.set_has_track(has_track);
         popup.set_is_playing(self.last_is_playing);
+        popup.set_loading(self.last_playback_loading);
         popup.set_liked(
             self.current_track
                 .as_ref()
@@ -13055,7 +12981,13 @@ impl AppState {
     /// ignore generic type labels. Playlists and artist cards do not display an author line.
     fn card_artist_text(card: &Card) -> String {
         if let Some(track) = &card.track {
-            return track.artists.trim().to_string();
+            let raw = track.artists.trim();
+            return raw
+                .split(['•', '·'])
+                .next()
+                .unwrap_or(raw)
+                .trim()
+                .to_string();
         }
         if card.kind == CardKind::Album {
             let head = card.subtitle.split(" • ").next().unwrap_or("").trim();
@@ -16953,7 +16885,7 @@ impl AppState {
             let result = async {
                 let client = network::client_builder(&network_settings)
                     .map_err(|e| e.to_string())?
-                    .user_agent("AiraRust/1.0.5")
+                    .user_agent(concat!("AiraRust/", env!("CARGO_PKG_VERSION")))
                     .timeout(Duration::from_secs(15))
                     .build()
                     .map_err(|e| e.to_string())?;
@@ -17206,6 +17138,10 @@ impl AppState {
                 ui.set_library_refreshing(false);
             }
         }
+        let playback_loading = self.playback_attempt.resolving
+            || self.video_recovery.is_some()
+            || self.last_player_loading;
+        self.sync_playback_loading(ui, playback_loading);
         self.sync_island_visibility();
         if self.island.is_some() && self.island_open && !self.island_suppressed {
             self.sync_island();
@@ -20016,6 +19952,7 @@ impl AppState {
             self.media_ready_load = None;
         }
         let Some(ps) = self.player.as_ref().map(|p| p.state()) else {
+            self.last_player_loading = false;
             if self.video_recovery.is_some() {
                 self.tick_video_recovery(ui, &aira_player::PlaybackState {
                     idle: true,
@@ -20049,6 +19986,13 @@ impl AppState {
             self.duration = ps.duration;
         }
         let playing = !ps.paused && !ps.idle && !ps.eof;
+        // Buffering (cache stall) or the initial post-load wait before the first frame is
+        // reported as loading so the play/pause controls animate an in-place spinner.
+        self.last_player_loading = !ps.paused
+            && !self.ended
+            && !ps.eof
+            && (ps.buffering
+                || (ps.idle && self.loaded_at.is_some() && !self.playback_started));
         let recovery_active = self.video_recovery.is_some();
         if playing && !recovery_active && ps.time > 0.0 && ps.time.is_finite() {
             self.media_ready_load = self.loaded_at.map(|at| (self.play_seq, at));
@@ -21244,20 +21188,35 @@ mod tests {
 
     #[test]
     fn card_artist_text_covers_tracks_albums_and_generic_labels() {
-        let mut track = track("t1");
-        track.artists = "Artist A, Artist B".into();
+        let mut first_track = track("t1");
+        first_track.artists = "Artist A, Artist B".into();
         let track_card = Card {
             key: "track:t1".into(),
             kind: CardKind::Track,
             id: "t1".into(),
             title: "Song".into(),
-            subtitle: track.subtitle(),
+            subtitle: first_track.subtitle(),
             thumbnail: None,
             round: false,
-            track: Some(track),
+            track: Some(first_track),
             playlist_id: None,
         };
         assert_eq!(AppState::card_artist_text(&track_card), "Artist A, Artist B");
+
+        let mut suffixed_track = track("t2");
+        suffixed_track.artists = "Artist One • 111K views".into();
+        let suffixed_card = Card {
+            key: "track:t2".into(),
+            kind: CardKind::Track,
+            id: "t2".into(),
+            title: "Home Song".into(),
+            subtitle: "Artist One • 111K views".into(),
+            thumbnail: None,
+            round: false,
+            track: Some(suffixed_track),
+            playlist_id: None,
+        };
+        assert_eq!(AppState::card_artist_text(&suffixed_card), "Artist One");
 
         let album_card = Card {
             key: "album:a1".into(),
@@ -23631,17 +23590,21 @@ mod tests {
     }
 
     #[test]
-    fn theme_preset_apply_by_id_uses_override_and_custom_preset_and_rejects_deleted() {
+    fn theme_preset_apply_by_id_ignores_legacy_override_and_applies_custom_preset() {
         let mut settings = AppSettings::default();
         settings.appearance.theme_builtin_overrides.push(ThemeOverride {
             base: "nord".into(),
             primary_color: "#FFAA00".into(),
             ..ThemeOverride::default()
         });
-        // Built-in preset honours its saved ThemeOverride exactly like gallery selection.
+        // Built-in presets ignore legacy overrides and always load pristine values.
         assert!(apply_theme_preset_by_id(&mut settings, "builtin:nord"));
         assert_eq!(settings.appearance.theme_active_preset, "builtin:nord");
-        assert_eq!(settings.appearance.primary_color, "#FFAA00");
+        assert_eq!(
+            settings.appearance.primary_color,
+            builtin_preset_input("nord").unwrap().primary
+        );
+        assert_ne!(settings.appearance.primary_color, "#FFAA00");
         // A built-in without override resets overrides/opacities to the preset defaults.
         settings
             .appearance
@@ -23877,36 +23840,41 @@ mod tests {
         assert!(restore_draft_token(&mut settings, "primary"));
         assert_eq!(settings.appearance.primary_color, "#4C8DFF");
 
-        // Save Override on a built-in preset: re-selecting that preset restores the draft.
+        // Built-in presets are immutable: draft edits and legacy overrides are discarded on
+        // reload, so only a separate custom preset can keep changes.
         load_builtin_preset_into_draft(&mut settings, "nord");
         apply_draft_token_color(&mut settings, "background", "#101010");
         apply_draft_token_color(&mut settings, "outline", "#AA0000");
         settings.appearance.apply_panel_opacity_slider("cards", 0.0);
-        let entry = {
-            let a = &settings.appearance;
-            ThemeOverride {
-                base: "nord".into(),
-                theme_mode: a.theme_mode,
-                background_color: a.background_color.clone(),
-                surface_color: a.surface_color.clone(),
-                text_color: a.text_color.clone(),
-                primary_color: a.primary_color.clone(),
-                secondary_text_color: a.secondary_text_color.clone(),
-                overrides: a.theme_overrides.clone(),
-                opacities: a.opacities(),
-                ..ThemeOverride::default()
-            }
-        };
-        settings.appearance.theme_builtin_overrides.push(entry);
+        let nord = builtin_preset_input("nord").unwrap();
+        // Re-selecting the same built-in resets the edited draft.
+        load_builtin_preset_into_draft(&mut settings, "nord");
+        assert_eq!(settings.appearance.background_color, nord.background);
+        assert!(settings.appearance.theme_overrides.is_empty());
+        assert!((settings.appearance.cards_opacity - 1.0).abs() < 1e-6);
+        // A legacy built-in override stored by an older build is ignored as well.
+        settings.appearance.theme_builtin_overrides.push(ThemeOverride {
+            base: "nord".into(),
+            background_color: "#101010".into(),
+            ..ThemeOverride::default()
+        });
         load_builtin_preset_into_draft(&mut settings, "graphite");
         assert_eq!(settings.appearance.background_color, "#0F0E27");
         load_builtin_preset_into_draft(&mut settings, "nord");
+        assert_eq!(settings.appearance.background_color, nord.background);
+        assert!((settings.appearance.cards_opacity - 1.0).abs() < 1e-6);
+
+        // Startup normalization resets an active built-in's saved draft but leaves custom
+        // presets untouched.
+        apply_draft_token_color(&mut settings, "background", "#101010");
+        settings.appearance.apply_panel_opacity_slider("cards", 0.0);
+        normalize_builtin_active_theme(&mut settings);
+        assert_eq!(settings.appearance.background_color, nord.background);
+        assert!((settings.appearance.cards_opacity - 1.0).abs() < 1e-6);
+        settings.appearance.theme_active_preset = "custom:p1".into();
+        apply_draft_token_color(&mut settings, "background", "#101010");
+        normalize_builtin_active_theme(&mut settings);
         assert_eq!(settings.appearance.background_color, "#101010");
-        assert_eq!(
-            settings.appearance.theme_overrides.get("outline").map(String::as_str),
-            Some("#AA0000")
-        );
-        assert!((settings.appearance.cards_opacity - 0.0).abs() < 1e-6);
 
         // Recent colours: dedupe through the helper.
         remember_recent_color(&mut settings, "#4c8dff");

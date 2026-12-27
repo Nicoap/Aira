@@ -26,9 +26,17 @@ fn source_url(id: &str) -> Option<String> {
 // Old saved rows have a comma-joined display string only. Do not split names
 // containing ampersands or slashes. Structured endpoint names always win.
 fn fallback_credits(line: &str) -> Vec<ArtistCredit> {
+    // Home/Explore track cards may carry "Artist • Album"/"Artist • 111K views"; drop the
+    // metadata suffix before splitting artist credits.
+    let line = line
+        .split(['•', '·'])
+        .next()
+        .unwrap_or(line)
+        .trim()
+        .to_string();
     let separated = [" featuring ", " feat. ", " feat ", " ft. ", " ft "]
         .iter()
-        .fold(line.to_string(), |mut line, marker| {
+        .fold(line, |mut line, marker| {
             while let Some(at) = line.to_ascii_lowercase().find(*marker) {
                 line.replace_range(at..at + marker.len(), ", ");
             }
@@ -269,6 +277,11 @@ mod tests {
         assert_eq!(
             artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
             ["AC/DC", "A & B", "Solo"]
+        );
+        let suffixed = fallback_credits("Artist One • Album • 2024");
+        assert_eq!(
+            suffixed.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["Artist One"]
         );
     }
 

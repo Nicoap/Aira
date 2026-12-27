@@ -957,11 +957,18 @@ component MotionPlayButton inherits Rectangle {
     in property <color> bg: Theme.primary;
     in property <color> fg: Theme.on-primary;
     in property <bool> playing: false;
+    in property <bool> loading: false;
     in property <int> slot: 0;
     // Press expansion (dp). Rows pass a clamped value so narrow windows never clip.
     in property <length> grow: root.base-size * 0.16;
     callback clicked();
 
+    property <int> load-spin: 0;
+    Timer {
+        interval: 16ms;
+        running: root.loading;
+        triggered => { root.load-spin = Math.mod(root.load-spin + 6, 360); }
+    }
     property <bool> mine: Motion.ripple-active && Motion.ripple-slot == root.slot && Motion.ripple-control == 1;
     property <length> extra: (ta.pressed && Motion.enabled) ? root.grow : 0px;
     property <length> base: root.base-size;
@@ -1008,7 +1015,7 @@ component MotionPlayButton inherits Rectangle {
         }
 
         // Vector contour morph: triangle -> two pause bars.
-        Path {
+        if !root.loading : Path {
             width: root.glyph-size; height: root.glyph-size;
             x: (parent.width - root.glyph-size) / 2;
             y: (parent.height - root.glyph-size) / 2;
@@ -1020,10 +1027,19 @@ component MotionPlayButton inherits Rectangle {
                     : "M 8 5 L 20 12 L 8 19 Z");
             fill: root.fg;
         }
+        // Loading/buffering spinner replaces the glyph in place (same footprint, no layout shift).
+        if root.loading : Rectangle {
+            width: root.glyph-size; height: root.glyph-size;
+            x: (parent.width - root.glyph-size) / 2;
+            y: (parent.height - root.glyph-size) / 2;
+            background: transparent;
+            transform-rotation: root.load-spin * 1deg;
+            Icon { name: "spinner"; icon-size: root.glyph-size; tint: root.fg; }
+        }
     }
 
     ta := HintArea {
-        hint: root.playing ? @tr("Pause") : @tr("Play");
+        hint: root.loading ? @tr("Loading") : (root.playing ? @tr("Pause") : @tr("Play"));
         clicked => { root.clicked(); }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
@@ -1489,6 +1505,7 @@ component IconButton inherits Rectangle {
     in property <bool> prominent: false;
     in property <bool> bordered: false;
     in property <bool> gradient: false;
+    in property <bool> loading: false;
     // Accessible button name (localized by the caller) and Space/Enter activation.
     in property <string> label: "";
     // Directional push (prev = -3.5px, next = +3.5px): the glyph shifts on press and springs back.
@@ -1498,6 +1515,12 @@ component IconButton inherits Rectangle {
     in property <int> motion-control: 0;
     callback clicked();
 
+    property <int> load-spin: 0;
+    Timer {
+        interval: 16ms;
+        running: root.loading;
+        triggered => { root.load-spin = Math.mod(root.load-spin + 6, 360); }
+    }
     // Press = grow OUTWARD (neighbours are pushed apart by the real layout) and morph the
     // circle toward a rounded square. No inward shrink.
     property <length> press-amount: min(5px, root.btn-size * 0.11);
@@ -1547,7 +1570,19 @@ component IconButton inherits Rectangle {
             background: (root.prominent ? Theme.on-primary : root.fg).with-alpha(0.12 * Motion.ripple-alpha);
         }
 
-        Icon {
+        if root.loading : Rectangle {
+            width: root.glyph-size; height: root.glyph-size;
+            x: (parent.width - root.glyph-size) / 2 + root.icon-shift;
+            y: (parent.height - root.glyph-size) / 2;
+            background: transparent;
+            transform-rotation: root.load-spin * 1deg;
+            Icon {
+                name: "spinner";
+                icon-size: root.glyph-size;
+                tint: root.prominent ? Theme.on-primary : (root.active ? Theme.primary : root.fg);
+            }
+        }
+        if !root.loading : Icon {
             name: root.glyph;
             icon-size: root.glyph-size;
             gradient: root.gradient;
@@ -4137,8 +4172,8 @@ component PaneTab inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
-// Rich-sync word matching Kotlin `AnimatedWord`: pending words are light grey, past words
-// are white, and the active word is revealed left-to-right (white wipe over its duration).
+// Rich-sync word: active line uses the on-background text colour, other lines stay dimmed.
+// No karaoke wipe / gradient strip on the active line.
 component RichLyricWord inherits Rectangle {
     in property <string> text;
     in property <int> start-ms: 0;
@@ -4146,9 +4181,6 @@ component RichLyricWord inherits Rectangle {
     in property <int> time-ms: 0;
     in property <bool> current-line: false;
     in property <length> display-size: 23px;
-    property <float> progress: root.current-line
-        ? clamp((root.time-ms - root.start-ms) / max(100, root.end-ms - root.start-ms), 0.0, 1.0)
-        : 0.0;
 
     width: word-base.preferred-width;
     height: max(32px, root.display-size * 1.4);
@@ -4159,33 +4191,13 @@ component RichLyricWord inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.text;
-        color: Theme.on-surface.with-alpha(root.current-line ? 0.62 : 0.40);
+        color: Theme.on-background.with-alpha(root.current-line ? 1.0 : 0.40);
         font-family: "Poppins";
         font-size: root.display-size;
         font-weight: 700;
         horizontal-alignment: left;
         vertical-alignment: center;
         wrap: no-wrap;
-    }
-    if root.current-line && root.progress > 0.0 : Rectangle {
-        x: 0; y: 0;
-        width: word-base.preferred-width * root.progress;
-        height: parent.height;
-        clip: true;
-        background: transparent;
-        Text {
-            x: 0; y: 0;
-            width: word-base.preferred-width;
-            height: parent.height;
-            text: root.text;
-            color: Theme.on-surface;
-            font-family: "Poppins";
-            font-size: root.display-size;
-            font-weight: 700;
-            horizontal-alignment: left;
-            vertical-alignment: center;
-            wrap: no-wrap;
-        }
     }
 }
 
@@ -4275,7 +4287,7 @@ component LyricsList inherits Rectangle {
                 property <int> tick-watch: root.center-tick;
                 width: 100%;
                 height: (line.words.length > 0 ? rich-flow.preferred-height : plain-line.preferred-height) + 24px;
-                background: line-ta.has-hover ? Theme.on-surface.with-alpha(0.04) : transparent;
+                background: line-ta.has-hover ? Theme.on-background.with-alpha(0.04) : transparent;
                 animate background { duration: 140ms; easing: ease-out; }
 
                 // Rich-sync line: word-by-word wipe on the active line, dim 23 px on others.
@@ -4301,7 +4313,7 @@ component LyricsList inherits Rectangle {
                     x: 0; y: 12px;
                     width: 100%;
                     text: line.text;
-                    color: idx == root.active ? Theme.on-surface : Theme.on-surface.with-alpha(root.display-size > 0px ? 0.46 : 0.40);
+                    color: idx == root.active ? Theme.on-background : Theme.on-background.with-alpha(root.display-size > 0px ? 0.46 : 0.40);
                     font-family: "Poppins";
                     font-size: root.display-size > 0px ? root.display-size : (idx <= root.active ? 23px : 20px);
                     font-weight: 700;
@@ -5555,6 +5567,7 @@ component NowPlayingPanel inherits Rectangle {
     /// Hidden panels keep their shell but skip building heavy SidePane tab content.
     in property <bool> panel-active: true;
     in property <bool> is-playing: false;
+    in property <bool> loading: false;
     in property <bool> liked: false;
     in property <bool> disliked: false;
     in property <bool> shuffle-on: false;
@@ -6248,6 +6261,7 @@ component NowPlayingPanel inherits Rectangle {
                         base-size: 60px; glyph-size: 34px;
                         bg: Theme.primary; fg: Theme.on-primary;
                         playing: root.is-playing;
+                        loading: root.loading;
                         slot: 1;
                         grow: min(9.6px, root.np-row-grow);
                         clicked => { root.toggle-play(); }
@@ -6737,15 +6751,11 @@ component MiniPlayerBar inherits Rectangle {
                         nudge: -3.5px; motion-slot: 2; motion-control: 2;
                         clicked => { root.prev-track(); }
                     }
-                    if root.loading : Rectangle {
-                        width: 40px; height: 40px;
-                        background: transparent;
-                        Spinner { x: 6px; y: 6px; size: 28px; tint: root.accent; }
-                    }
-                    if !root.loading : MotionPlayButton {
+                    MotionPlayButton {
                         base-size: 40px; glyph-size: 28px;
                         bg: root.accent; fg: Theme.on-primary;
                         playing: root.is-playing;
+                        loading: root.loading;
                         slot: 2;
                         grow: min(6.4px, root.row-grow);
                         clicked => { root.toggle-play(); }
@@ -8291,6 +8301,9 @@ export component AppWindow inherits Window {
     in-out property <bool> home-refreshing: false;
     in-out property <bool> library-refreshing: false;
     in property <bool> is-playing: false;
+    // True while the current track is resolving, buffering or recovering; drives the spinner
+    // inside every play/pause control without affecting page-level `is-loading`.
+    in property <bool> playback-loading: false;
     in property <bool> liked: false;
     in property <bool> disliked: false;
     in property <bool> now-visible: false;
@@ -8908,7 +8921,6 @@ export component AppWindow inherits Window {
     callback studio-opened();
     callback studio-preset-selected(string);
     callback studio-tune-theme();
-    callback studio-save-override();
     callback studio-save-preset(string);
     callback studio-duplicate-preset(string);
     callback studio-rename-preset(string);
@@ -11155,6 +11167,7 @@ export component AppWindow inherits Window {
                                             glyph: root.detail-is-playing ? "pause" : "play";
                                             btn-size: 48px; glyph-size: 26px;
                                             prominent: true;
+                                            loading: root.playback-loading;
                                             label: @tr("Play all");
                                             clicked => { root.play-detail-all(); }
                                         }
@@ -11718,7 +11731,8 @@ export component AppWindow inherits Window {
 
                                     Rectangle { width: 100%; height: 1px; background: Theme.outline-variant; }
 
-                                    // Global editor actions: one restore icon at left, preview eye, save override, save-as-preset copy.
+                                    // Global editor actions: one restore icon at left, preview eye, save custom
+                                    // theme, and save-as-preset copy (the only way to keep edits to a built-in).
                                     HorizontalLayout {
                                         width: 100%; height: 38px;
                                         spacing: 6px;
@@ -11760,19 +11774,13 @@ export component AppWindow inherits Window {
                                             prominent: true;
                                             clicked => { root.studio-tune-theme(); }
                                         }
-                                        IconButton {
+                                        if !root.studio-active-builtin : IconButton {
                                             glyph: "save";
                                             btn-size: 34px;
                                             glyph-size: 18px;
-                                            label: root.studio-active-builtin ? @tr("Save Override") : @tr("Save theme");
+                                            label: @tr("Save theme");
                                             fg: Theme.on-surface-variant;
-                                            clicked => {
-                                                if (root.studio-active-builtin) {
-                                                    root.studio-save-override();
-                                                } else {
-                                                    root.studio-save-preset("");
-                                                }
-                                            }
+                                            clicked => { root.studio-save-preset(""); }
                                         }
                                         IconButton {
                                             glyph: "copy";
@@ -12220,11 +12228,13 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
             width: 100%; height: 236px;
             background: transparent;
             wp-canvas := Rectangle {
-                // Lock the preview to the wallpaper aspect inside the 236px-tall slot and center
-                // it, so resizing the window never stretches the draggable position editor.
-                property <float> pv-safe-aspect: root.background-image-aspect > 0.01 ? root.background-image-aspect : 1.7777778;
-                property <length> pv-fit-width: min(parent.width, 236px * self.pv-safe-aspect);
-                property <length> pv-fit-height: self.pv-fit-width / self.pv-safe-aspect;
+                // The position editor mirrors the app window shape (1280x780) inside the
+                // 236px-tall slot, independent of the wallpaper's own aspect ratio, so users
+                // see how the photo is composed within the actual player window.
+                property <float> pv-window-aspect: 1280.0 / 780.0;
+                property <float> pv-photo-aspect: root.background-image-aspect > 0.01 ? root.background-image-aspect : 1.7777778;
+                property <length> pv-fit-width: min(parent.width, 236px * self.pv-window-aspect);
+                property <length> pv-fit-height: self.pv-fit-width / self.pv-window-aspect;
                 x: (parent.width - self.pv-fit-width) / 2;
                 y: (parent.height - self.pv-fit-height) / 2;
                 width: self.pv-fit-width;
@@ -12233,12 +12243,16 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                 border-width: 1px; border-color: Theme.outline-variant;
                 clip: true;
                 background: root.theme-background;
-                property <bool> pv-wide: wp-canvas.width > wp-canvas.height * self.pv-safe-aspect;
-                property <length> pv-cover-w: self.pv-wide ? wp-canvas.width : wp-canvas.height * self.pv-safe-aspect;
-                property <length> pv-contain-w: self.pv-wide ? wp-canvas.height * self.pv-safe-aspect : wp-canvas.width;
+                // Photo geometry uses the real wallpaper aspect against the window-shaped canvas.
+                property <bool> pv-wide: wp-canvas.width > wp-canvas.height * self.pv-photo-aspect;
+                property <length> pv-cover-w: self.pv-wide ? wp-canvas.width : wp-canvas.height * self.pv-photo-aspect;
+                property <length> pv-cover-h: self.pv-wide ? wp-canvas.width / self.pv-photo-aspect : wp-canvas.height;
+                property <length> pv-contain-w: self.pv-wide ? wp-canvas.height * self.pv-photo-aspect : wp-canvas.width;
+                property <length> pv-contain-h: self.pv-wide ? wp-canvas.height : wp-canvas.width / self.pv-photo-aspect;
                 property <length> pv-base-w: (root.background-fit == "contain" || root.background-fit == "tile") ? self.pv-contain-w : self.pv-cover-w;
+                property <length> pv-base-h: (root.background-fit == "contain" || root.background-fit == "tile") ? self.pv-contain-h : self.pv-cover-h;
                 property <length> pv-photo-w: self.pv-base-w * root.background-scale;
-                property <length> pv-photo-h: self.pv-photo-w / self.pv-safe-aspect;
+                property <length> pv-photo-h: self.pv-base-h * root.background-scale;
                 property <float> pv-drag-last-x: 0.0;
                 property <float> pv-drag-last-y: 0.0;
                 property <bool> pv-dragging: false;
@@ -13201,7 +13215,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                     SectionHeader { label: @tr("Updates & About"); }
                                     SettingRow {
                                         title: @tr("Version");
-                                        subtitle: @tr("Version 1.0.5");
+                                        subtitle: @tr("Version 2.0.0");
                                         clicked => { root.settings-page = "about"; }
                                     }
                                     SettingRow {
@@ -13248,7 +13262,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                         width: 100%; height: 60px; background: transparent;
                                         Text {
                                             x: 0; y: 24px; width: 100%;
-                                            text: @tr("© 2026 Aira v1.0.5 · Nicoap");
+                                            text: @tr("© 2026 Aira v2.0.0 · Nicoap");
                                             color: Theme.on-surface-variant.with-alpha(0.8);
                                             font-family: "Poppins";
                                             font-size: 11px;
@@ -13341,7 +13355,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                                         AppLogo { x: 24px; y: 24px; width: 80px; height: 80px; tint: Theme.primary; }
                                     }
                                     Text { text: @tr("Aira"); color: Theme.on-background; font-family: "Poppins"; font-size: 25px; font-weight: 700; }
-                                    Text { text: @tr("Version 1.0.5"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
+                                    Text { text: @tr("Version 2.0.0"); color: Theme.on-surface-variant; font-family: "Poppins"; font-size: 13px; font-weight: 500; }
                                     Text {
                                         text: @tr("Aira is a free, open source music app that lets you stream from YouTube and YouTube Music - no ads, no tracking, no limits.\n\nFeatures include high quality audio streaming, synced lyrics, crossfade, Discord Rich Presence and offline playback.\n\nMade with love by Nicoap.");
                                         color: Theme.on-surface-variant;
@@ -13574,6 +13588,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                             video-caption: root.video-caption;
                             compact-art-size: root.compact-art-size;
                             is-playing: root.is-playing;
+                            loading: root.playback-loading;
                             liked: root.liked;
                             disliked: root.disliked;
                             shuffle-on: root.shuffle-on;
@@ -13659,7 +13674,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
             bar-opacity: root.mini-player-bar-opacity;
             accent: root.mini-player-accent;
             is-playing: root.is-playing;
-            loading: root.is-loading;
+            loading: root.playback-loading;
             liked: root.liked;
             disliked: root.disliked;
             shuffle-on: root.shuffle-on;
@@ -13830,6 +13845,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
             video-mode: root.video-active;
             video-frame: root.video-frame;
             is-playing: root.is-playing;
+            loading: root.playback-loading;
             liked: root.liked;
             disliked: root.disliked;
             shuffle-on: root.shuffle-on;
@@ -13927,7 +13943,7 @@ fullscreen => { root.enter-fullscreen(); }
         clip: true;
         property <bool> lyrics: root.show-fullscreen-lyrics;
         property <bool> video: !self.lyrics && root.video-active;
-        property <bool> photo: !self.lyrics && !self.video && root.custom-bg-photo-ready;
+        property <bool> photo: !self.video && root.custom-bg-photo-ready;
         property <bool> controls: self.lyrics || root.zen-controls-visible;
         property <bool> split: self.lyrics && self.width >= 880px && self.height >= 540px;
         property <bool> compact: self.lyrics && !self.split;
@@ -14136,13 +14152,14 @@ fullscreen => { root.enter-fullscreen(); }
                 }
             }
             // Only feather the clipped edges, leaving the active line at full contrast.
+            // With a wallpaper the fades stay transparent so the photo remains visible.
             Rectangle {
                 width: 100%; height: 20px;
-                background: @linear-gradient(180deg, Theme.background 0%, Theme.background.with-alpha(0.0) 100%);
+                background: @linear-gradient(180deg, Theme.background.with-alpha(stage.photo ? 0.0 : 1.0) 0%, Theme.background.with-alpha(0.0) 100%);
             }
             Rectangle {
                 y: parent.height - self.height; width: 100%; height: 24px;
-                background: @linear-gradient(180deg, Theme.background.with-alpha(0.0) 0%, Theme.background 100%);
+                background: @linear-gradient(180deg, Theme.background.with-alpha(0.0) 0%, Theme.background.with-alpha(stage.photo ? 0.0 : 1.0) 100%);
             }
         }
 
@@ -14255,6 +14272,7 @@ fullscreen => { root.enter-fullscreen(); }
                 MotionPlayButton {
                     base-size: stage.height < 630px ? 52px : 64px; glyph-size: 34px;
                     bg: Theme.primary; fg: Theme.on-primary; playing: root.is-playing;
+                    loading: root.playback-loading;
                     slot: stage.slot;
                     grow: stage.lyrics ? min(7.4px, root.lyrics-row-grow) : min(10.9px, root.zen-row-grow);
                     clicked => { root.toggle-play(); }
@@ -17208,15 +17226,11 @@ export component IslandWindow inherits Window {
                             nudge: -3.5px; motion-slot: 5; motion-control: 2;
                             clicked => { root.prev-track(); }
                         }
-                        if root.loading : Rectangle {
-                            width: 42px; height: 42px;
-                            background: transparent;
-                            Spinner { x: 9px; y: 9px; size: 24px; tint: root.accent-color; }
-                        }
-                        if !root.loading : MotionPlayButton {
+                        MotionPlayButton {
                             base-size: 42px; glyph-size: 26px;
                             bg: root.accent-color; fg: root.bg-color;
                             playing: root.is-playing;
+                            loading: root.loading;
                             slot: 5;
                             grow: 6.7px;
                             clicked => { root.toggle-play(); }
@@ -17249,8 +17263,15 @@ component TrayPopupItem inherits Rectangle {
     in property <string> glyph: "note";
     in property <bool> enabled: true;
     in property <bool> accent: false;
+    in property <bool> loading: false;
     callback clicked();
 
+    property <int> load-spin: 0;
+    Timer {
+        interval: 16ms;
+        running: root.loading;
+        triggered => { root.load-spin = Math.mod(root.load-spin + 6, 360); }
+    }
     height: 34px;
     background: (ta.has-hover && root.enabled) ? Theme.on-surface.with-alpha(0.09) : transparent;
     animate background { duration: 140ms; easing: ease-out; }
@@ -17263,7 +17284,17 @@ component TrayPopupItem inherits Rectangle {
         spacing: 10px;
         alignment: start;
         cross-axis-alignment: center;
-        Icon {
+        if root.loading : Rectangle {
+            width: 16px; height: 16px;
+            background: transparent;
+            transform-rotation: root.load-spin * 1deg;
+            Icon {
+                name: "spinner";
+                icon-size: 16px;
+                tint: root.accent ? Theme.primary : Theme.on-surface;
+            }
+        }
+        if !root.loading : Icon {
             width: 16px; height: 16px;
             name: root.glyph;
             icon-size: 16px;
@@ -17308,6 +17339,7 @@ export component TrayPopupWindow inherits Window {
 
     in-out property <bool> window-visible: true;
     in-out property <bool> is-playing: false;
+    in-out property <bool> loading: false;
     in-out property <bool> previous-enabled: true;
     in-out property <bool> next-enabled: true;
     in-out property <bool> mini-player-open: false;
@@ -17426,6 +17458,7 @@ export component TrayPopupWindow inherits Window {
             label: root.is-playing ? root.lbl-pause : root.lbl-play;
             glyph: root.is-playing ? "pause" : "play";
             accent: root.is-playing;
+            loading: root.loading;
             clicked => { root.chosen("play-pause"); }
         }
         TrayPopupItem {

@@ -1642,8 +1642,8 @@ msgstr "VN"
 msgid "Version"
 msgstr "Версия"
 
-msgid "Version 1.0.5"
-msgstr "Версия 1.0.5"
+msgid "Version 2.0.0"
+msgstr "Версия 2.0.0"
 
 msgid "Video download quality"
 msgstr "Качество скачиваемого видео"
@@ -1738,8 +1738,8 @@ msgstr "Треков: {}"
 msgid "{} views"
 msgstr "Просмотров: {}"
 
-msgid "© 2026 Aira v1.0.5 · Nicoap"
-msgstr "© 2026 Aira v1.0.5 · Nicoap"
+msgid "© 2026 Aira v2.0.0 · Nicoap"
+msgstr "© 2026 Aira v2.0.0 · Nicoap"
 
 msgid "© 2026 Aira · Nicoap"
 msgstr "© 2026 Aira · Nicoap"

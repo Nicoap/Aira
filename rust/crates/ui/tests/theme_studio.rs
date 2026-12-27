@@ -222,7 +222,10 @@ fn scenario_settings_entry_and_dedicated_page_navigation() {
     assert!(button_by_any(&ui, &["Themes", "Темы"]).is_none());
     assert!(button_by_any(&ui, &["Wallpaper", "Обои"]).is_none());
     assert!(
-        sliders(&ui).iter().all(|(label, _)| !label.to_lowercase().contains("opacity") && !label.to_lowercase().contains("прозрачност")),
+        sliders(&ui)
+            .iter()
+            .all(|(label, _)| !label.to_lowercase().contains("opacity")
+                && !label.to_lowercase().contains("прозрачност")),
         "Settings main must not host opacity sliders"
     );
     let src = include_str!("../ui/app.slint");
@@ -638,11 +641,15 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
     // ---- Live preview mockup: colours + background-only alpha ----
     let (w, h, px) = snapshot(&ui);
     let background = |x, y| close_rgb(at(&px, w, x, y), (0xC0, 0x20, 0x20), 3);
-    let pv_y = (300..h).find(|&y| (700..w).filter(|&x| background(x,y)).count() > 200).expect("preview top") as i32 - 1;
+    let pv_y = (300..h)
+        .find(|&y| (700..w).filter(|&x| background(x, y)).count() > 200)
+        .expect("preview top") as i32
+        - 1;
     // The translucent 48px rail covers the left edge of the preview.
     let pv_x = (700..w)
         .find(|&x| background(x, (pv_y + 4) as u32))
-        .expect("preview background beside rail") as i32 - 48;
+        .expect("preview background beside rail") as i32
+        - 48;
     assert!(
         pv_x >= 500 && pv_x + 344 <= 1280 && pv_y > 300,
         "preview position sane: {pv_x},{pv_y}"
@@ -757,7 +764,6 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
     let src = include_str!("../ui/app.slint");
     for needle in [
         "root.studio-tune-theme();",
-        "root.studio-save-override();",
         "root.studio-save-preset(",
         "root.studio-duplicate-preset(",
         "root.studio-rename-preset(",
@@ -770,7 +776,6 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
         "root.color-dialog-hex-edited(c.hex);",
         "@tr(\"Common\")",
         "@tr(\"Reset Theme\")",
-        "@tr(\"Save Override\")",
         "@tr(\"Save as Preset\")",
         "@tr(\"Add Theme\")",
         "@tr(\"Opacity\")",
@@ -782,6 +787,28 @@ fn scenario_editor_rows_opacity_group_live_preview_and_callbacks() {
             "Theme Studio source missing {needle:?}"
         );
     }
+    // Built-in themes cannot be updated in place: no Save Override action or label, and the
+    // inline save button is only rendered for custom themes; saving a copy stays available.
+    for removed in ["studio-save-override", "@tr(\"Save Override\")"] {
+        assert!(
+            !src.contains(removed),
+            "Theme Studio must not expose built-in overrides: {removed:?}"
+        );
+    }
+    assert!(src.contains(
+        "if !root.studio-active-builtin : IconButton {\n                                            glyph: \"save\";"
+    ));
+    // The save-as-copy button is outside the custom-only guard.
+    let copy_pos = src
+        .find("label: @tr(\"Save as Preset\");")
+        .expect("Save as Preset action exists");
+    let builtin_guard = src
+        .find("if !root.studio-active-builtin : IconButton {")
+        .expect("custom-only save guard exists");
+    assert!(
+        copy_pos > builtin_guard,
+        "Save as Preset remains available for built-in themes"
+    );
 }
 
 #[test]

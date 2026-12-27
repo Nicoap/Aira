@@ -8,6 +8,12 @@ with a compact player or a floating Dynamic Island.
 
 [English](#english) · [Русский](#русский) · [Español](#español)
 
+## Screenshots
+
+| Standard theme | Themed player with custom wallpaper |
+| --- | --- |
+| <img src="docs/screenshots/player-standard.png" alt="Aira Now Playing with the standard Graphite theme" width="100%"> | <img src="docs/screenshots/player-themed.png" alt="Aira Now Playing with a light theme and custom wallpaper" width="100%"> |
+
 ## English
 
 ### Get started

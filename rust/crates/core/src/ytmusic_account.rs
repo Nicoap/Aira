@@ -595,7 +595,16 @@ fn card_from_two_row(row: &Value) -> Option<Card> {
     } else {
         (raw_subtitle, None)
     };
-    finish_card(kind, id, title, subtitle, thumbnail, None, playlist_id)
+    finish_card(
+        kind,
+        id,
+        title,
+        subtitle.clone(),
+        thumbnail,
+        None,
+        playlist_id,
+        Some(track_artist_text(row, &subtitle)),
+    )
 }
 
 fn card_from_responsive_row(row: &Value) -> Option<Card> {
@@ -641,10 +650,11 @@ fn card_from_responsive_row(row: &Value) -> Option<Card> {
         kind,
         id,
         title,
-        subtitle,
+        subtitle.clone(),
         thumbnail,
         Some((duration_secs, album)),
         None,
+        Some(track_artist_text(row, &subtitle)),
     )
 }
 
@@ -664,10 +674,11 @@ fn card_from_multi_row(row: &Value) -> Option<Card> {
         kind,
         id,
         title,
-        subtitle,
+        subtitle.clone(),
         thumbnail,
         Some((None, None)),
         None,
+        Some(track_artist_text(row, &subtitle)),
     )
 }
 
@@ -679,6 +690,7 @@ fn finish_card(
     thumbnail: Option<String>,
     track_extra: Option<(Option<u32>, Option<String>)>,
     playlist_id: Option<String>,
+    track_artists: Option<String>,
 ) -> Option<Card> {
     let id = id.trim().trim_start_matches("VL").to_string();
     let title = title.trim().to_string();
@@ -690,7 +702,7 @@ fn finish_card(
         Some(Track {
             id: id.clone(),
             title: title.clone(),
-            artists: subtitle.clone(),
+            artists: track_artists.unwrap_or_else(|| track_artist_line(&subtitle)),
             album,
             album_id: None,
             duration_secs,
@@ -711,6 +723,72 @@ fn finish_card(
         track,
         playlist_id,
     })
+}
+
+/// Extract clean artist credits for a Track card from its subtitle runs. Home/Explore track
+/// cards append metadata after the artists ("Artist • Album • 2024", "Artist • 111K views");
+/// those suffixes must never become part of `Track::artists` (which is also used for the
+/// clickable artist link on cards and for playback metadata).
+fn track_artist_text(row: &Value, fallback: &str) -> String {
+    let runs = row
+        .pointer("/subtitle/runs")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            row.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                .and_then(Value::as_array)
+        })
+        .or_else(|| row.pointer("/description/runs").and_then(Value::as_array));
+    if let Some(runs) = runs {
+        let mut artists: Vec<String> = Vec::new();
+        for run in runs {
+            let Some(text) = run.get("text").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if text.is_empty() || is_track_metadata_token(text) {
+                continue;
+            }
+            let is_artist = run
+                .get("navigationEndpoint")
+                .map(is_artist_endpoint)
+                .unwrap_or(false);
+            if is_artist
+                && !artists
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(text))
+            {
+                artists.push(text.to_string());
+            }
+        }
+        if !artists.is_empty() {
+            return artists.join(", ");
+        }
+    }
+    track_artist_line(fallback)
+}
+
+fn track_artist_line(raw: &str) -> String {
+    raw.split(['•', '·'])
+        .map(str::trim)
+        .find(|part| !part.is_empty() && !is_track_metadata_token(part))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn is_track_metadata_token(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    is_album_type_token(text)
+        || extract_year(text).is_some()
+        || matches!(
+            lower.as_str(),
+            "song" | "video" | "music video" | "song • single" | "песня" | "видео" | "клип"
+        )
+        || lower.ends_with(" views")
+        || lower.ends_with(" view")
+        || lower.ends_with(" просмотров")
+        || lower.ends_with(" просмотра")
+        || lower.ends_with(" просмотр")
+        || lower.contains(" views")
+        || lower.contains("просмотр")
 }
 
 fn album_subtitle(row: &Value, raw: &str) -> String {
@@ -1184,6 +1262,12 @@ mod tests {
             .find(|s| s.title == "New music videos")
             .expect("videos shelf");
         assert_eq!(videos.cards[0].kind, CardKind::Track);
+        let video_artists = videos.cards[0].track.as_ref().unwrap().artists.as_str();
+        assert_eq!(
+            video_artists, "ZYARA",
+            "metadata suffix leaked into artists: {video_artists}"
+        );
+        assert!(!video_artists.contains("views"));
     }
 
     #[test]
