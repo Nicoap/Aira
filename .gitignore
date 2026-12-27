@@ -1,0 +1,17 @@
+# Build outputs
+/rust/target/
+/rust/vendor/mpv/
+/rust/installer/build/
+/dist/
+
+# Local secrets and environment
+/rust/.env
+/.env
+local.properties
+
+# IDE and OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

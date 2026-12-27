@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "welcome-2026-12",
+      "title": "Welcome to Aira notifications",
+      "body": "Product announcements, maintenance notices and release highlights from the maintainer appear here. You can dismiss individual items or refresh this feed at any time.",
+      "date": "2026-12-23",
+      "published": true,
+      "severity": "info",
+      "url": "https://github.com/Nicoap/Aira",
+      "pinned": true
+    }
+  ]
+}
