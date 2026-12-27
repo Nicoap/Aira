@@ -53,14 +53,6 @@ powershell -ExecutionPolicy Bypass -File rust/installer/build-installer.ps1
 
 The setup is written to `dist/`. Local packaging does not imply code signing.
 
-For optional Last.fm support, provide `LASTFM_API_KEY` and `LASTFM_API_SECRET`
-as environment variables or in an untracked `rust/.env` file:
-
-```dotenv
-LASTFM_API_KEY=your_api_key
-LASTFM_API_SECRET=your_api_secret
-```
-
 ### Development
 
 The Rust workspace is in [`rust/`](rust/):

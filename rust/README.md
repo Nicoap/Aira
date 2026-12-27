@@ -26,19 +26,6 @@ powershell -ExecutionPolicy Bypass -File rust/installer/build-installer.ps1
 Результат находится в `dist/`. Локально собранный установщик не следует
 считать подписанным.
 
-## Last.fm
-
-Для необязательного скробблинга нужны `LASTFM_API_KEY` и `LASTFM_API_SECRET`.
-Они читаются из переменных окружения, а при локальной сборке — также из
-игнорируемого файла `rust/.env`:
-
-```dotenv
-LASTFM_API_KEY=your_api_key
-LASTFM_API_SECRET=your_api_secret
-```
-
-Без этих данных приложение собирается без встроенных учётных данных Last.fm.
-
 ## Структура
 
 | Каталог | Назначение |
