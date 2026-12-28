@@ -53,8 +53,17 @@ struct State {
     quick: Vec<Card>,
     shelves: Vec<HomeSection>,
     search: Vec<Card>,
+    search_tab: String,
+    search_tracks: Vec<Card>,
+    search_videos: Vec<Card>,
+    search_albums: Vec<Card>,
+    search_artists: Vec<Card>,
+    search_playlists: Vec<Card>,
     liked: Vec<Card>,
     recent: Vec<Card>,
+    followed: Vec<Card>,
+    saved_albums: Vec<Card>,
+    saved_playlists: Vec<Card>,
     detail: Vec<Card>,
     detail_title: String,
     detail_subtitle: String,
@@ -132,6 +141,11 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_search_results(card_items(&s.search, s));
     ui.set_liked(card_items(&s.liked, s));
     ui.set_recent(card_items(&s.recent, s));
+    ui.set_followed_artists(card_items(&s.followed, s));
+    ui.set_saved_albums(card_items(&s.saved_albums, s));
+    ui.set_saved_playlists(card_items(&s.saved_playlists, s));
+    ui.set_search_tab(s.search_tab.clone().into());
+    ui.set_active_theme(s.settings.appearance.theme_active_preset.clone().into());
     ui.set_detail_title(s.detail_title.clone().into());
     ui.set_detail_subtitle(s.detail_subtitle.clone().into());
     ui.set_detail_items(card_items(&s.detail, s));
@@ -178,7 +192,8 @@ fn request_cards(s: &mut State, cards: &[Card]) {
 }
 fn request_models(s: &mut State) {
     let quick = s.quick.clone(); let shelves = s.shelves.clone(); let search = s.search.clone(); let liked = s.liked.clone(); let recent = s.recent.clone(); let detail = s.detail.clone(); let queue = s.queue_cards.clone();
-    for cards in [&quick[..], &search[..], &liked[..], &recent[..], &detail[..], &queue[..]] { request_cards(s, cards); }
+    let followed = s.followed.clone(); let saved_albums = s.saved_albums.clone(); let saved_playlists = s.saved_playlists.clone();
+    for cards in [&quick[..], &search[..], &liked[..], &recent[..], &detail[..], &queue[..], &followed[..], &saved_albums[..], &saved_playlists[..]] { request_cards(s, cards); }
     let shelf_cards: Vec<Card> = shelves.iter().flat_map(|sh| sh.cards.iter().cloned()).collect();
     request_cards(s, &shelf_cards);
     if let Some(track) = s.current.clone() { if let Some(url) = track.thumbnail { spawn_cover(s, &url); } }
@@ -189,6 +204,23 @@ fn fetch_library(s: &mut State) {
     let recent = s.store.recent_tracks(100).unwrap_or_default();
     s.liked = liked.into_iter().map(aira_core::catalog::card_from_track).collect();
     s.recent = recent.into_iter().map(aira_core::catalog::card_from_track).collect();
+    s.followed = s.store.followed_artists(60).unwrap_or_default().into_iter().map(|a| Card {
+        key: format!("artist:{}", a.id), kind: CardKind::Artist, id: a.id, title: a.name,
+        subtitle: "Artist".into(), thumbnail: a.thumbnail, round: true, track: None, playlist_id: None,
+    }).collect();
+    s.saved_albums = s.store.saved_albums(60).unwrap_or_default().into_iter().filter(|c| c.kind == CardKind::Album).collect();
+    s.saved_playlists = s.store.saved_playlists(60).unwrap_or_default().into_iter().filter(|c| c.kind == CardKind::Playlist).collect();
+}
+
+fn rebuild_search(s: &mut State) {
+    let mut cards: Vec<Card> = Vec::new();
+    let tab = s.search_tab.as_str();
+    if tab == "all" || tab == "tracks" { cards.extend(s.search_tracks.clone()); }
+    if tab == "all" || tab == "videos" { cards.extend(s.search_videos.clone()); }
+    if tab == "all" || tab == "albums" { cards.extend(s.search_albums.clone()); }
+    if tab == "all" || tab == "artists" { cards.extend(s.search_artists.clone()); }
+    if tab == "all" || tab == "playlists" { cards.extend(s.search_playlists.clone()); }
+    s.search = cards;
 }
 
 fn spawn_home(ui: &MobileWindow, st: &Rc<RefCell<State>>) {
@@ -261,6 +293,8 @@ fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: 
         let cards: Vec<Card> = if list == "quick" { s.quick.clone() }
             else if let Some(rest) = list.strip_prefix("shelf:") { rest.parse::<usize>().ok().and_then(|i| s.shelves.get(i)).map(|sh| sh.cards.clone()).unwrap_or_default() }
             else if list == "search" { s.search.clone() } else if list == "liked" { s.liked.clone() }
+            else if list == "followed" { s.followed.clone() } else if list == "albums" { s.saved_albums.clone() }
+            else if list == "playlists" { s.saved_playlists.clone() }
             else if list == "recent" { s.recent.clone() } else if list == "detail" { s.detail.clone() }
             else if list == "queue" { s.queue_cards.clone() } else { Vec::new() };
         (cards.get(idx).cloned(), cards, list == "queue")
@@ -307,7 +341,10 @@ fn start_mobile() {
     let state = Rc::new(RefCell::new(State {
         store, catalog, runtime, client: Client::builder().build().expect("http"), tx: tx.clone(), settings,
         audio, images: Default::default(), requested: Default::default(), quick: Vec::new(), shelves: Vec::new(),
-        search: Vec::new(), liked: Vec::new(), recent: Vec::new(), detail: Vec::new(), detail_title: String::new(),
+        search: Vec::new(), search_tab: "all".into(), search_tracks: Vec::new(), search_videos: Vec::new(),
+        search_albums: Vec::new(), search_artists: Vec::new(), search_playlists: Vec::new(),
+        liked: Vec::new(), recent: Vec::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
+        detail: Vec::new(), detail_title: String::new(),
         detail_subtitle: String::new(), detail_loaded: false, return_page: "home".into(), page: "home".into(),
         queue_cards: Vec::new(), queue: Vec::new(), queue_index: None, current: None, playing: false, play_loading: false,
         shuffle: false, repeat: "off".into(), liked_current: false, position: 0.0, position_secs: 0.0,
@@ -367,8 +404,9 @@ fn start_mobile() {
                         ui.set_loading(false);
                         match res {
                             Ok(r) => {
-                                let mut cards = r.tracks; cards.extend(r.videos); cards.extend(r.albums); cards.extend(r.artists); cards.extend(r.playlists);
-                                s.search = cards; request_models(&mut s);
+                                s.search_tracks = r.tracks; s.search_videos = r.videos; s.search_albums = r.albums;
+                                s.search_artists = r.artists; s.search_playlists = r.playlists;
+                                rebuild_search(&mut s); request_models(&mut s);
                             }
                             Err(e) => { ui.set_status(e.into()); }
                         }
@@ -428,7 +466,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let mut s = st.borrow_mut();
         if tab == "library" { fetch_library(&mut s); }
         s.page = tab.clone(); s.detail_loaded = false;
-        if tab == "search" { s.search.clear(); ui.set_search_text("".into()); }
+        if tab == "search" { s.search.clear(); s.search_tracks.clear(); s.search_videos.clear(); s.search_albums.clear(); s.search_artists.clear(); s.search_playlists.clear(); ui.set_search_text("".into()); }
         request_models(&mut s);
         refresh_ui(&ui, &s);
     });
@@ -455,6 +493,34 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         ui.set_search_text(q.clone().into());
         { let mut s = st.borrow_mut(); s.page = "search".into(); s.search.clear(); ui.set_search_results(card_items(&s.search, &s)); }
         spawn_search(&ui, &st, q);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_search_tab_changed(move |tab| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.search_tab = tab.to_string();
+        rebuild_search(&mut s);
+        request_models(&mut s);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_chosen(move |id| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if let Some(input) = aira_core::theme::builtin_preset_input(&id) {
+            let a = &mut s.settings.appearance;
+            a.theme_mode = input.mode;
+            a.primary_color = input.primary;
+            a.background_color = input.background;
+            a.surface_color = input.surface;
+            a.text_color = input.text;
+            a.secondary_text_color = input.secondary_text;
+            a.theme_overrides.clear();
+            a.theme_active_preset = format!("builtin:{id}");
+            let _ = s.settings.save(&s.store);
+            apply_theme(&ui, &s.settings);
+            refresh_ui(&ui, &s);
+        }
     });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_clear_history(move || {

@@ -72,8 +72,13 @@ export component MobileWindow inherits Window {
     in-out property <[MobileCard]> search-results;
     in-out property <[string]> recent-searches;
     in-out property <string> search-text: "";
+    in-out property <string> search-tab: "all";
     in-out property <[MobileCard]> liked;
     in-out property <[MobileCard]> recent;
+    in-out property <[MobileCard]> followed-artists;
+    in-out property <[MobileCard]> saved-albums;
+    in-out property <[MobileCard]> saved-playlists;
+    in-out property <string> active-theme: "builtin:graphite";
     in-out property <bool> has-track: false;
     in-out property <string> now-title: "";
     in-out property <string> now-artist: "";
@@ -106,6 +111,8 @@ export component MobileWindow inherits Window {
     callback open-now();
     callback refresh-home();
     callback queue-remove(int);
+    callback search-tab-changed(string);
+    callback theme-chosen(string);
 
     property <length> art-size: min(root.width - 64px, 320px);
     property <length> safe-bottom: root.safe-area-insets.bottom;
@@ -119,6 +126,8 @@ export component MobileWindow inherits Window {
     property <length> queue-start-x: 0px;
     property <bool> queue-gesture-active: false;
     property <bool> show-nav: root.page == "home" || root.page == "search" || root.page == "library";
+    property <[string]> search-tab-ids: ["all", "tracks", "videos", "albums", "artists", "playlists"];
+    property <[string]> search-tab-labels: [@tr("All"), @tr("Songs"), @tr("Videos"), @tr("Albums"), @tr("Artists"), @tr("Playlists")];
     property <length> nav-h: root.show-nav ? (68px + root.safe-bottom) : 0px;
     property <length> bottom-inset: root.nav-h + ((root.has-track && root.page != "now" && root.page != "detail") ? 68px : 0px);
     property <int> spin: 0;
@@ -133,6 +142,7 @@ export component MobileWindow inherits Window {
     if root.page == "home" : Rectangle {
         width: 100%; height: parent.height - root.bottom-inset;
         Text { x: 20px; y: 18px; text: "Aira"; color: Theme.on-background; font-size: 28px; font-weight: 700; }
+        RoundButton { x: parent.width - 104px; y: 14px; glyph: "settings"; clicked => { root.nav("settings"); } }
         RoundButton { x: parent.width - 58px; y: 14px; glyph: "refresh"; clicked => { root.refresh-home(); } }
         ScrollView {
             y: 68px; width: 100%; height: parent.height - 68px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
@@ -194,6 +204,20 @@ export component MobileWindow inherits Window {
             }
             if root.search-text != "" : RoundButton { x: parent.width - 42px; y: 7px; size: 34px; glyph: "close"; glyph-size: 16px; fill: Theme.surface-container-highest; clicked => { root.search-text = ""; root.search-edited(""); } }
         }
+        if root.search-text != "" : ScrollView {
+            x: 0; y: 118px; width: 100%; height: 44px;
+            horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+            content-width: self.width; content-height: 44px;
+            HorizontalLayout {
+                x: 12px; spacing: 6px; cross-axis-alignment: center;
+                for tab-id[i] in root.search-tab-ids : Rectangle {
+                    width: tab-label.preferred-width + 30px; height: 34px; border-radius: 17px;
+                    background: root.search-tab == tab-id ? Theme.primary : Theme.surface-container-high;
+                    tab-label := Text { text: root.search-tab-labels[i]; color: root.search-tab == tab-id ? Theme.on-primary : Theme.on-surface-variant; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.search-tab-changed(tab-id); } }
+                }
+            }
+        }
         if root.search-text == "" : ScrollView {
             y: 124px; width: 100%; height: parent.height - 124px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
             content-width: self.width; content-height: recent-col.preferred-height;
@@ -232,18 +256,18 @@ export component MobileWindow inherits Window {
                 }
             }
         }
-        if root.search-text != "" && root.loading : VerticalLayout { y: 140px; width: 100%; alignment: center; spacing: 10px;
+        if root.search-text != "" && root.loading : VerticalLayout { y: 180px; width: 100%; alignment: center; spacing: 10px;
             Rectangle { width: 44px; height: 44px; border-radius: 22px; background: Theme.surface-container-high;
                 Rectangle { x: 10px; y: 10px; width: 24px; height: 24px; transform-rotation: root.spin * 1deg; Icon { name: "spinner"; icon-size: 24px; tint: Theme.primary; } }
             }
             Text { text: @tr("Searching…"); color: Theme.on-surface-variant; font-size: 13px; }
         }
-        if root.search-text != "" && !root.loading && root.search-results.length == 0 : VerticalLayout { y: 150px; width: 100%; alignment: center; spacing: 8px;
+        if root.search-text != "" && !root.loading && root.search-results.length == 0 : VerticalLayout { y: 190px; width: 100%; alignment: center; spacing: 8px;
             Icon { name: "search"; icon-size: 34px; tint: Theme.on-surface-variant; }
             Text { text: @tr("No results found"); color: Theme.on-background; font-size: 18px; font-weight: 700; }
         }
         if root.search-text != "" && root.search-results.length > 0 : ScrollView {
-            y: 124px; width: 100%; height: parent.height - 124px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+            y: 166px; width: 100%; height: parent.height - 166px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
             content-width: self.width; content-height: result-col.preferred-height;
             result-col := VerticalLayout { width: 100%; padding: 12px; spacing: 2px;
                 for card[i] in root.search-results : RowCard { item: card; activated => { root.card-activated("search", i); } }
@@ -266,6 +290,64 @@ export component MobileWindow inherits Window {
                 Heading { x: 8px; width: parent.width - 16px; text: @tr("Recently played"); }
                 if root.recent.length == 0 : Text { x: 8px; text: @tr("Your listening history will appear here"); color: Theme.on-surface-variant; font-size: 13px; }
                 for card[i] in root.recent : RowCard { item: card; activated => { root.card-activated("recent", i); } }
+                if root.followed-artists.length > 0 : VerticalLayout {
+                    width: 100%; spacing: 8px; Heading { x: 8px; width: parent.width - 16px; text: @tr("Artists you follow"); }
+                    ScrollView { width: 100%; height: 196px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+                        content-width: max(self.width, root.followed-artists.length * 150px + 16px); content-height: 196px;
+                        HorizontalLayout { x: 8px; spacing: 8px; for card[i] in root.followed-artists : CoverCard { item: card; activated => { root.card-activated("followed", i); } } }
+                    }
+                }
+                if root.saved-albums.length > 0 : VerticalLayout {
+                    width: 100%; spacing: 8px; Heading { x: 8px; width: parent.width - 16px; text: @tr("Saved albums"); }
+                    ScrollView { width: 100%; height: 196px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+                        content-width: max(self.width, root.saved-albums.length * 150px + 16px); content-height: 196px;
+                        HorizontalLayout { x: 8px; spacing: 8px; for card[i] in root.saved-albums : CoverCard { item: card; activated => { root.card-activated("albums", i); } } }
+                    }
+                }
+                if root.saved-playlists.length > 0 : VerticalLayout {
+                    width: 100%; spacing: 8px; Heading { x: 8px; width: parent.width - 16px; text: @tr("Saved playlists"); }
+                    ScrollView { width: 100%; height: 196px; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+                        content-width: max(self.width, root.saved-playlists.length * 150px + 16px); content-height: 196px;
+                        HorizontalLayout { x: 8px; spacing: 8px; for card[i] in root.saved-playlists : CoverCard { item: card; activated => { root.card-activated("playlists", i); } } }
+                    }
+                }
+            }
+        }
+    }
+
+    // SETTINGS / APPEARANCE
+    if root.page == "settings" : Rectangle {
+        width: 100%; height: 100%; background: Theme.background;
+        RoundButton { x: 16px; y: 18px; glyph: "arrow-back"; clicked => { root.nav("home"); } }
+        Text { x: 68px; y: 18px; width: parent.width - 84px; height: 42px; text: @tr("Settings"); color: Theme.on-background; font-size: 24px; font-weight: 700; vertical-alignment: center; }
+        ScrollView {
+            y: 78px; width: 100%; height: parent.height - root.safe-bottom - 78px;
+            horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+            content-width: self.width; content-height: settings-col.preferred-height;
+            settings-col := VerticalLayout {
+                width: 100%; padding: 16px; spacing: 12px;
+                Heading { text: @tr("Theme"); width: 100%; }
+                Text { text: @tr("Pick a theme — accents, cards and player colors update instantly."); color: Theme.on-surface-variant; font-size: 12px; wrap: word-wrap; }
+                for preset in [{ id: "builtin:graphite", name: "Graphite", hint: @tr("Dark rose accent"), bg: #0F0E27, accent: #FDC5E2 }, { id: "builtin:midnight", name: "Midnight", hint: @tr("Deep blue night"), bg: #0A1024, accent: #8AB4F8 }, { id: "builtin:nord", name: "Nord", hint: @tr("Arctic blue-gray"), bg: #2E3440, accent: #88C0D0 }, { id: "builtin:sepia", name: "Sepia", hint: @tr("Warm cream and amber"), bg: #F4ECD8, accent: #B5651D }, { id: "builtin:paper", name: "Paper", hint: @tr("Clean light minimal"), bg: #FAFAFA, accent: #6750A4 }] : Rectangle {
+                    width: 100%; height: 68px; border-radius: 16px;
+                    background: root.active-theme == preset.id ? Theme.surface-container-high : Theme.surface-container-low;
+                    border-width: root.active-theme == preset.id ? 2px : 1px;
+                    border-color: root.active-theme == preset.id ? Theme.primary : Theme.outline-variant;
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 14px; spacing: 12px; cross-axis-alignment: center;
+                        Rectangle { width: 42px; height: 42px; border-radius: 12px; background: preset.bg; border-width: 1px; border-color: Theme.outline-variant;
+                            Rectangle { x: 18px; y: 18px; width: 16px; height: 16px; border-radius: 8px; background: preset.accent; }
+                        }
+                        VerticalLayout { horizontal-stretch: 1; spacing: 1px; alignment: center;
+                            Text { text: preset.name; color: Theme.on-background; font-size: 15px; font-weight: 700; }
+                            Text { text: preset.hint; color: Theme.on-surface-variant; font-size: 11px; }
+                        }
+                        if root.active-theme == preset.id : Icon { name: "check"; icon-size: 20px; tint: Theme.primary; }
+                    }
+                    TouchArea { clicked => { root.theme-chosen(preset.id); } }
+                }
+                Rectangle { height: 8px; }
+                Text { text: "Aira 2.0.0 · Rust + Slint"; color: Theme.on-surface-variant; font-size: 11px; horizontal-alignment: center; }
             }
         }
     }
