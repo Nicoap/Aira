@@ -24,6 +24,7 @@ slint-build.workspace = true
 
 [package.metadata.android]
 package = "com.nicoap.aira"
+resources = "res"
 build_targets = ["aarch64-linux-android"]
 
 [package.metadata.android.sdk]
@@ -32,6 +33,7 @@ target_sdk_version = 34
 
 [package.metadata.android.application]
 label = "Aira"
+icon = "@mipmap/ic_launcher"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"

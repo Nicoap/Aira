@@ -271,14 +271,17 @@ fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: 
 
 fn start_mobile() {
     let dir = platform::data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let store = Store::open(&dir.join("music.db")).expect("open mobile store");
+    platform::log(&format!("start_mobile: dir={}", dir.display()));
+    if let Err(e) = std::fs::create_dir_all(&dir) { platform::log(&format!("create_dir_all failed: {e}")); return; }
+    let store = match Store::open(&dir.join("music.db")) { Ok(s) => s, Err(e) => { platform::log(&format!("Store::open failed: {e:#}")); return; } };
+    platform::log("store opened");
     let settings = AppSettings::load(&store);
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() { Ok(r) => r, Err(e) => { platform::log(&format!("runtime failed: {e}")); return; } };
     let catalog = {
         let _guard = runtime.enter();
-        Arc::new(Catalog::new(&dir).expect("catalog"))
+        match Catalog::new(&dir) { Ok(c) => Arc::new(c), Err(e) => { platform::log(&format!("Catalog::new failed: {e:#}")); return; } }
     };
+    platform::log("catalog created");
     catalog.set_direct_stream(true);
     let (tx, rx) = mpsc::channel::<Event>();
     let audio = audio::Audio::new(platform::vm_ptr());
@@ -292,7 +295,9 @@ fn start_mobile() {
         duration_secs: 0.0, track_started: None, play_seq: 0,
     }));
 
-    let ui = MobileWindow::new().expect("create mobile window");
+    platform::log("creating mobile window");
+    let ui = match MobileWindow::new() { Ok(u) => u, Err(e) => { platform::log(&format!("MobileWindow::new failed: {e:?}")); return; } };
+    platform::log("mobile window created");
     apply_theme(&ui, &state.borrow().settings);
     {
         let mut s = state.borrow_mut();
@@ -392,7 +397,8 @@ fn start_mobile() {
             }
         });
     }
-    ui.run().expect("run mobile UI");
+    platform::log("entering ui.run()");
+    if let Err(e) = ui.run() { platform::log(&format!("ui.run failed: {e:?}")); }
 }
 
 fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
