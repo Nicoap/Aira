@@ -13,6 +13,7 @@ use reqwest::Client;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 mod audio;
+mod ejs_bridge;
 mod platform;
 
 // Skia's static C++ archive references libc++'s std::__ndk1::__hash_memory, which is not
@@ -68,6 +69,7 @@ struct State {
     detail_title: String,
     detail_subtitle: String,
     detail_loaded: bool,
+    home_ready: bool,
     return_page: String,
     page: String,
     queue_cards: Vec<Card>,
@@ -131,6 +133,7 @@ fn card_items(cards: &[Card], state: &State) -> ModelRc<MobileCard> {
 
 fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_page(s.page.clone().into());
+    ui.set_home_ready(s.home_ready);
     ui.set_loading(false);
     ui.set_quick(card_items(&s.quick, s));
     let shelves: Vec<MobileShelf> = s.shelves.iter().filter(|sh| !sh.cards.is_empty()).map(|sh| MobileShelf {
@@ -323,6 +326,8 @@ fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: 
 }
 
 fn start_mobile() {
+    #[cfg(target_os = "android")]
+    aira_core::yt_tv::register_platform_solver(|html| crate::ejs_bridge::solve(html));
     let dir = platform::data_dir();
     platform::log(&format!("start_mobile: dir={}", dir.display()));
     if let Err(e) = std::fs::create_dir_all(&dir) { platform::log(&format!("create_dir_all failed: {e}")); return; }
@@ -336,6 +341,7 @@ fn start_mobile() {
     };
     platform::log("catalog created");
     catalog.set_direct_stream(true);
+    catalog.set_force_direct_stream(true);
     let (tx, rx) = mpsc::channel::<Event>();
     let audio = audio::Audio::new(platform::vm_ptr());
     let state = Rc::new(RefCell::new(State {
@@ -345,7 +351,7 @@ fn start_mobile() {
         search_albums: Vec::new(), search_artists: Vec::new(), search_playlists: Vec::new(),
         liked: Vec::new(), recent: Vec::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
         detail: Vec::new(), detail_title: String::new(),
-        detail_subtitle: String::new(), detail_loaded: false, return_page: "home".into(), page: "home".into(),
+        detail_subtitle: String::new(), detail_loaded: false, home_ready: false, return_page: "home".into(), page: "home".into(),
         queue_cards: Vec::new(), queue: Vec::new(), queue_index: None, current: None, playing: false, play_loading: false,
         shuffle: false, repeat: "off".into(), liked_current: false, position: 0.0, position_secs: 0.0,
         duration_secs: 0.0, track_started: None, play_seq: 0,
@@ -380,6 +386,8 @@ fn start_mobile() {
                 changed = true;
                 match event {
                     Event::Home(res) => {
+                        s.home_ready = true;
+                        ui.set_home_ready(true);
                         ui.set_loading(false);
                         match res {
                             Ok(feed) => {

@@ -11,13 +11,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 const EJS_LIB: &str = include_str!("ejs/solver.lib.min.js");
 const EJS_CORE: &str = include_str!("ejs/solver.core.min.js");
+/// Player/EJS scripts are untrusted and some versions recurse without end.
+/// Bound QuickJS so a pathological solver fails instead of freezing the UI.
+const EJS_SOLVER_TIME_LIMIT: Duration = Duration::from_secs(2);
+const EJS_SOLVER_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const EJS_SOLVER_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 const TV_CLIENT_VERSION: &str = "7.20260707.07.00";
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -27,6 +32,15 @@ const YOUTUBEI_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?pr
 
 static INPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static NODE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// Optional host-provided JS runner used on Android (system WebView/V8).
+/// Receives a self-contained HTML solver page and returns the EJS result JSON.
+static PLATFORM_SOLVER: OnceLock<fn(&str) -> Result<String>> = OnceLock::new();
+
+/// Register the platform HTML/JS runner for EJS challenge solving.
+pub fn register_platform_solver(solver: fn(&str) -> Result<String>) {
+    let _ = PLATFORM_SOLVER.set(solver);
+}
+
 
 #[derive(Clone)]
 pub struct TvPlayerJs {
@@ -515,13 +529,20 @@ process.stdout.write(JSON.stringify(jsc.default(data)));\n"
             return parse_ejs_responses(parsed);
         }
         Err(err) => {
+            let hit_limit = is_solver_limit_error(&err);
             #[cfg(target_os = "android")]
             {
                 let _ = std::fs::remove_file(&input_path);
                 return Err(err);
             }
             #[cfg(not(target_os = "android"))]
-            eprintln!("[ejs] embedded solver failed, falling back to Node.js: {err:#}");
+            {
+                if hit_limit {
+                    let _ = std::fs::remove_file(&input_path);
+                    return Err(err);
+                }
+                eprintln!("[ejs] embedded solver failed, falling back to Node.js: {err:#}");
+            }
         }
     }
 
@@ -574,6 +595,28 @@ fn alog(msg: &str) {
 fn solve_challenges_embedded(input_json: &str) -> Result<Value> {
     let started = std::time::Instant::now();
     alog(&format!("embedded start input={}b", input_json.len()));
+    #[cfg(target_os = "android")]
+    if let Some(solver) = PLATFORM_SOLVER.get() {
+        let safe_input = input_json.replace("</", "<\\/");
+        let html = format!(
+            r#"<!doctype html><html><head><meta charset="utf-8"></head><body><script>
+window.onerror=function(m,s,l,c,e){{try{{airaBridge.fail(String(m)+" @ "+s+":"+l);}}catch(_){{}} return true;}};
+try {{
+{EJS_LIB}
+function require(name){{const result=(lib?.lib ?? lib)[name];if(!result){{throw new Error(`Missing library: ${{name}}`);}}return result;}}
+if(typeof structuredClone !== 'function'){{globalThis.structuredClone=function(x){{return JSON.parse(JSON.stringify(x));}};}}
+{EJS_CORE}
+var __airaInput = {safe_input};
+var __airaOut = JSON.stringify(jsc.default(__airaInput));
+airaBridge.done(__airaOut);
+}} catch (e) {{ try {{ airaBridge.fail(String(e && e.stack || e)); }} catch (_) {{}} }}
+</script></body></html>"#
+        );
+        alog("calling platform WebView solver");
+        let output = solver(&html)?;
+        alog(&format!("platform solver done {}ms output={}b", started.elapsed().as_millis(), output.len()));
+        return serde_json::from_str(&output).context("invalid JSON from platform EJS solver");
+    }
     let script = format!(
         "{EJS_LIB}\n\
 function require(name){{const result=(lib?.lib ?? lib)[name];if(!result){{throw new Error(`Missing library: ${{name}}`);}}return result;}}\n\
@@ -582,6 +625,7 @@ if(typeof structuredClone !== 'function'){{globalThis.structuredClone=function(x
 globalThis.__airaSolve=function(input){{return JSON.stringify(jsc.default(JSON.parse(input)));}};"
     );
     let rt = rquickjs::Runtime::new().map_err(|e| anyhow!("QuickJS runtime: {e}"))?;
+    let deadline = configure_solver_limits(&rt);
     let ctx = rquickjs::Context::full(&rt).map_err(|e| anyhow!("QuickJS context: {e}"))?;
     alog(&format!("runtime ready {}ms", started.elapsed().as_millis()));
     use rquickjs::CatchResultExt;
@@ -594,9 +638,37 @@ globalThis.__airaSolve=function(input){{return JSON.stringify(jsc.default(JSON.p
             alog("solver call returned");
             result
         })
-        .map_err(|e| anyhow!("embedded EJS solver failed: {e}"))?;
+        .map_err(|e| {
+            if Instant::now() >= deadline || e.to_ascii_lowercase().contains("interrupt") {
+                anyhow!("embedded EJS solver stopped by safety limit: {e}")
+            } else if e.to_ascii_lowercase().contains("memory") || e.to_ascii_lowercase().contains("stack") {
+                anyhow!("embedded EJS solver exceeded memory/stack limit: {e}")
+            } else {
+                anyhow!("embedded EJS solver failed: {e}")
+            }
+        })?;
     alog(&format!("embedded done {}ms output={}b", started.elapsed().as_millis(), output.len()));
     serde_json::from_str(&output).context("invalid JSON from embedded EJS solver")
+}
+
+/// Installs hard resource bounds before any player script runs. The interrupt callback is
+/// polled by QuickJS while executing bytecode, so tight loops and deep recursion terminate.
+fn configure_solver_limits(rt: &rquickjs::Runtime) -> Instant {
+    rt.set_memory_limit(EJS_SOLVER_MEMORY_LIMIT_BYTES);
+    rt.set_max_stack_size(EJS_SOLVER_STACK_LIMIT_BYTES);
+    let deadline = Instant::now() + EJS_SOLVER_TIME_LIMIT;
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    deadline
+}
+
+/// Budget failures must not fall back to an unbounded external Node.js process.
+fn is_solver_limit_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    text.contains("safety limit")
+        || text.contains("memory/stack limit")
+        || text.contains("interrupted")
+        || text.contains("out of memory")
+        || text.contains("stack overflow")
 }
 
 fn parse_ejs_responses(parsed: Value) -> Result<HashMap<String, String>> {
@@ -706,4 +778,50 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod solver_limit_tests {
+    use super::*;
+    use rquickjs::CatchResultExt;
+
+    #[test]
+    fn solver_limits_interrupt_runaway_javascript_and_allow_normal_code() {
+        let rt = rquickjs::Runtime::new().expect("runtime");
+        let deadline = configure_solver_limits(&rt);
+        let ctx = rquickjs::Context::full(&rt).expect("context");
+        let value: i32 = ctx
+            .with(|ctx| ctx.eval("1 + 2"))
+            .expect("normal script should evaluate");
+        assert_eq!(value, 3);
+
+        let started = Instant::now();
+        let result: std::result::Result<(), String> = ctx.with(|ctx| {
+            ctx.eval::<(), _>("while (true) {}".as_bytes())
+                .catch(&ctx)
+                .map_err(|e| e.to_string())
+        });
+        assert!(result.is_err(), "unbounded script must be interrupted");
+        assert!(Instant::now() >= deadline);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "interrupt must take effect near the two-second budget, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn solver_limits_reject_unbounded_heap_allocation() {
+        let rt = rquickjs::Runtime::new().expect("runtime");
+        configure_solver_limits(&rt);
+        let ctx = rquickjs::Context::full(&rt).expect("context");
+        let started = Instant::now();
+        let result: std::result::Result<(), String> = ctx.with(|ctx| {
+            ctx.eval::<(), _>(b"let a=[]; while(true){a.push('x'.repeat(65536));}")
+                .catch(&ctx)
+                .map_err(|e| e.to_string())
+        });
+        assert!(result.is_err(), "allocation beyond memory limit must fail");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

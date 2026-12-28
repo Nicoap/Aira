@@ -35,6 +35,7 @@ target_sdk_version = 34
 [package.metadata.android.application]
 label = "Aira"
 icon = "@mipmap/ic_launcher"
+uses_cleartext_traffic = true
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"

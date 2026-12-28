@@ -24,9 +24,12 @@ mod android {
         log("android_main: entered");
         if let Some(path) = app.internal_data_path() { log(&format!("data_dir={}", path.display())); let _ = DATA_DIR.set(path); }
         else { log("internal_data_path is None"); }
-        let _ = VM.set(app.vm_as_ptr() as usize);
+        let vm_ptr = app.vm_as_ptr() as usize;
+        let activity_ptr = app.activity_as_ptr() as usize;
+        let _ = VM.set(vm_ptr);
         if let Err(e) = slint::android::init(app) { log(&format!("slint init failed: {e:?}")); return; }
         log("slint android backend initialized");
+        crate::ejs_bridge::init(vm_ptr, activity_ptr);
         crate::start_mobile();
         log("android_main: finished");
     }

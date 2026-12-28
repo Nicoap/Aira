@@ -143,6 +143,7 @@ pub struct Catalog {
     /// `network.direct_stream_enabled`: when true, resolved googlevideo URLs are handed to the
     /// player directly instead of being rewritten through the local chunk/range proxy.
     direct_stream: AtomicBool,
+    force_direct_stream: AtomicBool,
     home_cache: Mutex<Option<CachedHome>>,
     search_cache: Mutex<Vec<CachedSearch>>,
     genres_cache: Mutex<Option<CachedGenres>>,
@@ -221,6 +222,7 @@ impl Catalog {
             page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
             direct_stream: AtomicBool::new(false),
+            force_direct_stream: AtomicBool::new(false),
             home_cache: Mutex::new(None),
             search_cache: Mutex::new(Vec::new()),
             genres_cache: Mutex::new(None),
@@ -267,6 +269,7 @@ impl Catalog {
             page_id_override: Mutex::new(None),
             stream_proxy: tokio::sync::Mutex::new(None),
             direct_stream: AtomicBool::new(false),
+            force_direct_stream: AtomicBool::new(false),
             home_cache: Mutex::new(None),
             search_cache: Mutex::new(Vec::new()),
             genres_cache: Mutex::new(None),
@@ -405,6 +408,12 @@ impl Catalog {
         self.direct_stream.load(Ordering::Relaxed)
     }
 
+    /// Android MediaPlayer cannot use the local range proxy reliably; bypass it for all
+    /// containers when the mobile host resolves a stream for direct playback.
+    pub fn set_force_direct_stream(&self, enabled: bool) {
+        self.force_direct_stream.store(enabled, Ordering::Relaxed);
+    }
+
     /// Override the delegated Google account page id sent with cookie-authenticated requests.
     /// Pass an empty string to clear it (logout/guest).
     pub fn set_page_id_override(&self, page_id: &str) {
@@ -429,7 +438,7 @@ impl Catalog {
 
     /// Route a resolved stream URL through the local proxy unless direct streaming is enabled.
     async fn route_stream_url(&self, url: &str, content_length: Option<u64>, mime: &str) -> Result<String> {
-        if self.direct_stream_enabled() {
+        if self.force_direct_stream.load(Ordering::Relaxed) || self.direct_stream_enabled() {
             return Ok(url.to_string());
         }
         Ok(self.stream_proxy().await?.register(url, content_length, mime))
