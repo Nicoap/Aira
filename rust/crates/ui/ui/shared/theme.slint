@@ -1,0 +1,78 @@
+export global Theme {
+    in-out property <color> background: #0F0E27;
+    in-out property <color> surface: #06050F;
+    in-out property <color> player-panel: Theme.surface;
+    in-out property <color> surface-variant: #2C2B33;
+    in-out property <color> surface-bright: #1E1D26;
+    in-out property <color> surface-dim: #0F0E27;
+    in-out property <color> surface-container-lowest: #0F0E27;
+    in-out property <color> surface-container-low: #0D0C16;
+    in-out property <color> surface-container: #14131D;
+    in-out property <color> surface-container-high: #1B1A23;
+    in-out property <color> surface-container-highest: #25242D;
+    // Home loading shimmer (old Kotlin Color.kt shimmerBackground / shimmerLine).
+    // Defaults are the original constants; the desktop host retints them per theme.
+    in-out property <color> shimmer-base: #3837377E;
+    in-out property <color> shimmer-highlight: #4D4848;
+    in-out property <color> surface-tint: #FDC5E2;
+    in-out property <color> primary: #FDC5E2;
+    in-out property <color> on-primary: #1B1B1F;
+    in-out property <color> primary-container: #483A54;
+    in-out property <color> on-primary-container: #FFFFFF;
+    in-out property <color> secondary: #FDC5E2;
+    in-out property <color> on-secondary: #1B1B1F;
+    in-out property <color> secondary-container: #3A2F49;
+    in-out property <color> on-secondary-container: #FFFFFF;
+    in-out property <color> tertiary: #FDC5E2;
+    in-out property <color> on-tertiary: #1B1B1F;
+    in-out property <color> tertiary-container: #3A2F49;
+    in-out property <color> on-tertiary-container: #FFFFFF;
+    in-out property <color> text: #F2F2F2;
+    in-out property <color> on-background: #F2F2F2;
+    in-out property <color> on-surface: #F2F2F2;
+    in-out property <color> on-surface-variant: #F2F2F2B8;
+    in-out property <color> outline: #FFFFFF8C;
+    in-out property <color> outline-variant: #FFFFFF4D;
+    in-out property <color> error: #FFB4AB;
+    in-out property <color> on-error: #690005;
+    in-out property <color> error-container: #93000A;
+    in-out property <color> on-error-container: #FFDAD6;
+    in-out property <color> inverse-surface: #27262F;
+    in-out property <color> inverse-on-surface: #F2F2F2;
+    in-out property <color> inverse-primary: #FDC5E2;
+    in-out property <color> palette-ground: #0F0E27;
+    in-out property <color> palette-surface1: #06050F;
+    in-out property <color> palette-surface2: #1E1D26;
+    in-out property <color> palette-hairline: #333247;
+    in-out property <color> palette-ink: #F2F2F2;
+    in-out property <color> palette-muted: #B2B2B9;
+    in-out property <color> accent-gradient-start: #FDC5E2;
+    in-out property <color> accent-gradient-end: #FBCCE5;
+    // Element background opacities (0.30..=1.0) mirrored from AppWindow for components that
+    // cannot reach the root directly (chips, cards, dialogs, panels). Applied only to
+    // background colour alpha so text/icons stay opaque.
+    in-out property <float> chips-opacity: 1.0;
+    in-out property <float> cards-opacity: 1.0;
+    in-out property <float> dialogs-opacity: 1.0;
+    in-out property <float> panels-opacity: 1.0;
+    // Liquid volume vessel semantic tokens. Host-derived from the active theme palette
+    // (aira_core::theme::liquid_control_tokens) on every preset/custom colour change; defaults
+    // match Graphite so headless component runs render coherently before the host attaches.
+    in-out property <color> volume-card: #1B1A23;
+    in-out property <color> volume-vessel: #33313A;
+    in-out property <color> volume-liquid-top: #FDC5E2;
+    in-out property <color> volume-liquid-bottom: #CA9EBA;
+    in-out property <color> volume-meniscus: #1B1B1FE6;
+    in-out property <color> volume-icon-accent: #FDC5E2;
+    in-out property <color> volume-icon-on-open: #FDC5E2;
+    in-out property <color> volume-shadow: #00000059;
+    in-out property <bool> dark: true;
+    // True while a custom photo/GIF background is active behind the UI. Pages use the translucent
+    // background variant so the image shows through without hurting text contrast.
+    in-out property <bool> bg-active: false;
+    // Empty-cover/track artwork glyph tint. Dark themes keep the subtle watermark;
+    // light themes need a stronger tint so track icons stay visible after a theme switch.
+    out property <color> media-placeholder: Theme.dark
+        ? Theme.primary.with-alpha(0.35)
+        : Theme.primary.with-alpha(0.88);
+}

@@ -5,6 +5,7 @@ members = [
     "crates/player",
     "crates/ui",
     "apps/desktop",
+    "apps/mobile",
 ]
 
 [workspace.package]
@@ -17,7 +18,7 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "renderer-skia-opengl", "compat-1-2", "accessibility", "raw-window-handle-06"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "renderer-skia-opengl", "compat-1-2", "accessibility", "raw-window-handle-06", "backend-android-activity-06"] }
 slint-build = "1.19.1"
 
 [profile.release]
@@ -29,3 +30,4 @@ strip = true
 [patch.crates-io]
 # Local rustypipe patch: do not unwrap network errors while refreshing visitor data.
 rustypipe = { path = "vendor/rustypipe" }
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

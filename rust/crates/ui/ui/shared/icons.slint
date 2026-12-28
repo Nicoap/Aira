@@ -1,0 +1,510 @@
+import { Theme } from "theme.slint";
+
+export component Icon inherits Rectangle {
+    in property <string> name: "note";
+    in property <length> icon-size: 20px;
+    in property <color> tint: Theme.on-surface;
+    in property <bool> gradient: false;
+    width: root.icon-size;
+    height: root.icon-size;
+    background: transparent;
+
+    if root.name == "play" && !root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 8 5 L 20 12 L 8 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "play" && root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 8 5 L 20 12 L 8 19 Z";
+        fill: @linear-gradient(90deg, Theme.accent-gradient-start 0%, Theme.accent-gradient-end 100%);
+    }
+    if root.name == "pause" && !root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 5 L 10 5 L 10 19 L 6 19 Z M 14 5 L 18 5 L 18 19 L 14 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "pause" && root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 5 L 10 5 L 10 19 L 6 19 Z M 14 5 L 18 5 L 18 19 L 14 19 Z";
+        fill: @linear-gradient(90deg, Theme.accent-gradient-start 0%, Theme.accent-gradient-end 100%);
+    }
+    if root.name == "prev" && !root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 5 L 9 5 L 9 19 L 6 19 Z M 19 5 L 19 19 L 9 12 Z";
+        fill: root.tint;
+    }
+    if root.name == "prev" && root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 5 L 9 5 L 9 19 L 6 19 Z M 19 5 L 19 19 L 9 12 Z";
+        fill: @linear-gradient(90deg, Theme.accent-gradient-start 0%, Theme.accent-gradient-end 100%);
+    }
+    if root.name == "next" && !root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 5 L 18 5 L 18 19 L 15 19 Z M 5 5 L 15 12 L 5 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "next" && root.gradient : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 5 L 18 5 L 18 19 L 15 19 Z M 5 5 L 15 12 L 5 19 Z";
+        fill: @linear-gradient(90deg, Theme.accent-gradient-start 0%, Theme.accent-gradient-end 100%);
+    }
+    if root.name == "heart" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 20.5 C 10.5 19.3 4 14.6 4 9.1 C 4 6.3 6.2 4 9 4 C 10.4 4 11.5 4.6 12 5.6 C 12.5 4.6 13.6 4 15 4 C 17.8 4 20 6.3 20 9.1 C 20 14.6 13.5 19.3 12 20.5 Z";
+        fill: root.tint;
+    }
+    if root.name == "heart-o" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 20.5 C 10.5 19.3 4 14.6 4 9.1 C 4 6.3 6.2 4 9 4 C 10.4 4 11.5 4.6 12 5.6 C 12.5 4.6 13.6 4 15 4 C 17.8 4 20 6.3 20 9.1 C 20 14.6 13.5 19.3 12 20.5 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+    }
+    if root.name == "heart-dislike" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 20.5 C 10.5 19.3 4 14.6 4 9.1 C 4 6.3 6.2 4 9 4 C 10.4 4 11.5 4.6 12 5.6 C 12.5 4.6 13.6 4 15 4 C 17.8 4 20 6.3 20 9.1 C 20 14.6 13.5 19.3 12 20.5 Z M 4.5 4.5 L 19.5 19.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    // Filled broken heart = disliked/set state (same heart + slash silhouette as heart-dislike).
+    if root.name == "heart-dislike-fill" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 20.5 C 10.5 19.3 4 14.6 4 9.1 C 4 6.3 6.2 4 9 4 C 10.4 4 11.5 4.6 12 5.6 C 12.5 4.6 13.6 4 15 4 C 17.8 4 20 6.3 20 9.1 C 20 14.6 13.5 19.3 12 20.5 Z M 4.5 4.5 L 19.5 19.5";
+        fill: root.tint;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.name == "tune" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 7 L 20 7 M 4 12 L 20 12 M 4 17 L 20 17";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.7px;
+        stroke-line-cap: round;
+    }
+    if root.name == "tune" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 8 4 L 8 10 M 16 9 L 16 15 M 11 14 L 11 20";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+    }
+    if root.name == "search" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 10.5 4 C 6.9 4 4 6.9 4 10.5 C 4 14.1 6.9 17 10.5 17 C 14.1 17 17 14.1 17 10.5 C 17 6.9 14.1 4 10.5 4 Z M 15.2 15.2 L 21 21";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "home" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 L 2.5 11.2 L 5 11.2 L 5 21 L 10 21 L 10 15 L 14 15 L 14 21 L 19 21 L 19 11.2 L 21.5 11.2 Z";
+        fill: root.tint;
+    }
+    if root.name == "library" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 4 L 5.2 4 L 5.2 20 L 3 20 Z M 7.2 4 L 9.4 4 L 9.4 20 L 7.2 20 Z M 11.4 5.2 L 13.4 4.6 L 17.2 18.2 L 15.2 18.8 Z M 18.4 7 L 20.6 7 L 20.6 20 L 18.4 20 Z";
+        fill: root.tint;
+    }
+    if root.name == "note" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 L 12 13.55 A 4 4 0 1 0 14 17 L 14 7 L 18 7 L 18 3 Z";
+        fill: root.tint;
+    }
+    if root.name == "queue" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 6 L 20 6 L 20 8 L 4 8 Z M 4 11 L 20 11 L 20 13 L 4 13 Z M 4 16 L 13 16 L 13 18 L 4 18 Z M 17 15 L 21 18 L 17 21 Z";
+        fill: root.tint;
+    }
+    if root.name == "volume" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 9 L 7 9 L 12 4 L 12 20 L 7 15 L 3 15 Z";
+        fill: root.tint;
+    }
+    if root.name == "volume" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 8.5 C 16.7 10.2 16.7 13.8 15 15.5 M 17.8 6 C 21 9.3 21 14.7 17.8 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "volume-off" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 9 L 7 9 L 12 4 L 12 20 L 7 15 L 3 15 Z";
+        fill: root.tint;
+    }
+    if root.name == "volume-off" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 9 L 21 15 M 21 9 L 15 15";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+    }
+    if root.name == "volume-low" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 9 L 7 9 L 12 4 L 12 20 L 7 15 L 3 15 Z";
+        fill: root.tint;
+    }
+    if root.name == "volume-low" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 8.5 C 16.7 10.2 16.7 13.8 15 15.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "shuffle" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 10.59 9.17 L 5.41 4 L 4 5.41 L 9.17 10.59 Z M 14.5 4 L 16.54 6.04 L 4 18.59 L 5.41 20 L 17.96 7.46 L 20 9.5 L 20 4 Z M 14.83 13.41 L 13.41 14.83 L 16.54 17.96 L 14.5 20 L 20 20 L 20 14.5 L 17.96 16.54 Z";
+        fill: root.tint;
+    }
+    if root.name == "repeat" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 7 7 L 17 7 L 17 10 L 21 6 L 17 2 L 17 5 L 5 5 L 5 11 L 7 11 Z M 17 17 L 7 17 L 7 14 L 3 18 L 7 22 L 7 19 L 19 19 L 19 13 L 17 13 Z";
+        fill: root.tint;
+    }
+    if root.name == "repeat-one" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 7 7 L 17 7 L 17 10 L 21 6 L 17 2 L 17 5 L 5 5 L 5 11 L 7 11 Z M 17 17 L 7 17 L 7 14 L 3 18 L 7 22 L 7 19 L 19 19 L 19 13 L 17 13 Z";
+        fill: root.tint;
+    }
+    if root.name == "repeat-one" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 11.2 8.6 L 12.6 7.6 L 12.6 13.2 M 10.8 13.2 L 14.4 13.2";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "clock" || root.name == "history" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 C 7 3 3 7 3 12 C 3 17 7 21 12 21 C 17 21 21 17 21 12 C 21 7 17 3 12 3 Z M 12 7 L 12 12 L 16 14";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "refresh" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 20 12 A 8 8 0 1 1 17.66 6.34 M 20 4 L 20 9.5 L 14.5 9.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "unlink" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 10 7 L 13 4 C 17 0 24 7 20 11 L 17 14 M 14 17 L 11 20 C 7 24 0 17 4 13 L 7 10 M 3 3 L 21 21";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "close" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 6 L 18 18 M 18 6 L 6 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "chevron-down" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 9 L 12 15 L 18 9";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "chevron-right" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 6 L 15 12 L 9 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "chevron-left" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 6 L 9 12 L 15 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    // Double chevrons: collapse (toward right) / expand (toward left) a side panel.
+    if root.name == "chevrons-right" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 6 L 11 12 L 5 18 M 12 6 L 18 12 L 12 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "chevrons-left" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 19 6 L 13 12 L 19 18 M 12 6 L 6 12 L 12 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "check" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 12.5 L 9.5 17 L 19 7.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "plus" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 12 L 19 12 M 12 5 L 12 19";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "minus" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 12 L 19 12";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "settings" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 5.8 A 6.2 6.2 0 1 0 12 18.2 A 6.2 6.2 0 1 0 12 5.8 Z M 12 8.4 A 3.6 3.6 0 1 0 12 15.6 A 3.6 3.6 0 1 0 12 8.4 Z M 12 2.9 L 12 5.8 M 12 18.2 L 12 21.1 M 2.9 12 L 5.8 12 M 18.2 12 L 21.1 12 M 5.6 5.6 L 7.6 7.6 M 16.4 16.4 L 18.4 18.4 M 18.4 5.6 L 16.4 7.6 M 7.6 16.4 L 5.6 18.4";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "calendar" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 5 L 19 5 L 19 21 L 5 21 Z M 8 3 L 8 7 M 16 3 L 16 7 M 5 10 L 19 10 M 9 14 L 9 16 M 12 14 L 12 16 M 15 14 L 15 16 M 9 18 L 9 20 M 12 18 L 12 20";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+    }
+    if root.name == "insights" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 19 L 4 13 L 7 13 L 7 19 Z M 10.5 19 L 10.5 9 L 13.5 9 L 13.5 19 Z M 17 19 L 17 4 L 20 4 L 20 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "bell" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 C 8.7 3 6 5.7 6 9 L 6 14 L 4 17 L 4 18 L 20 18 L 20 17 L 18 14 L 18 9 C 18 5.7 15.3 3 12 3 Z M 9.5 19.5 C 10 21 11 21.7 12 21.7 C 13 21.7 14 21 14.5 19.5 Z";
+        fill: root.tint;
+    }
+    if root.name == "more-vert" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 4.2 A 1.8 1.8 0 1 0 12 7.8 A 1.8 1.8 0 1 0 12 4.2 Z M 12 10.2 A 1.8 1.8 0 1 0 12 13.8 A 1.8 1.8 0 1 0 12 10.2 Z M 12 16.2 A 1.8 1.8 0 0 0 12 19.8 A 1.8 1.8 0 1 0 12 16.2 Z";
+        fill: root.tint;
+    }
+    if root.name == "pin" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 3 L 15 3 L 15 5 L 14 5 L 14 10 L 17 13 L 17 15 L 13 15 L 13 21 L 11 21 L 11 15 L 7 15 L 7 13 L 10 10 L 10 5 L 9 5 Z";
+        fill: root.tint;
+    }
+    if root.name == "pin-o" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 3 L 15 3 L 15 5 L 14 5 L 14 10 L 17 13 L 17 15 L 13 15 L 13 21 L 11 21 L 11 15 L 7 15 L 7 13 L 10 10 L 10 5 L 9 5 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.6px;
+        stroke-line-join: round;
+    }
+    if root.name == "info" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 12 10.6 L 12 17";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+    }
+    if root.name == "info" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 6.2 A 1.3 1.3 0 1 0 12 8.8 A 1.3 1.3 0 1 0 12 6.2 Z";
+        fill: root.tint;
+    }
+    if root.name == "add-circle" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 12 8 L 12 16 M 8 12 L 16 12";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+    }
+    if root.name == "maximize" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 4 L 10 4 L 10 6 L 6 6 L 6 10 L 4 10 Z M 14 4 L 20 4 L 20 10 L 18 10 L 18 6 L 14 6 Z M 4 14 L 6 14 L 6 18 L 10 18 L 10 20 L 4 20 Z M 18 14 L 20 14 L 20 20 L 14 20 L 14 18 L 18 18 Z";
+        fill: root.tint;
+    }
+    if root.name == "fullscreen-exit" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 9 L 9 9 L 9 4 L 11 4 L 11 11 L 4 11 Z M 13 4 L 15 4 L 15 9 L 20 9 L 20 11 L 13 11 Z M 4 13 L 11 13 L 11 20 L 9 20 L 9 15 L 4 15 Z M 13 13 L 20 13 L 20 15 L 15 15 L 15 20 L 13 20 Z";
+        fill: root.tint;
+    }
+    if root.name == "open-in-new" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 14 4 L 20 4 L 20 10 L 18 10 L 18 7.4 L 11.7 13.7 L 10.3 12.3 L 16.6 6 L 14 6 Z M 5 5 L 12 5 L 12 7 L 7 7 L 7 17 L 17 17 L 17 12 L 19 12 L 19 19 L 5 19 Z";
+        fill: root.tint;
+    }
+    if root.name == "arrow-back" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 20 11 L 7.8 11 L 13.4 5.4 L 12 4 L 4 12 L 12 20 L 13.4 18.6 L 7.8 13 L 20 13 Z";
+        fill: root.tint;
+    }
+    if root.name == "download" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 11 4 L 13 4 L 13 13 L 16.5 9.5 L 18 11 L 12 17 L 6 11 L 7.5 9.5 L 11 13 Z M 5 19 L 19 19 L 19 21 L 5 21 Z";
+        fill: root.tint;
+    }
+    if root.name == "import" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 L 12 14 M 8 10 L 12 14 L 16 10 M 4 16 L 4 20 L 20 20 L 20 16";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.name == "export" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 14 L 12 3 M 8 7 L 12 3 L 16 7 M 4 16 L 4 20 L 20 20 L 20 16";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.name == "eye" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 12 C 5.5 7.5 8.5 5.5 12 5.5 C 15.5 5.5 18.5 7.5 21 12 C 18.5 16.5 15.5 18.5 12 18.5 C 8.5 18.5 5.5 16.5 3 12 Z M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        stroke-line-join: round;
+    }
+    if root.name == "save" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 4 L 16 4 L 20 8 L 20 20 L 5 20 Z M 8 4 L 8 9 L 15 9 L 15 4 M 8 14 L 16 14 L 16 20 L 8 20 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        stroke-line-join: round;
+    }
+    if root.name == "copy" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 9 9 L 20 9 L 20 20 L 9 20 Z M 5 16 L 4 16 L 4 4 L 16 4 L 16 5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        stroke-line-join: round;
+    }
+    if root.name == "playlist-add" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 6 L 16 6 L 16 8 L 4 8 Z M 4 11 L 16 11 L 16 13 L 4 13 Z M 4 16 L 12 16 L 12 18 L 4 18 Z M 17 12 L 19 12 L 19 15 L 22 15 L 22 17 L 19 17 L 19 20 L 17 20 L 17 17 L 14 17 L 14 15 L 17 15 Z";
+        fill: root.tint;
+    }
+    if root.name == "sensors" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 10 A 2 2 0 1 0 12 14 A 2 2 0 1 0 12 10 Z";
+        fill: root.tint;
+    }
+    if root.name == "sensors" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 8.2 7.8 A 6 6 0 0 0 8.2 16.2 M 15.8 7.8 A 6 6 0 0 1 15.8 16.2 M 5.4 5 A 10 10 0 0 0 5.4 19 M 18.6 5 A 10 10 0 0 1 18.6 19";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "edit" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 20 L 4 16 L 15.5 4.5 L 19.5 8.5 L 8 20 Z M 16.7 3.3 L 18.3 1.7 L 22.3 5.7 L 20.7 7.3 Z";
+        fill: root.tint;
+    }
+    if root.name == "sparkle" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 2 L 14 10 L 22 12 L 14 14 L 12 22 L 10 14 L 2 12 L 10 10 Z";
+        fill: root.tint;
+    }
+    if root.name == "person" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 4 A 4 4 0 1 0 12 12 A 4 4 0 1 0 12 4 Z M 4 20 C 4 16 7.6 14 12 14 C 16.4 14 20 16 20 20 Z";
+        fill: root.tint;
+    }
+    if root.name == "lock" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 8 11 L 8 8 A 4 4 0 0 1 16 8 L 16 11";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+    }
+    if root.name == "lock" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 11 L 19 11 L 19 21 L 5 21 Z";
+        fill: root.tint;
+    }
+    if root.name == "radio" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 10 A 2 2 0 1 0 12 14 A 2 2 0 1 0 12 10 Z M 7.8 7.8 A 6 6 0 0 0 7.8 16.2 M 16.2 7.8 A 6 6 0 0 1 16.2 16.2 M 5 5 A 10 10 0 0 0 5 19 M 19 5 A 10 10 0 0 1 19 19";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "spinner" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 A 9 9 0 1 1 3 12";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2.6px;
+    }
+    if root.name == "arrow-outward" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 7 17 L 17 7 M 9 7 L 17 7 L 17 15";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    // Old Kotlin NowPlayingBottomSheet Material action icons.
+    if root.name == "share" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 17 3 A 2.5 2.5 0 1 0 17 8 A 2.5 2.5 0 1 0 17 3 Z M 6 9.5 A 2.5 2.5 0 1 0 6 14.5 A 2.5 2.5 0 1 0 6 9.5 Z M 17 16 A 2.5 2.5 0 1 0 17 21 A 2.5 2.5 0 1 0 17 16 Z M 8.2 11 L 14.8 7.2 M 8.2 13 L 14.8 16.8";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "trash" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 7 L 19 7 M 9 7 L 9 4.5 L 15 4.5 L 15 7 M 7 7 L 8 20 L 16 20 L 17 7 M 10.5 10 L 10.5 17 M 13.5 10 L 13.5 17";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "album" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 12 8 A 4 4 0 1 0 12 16 A 4 4 0 1 0 12 8 Z M 11.2 12 A 0.8 0.8 0 1 0 12.8 12 A 0.8 0.8 0 1 0 11.2 12 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+    if root.name == "double-up" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 12 L 12 6 L 18 12 M 6 18 L 12 12 L 18 18";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    if root.name == "double-down" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 6 6 L 12 12 L 18 6 M 6 12 L 12 18 L 18 12";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2px;
+    }
+    // Material "sort" (three descending lines) for the local-playlist order control.
+    if root.name == "sort" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 18 L 9 18 L 9 16 L 3 16 Z M 3 6 L 3 8 L 21 8 L 21 6 Z M 3 13 L 15 13 L 15 11 L 3 11 Z";
+        fill: root.tint;
+    }
+    // Material "colorize" eyedropper for the theme colour picker.
+    if root.name == "eyedropper" : Path {
+        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 20.71 5.63 L 18.37 3.29 C 17.98 2.9 17.35 2.9 16.96 3.29 L 13.84 6.41 L 11.93 4.5 L 10.52 5.91 L 11.94 7.33 L 3 16.25 L 3 21 L 7.75 21 L 16.67 12.08 L 18.09 13.5 L 19.5 12.09 L 17.59 10.18 L 20.71 7.06 C 21.11 6.66 21.11 6.03 20.71 5.63 Z M 6.92 19 L 5 17.08 L 13.06 9.02 L 14.98 10.94 L 6.92 19 Z";
+        fill: root.tint;
+    }
+}
