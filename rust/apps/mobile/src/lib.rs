@@ -15,6 +15,21 @@ use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecM
 mod audio;
 mod platform;
 
+// Skia's static C++ archive references libc++'s std::__ndk1::__hash_memory, which is not
+// exported by the NDK r28 libc++_shared.so. Provide a stable FNV-1a implementation so the
+// shared object resolves at dlopen time on Android.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn _ZNSt6__ndk113__hash_memoryEPKvm(data: *const u8, len: usize) -> usize {
+    let bytes = if data.is_null() || len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len) } };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash as usize
+}
+
 slint::include_modules!();
 
 enum Event {
@@ -213,7 +228,8 @@ fn play_track_at(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Track], i
     let mut s = st.borrow_mut();
     let track = tracks[idx].clone();
     let thumbnail = track.thumbnail.clone();
-    s.queue_cards = queue_cards;
+    let _ = queue_cards;
+    s.queue_cards = tracks.iter().cloned().map(aira_core::catalog::card_from_track).collect();
     s.queue = tracks.to_vec();
     s.queue_index = Some(idx);
     s.current = Some(track.clone());
@@ -226,8 +242,11 @@ fn play_track_at(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Track], i
     if let Some(url) = thumbnail { spawn_cover(&mut s, &url); }
     let catalog = s.catalog.clone(); let tx = s.tx.clone(); let runtime = &s.runtime; let audio = s.audio.clone();
     runtime.spawn(async move {
-        let res = match catalog.resolve_media(&track.id, "high", "720p", false).await {
-            Ok(media) => audio.play(&media.audio_url).map_err(|e| format!("{e:#}")),
+        platform::log(&format!("resolve start {}", track.id));
+        let resolved = catalog.resolve_media(&track.id, "high", "720p", false).await;
+        platform::log(&format!("resolve done ok={}", resolved.is_ok()));
+        let res = match resolved {
+            Ok(media) => { platform::log("audio play start"); let r = audio.play(&media.audio_url).map_err(|e| format!("{e:#}")); platform::log(&format!("audio play done ok={}", r.is_ok())); r },
             Err(e) => Err(format!("{e:#}")),
         };
         let _ = tx.send(Event::Audio(seq, res));
@@ -380,7 +399,7 @@ fn start_mobile() {
                         s.play_loading = false;
                         match res {
                             Ok(()) => { s.playing = true; s.track_started = Some(std::time::Instant::now()); s.position_secs = 0.0; ui.set_status("".into()); }
-                            Err(e) => { ui.set_status(format!("Playback: {e}").into()); }
+                            Err(e) => { platform::log(&format!("playback error: {e}")); ui.set_status(format!("Playback: {e}").into()); }
                         }
                     }
                 }
@@ -489,5 +508,18 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_open_now(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); if s.page != "now" { s.return_page = s.page.clone(); } s.page = "now".into(); ui.set_queue_open(false); refresh_ui(&ui, &s); });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_refresh_home(move || { let Some(ui) = weak.upgrade() else { return; }; spawn_home(&ui, &st); });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_queue_remove(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let idx = index.max(0) as usize;
+        let mut s = st.borrow_mut();
+        if idx >= s.queue.len() || s.queue_index == Some(idx) { return; }
+        s.queue.remove(idx);
+        if idx < s.queue_cards.len() { s.queue_cards.remove(idx); }
+        if let Some(cur) = s.queue_index.as_mut() {
+            if idx < *cur { *cur -= 1; }
+        }
+        refresh_ui(&ui, &s);
+    });
 }
 

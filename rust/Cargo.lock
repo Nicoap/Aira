@@ -162,6 +162,7 @@ dependencies = [
  "anyhow",
  "regex",
  "reqwest",
+ "rquickjs",
  "rusqlite",
  "rustypipe",
  "serde",

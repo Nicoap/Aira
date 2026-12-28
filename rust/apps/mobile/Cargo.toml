@@ -25,6 +25,7 @@ slint-build.workspace = true
 [package.metadata.android]
 package = "com.nicoap.aira"
 resources = "res"
+runtime_libs = "runtime_libs"
 build_targets = ["aarch64-linux-android"]
 
 [package.metadata.android.sdk]

@@ -22,6 +22,14 @@ Edit shared behavior once and both apps get it:
 - Mobile Now Playing screen with queue, seek bar, shuffle/repeat, like, next/previous and loading spinner
 - Audio playback through Android's built-in `MediaPlayer` using resolved YouTube audio streams
 
+## Touch gestures
+
+- Now Playing: swipe down to close; swipe left/right for next/previous track.
+- Mini player: tap or swipe up to open Now Playing; swipe left/right for next/previous track.
+- Queue sheet: swipe a row left to remove it (the currently playing row stays).
+- Shelves scroll horizontally with touch drag; lists and pages use native touch scrolling.
+- Bottom navigation and 44-48 dp controls keep clear of the system navigation bar via safe-area insets.
+
 ## Build
 
 Requirements: Rust Android targets, Android SDK with platform 34 + platform 30, NDK 28, JDK 17 and `cargo-apk`.

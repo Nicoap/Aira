@@ -13,15 +13,15 @@ export struct MobileShelf { title: string, items: [MobileCard], }
 component CoverCard inherits Rectangle {
     in property <MobileCard> item;
     callback activated();
-    width: 142px; height: 198px; background: transparent;
+    width: 142px; height: 196px; background: transparent;
     Rectangle {
         width: 100%; height: 138px; border-radius: root.item.round ? 69px : 14px; clip: true;
         background: Theme.surface-container-high;
         if root.item.cover.width > 0 : Image { width: 100%; height: 100%; source: root.item.cover; image-fit: cover; }
         if root.item.cover.width <= 0 : Icon { x: 50px; y: 50px; name: "note"; icon-size: 38px; tint: Theme.primary.with-alpha(0.55); }
     }
-    Text { y: 144px; width: 100%; height: 28px; text: root.item.title; color: Theme.on-background; font-size: 13px; font-weight: 600; overflow: elide; wrap: no-wrap; }
-    Text { y: 171px; width: 100%; height: 20px; text: root.item.subtitle; color: Theme.on-surface-variant; font-size: 11px; font-weight: 500; overflow: elide; wrap: no-wrap; }
+    Text { x: 2px; y: 146px; width: parent.width - 4px; height: 20px; text: root.item.title; color: Theme.on-background; font-size: 13px; font-weight: 600; overflow: elide; wrap: no-wrap; }
+    Text { x: 2px; y: 167px; width: parent.width - 4px; height: 17px; text: root.item.subtitle; color: Theme.on-surface-variant; font-size: 11px; font-weight: 500; overflow: elide; wrap: no-wrap; }
     ta := TouchArea { clicked => { root.activated(); } }
 }
 
@@ -105,10 +105,21 @@ export component MobileWindow inherits Window {
     callback seek(float);
     callback open-now();
     callback refresh-home();
+    callback queue-remove(int);
 
     property <length> art-size: min(root.width - 64px, 320px);
+    property <length> safe-bottom: root.safe-area-insets.bottom;
+    property <length> swipe-start-x: 0px;
+    property <length> swipe-start-y: 0px;
+    property <length> now-drag-y: 0px;
+    property <bool> now-gesture-active: false;
+    property <length> mini-start-x: 0px;
+    property <length> mini-start-y: 0px;
+    property <bool> mini-gesture-active: false;
+    property <length> queue-start-x: 0px;
+    property <bool> queue-gesture-active: false;
     property <bool> show-nav: root.page == "home" || root.page == "search" || root.page == "library";
-    property <length> nav-h: root.show-nav ? 68px : 0px;
+    property <length> nav-h: root.show-nav ? (68px + root.safe-bottom) : 0px;
     property <length> bottom-inset: root.nav-h + ((root.has-track && root.page != "now" && root.page != "detail") ? 68px : 0px);
     property <int> spin: 0;
     Timer { interval: 32ms; running: root.loading || root.play-loading; triggered => { root.spin = Math.mod(root.spin + 12, 360); } }
@@ -277,28 +288,54 @@ export component MobileWindow inherits Window {
     // NOW PLAYING
     if root.page == "now" : Rectangle {
         width: 100%; height: 100%; background: Theme.background;
-        RoundButton { x: 16px; y: 16px; glyph: "chevron-down"; clicked => { root.nav-back(); } }
-        Text { x: 68px; y: 16px; width: parent.width - 136px; height: 42px; text: @tr("Now playing"); color: Theme.on-background; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-        RoundButton { x: parent.width - 58px; y: 16px; glyph: root.liked-current ? "heart" : "heart-o"; fill: root.liked-current ? Theme.primary : Theme.surface-container-high; ink: root.liked-current ? Theme.on-primary : Theme.on-surface; clicked => { root.toggle-like(); } }
+        y: root.now-drag-y;
+        animate y { duration: 160ms; easing: ease-out; }
+        now-swipe := TouchArea {
+            x: 0; y: 0; width: 100%; height: 100%;
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    root.swipe-start-x = self.mouse-x;
+                    root.swipe-start-y = self.mouse-y;
+                    root.now-gesture-active = true;
+                } else if ev.kind == PointerEventKind.move && root.now-gesture-active {
+                    let dy = self.mouse-y - root.swipe-start-y;
+                    root.now-drag-y = dy > 0px ? dy : 0px;
+                } else if ((ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) || ev.kind == PointerEventKind.cancel) && root.now-gesture-active {
+                    let dx = self.mouse-x - root.swipe-start-x;
+                    let dy = self.mouse-y - root.swipe-start-y;
+                    root.now-gesture-active = false;
+                    if dy > 110px && abs(dy) > abs(dx) {
+                        root.nav-back();
+                    } else if abs(dx) > 76px && abs(dx) > abs(dy) {
+                        if dx < 0px { root.next-track(); } else { root.prev-track(); }
+                    }
+                    root.now-drag-y = 0px;
+                }
+            }
+        }
+        Rectangle { x: (parent.width - 40px) / 2; y: 8px; width: 40px; height: 4px; border-radius: 2px; background: Theme.on-surface-variant.with-alpha(0.35); }
+        RoundButton { x: 16px; y: 22px; glyph: "chevron-down"; clicked => { root.nav-back(); } }
+        Text { x: 68px; y: 22px; width: parent.width - 136px; height: 42px; text: @tr("Now playing"); color: Theme.on-background; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        RoundButton { x: parent.width - 58px; y: 22px; glyph: root.liked-current ? "heart" : "heart-o"; fill: root.liked-current ? Theme.primary : Theme.surface-container-high; ink: root.liked-current ? Theme.on-primary : Theme.on-surface; clicked => { root.toggle-like(); } }
         Rectangle {
-            x: (parent.width - root.art-size) / 2; y: 82px; width: root.art-size; height: root.art-size; border-radius: 24px; clip: true; background: Theme.surface-container-high;
+            x: (parent.width - root.art-size) / 2; y: 88px; width: root.art-size; height: root.art-size; border-radius: 24px; clip: true; background: Theme.surface-container-high;
             if root.now-cover.width > 0 : Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
             if root.now-cover.width <= 0 : Icon { x: (parent.width - 72px) / 2; y: (parent.height - 72px) / 2; name: "note"; icon-size: 72px; tint: Theme.primary.with-alpha(0.5); }
         }
-        Text { x: 24px; y: 82px + root.art-size + 20px; width: parent.width - 48px; text: root.now-title; color: Theme.on-background; font-size: 22px; font-weight: 700; overflow: elide; wrap: no-wrap; }
-        Text { x: 24px; y: 82px + root.art-size + 52px; width: parent.width - 48px; text: root.now-artist; color: Theme.on-surface-variant; font-size: 14px; font-weight: 500; overflow: elide; wrap: no-wrap; }
-        Text { x: 24px; y: 82px + root.art-size + 76px; width: parent.width - 48px; text: root.now-album; color: Theme.on-surface-variant; font-size: 12px; overflow: elide; wrap: no-wrap; }
+        Text { x: 24px; y: 88px + root.art-size + 20px; width: parent.width - 48px; text: root.now-title; color: Theme.on-background; font-size: 22px; font-weight: 700; overflow: elide; wrap: no-wrap; }
+        Text { x: 24px; y: 88px + root.art-size + 52px; width: parent.width - 48px; text: root.now-artist; color: Theme.on-surface-variant; font-size: 14px; font-weight: 500; overflow: elide; wrap: no-wrap; }
+        Text { x: 24px; y: 88px + root.art-size + 76px; width: parent.width - 48px; text: root.now-album; color: Theme.on-surface-variant; font-size: 12px; overflow: elide; wrap: no-wrap; }
         Rectangle {
-            x: 24px; y: parent.height - 196px; width: parent.width - 48px; height: 24px;
+            x: 24px; y: parent.height - root.safe-bottom - 196px; width: parent.width - 48px; height: 24px;
             Rectangle { y: 9px; width: 100%; height: 5px; border-radius: 3px; background: Theme.surface-container-highest; }
             Rectangle { y: 9px; width: parent.width * clamp(root.position, 0.0, 1.0); height: 5px; border-radius: 3px; background: Theme.primary; }
             Rectangle { x: parent.width * clamp(root.position, 0.0, 1.0) - 6px; y: 5px; width: 12px; height: 12px; border-radius: 6px; background: Theme.primary; }
             sta := TouchArea { clicked => { root.seek(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0)); } }
         }
-        Text { x: 24px; y: parent.height - 172px; text: root.position-text; color: Theme.on-surface-variant; font-size: 11px; }
-        Text { x: parent.width - 68px; y: parent.height - 172px; width: 44px; text: root.duration-text; color: Theme.on-surface-variant; font-size: 11px; horizontal-alignment: right; }
+        Text { x: 24px; y: parent.height - root.safe-bottom - 172px; text: root.position-text; color: Theme.on-surface-variant; font-size: 11px; }
+        Text { x: parent.width - 68px; y: parent.height - root.safe-bottom - 172px; width: 44px; text: root.duration-text; color: Theme.on-surface-variant; font-size: 11px; horizontal-alignment: right; }
         HorizontalLayout {
-            y: parent.height - 142px; width: 100%; height: 84px; alignment: center; cross-axis-alignment: center; spacing: 18px;
+            y: parent.height - root.safe-bottom - 142px; width: 100%; height: 84px; alignment: center; cross-axis-alignment: center; spacing: 18px;
             RoundButton { glyph: "shuffle"; fill: root.shuffle ? Theme.primary.with-alpha(0.18) : transparent; ink: root.shuffle ? Theme.primary : Theme.on-surface-variant; clicked => { root.toggle-shuffle(); } }
             RoundButton { glyph: "prev"; glyph-size: 26px; fill: transparent; clicked => { root.prev-track(); } }
             Rectangle {
@@ -311,7 +348,7 @@ export component MobileWindow inherits Window {
             RoundButton { glyph: root.repeat-mode == "one" ? "repeat-one" : "repeat"; fill: root.repeat-mode != "off" ? Theme.primary.with-alpha(0.18) : transparent; ink: root.repeat-mode != "off" ? Theme.primary : Theme.on-surface-variant; clicked => { root.cycle-repeat(); } }
         }
         Rectangle {
-            x: (parent.width - 150px) / 2; y: parent.height - 48px; width: 150px; height: 34px; border-radius: 17px; background: Theme.surface-container-high;
+            x: (parent.width - 150px) / 2; y: parent.height - root.safe-bottom - 48px; width: 150px; height: 34px; border-radius: 17px; background: Theme.surface-container-high;
             HorizontalLayout { alignment: center; cross-axis-alignment: center; spacing: 6px;
                 Icon { name: "queue"; icon-size: 16px; tint: Theme.on-surface-variant; }
                 Text { text: @tr("Queue") + " · " + (root.queue-index + 1) + "/" + root.queue.length; color: Theme.on-surface; font-size: 12px; font-weight: 600; }
@@ -319,7 +356,7 @@ export component MobileWindow inherits Window {
             queue-toggle-ta := TouchArea { clicked => { root.queue-open = !root.queue-open; } }
         }
         if root.queue-open : Rectangle {
-            x: 12px; y: 170px; width: parent.width - 24px; height: parent.height - 300px; border-radius: 20px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+            x: 12px; y: 170px; width: parent.width - 24px; height: parent.height - root.safe-bottom - 300px; border-radius: 20px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
             VerticalLayout { padding: 12px; spacing: 4px;
                 Text { text: @tr("Up next"); color: Theme.on-background; font-size: 18px; font-weight: 700; }
                 ScrollView { width: 100%; vertical-stretch: 1; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
@@ -336,7 +373,19 @@ export component MobileWindow inherits Window {
                                     Text { text: card.subtitle; color: Theme.on-surface-variant; font-size: 10px; overflow: elide; wrap: no-wrap; }
                                 }
                             }
-                            queue-row-ta := TouchArea { clicked => { root.card-activated("queue", i); } }
+                            queue-row-ta := TouchArea {
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                        root.queue-start-x = self.mouse-x;
+                                        root.queue-gesture-active = true;
+                                    } else if ((ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) || ev.kind == PointerEventKind.cancel) && root.queue-gesture-active {
+                                        let dx = self.mouse-x - root.queue-start-x;
+                                        root.queue-gesture-active = false;
+                                        if dx < -70px && i != root.queue-index { root.queue-remove(i); }
+                                        else if abs(dx) < 16px { root.card-activated("queue", i); }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -362,13 +411,31 @@ export component MobileWindow inherits Window {
             if !root.play-loading : Icon { x: 11px; y: 11px; name: root.playing ? "pause" : "play"; icon-size: 20px; tint: Theme.on-primary; }
             mini-play-ta := TouchArea { clicked => { root.toggle-play(); } }
         }
-        open-ta := TouchArea { width: parent.width - 62px; height: 100%; clicked => { root.open-now(); } }
+        open-ta := TouchArea {
+            width: parent.width - 62px; height: 100%;
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    root.mini-start-x = self.mouse-x;
+                    root.mini-start-y = self.mouse-y;
+                    root.mini-gesture-active = true;
+                } else if ((ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) || ev.kind == PointerEventKind.cancel) && root.mini-gesture-active {
+                    let dx = self.mouse-x - root.mini-start-x;
+                    let dy = self.mouse-y - root.mini-start-y;
+                    root.mini-gesture-active = false;
+                    if abs(dx) > 56px && abs(dx) > abs(dy) {
+                        if dx < 0px { root.next-track(); } else { root.prev-track(); }
+                    } else if dy < -32px || (abs(dx) < 14px && abs(dy) < 14px) {
+                        root.open-now();
+                    }
+                }
+            }
+        }
     }
 
     // BOTTOM NAVIGATION
     if root.show-nav : Rectangle {
         y: parent.height - root.nav-h; width: 100%; height: root.nav-h; background: Theme.surface; border-width: 1px; border-color: Theme.outline-variant;
-        HorizontalLayout { width: 100%; height: 100%;
+        HorizontalLayout { y: 0; width: 100%; height: 68px;
             for tab[idx] in [{ id: "home", label: @tr("Home"), icon: "home" }, { id: "search", label: @tr("Search"), icon: "search" }, { id: "library", label: @tr("Library"), icon: "library" }] : Rectangle {
                 height: 100%; background: transparent;
                 Rectangle { x: (parent.width - 58px) / 2; y: 5px; width: 58px; height: 30px; border-radius: 15px; background: root.page == tab.id ? Theme.primary.with-alpha(0.18) : transparent;

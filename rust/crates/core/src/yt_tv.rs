@@ -505,8 +505,25 @@ process.stdout.write(JSON.stringify(jsc.default(data)));\n"
     });
     let id = INPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
     let input_path = ejs_dir.join(format!("input-{}-{id}.json", std::process::id()));
-    std::fs::write(&input_path, serde_json::to_vec(&data)?)
+    let input_json = serde_json::to_string(&data)?;
+    std::fs::write(&input_path, &input_json)
         .context("failed to write EJS solver input")?;
+
+    match solve_challenges_embedded(&input_json) {
+        Ok(parsed) => {
+            let _ = std::fs::remove_file(&input_path);
+            return parse_ejs_responses(parsed);
+        }
+        Err(err) => {
+            #[cfg(target_os = "android")]
+            {
+                let _ = std::fs::remove_file(&input_path);
+                return Err(err);
+            }
+            #[cfg(not(target_os = "android"))]
+            eprintln!("[ejs] embedded solver failed, falling back to Node.js: {err:#}");
+        }
+    }
 
     let node = node_path().ok_or_else(|| {
         anyhow!("Node.js runtime not found (required for YouTube signature solving); install Node.js or set AIRA_NODE")
@@ -539,6 +556,50 @@ process.stdout.write(JSON.stringify(jsc.default(data)));\n"
     }
     let parsed: Value =
         serde_json::from_slice(&output.stdout).context("invalid JSON from EJS solver")?;
+    parse_ejs_responses(parsed)
+}
+
+#[cfg(not(target_os = "android"))]
+fn alog(_msg: &str) {}
+
+#[cfg(target_os = "android")]
+fn alog(msg: &str) {
+    use std::ffi::{c_char, c_int, CString};
+    unsafe extern "C" { fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int; }
+    let Ok(tag) = CString::new("AiraEJS") else { return; };
+    let text = CString::new(msg.replace('\0', " ")).unwrap_or_default();
+    unsafe { __android_log_write(4, tag.as_ptr(), text.as_ptr()); }
+}
+
+fn solve_challenges_embedded(input_json: &str) -> Result<Value> {
+    let started = std::time::Instant::now();
+    alog(&format!("embedded start input={}b", input_json.len()));
+    let script = format!(
+        "{EJS_LIB}\n\
+function require(name){{const result=(lib?.lib ?? lib)[name];if(!result){{throw new Error(`Missing library: ${{name}}`);}}return result;}}\n\
+if(typeof structuredClone !== 'function'){{globalThis.structuredClone=function(x){{return JSON.parse(JSON.stringify(x));}};}}\n\
+{EJS_CORE}\n\
+globalThis.__airaSolve=function(input){{return JSON.stringify(jsc.default(JSON.parse(input)));}};"
+    );
+    let rt = rquickjs::Runtime::new().map_err(|e| anyhow!("QuickJS runtime: {e}"))?;
+    let ctx = rquickjs::Context::full(&rt).map_err(|e| anyhow!("QuickJS context: {e}"))?;
+    alog(&format!("runtime ready {}ms", started.elapsed().as_millis()));
+    use rquickjs::CatchResultExt;
+    let output: String = ctx
+        .with(|ctx| -> std::result::Result<String, String> {
+            ctx.eval::<(), _>(script.as_bytes()).catch(&ctx).map_err(|e| format!("eval: {e}"))?;
+            alog("script eval ok");
+            let solver: rquickjs::Function = ctx.globals().get("__airaSolve").catch(&ctx).map_err(|e| format!("global: {e}"))?;
+            let result = solver.call((input_json,)).catch(&ctx).map_err(|e| format!("call: {e}"));
+            alog("solver call returned");
+            result
+        })
+        .map_err(|e| anyhow!("embedded EJS solver failed: {e}"))?;
+    alog(&format!("embedded done {}ms output={}b", started.elapsed().as_millis(), output.len()));
+    serde_json::from_str(&output).context("invalid JSON from embedded EJS solver")
+}
+
+fn parse_ejs_responses(parsed: Value) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
     if let Some(responses) = parsed.get("responses").and_then(Value::as_array) {
         for response in responses {
