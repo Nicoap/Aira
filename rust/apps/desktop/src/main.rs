@@ -1505,6 +1505,8 @@ fn main() -> anyhow::Result<()> {
         tray_popup_opened_at: Instant::now() - Duration::from_secs(10),
         tray_popup_armed: false,
         last_titlebar_apply: Instant::now(),
+        last_island_periodic_sync: Instant::now(),
+        last_tray_popup_periodic_sync: Instant::now(),
         main_icon_reapplied: false,
         _platform_window: platform_window,
         _hotkeys: hotkeys,
@@ -3192,6 +3194,93 @@ fn open_external_url(url: &str) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = url;
+    }
+}
+
+/// Adds local listening-based shelves ahead of remote shelves so Home reflects what this
+/// user actually plays even when signed out or YouTube Music returns generic charts.
+fn augment_personal_home_sections(store: &Store, sections: &mut Vec<aira_core::HomeSection>, lang: &str) {
+    let mut existing: HashSet<String> = sections
+        .iter()
+        .map(|s| s.title.trim().to_lowercase())
+        .collect();
+    let mut rows: Vec<aira_core::HomeSection> = Vec::new();
+    let mut push = |title: &str, cards: Vec<Card>| {
+        if cards.is_empty() || !existing.insert(title.to_lowercase()) {
+            return;
+        }
+        rows.push(aira_core::HomeSection { title: title.to_string(), cards });
+    };
+
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 | 1)
+        .unwrap_or(1);
+    let mix: Vec<Card> = generate_local_mix(store, seed, 18)
+        .into_iter()
+        .map(card_from_track)
+        .collect();
+    if mix.len() >= 3 {
+        push("Made for you", mix);
+    }
+
+    let recent: Vec<Card> = store
+        .recent_tracks(18)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|track| !store.is_disliked(&track.id))
+        .map(card_from_track)
+        .collect();
+    if recent.len() >= 3 {
+        push("Jump back in", recent);
+    }
+
+    let followed: Vec<Card> = store
+        .followed_artists(18)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|artist| Card {
+            key: format!("artist:{}", artist.id),
+            kind: CardKind::Artist,
+            id: artist.id,
+            title: artist.name,
+            subtitle: localization::host_text(lang, "artist_label").into(),
+            thumbnail: artist.thumbnail,
+            round: true,
+            track: None,
+            playlist_id: None,
+        })
+        .collect();
+    push("Artists you follow", followed);
+
+    let albums: Vec<Card> = store
+        .saved_albums(18)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|card| card.kind == CardKind::Album)
+        .collect();
+    push("Albums in your library", albums);
+
+    let playlists: Vec<Card> = store
+        .saved_playlists(18)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|card| card.kind == CardKind::Playlist)
+        .collect();
+    push("Playlists in your library", playlists);
+
+    let liked: Vec<Card> = store
+        .liked_tracks(18)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|track| !store.is_disliked(&track.id))
+        .map(card_from_track)
+        .collect();
+    push("Liked songs", liked);
+
+    if !rows.is_empty() {
+        rows.append(sections);
+        *sections = rows;
     }
 }
 
@@ -6936,12 +7025,15 @@ fn list_is_active_for(
     match which {
         ListRef::Quick | ListRef::Row(_) | ListRef::OverlayRow(_) => page == "home",
         ListRef::AccountMixes => in_library && library_tab == "mixes",
+        // Search is rendered inline on Home (and detail pickers can still live on other
+        // pages); gating solely on the legacy "search" page left every search/suggestion
+        // cover unrequested and empty.
         ListRef::Search
         | ListRef::SearchVideos
         | ListRef::SearchSuggestions
         | ListRef::SearchAlbums
         | ListRef::SearchArtists
-        | ListRef::SearchPlaylists => page == "search",
+        | ListRef::SearchPlaylists => matches!(page, "home" | "search"),
         ListRef::Liked => in_library && library_tab == "liked",
         ListRef::Disliked => in_library && library_tab == "disliked",
         ListRef::Recent => {
@@ -7937,6 +8029,8 @@ struct AppState {
     tray_popup_opened_at: Instant,
     tray_popup_armed: bool,
     last_titlebar_apply: Instant,
+    last_island_periodic_sync: Instant,
+    last_tray_popup_periodic_sync: Instant,
     /// Re-apply the embedded window icon once after the first event-loop tick so a late
     /// Slint/winit window-property sync cannot leave the large icon cleared.
     main_icon_reapplied: bool,
@@ -9673,6 +9767,14 @@ impl AppState {
     }
 
     fn sync_background_timer(&mut self, ui: &AppWindow) {
+        if !self.background.should_animate() {
+            if let Some(timer) = &self.background_timer {
+                if timer.running() {
+                    timer.stop();
+                }
+            }
+            return;
+        }
         let should_run = background_animation_should_run(
             self.background.should_animate(),
             main_window_native_visible(ui),
@@ -9888,8 +9990,12 @@ impl AppState {
         if !self.tray_popup_open {
             return;
         }
-        // Track/cover/playback changes can land while the popup stays open.
-        self.sync_tray_popup_now_playing(ui);
+        // Track/cover/playback changes can land while the popup stays open; refresh the
+        // header at a calm 500 ms cadence instead of rewriting every prop 10x/second.
+        if self.last_tray_popup_periodic_sync.elapsed() >= Duration::from_millis(500) {
+            self.last_tray_popup_periodic_sync = Instant::now();
+            self.sync_tray_popup_now_playing(ui);
+        }
         // A tray callback can arrive while the right mouse button is still held
         // (or the shell may deliver the context callback twice for one click).
         // Wait until every mouse button is released once before arming the
@@ -15155,8 +15261,15 @@ impl AppState {
                         ui.set_quick_title(quick_title.into());
                         self.rows.clear();
                         self.home_row_titles.clear();
-                        for section in &feed.sections {
-                            if section.cards.is_empty() {
+                        let mut sections = feed.sections.clone();
+                        augment_personal_home_sections(
+                            &self.store,
+                            &mut sections,
+                            &self.settings.content.language,
+                        );
+                        self.home_continuation = None;
+                        for section in &sections {
+                            if section.cards.is_empty() || self.rows.len() >= MAX_HOME_ROWS {
                                 continue;
                             }
                             let i = self.rows.len();
@@ -17081,7 +17194,7 @@ impl AppState {
         // monitor changes or Explorer restarts. Re-apply the theme surface colour
         // periodically so the native titlebar always matches the selected theme,
         // but don't poke DWM/Win32 while the window is hidden or minimised.
-        if self.last_titlebar_apply.elapsed() >= Duration::from_secs(1) {
+        if self.last_titlebar_apply.elapsed() >= Duration::from_secs(3) {
             self.last_titlebar_apply = Instant::now();
             if main_window_native_visible(ui) && !ui.window().is_minimized() {
                 apply_dark_titlebar(ui, &self.settings);
@@ -17143,7 +17256,12 @@ impl AppState {
             || self.last_player_loading;
         self.sync_playback_loading(ui, playback_loading);
         self.sync_island_visibility();
-        if self.island.is_some() && self.island_open && !self.island_suppressed {
+        if self.island.is_some()
+            && self.island_open
+            && !self.island_suppressed
+            && self.last_island_periodic_sync.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_island_periodic_sync = Instant::now();
             self.sync_island();
         }
         self.sync_island_wave_timer();
@@ -22520,6 +22638,18 @@ mod tests {
         assert!(!list_is_active_for(ListRef::Queue, "home", "your", false));
         assert!(list_is_active_for(ListRef::DetailTracks, "detail", "your", false));
         assert!(list_is_active_for(ListRef::LocalPlaylists, "home", "your", false));
+        // Search lives inline on Home, so its result and suggestion covers must stay active.
+        for list in [
+            ListRef::Search,
+            ListRef::SearchVideos,
+            ListRef::SearchSuggestions,
+            ListRef::SearchAlbums,
+            ListRef::SearchArtists,
+            ListRef::SearchPlaylists,
+        ] {
+            assert!(list_is_active_for(list, "home", "your", false));
+        }
+        assert!(!list_is_active_for(ListRef::Search, "settings", "your", false));
     }
 
     #[test]

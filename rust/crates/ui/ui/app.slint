@@ -4694,14 +4694,6 @@ component SidePane inherits Rectangle {
         }
     }
 
-    property <string> queue-query: LocalSearch.queue-query;
-    changed queue-query => {
-        root.queue-drag-reset();
-        if (root.active && root.tab == "queue" && root.queue-items.length > 0) {
-            root.queue-visible-range(root.queue-range-start, root.queue-range-end);
-        }
-    }
-
     // Queue auto-scroll bookkeeping: host updates current-index/revision when the playing track
     // or queue order changes; queue-scroll-to-current() bumps a tick that the live ScrollView
     // consumes after layout to centre the current row.
@@ -4885,10 +4877,7 @@ component SidePane inherits Rectangle {
                     spacing: 8px;
                     alignment: stretch;
                     cross-axis-alignment: center;
-                    LocalSearchField {
-                        horizontal-stretch: 1;
-                        query <=> LocalSearch.queue-query;
-                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
                     Text {
                         text: "" + root.queue-items.length;
                         color: Theme.on-surface-variant;
@@ -4915,7 +4904,7 @@ component SidePane inherits Rectangle {
                     width: 100%;
                     background: transparent;
                     Text {
-                        text: LocalSearch.queue-query == "" ? @tr("Queue is empty") : @tr("No results found");
+                        text: @tr("Queue is empty");
                         color: Theme.on-surface-variant;
                         font-family: "Poppins";
                         font-size: 13px;
@@ -4953,8 +4942,6 @@ component SidePane inherits Rectangle {
                         changed scroll-y-watch => { root.queue-scroll-y = self.scroll-y-watch; }
                         changed vp-h-watch => { root.queue-viewport-h = self.vp-h-watch; }
                         changed auto-tick => { queue-content.auto-pending = true; }
-                        property <string> search-watch: LocalSearch.queue-query;
-                        changed search-watch => { queue-scroll.content-y = 0px; }
 
                         // Queue auto-scroll to the playing row (centred when possible, clamped at
                         // edges). Runs once per open/tab-switch/track/queue change after layout;
@@ -8470,9 +8457,8 @@ export component AppWindow inherits Window {
     in-out property <string> detail-query: "";
     in-out property <string> picker-query: "";
     in-out property <string> collection-query: "";
-    out property <[CardItem]> queue-results: LocalSearch.results(root.queue-items, LocalSearch.queue-query);
-    property <int> queue-result-index: LocalSearch.queue-query == "" || !LocalSearch.installed
-        ? root.queue-current-index : LocalSearch.visible-row(root.queue-results, root.queue-current-index);
+    out property <[CardItem]> queue-results: root.queue-items;
+    property <int> queue-result-index: root.queue-current-index;
     property <[CardItem]> picker-results: LocalSearch.results(root.local-playlists, root.picker-query);
     property <[CardItem]> detail-results: LocalSearch.results(root.detail-tracks, root.detail-query);
     property <[CardItem]> mix-results: LocalSearch.results(root.local-mix-items, root.collection-query);
@@ -8492,7 +8478,6 @@ export component AppWindow inherits Window {
     changed library-query => { root.library-scroll-y = 0px; }
     changed library-tab => { root.library-query = ""; root.library-scroll-y = 0px; }
     changed show-playlist-picker => { root.picker-query = ""; }
-    changed np-tab => { LocalSearch.queue-query = ""; }
 
     // Library subviews (Liked/Disliked/Recent/Followed/Most played) show their own sticky
     // top navigation bar with an icon-only back arrow and title.
@@ -9193,7 +9178,6 @@ export component AppWindow inherits Window {
     }
 
     changed now-visible => {
-        if (!root.now-visible) { LocalSearch.queue-query = ""; }
         if (!root.now-visible) { root.now-maximized = false; root.mini-volume-open = false; }
     }
 
@@ -9291,7 +9275,7 @@ export component AppWindow inherits Window {
     // (and, driven from the same host tick, the Dynamic Island seek bar). The host only
     // enables it while a bar is actually playing, fading, or being scrubbed.
     wave-ticker := Timer {
-        interval: 16ms;
+        interval: 32ms;
         running: root.wave-animating;
         triggered => { root.wave-tick(); }
     }
@@ -10154,64 +10138,117 @@ export component AppWindow inherits Window {
                                         content-width: self.width;
                                         content-height: history-col.preferred-height;
                                         history-col := VerticalLayout {
-                                            padding-left: 16px; padding-right: 16px;
-                                            padding-top: 10px; padding-bottom: 32px;
-                                            spacing: 8px;
+                                            padding-left: 20px; padding-right: 20px;
+                                            padding-top: 14px; padding-bottom: 32px;
+                                            spacing: 14px;
                                             HorizontalLayout {
-                                                width: 100%; height: 36px;
+                                                width: 100%; height: 44px;
                                                 cross-axis-alignment: center;
                                                 Text {
                                                     horizontal-stretch: 1;
                                                     text: @tr("Recent");
-                                                    color: Theme.on-surface.with-alpha(0.5);
+                                                    color: Theme.on-background;
                                                     font-family: "Poppins";
-                                                    font-size: 15px;
+                                                    font-size: 20px;
                                                     font-weight: 700;
                                                     horizontal-alignment: left;
                                                 }
-                                                if root.search-history.length > 0 : TextButton {
-                                                    label: @tr("Clear search history");
-                                                    small: true;
-                                                    base-width: 176px;
-                                                    clicked => { root.clear-search-history(); }
+                                                if root.search-history.length > 0 : Rectangle {
+                                                    width: clear-label.preferred-width + 62px;
+                                                    height: 34px;
+                                                    border-radius: 17px;
+                                                    background: clear-ta.pressed ? Theme.primary.with-alpha(0.2)
+                                                        : (clear-ta.has-hover ? Theme.surface-container-high : transparent);
+                                                    animate background { duration: 120ms; easing: ease-out; }
+                                                    HorizontalLayout {
+                                                        padding-left: 12px; padding-right: 14px;
+                                                        spacing: 6px;
+                                                        alignment: center;
+                                                        cross-axis-alignment: center;
+                                                        Icon { name: "trash"; icon-size: 15px; tint: Theme.on-surface-variant; }
+                                                        clear-label := Text {
+                                                            text: @tr("Clear search history");
+                                                            color: Theme.on-surface-variant;
+                                                            font-family: "Poppins";
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    clear-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.clear-search-history(); }
+                                                    }
                                                 }
                                             }
-                                            if root.search-history.length == 0 : Text {
-                                                text: @tr("No recent searches");
-                                                color: Theme.on-surface-variant;
-                                                font-family: "Poppins";
-                                                font-size: 13px;
-                                                font-weight: 500;
-                                                horizontal-alignment: left;
-                                            }
-                                            FlexboxLayout {
+                                            if root.search-history.length == 0 : VerticalLayout {
                                                 width: 100%;
-                                                spacing: 8px;
+                                                alignment: center; cross-axis-alignment: center;
+                                                spacing: 10px;
+                                                Rectangle { height: 28px; }
+                                                Rectangle {
+                                                    width: 64px; height: 64px; border-radius: 32px;
+                                                    background: Theme.surface-container-low;
+                                                    border-width: 1px; border-color: Theme.outline-variant;
+                                                    Icon { x: 20px; y: 20px; name: "history"; icon-size: 24px; tint: Theme.on-surface-variant; }
+                                                }
+                                                Text {
+                                                    text: @tr("No recent searches");
+                                                    color: Theme.on-background;
+                                                    font-family: "Poppins";
+                                                    font-size: 16px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                }
+                                                Text {
+                                                    width: 320px;
+                                                    text: @tr("Search for songs, artists, albums, playlists, and more");
+                                                    color: Theme.on-surface-variant;
+                                                    font-family: "Poppins";
+                                                    font-size: 13px;
+                                                    font-weight: 500;
+                                                    horizontal-alignment: center;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            if root.search-history.length > 0 : VerticalLayout {
+                                                width: 100%;
+                                                spacing: 6px;
                                                 for q in root.search-history : Rectangle {
-                                                    width: hist-text.preferred-width + 66px;
-                                                    height: 36px;
-                                                    border-radius: 18px;
-                                                    background: q-ta.has-hover ? Theme.on-surface.with-alpha(0.14) : Theme.surface-container-high;
+                                                    width: 100%;
+                                                    height: 52px;
+                                                    border-radius: 14px;
+                                                    background: q-ta.pressed ? Theme.primary.with-alpha(0.18)
+                                                        : (q-ta.has-hover ? Theme.surface-container-high : Theme.surface-container-low);
                                                     border-width: 1px;
                                                     border-color: Theme.outline-variant;
+                                                    animate background { duration: 120ms; easing: ease-out; }
                                                     HorizontalLayout {
                                                         x: 0; y: 0; width: 100%; height: 100%;
                                                         padding-left: 12px; padding-right: 12px;
-                                                        spacing: 8px;
+                                                        spacing: 12px;
                                                         cross-axis-alignment: center;
-                                                        Icon { name: "history"; icon-size: 14px; tint: Theme.on-surface-variant; }
-                                                        hist-text := Text {
+                                                        Rectangle {
+                                                            width: 32px; height: 32px; border-radius: 16px;
+                                                            background: Theme.surface-container-high;
+                                                            Icon { x: 8px; y: 8px; name: "history"; icon-size: 16px; tint: Theme.on-surface-variant; }
+                                                        }
+                                                        Text {
+                                                            horizontal-stretch: 1;
                                                             text: q;
                                                             color: Theme.on-surface;
                                                             font-family: "Poppins";
-                                                            font-size: 13px;
-                                                            font-weight: 500;
+                                                            font-size: 14px;
+                                                            font-weight: 600;
                                                             horizontal-alignment: left;
+                                                            vertical-alignment: center;
                                                             overflow: elide;
                                                             wrap: no-wrap;
                                                         }
+                                                        Icon { name: "chevron-right"; icon-size: 16px; tint: Theme.on-surface-variant; }
                                                     }
                                                     q-ta := TouchArea {
+                                                        mouse-cursor: pointer;
                                                         clicked => {
                                                             root.search-text = q;
                                                             root.search-field-active = false;
@@ -13627,11 +13664,11 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                             current-id: root.now-track-id;
                             current-liked: root.liked;
                             endless-queue <=> root.endless-queue;
-                            queue-like(idx) => { root.queue-like(LocalSearch.original(root.queue-results, idx)); }
-                            queue-remove(idx) => { root.queue-remove(LocalSearch.original(root.queue-results, idx)); }
-                            queue-move(from, to) => { root.queue-move(LocalSearch.original(root.queue-results, from), LocalSearch.original(root.queue-results, to)); }
+                            queue-like(idx) => { root.queue-like(idx); }
+                            queue-remove(idx) => { root.queue-remove(idx); }
+                            queue-move(from, to) => { root.queue-move(from, to); }
                             open-track-artists(id, names) => { root.open-track-artists(id, names); }
-                            queue-context(idx) => { root.row-context("queue", LocalSearch.original(root.queue-results, idx)); }
+                            queue-context(idx) => { root.row-context("queue", idx); }
                             open-artist(name) => { root.open-artist(name); }
                             open-album(id) => { root.open-album(id); }
                             fullscreen => { root.enter-fullscreen(); }
@@ -13657,7 +13694,7 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
                             open-queue-tab => { root.open-queue-tab(); }
                             queue-visible-range(a, b) => { root.queue-visible-range(a, b); }
                             queue-row-created => { root.queue-row-created(); }
-                            play-queue(idx) => { root.play-queue(LocalSearch.original(root.queue-results, idx)); }
+                            play-queue(idx) => { root.play-queue(idx); }
                             add-to-playlist => { root.open-playlist-picker(); }
                             start-radio => { root.start-radio(); }
                     }
@@ -13897,11 +13934,11 @@ if root.settings-page == "theme" && root.studio-tab == "wallpaper" : ScrollView 
             current-id: root.now-track-id;
             current-liked: root.liked;
             endless-queue <=> root.endless-queue;
-            queue-like(idx) => { root.queue-like(LocalSearch.original(root.queue-results, idx)); }
-            queue-remove(idx) => { root.queue-remove(LocalSearch.original(root.queue-results, idx)); }
-            queue-move(from, to) => { root.queue-move(LocalSearch.original(root.queue-results, from), LocalSearch.original(root.queue-results, to)); }
+            queue-like(idx) => { root.queue-like(idx); }
+            queue-remove(idx) => { root.queue-remove(idx); }
+            queue-move(from, to) => { root.queue-move(from, to); }
 open-track-artists(id, names) => { root.open-track-artists(id, names); }
-queue-context(idx) => { root.row-context("queue", LocalSearch.original(root.queue-results, idx)); }
+queue-context(idx) => { root.row-context("queue", idx); }
 open-artist(name) => { root.open-artist(name); }
 open-album(id) => { root.open-album(id); }
 fullscreen => { root.enter-fullscreen(); }
@@ -13931,7 +13968,7 @@ fullscreen => { root.enter-fullscreen(); }
             open-queue-tab => { root.open-queue-tab(); }
             queue-visible-range(a, b) => { root.queue-visible-range(a, b); }
             queue-row-created => { root.queue-row-created(); }
-            play-queue(idx) => { root.play-queue(LocalSearch.original(root.queue-results, idx)); }
+            play-queue(idx) => { root.play-queue(idx); }
             add-to-playlist => { root.open-playlist-picker(); }
             start-radio => { root.start-radio(); }
         }

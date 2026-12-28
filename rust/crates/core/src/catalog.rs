@@ -905,6 +905,12 @@ impl Catalog {
         let mut home_continuation: Option<String> = None;
         let mut explore_shortcuts: Vec<ExploreShortcut> = Vec::new();
 
+        // Personal account shelves lead the feed so recommendations are not buried under
+        // generic charts/new-release shelves.
+        for section in personal_sections {
+            push_section(&mut sections, section);
+        }
+
         // Raw YouTube Music Home shelves first (signed-in account mixes,
         // Quick picks, Listen again, moods, etc.; logged-out home shelves too).
         if let Ok(value) = raw_home_res {
@@ -930,6 +936,11 @@ impl Catalog {
             for section in explore.sections {
                 push_section(&mut sections, section);
             }
+        }
+
+        if quick_picks.is_empty() && !personal_picks.is_empty() {
+            quick_picks = personal_picks;
+            quick_title = "Made for you".into();
         }
 
         if let Some(charts) = &charts {
@@ -983,12 +994,6 @@ impl Catalog {
             }
         }
 
-        for section in personal_sections {
-            push_section(&mut sections, section);
-        }
-        if quick_picks.is_empty() && !personal_picks.is_empty() {
-            quick_picks = personal_picks;
-        }
         if sections.is_empty() {
             return Err(anyhow!("Не удалось загрузить главную страницу: {}", errors.join("; ")));
         }
