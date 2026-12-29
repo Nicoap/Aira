@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, PlaybackQueueState, SearchResults, SearchSuggestion};
@@ -213,19 +214,57 @@ fn apply_theme(ui: &MobileWindow, settings: &AppSettings) {
 }
 
 fn format_secs(s: f64) -> String { let s = s.max(0.0) as u32; format!("{}:{:02}", s / 60, s % 60) }
-fn quality_label(q: AudioQuality) -> &'static str { match q { AudioQuality::Low => "Low", AudioQuality::Medium => "Medium", AudioQuality::High => "High" } }
-fn sleep_label(minutes: u32) -> String { if minutes == 0 { "Off".into() } else { format!("{minutes} min") } }
+fn quality_label(q: AudioQuality) -> String { match q { AudioQuality::Low => tr("Low", "Низкое"), AudioQuality::Medium => tr("Medium", "Среднее"), AudioQuality::High => tr("High", "Высокое") } }
+fn sleep_label(minutes: u32) -> String { if minutes == 0 { tr("Off", "Выкл.") } else { format!("{} {}", minutes, tr("min", "мин")) } }
 const CUSTOM_ACCENTS: [(&str, &str); 8] = [
     ("Rose", "#FDC5E2"), ("Blue", "#4C8DFF"), ("Cyan", "#88C0D0"), ("Amber", "#B5651D"),
     ("Green", "#2D6A4F"), ("Violet", "#B388FF"), ("Red", "#FF6B6B"), ("Orange", "#F5A623"),
 ];
-fn accent_label(hex: &str) -> &'static str {
+fn accent_key(hex: &str) -> &'static str {
     let h = hex.trim().trim_start_matches('#').to_ascii_uppercase();
     CUSTOM_ACCENTS.iter().find(|(_, v)| v.trim_start_matches('#') == h).map(|(n, _)| *n).unwrap_or("Default")
 }
+fn accent_label(hex: &str) -> String {
+    let name = accent_key(hex);
+    match name { "Default" => tr("Default", "По умолчанию"), "Rose" => tr("Rose", "Розовый"), "Blue" => tr("Blue", "Синий"), "Teal" => tr("Teal", "Бирюзовый"), "Amber" => tr("Amber", "Янтарный"), "Green" => tr("Green", "Зелёный"), "Violet" => tr("Violet", "Фиолетовый"), "Red" => tr("Red", "Красный"), "Orange" => tr("Orange", "Оранжевый"), other => other.to_string() }
+}
 fn speed_label(speed: f32) -> String { format!("{:.2}", speed).trim_end_matches('0').trim_end_matches('.').to_string() + "x" }
+static RUSSIAN: AtomicBool = AtomicBool::new(false);
+fn tr(en: &str, ru: &str) -> String { if RUSSIAN.load(Ordering::Relaxed) { ru.to_string() } else { en.to_string() } }
+fn localize_title(title: &str) -> String {
+    if !RUSSIAN.load(Ordering::Relaxed) { return title.to_string(); }
+    match title.trim() {
+        "Jump back in" => "Вернуться к музыке".to_string(),
+        "Listen again" => "Послушать снова".to_string(),
+        "Made for you" => "Сделано для тебя".to_string(),
+        "Quick picks" => "Быстрый выбор".to_string(),
+        "Mixed for you" => "Микс для тебя".to_string(),
+        "Forgotten favorites" => "Забытые хиты".to_string(),
+        "Rewind" => "Ревью".to_string(),
+        "Replay" => "Повторить".to_string(),
+        "New releases" => "Новинки".to_string(),
+        "Trending" => "В тренде".to_string(),
+        "Charts" => "Чарты".to_string(),
+        "Mood & genres" => "Настроение и жанры".to_string(),
+        "Energy boosters" => "Заряд энергии".to_string(),
+        "Focus" => "Для фокуса".to_string(),
+        "Chill" => "Расслабься".to_string(),
+        "Party" => "Вечеринка".to_string(),
+        "Workout" => "Тренировка".to_string(),
+        "Commute" => "В дорогу".to_string(),
+        "Feel good" => "Хорошее настроение".to_string(),
+        "Popular now" => "Сейчас популярно".to_string(),
+        "Recommended for you" => "Рекомендуем".to_string(),
+        "Your favorites" => "Твои любимые".to_string(),
+        "Because you liked" => "Потому что тебе понравилось".to_string(),
+        "Artists you follow" => "Ты подписан на артистов".to_string(),
+        "Albums in your library" => "Альбомы из твоей медиатеки".to_string(),
+        other => other.to_string(),
+    }
+}
 fn apply_language(locale: &str) {
     let catalog = if locale.trim_start().to_ascii_lowercase().starts_with("ru") { "ru" } else { "en" };
+    RUSSIAN.store(catalog == "ru", Ordering::Relaxed);
     if let Err(e) = slint::select_bundled_translation(catalog) {
         platform::log(&format!("translation {catalog}: {e}"));
     }
@@ -292,13 +331,13 @@ fn local_playlist_items(s: &State) -> ModelRc<MobileCard> {
     let q = s.library_filter.trim().to_lowercase();
     ModelRc::new(VecModel::from(s.local_playlists.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q)).map(|p| MobileCard {
         id: p.id.to_string().into(), kind: "local".into(), title: p.name.clone().into(),
-        subtitle: format!("{} tracks", p.track_count).into(),
+        subtitle: format!("{} {}", p.track_count, tr("tracks", "треков")).into(),
         cover: p.thumbnail.as_ref().and_then(|u| s.images.get(u)).cloned().unwrap_or_default(), round: false,
     }).collect::<Vec<_>>()))
 }
 fn shelves_model(shelves: &[HomeSection], s: &State) -> ModelRc<MobileShelf> {
     ModelRc::new(VecModel::from(shelves.iter().filter(|sh| !sh.cards.is_empty()).map(|sh| MobileShelf {
-        title: sh.title.clone().into(),
+        title: localize_title(&sh.title).into(),
         items: ModelRc::new(VecModel::from(sh.cards.iter().map(|c| card_item(c, s)).collect::<Vec<_>>())),
     }).collect::<Vec<_>>()))
 }
@@ -346,6 +385,7 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_home_more_loading(s.home_more_loading);
     ui.set_loading(false);
     ui.set_quick(card_items(&s.quick, s));
+    ui.set_quick_title(localize_title(&tr("Made for you", "Сделано для тебя")).into());
     ui.set_shelves(shelves_model(&s.shelves, s));
     ui.set_genres(genre_items(&s.genres));
     ui.set_explore_shelves(shelves_model(&s.explore_shelves, s));
@@ -400,9 +440,9 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_downloaded_current(s.downloaded_current);
     ui.set_now_quality(s.settings.playback.audio_quality.as_str().into());
     ui.set_settings_quality(quality_label(s.settings.playback.audio_quality).into());
-    ui.set_settings_sleep((if s.settings.playback.sleep_timer_end_of_track { "End of track".to_string() } else { sleep_label(s.settings.playback.sleep_timer_minutes) }).into());
+    ui.set_settings_sleep((if s.settings.playback.sleep_timer_end_of_track { tr("End of track", "Конец трека") } else { sleep_label(s.settings.playback.sleep_timer_minutes) }).into());
     ui.set_settings_endless(s.settings.playback.endless_queue);
-    ui.set_settings_eq((if s.settings.equalizer.preset_name.trim().is_empty() { "Manual".to_string() } else { s.settings.equalizer.preset_name.clone() }).into());
+    ui.set_settings_eq((if s.settings.equalizer.preset_name.trim().is_empty() { tr("Manual", "Вручную") } else { s.settings.equalizer.preset_name.clone() }).into());
     ui.set_settings_eq_enabled(s.settings.equalizer.enabled);
     {
         const LABELS: [&str; 10] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
@@ -422,7 +462,11 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_lyrics_active_index(s.lyrics_active);
     ui.set_settings_lyrics_provider(lyrics_provider_label(&s.settings.lyrics.provider).into());
     let (lyrics_count, lyrics_bytes) = s.store.lyrics_cache_stats().unwrap_or((0, 0));
-    ui.set_storage_stats(format!("Lyrics cache: {lyrics_count} tracks, {:.1} MB · Downloads: {}", lyrics_bytes as f64 / (1024.0 * 1024.0), s.downloads.len()).into());
+    ui.set_storage_stats(if RUSSIAN.load(Ordering::Relaxed) {
+        format!("Кэш текстов: {lyrics_count} треков, {:.1} МБ · Загрузки: {}", lyrics_bytes as f64 / (1024.0 * 1024.0), s.downloads.len())
+    } else {
+        format!("Lyrics cache: {lyrics_count} tracks, {:.1} MB · Downloads: {}", lyrics_bytes as f64 / (1024.0 * 1024.0), s.downloads.len())
+    }.into());
     push_lyrics(ui, s);
     ui.set_settings_accent(accent_label(&s.settings.appearance.primary_color).into());
     ui.set_settings_speed(speed_label(s.settings.playback.playback_speed).into());
@@ -433,7 +477,7 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_wallpaper_brightness((((s.settings.appearance.background_brightness - 0.25) / 1.5).clamp(0.0, 1.0)).into());
     ui.set_wallpaper_blur(((s.settings.appearance.background_blur / 40.0).clamp(0.0, 1.0)).into());
     ui.set_wallpaper_scale((((s.settings.appearance.background_scale - 0.5) / 2.5).clamp(0.0, 1.0)).into());
-    ui.set_wallpaper_fit_label(match s.settings.appearance.background_fit { BackgroundFit::Contain => "Contain", BackgroundFit::Tile => "Tile", BackgroundFit::Cover => "Cover" }.into());
+    ui.set_wallpaper_fit_label(match s.settings.appearance.background_fit { BackgroundFit::Contain => tr("Contain", "Вписать"), BackgroundFit::Tile => tr("Tile", "Плитка"), BackgroundFit::Cover => tr("Cover", "Заполнить") }.into());
     ui.set_wallpaper_mirror_x(s.settings.appearance.background_mirror_x);
     let bg_path = s.settings.appearance.background_image.trim();
     if bg_path.is_empty() || s.wallpaper_image.is_none() {
@@ -537,7 +581,7 @@ fn fetch_library(s: &mut State) {
     s.recent = recent.into_iter().map(aira_core::catalog::card_from_track).collect();
     s.followed = s.store.followed_artists(60).unwrap_or_default().into_iter().map(|a| Card {
         key: format!("artist:{}", a.id), kind: CardKind::Artist, id: a.id, title: a.name,
-        subtitle: "Artist".into(), thumbnail: a.thumbnail, round: true, track: None, playlist_id: None,
+        subtitle: tr("Artist", "Исполнитель").into(), thumbnail: a.thumbnail, round: true, track: None, playlist_id: None,
     }).collect();
     s.saved_albums = s.store.saved_albums(60).unwrap_or_default().into_iter().filter(|c| c.kind == CardKind::Album).collect();
     s.saved_playlists = s.store.saved_playlists(60).unwrap_or_default().into_iter().filter(|c| c.kind == CardKind::Playlist).collect();
@@ -683,14 +727,18 @@ fn refresh_wave(s: &mut State) {
     s.wave_tracks = mix.into_iter().map(aira_core::catalog::card_from_track).collect();
     s.wave_artists = analytics.top_artists.into_iter().map(|a| Card {
         key: format!("artist:{}", a.name), kind: CardKind::Artist, id: a.name.clone(), title: a.name,
-        subtitle: format!("{} plays", a.plays), thumbnail: None, round: true, track: None, playlist_id: None,
+        subtitle: format!("{} {}", a.plays, tr("plays", "прослушиваний")), thumbnail: None, round: true, track: None, playlist_id: None,
     }).collect();
     s.wave_albums = analytics.top_albums.into_iter().map(|a| Card {
         key: format!("album:{}:{}", a.title, a.artists), kind: CardKind::Album, id: a.title.clone(),
-        title: a.title.clone(), subtitle: format!("{} · {} plays", a.artists, a.plays),
+        title: a.title.clone(), subtitle: format!("{} · {} {}", a.artists, a.plays, tr("plays", "прослушиваний")),
         thumbnail: a.thumbnail, round: false, track: None, playlist_id: None,
     }).collect();
-    s.wave_stats = format!("{} tracks played recently · {} tracks in your mix", analytics.recent_count, mix_len);
+    s.wave_stats = if RUSSIAN.load(Ordering::Relaxed) {
+        format!("Недавно прослушано: {} · В миксе: {}", analytics.recent_count, mix_len)
+    } else {
+        format!("{} tracks played recently · {} tracks in your mix", analytics.recent_count, mix_len)
+    };
 }
 fn spawn_detail(ui: &MobileWindow, st: &Rc<RefCell<State>>, kind: CardKind, id: String) {
     let (catalog, tx) = { let s = st.borrow(); (s.catalog.clone(), s.tx.clone()) };
@@ -1260,7 +1308,7 @@ fn start_mobile() {
                             let _ = s.settings.appearance.add_wallpaper(path.clone(), name, WallpaperMediaKind::Photo);
                             let _ = s.settings.save(&s.store);
                             spawn_wallpaper(&mut s, &path);
-                            ui.set_status("Wallpaper updated".into());
+                            ui.set_status(tr("Wallpaper updated", "Обои обновлены").into());
                             changed = true;
                         }
                     }
@@ -1296,11 +1344,11 @@ fn start_mobile() {
                                 // local personalisation shelves are assembled by shared core / host
                                 let mut local: Vec<HomeSection> = Vec::new();
                                 let recent = s.store.recent_tracks(18).unwrap_or_default();
-                                if recent.len() >= 3 { local.push(HomeSection { title: "Jump back in".into(), cards: recent.into_iter().map(aira_core::catalog::card_from_track).collect() }); }
-                                let followed: Vec<Card> = s.store.followed_artists(18).unwrap_or_default().into_iter().map(|a| Card { key: format!("artist:{}", a.id), kind: CardKind::Artist, id: a.id, title: a.name, subtitle: "Artist".into(), thumbnail: a.thumbnail, round: true, track: None, playlist_id: None }).collect();
-                                if !followed.is_empty() { local.push(HomeSection { title: "Artists you follow".into(), cards: followed }); }
+                                if recent.len() >= 3 { local.push(HomeSection { title: localize_title("Jump back in"), cards: recent.into_iter().map(aira_core::catalog::card_from_track).collect() }); }
+                                let followed: Vec<Card> = s.store.followed_artists(18).unwrap_or_default().into_iter().map(|a| Card { key: format!("artist:{}", a.id), kind: CardKind::Artist, id: a.id, title: a.name, subtitle: tr("Artist", "Исполнитель").into(), thumbnail: a.thumbnail, round: true, track: None, playlist_id: None }).collect();
+                                if !followed.is_empty() { local.push(HomeSection { title: localize_title("Artists you follow"), cards: followed }); }
                                 let albums: Vec<Card> = s.store.saved_albums(18).unwrap_or_default().into_iter().filter(|c| c.kind == CardKind::Album).collect();
-                                if !albums.is_empty() { local.push(HomeSection { title: "Albums in your library".into(), cards: albums }); }
+                                if !albums.is_empty() { local.push(HomeSection { title: localize_title("Albums in your library"), cards: albums }); }
                                 if !local.is_empty() { local.append(&mut s.shelves); s.shelves = local; }
                                 ui.set_status("".into());
                                 request_models(&mut s);
@@ -1417,7 +1465,7 @@ fn start_mobile() {
                                 let _ = s.store.save_download(&rec);
                                 fetch_library(&mut s);
                                 if s.current.as_ref().map(|t| t.id == id).unwrap_or(false) { s.downloaded_current = true; }
-                                ui.set_status("Saved for offline playback".into());
+                                ui.set_status(tr("Saved for offline playback", "Сохранено для офлайн-прослушивания").into());
                             }
                             Err(e) => { ui.set_status(format!("Download: {e}").into()); }
                         }
@@ -1427,12 +1475,12 @@ fn start_mobile() {
                         match res {
                             Ok(tracks) if !tracks.is_empty() => {
                                 let cards: Vec<Card> = tracks.iter().cloned().map(aira_core::catalog::card_from_track).collect();
-                                ui.set_status("Radio ready".into());
+                                ui.set_status(tr("Radio ready", "Радио готово").into());
                                 drop(s);
                                 play_track_at(&ui, &st, &tracks, 0, cards);
                                 s = st.borrow_mut();
                             }
-                            Ok(_) => { ui.set_status("No radio tracks found".into()); }
+                            Ok(_) => { ui.set_status(tr("No radio tracks found", "Радио не нашло треков").into()); }
                             Err(e) => { ui.set_status(format!("Radio: {e}").into()); }
                         }
                     }
@@ -1515,16 +1563,16 @@ fn start_mobile() {
                                 if added > 0 {
                                     let idx = s.queue_index.map(|i| i + 1).unwrap_or(0).min(s.queue.len().saturating_sub(1));
                                     let (tracks, qc) = (s.queue.clone(), s.queue_cards.clone());
-                                    ui.set_status(format!("Added {added} radio tracks").into());
+                                    ui.set_status(if RUSSIAN.load(Ordering::Relaxed) { format!("Добавлено треков радио: {added}") } else { format!("Added {added} radio tracks") }.into());
                                     drop(s);
                                     play_track_at(&ui, &st, &tracks, idx, qc);
                                     s = st.borrow_mut();
                                 } else {
-                                    ui.set_status("No new radio tracks found".into());
+                                    ui.set_status(tr("No new radio tracks found", "Новых треков для радио не найдено").into());
                                     s.playing = false; ui.set_playing(false); changed = true;
                                 }
                             }
-                            Ok(_) => { ui.set_status("No radio tracks found".into()); s.playing = false; ui.set_playing(false); changed = true; }
+                            Ok(_) => { ui.set_status(tr("No radio tracks found", "Радио не нашло треков").into()); s.playing = false; ui.set_playing(false); changed = true; }
                             Err(e) => { ui.set_status(format!("Radio: {e}").into()); s.playing = false; ui.set_playing(false); changed = true; }
                         }
                     }
@@ -1602,7 +1650,7 @@ fn start_mobile() {
                     let _ = s.settings.save(&s.store);
                     ui.set_playing(false);
                     ui.set_position(1.0);
-                    ui.set_status("Sleep timer stopped playback".into());
+                    ui.set_status(tr("Sleep timer stopped playback", "Таймер сна остановил воспроизведение").into());
                     persist_playback(&mut s);
                     changed = true;
                 } else if s.repeat == "one" && s.current.is_some() {
@@ -1626,7 +1674,7 @@ fn start_mobile() {
                 } else if s.settings.playback.endless_queue && s.current.is_some() {
                     if let Some(track) = s.current.clone() {
                         let catalog = s.catalog.clone(); let tx = s.tx.clone(); let seq = s.play_seq; let vid = track.id.clone();
-                        ui.set_status("Extending queue with radio...".into());
+                        ui.set_status(tr("Extending queue with radio...", "Дополняем очередь радио...").into());
                         s.runtime.spawn(async move {
                             let res = catalog.radio_tracks(&vid).await.map_err(|e| format!("{e:#}"));
                             let _ = tx.send(Event::QueueExtend(seq, res));
@@ -1669,7 +1717,7 @@ fn start_mobile() {
                         s.settings.playback.sleep_timer_end_of_track = false;
                         let _ = s.settings.save(&s.store);
                         ui.set_playing(false);
-                        ui.set_status("Sleep timer stopped playback".into());
+                        ui.set_status(tr("Sleep timer stopped playback", "Таймер сна остановил воспроизведение").into());
                         changed = true;
                     }
                 }
@@ -1909,7 +1957,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
             let _ = s.store.remove_download(&track.id);
             s.downloaded_current = false;
             fetch_library(&mut s);
-            ui.set_status("Removed offline download".into());
+            ui.set_status(tr("Removed offline download", "Офлайн-загрузка удалена").into());
             refresh_ui(&ui, &s);
             return;
         }
@@ -1917,7 +1965,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let dir = s.data_dir.join("downloads");
         let quality = s.settings.playback.audio_quality.as_str().to_string();
         let track_id = track.id.clone();
-        ui.set_status("Downloading for offline playback...".into());
+        ui.set_status(tr("Downloading for offline playback...", "Загружаем для офлайн-прослушивания...").into());
         s.runtime.spawn(async move {
             let res = async {
                 let media = catalog.resolve_media(&track_id, &quality, "720p", false).await?;
@@ -1962,7 +2010,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let s = st.borrow();
         let Some(track) = &s.current else { return; };
         let catalog = s.catalog.clone(); let tx = s.tx.clone(); let seq = s.play_seq; let vid = track.id.clone();
-        ui.set_status("Building radio...".into());
+        ui.set_status(tr("Building radio...", "Собираем радио...").into());
         s.runtime.spawn(async move {
             let res = catalog.radio_tracks(&vid).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::Radio(seq, res));
@@ -1986,7 +2034,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let _ = s.store.create_playlist(&name);
         s.playlist_name.clear();
         fetch_library(&mut s);
-        ui.set_status(format!("Created playlist {name}").into());
+        ui.set_status(if RUSSIAN.load(Ordering::Relaxed) { format!("Создан плейлист {name}") } else { format!("Created playlist {name}") }.into());
         refresh_ui(&ui, &s);
     });
 
@@ -2012,7 +2060,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         };
         s.settings.playback.audio_quality = next;
         let _ = s.settings.save(&s.store);
-        ui.set_status(format!("Stream quality: {}", quality_label(next)).into());
+        ui.set_status(format!("{}: {}", tr("Stream quality", "Качество потока"), quality_label(next)).into());
         refresh_ui(&ui, &s);
     });
 
@@ -2173,7 +2221,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let mut added = 0usize;
         for t in &tracks { if s.store.add_track_to_playlist(pid, t).unwrap_or(false) { added += 1; } }
         fetch_library(&mut s);
-        ui.set_status(format!("Added {added} tracks to {name}").into());
+        ui.set_status(if RUSSIAN.load(Ordering::Relaxed) { format!("Добавлено треков: {added} → {name}") } else { format!("Added {added} tracks to {name}") }.into());
         refresh_ui(&ui, &s);
     });
 
@@ -2182,11 +2230,11 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
         let tracks: Vec<Track> = s.detail.iter().filter_map(|c| c.track.clone()).filter(|t| !s.store.is_downloaded(&t.id)).collect();
-        if tracks.is_empty() { ui.set_status("All tracks are already available offline".into()); return; }
+        if tracks.is_empty() { ui.set_status(tr("All tracks are already available offline", "Все треки уже доступны офлайн").into()); return; }
         let catalog = s.catalog.clone(); let tx = s.tx.clone(); let client = s.client.clone();
         let dir = s.data_dir.join("downloads");
         let quality = s.settings.playback.audio_quality.as_str().to_string();
-        ui.set_status(format!("Downloading {} tracks for offline playback...", tracks.len()).into());
+        ui.set_status(if RUSSIAN.load(Ordering::Relaxed) { format!("Загружаем треков офлайн: {}...", tracks.len()) } else { format!("Downloading {} tracks for offline playback...", tracks.len()) }.into());
         s.runtime.spawn(async move {
             let _ = std::fs::create_dir_all(&dir);
             for track in tracks {
@@ -2236,7 +2284,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_login_manual_cookie(move |cookie_text| {
         let Some(ui) = weak.upgrade() else { return; };
         let cookie = cookie_text.trim().to_string();
-        if cookie.is_empty() { ui.set_status("Paste a YouTube Music cookie header first".into()); return; }
+        if cookie.is_empty() { ui.set_status(tr("Paste a YouTube Music cookie header first", "Сначала вставь cookie-заголовок YouTube Music").into()); return; }
         let mut s = st.borrow_mut();
         s.login_busy = true;
         s.login_status = "Signing in with cookie...".into();
@@ -2279,7 +2327,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_pick_wallpaper(move || {
         let Some(ui) = weak.upgrade() else { return; };
         crate::ejs_bridge::pick_wallpaper();
-        ui.set_status("Choose an image from your gallery".into());
+        ui.set_status(tr("Choose an image from your gallery", "Выбери изображение из галереи").into());
         let _ = st;
     });
 
@@ -2291,7 +2339,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let _ = s.settings.save(&s.store);
         s.wallpaper_image = None;
         s.wallpaper_loaded_path.clear();
-        ui.set_status("Wallpaper removed".into());
+        ui.set_status(tr("Wallpaper removed", "Обои удалены").into());
         refresh_ui(&ui, &s);
     });
 
@@ -2299,7 +2347,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_cycle_accent(move || {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
-        let cur = accent_label(&s.settings.appearance.primary_color);
+        let cur = accent_key(&s.settings.appearance.primary_color);
         let idx = CUSTOM_ACCENTS.iter().position(|(n, _)| *n == cur).unwrap_or(0);
         let next = CUSTOM_ACCENTS[(idx + 1) % CUSTOM_ACCENTS.len()];
         let a = &mut s.settings.appearance;
@@ -2343,7 +2391,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let _ = s.store.clear_recent();
         fetch_library(&mut s);
         refresh_wave(&mut s);
-        ui.set_status("Play history cleared".into());
+        ui.set_status(tr("Play history cleared", "История прослушиваний очищена").into());
         refresh_ui(&ui, &s);
     });
 
@@ -2357,7 +2405,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         }
         s.downloaded_current = false;
         fetch_library(&mut s);
-        ui.set_status("Downloads removed".into());
+        ui.set_status(tr("Downloads removed", "Загрузки удалены").into());
         refresh_ui(&ui, &s);
     });
 
@@ -2450,7 +2498,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
         let Some(parsed) = aira_core::theme::parse_hex(raw.as_str()) else {
-            ui.set_status("Invalid hex color (use #RRGGBB)".into());
+            ui.set_status(tr("Invalid hex color (use #RRGGBB)", "Неверный HEX-цвет (нужен #RRGGBB)").into());
             refresh_ui(&ui, &s);
             return;
         };
@@ -2468,7 +2516,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         a.theme_overrides.clear();
         a.theme_active_preset = "custom".into();
         let _ = s.settings.save(&s.store);
-        ui.set_status(format!("Theme color updated: {color}").into());
+        ui.set_status(format!("{}: {color}", tr("Theme color updated", "Цвет темы обновлён")).into());
         apply_theme(&ui, &s.settings);
         refresh_ui(&ui, &s);
     });
@@ -2517,7 +2565,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         s.settings.appearance.theme_active_preset = id;
         s.theme_preset_name.clear();
         let _ = s.settings.save(&s.store);
-        ui.set_status("Theme saved".into());
+        ui.set_status(tr("Theme saved", "Тема сохранена").into());
         refresh_ui(&ui, &s);
     });
 
@@ -2724,7 +2772,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         s.queue = new_queue;
         s.queue_cards = new_cards;
         s.queue_index = current_id.as_ref().and_then(|id| s.queue.iter().position(|t| &t.id == id)).or(if s.queue.is_empty() { None } else { Some(0) });
-        ui.set_status(format!("Removed {removed} duplicates").into());
+        ui.set_status(if RUSSIAN.load(Ordering::Relaxed) { format!("Удалено дублей: {removed}") } else { format!("Removed {removed} duplicates") }.into());
         persist_playback(&mut s);
         refresh_ui(&ui, &s);
     });
@@ -2749,7 +2797,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         if s.store.rename_playlist(pid, &name).is_ok() {
             s.detail_title = name.clone(); s.detail_rename = name.clone();
             fetch_library(&mut s);
-            ui.set_status(format!("Renamed playlist to {name}").into());
+            ui.set_status(if RUSSIAN.load(Ordering::Relaxed) { format!("Плейлист переименован в {name}") } else { format!("Renamed playlist to {name}") }.into());
             refresh_ui(&ui, &s);
         }
     });
@@ -2762,7 +2810,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let _ = s.store.delete_playlist(pid);
         fetch_library(&mut s);
         s.page = "library".into(); s.library_tab = "playlists".into();
-        ui.set_status("Deleted playlist".into());
+        ui.set_status(tr("Deleted playlist", "Плейлист удалён").into());
         refresh_ui(&ui, &s);
     });
     let weak = ui.as_weak(); let st = state.clone();
@@ -2867,7 +2915,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let mut s = st.borrow_mut();
         let _ = s.store.clear_lyrics_cache();
         s.lyrics_text.clear(); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1;
-        ui.set_status("Lyrics cache cleared".into());
+        ui.set_status(tr("Lyrics cache cleared", "Кэш текстов очищен").into());
         refresh_ui(&ui, &s);
     });
     let weak = ui.as_weak(); let st = state.clone();
@@ -2879,7 +2927,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
             if seed.trim().is_empty() { return; }
             (s.catalog.clone(), s.tx.clone(), s.play_seq, seed)
         };
-        ui.set_status("Building radio...".into());
+        ui.set_status(tr("Building radio...", "Собираем радио...").into());
         st.borrow().runtime.spawn(async move {
             let res = catalog.radio_tracks(&vid).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::Radio(seq, res));
@@ -2928,7 +2976,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
                 crate::ejs_bridge::share_text(&url, &track.title);
                 let mut s = st.borrow_mut();
                 s.context_open = false;
-                ui.set_status(format!("Shared: {}", track.title).into());
+                ui.set_status(format!("{}: {}", tr("Shared", "Отправлено"), track.title).into());
                 refresh_ui(&ui, &s);
             }
             "play-now" => {
@@ -2993,7 +3041,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
                     if s.current.as_ref().map(|t| t.id == track.id).unwrap_or(false) { s.downloaded_current = false; }
                     fetch_library(&mut s);
                     s.context_open = false;
-                    ui.set_status("Removed offline download".into());
+                    ui.set_status(tr("Removed offline download", "Офлайн-загрузка удалена").into());
                     refresh_ui(&ui, &s);
                 } else {
                     let catalog = s.catalog.clone(); let tx = s.tx.clone(); let client = s.client.clone();
@@ -3037,7 +3085,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
                 if list == "queue" || !s.queue.is_empty() {
                     if let Some(pos) = s.queue.iter().position(|t| t.id == track.id) {
                         if s.queue_index == Some(pos) {
-                            ui.set_status("Cannot remove the currently playing track".into());
+                            ui.set_status(tr("Cannot remove the currently playing track", "Нельзя удалить трек, который сейчас играет").into());
                         } else {
                             s.queue.remove(pos);
                             if pos < s.queue_cards.len() { s.queue_cards.remove(pos); }
@@ -3045,7 +3093,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
                             persist_playback(&mut s);
                             s.context_open = false;
                             s.context_track = None;
-                            ui.set_status("Removed from queue".into());
+                            ui.set_status(tr("Removed from queue", "Удалено из очереди").into());
                         }
                     }
                     refresh_ui(&ui, &s);

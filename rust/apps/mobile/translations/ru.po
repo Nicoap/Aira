@@ -284,3 +284,6 @@ msgstr "Здесь появятся самые прослушиваемые тр
 
 msgid "Your music everywhere"
 msgstr "Ваша музыка везде"
+
+msgid "Track info"
+msgstr "Информация о треке"
