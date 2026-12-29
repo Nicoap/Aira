@@ -55,50 +55,52 @@ public final class MediaBridge {
 
     private MediaBridge() {}
 
-    public static void init(Activity activity) {
-        sActivity = activity;
-        sManager = (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Aira playback", NotificationManager.IMPORTANCE_LOW);
-            channel.setShowBadge(false);
-            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-            sManager.createNotificationChannel(channel);
-        }
-        sSession = new MediaSession(activity, "Aira");
-        sSession.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { nativeMediaToggle(); }
-            @Override public void onPause() { nativeMediaToggle(); }
-            @Override public void onSkipToNext() { nativeMediaNext(); }
-            @Override public void onSkipToPrevious() { nativeMediaPrev(); }
-            @Override public void onSeekTo(long pos) { nativeMediaSeek(pos); }
-        });
-        sSession.setActive(true);
-        if (sReceiver == null) {
-            sReceiver = new BroadcastReceiver() {
-                @Override public void onReceive(Context context, Intent intent) {
-                    String cmd = intent == null ? "" : intent.getStringExtra("cmd");
-                    if ("toggle".equals(cmd)) nativeMediaToggle();
-                    else if ("next".equals(cmd)) nativeMediaNext();
-                    else if ("prev".equals(cmd)) nativeMediaPrev();
-                }
-            };
-            IntentFilter filter = new IntentFilter(ACTION);
-            if (Build.VERSION.SDK_INT >= 33) {
-                activity.registerReceiver(sReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                activity.registerReceiver(sReceiver, filter);
+    public static void init(final Activity activity) {
+        sMain.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    sActivity = activity;
+                    sManager = (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Aira playback", NotificationManager.IMPORTANCE_LOW);
+                        channel.setShowBadge(false);
+                        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                        sManager.createNotificationChannel(channel);
+                    }
+                    sSession = new MediaSession(activity, "Aira");
+                    sSession.setCallback(new MediaSession.Callback() {
+                        @Override public void onPlay() { nativeMediaToggle(); }
+                        @Override public void onPause() { nativeMediaToggle(); }
+                        @Override public void onSkipToNext() { nativeMediaNext(); }
+                        @Override public void onSkipToPrevious() { nativeMediaPrev(); }
+                        @Override public void onSeekTo(long pos) { nativeMediaSeek(pos); }
+                    });
+                    sSession.setActive(true);
+                    if (sReceiver == null) {
+                        sReceiver = new BroadcastReceiver() {
+                            @Override public void onReceive(Context context, Intent intent) {
+                                String cmd = intent == null ? "" : intent.getStringExtra("cmd");
+                                if ("toggle".equals(cmd)) nativeMediaToggle();
+                                else if ("next".equals(cmd)) nativeMediaNext();
+                                else if ("prev".equals(cmd)) nativeMediaPrev();
+                            }
+                        };
+                        IntentFilter filter = new IntentFilter(ACTION);
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            activity.registerReceiver(sReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                        } else {
+                            activity.registerReceiver(sReceiver, filter);
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= 33
+                            && activity.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                        try {
+                            activity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 41);
+                        } catch (Throwable ignored) {}
+                    }
+                } catch (Throwable ignored) {}
             }
-        }
-        if (Build.VERSION.SDK_INT >= 33
-                && activity.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
-            sMain.post(new Runnable() {
-                @Override public void run() {
-                    try {
-                        sActivity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 41);
-                    } catch (Throwable ignored) {}
-                }
-            });
-        }
+        });
     }
 
     public static void setTheme(final int accent, final int background) {
