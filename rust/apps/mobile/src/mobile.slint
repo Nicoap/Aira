@@ -132,6 +132,8 @@ export component MobileWindow inherits Window {
     in-out property <string> active-theme: "builtin:graphite";
     in-out property <bool> launching: true;
     in-out property <bool> home-ready: false;
+    in-out property <bool> home-more: false;
+    in-out property <bool> home-more-loading: false;
     property <float> launch-opacity: 1.0;
     property <int> launch-tick: 0;
     property <int> launch-elapsed: 0;
@@ -231,6 +233,7 @@ export component MobileWindow inherits Window {
     callback seek(float);
     callback open-now();
     callback refresh-home();
+    callback load-more-home();
     callback queue-remove(int);
     callback search-tab-changed(string);
     callback theme-chosen(string);
@@ -390,6 +393,11 @@ export component MobileWindow inherits Window {
                     }
                 }
             }
+                if root.home-more || root.home-more-loading : VerticalLayout {
+                    padding-left: 20px; padding-right: 20px; padding-top: 6px;
+                    if root.home-more-loading : HorizontalLayout { height: 44px; alignment: center; spacing: 10px; Icon { name: "spinner"; icon-size: 18px; tint: Theme.primary; } Text { text: @tr("Loading more..."); color: Theme.on-surface-variant; font-size: 13px; } }
+                    if !root.home-more-loading && root.home-more : Rectangle { height: 44px; border-radius: 22px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant; Text { width: 100%; height: 100%; text: @tr("Load more"); color: Theme.primary; font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.load-more-home(); } } }
+                }
         }
     }
 

@@ -36,6 +36,7 @@ slint::include_modules!();
 
 enum Event {
     Home(Result<HomeFeed, String>),
+    HomeMore(Result<HomeFeed, String>),
     Search(Result<SearchResults, String>),
     Detail(Result<DetailPage, String>),
     Cover(String, Vec<u8>, u32, u32),
@@ -104,6 +105,8 @@ struct State {
     detail_saved: bool,
     detail_loaded: bool,
     home_ready: bool,
+    home_continuation: Option<String>,
+    home_more_loading: bool,
     data_dir: std::path::PathBuf,
     genres: Vec<GenreItem>,
     explore_shelves: Vec<HomeSection>,
@@ -333,6 +336,8 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_app_language(lang.into());
     ui.set_language_label((if lang == "ru" { "Русский" } else { "English" }).into());
     ui.set_home_ready(s.home_ready);
+    ui.set_home_more(s.home_continuation.is_some());
+    ui.set_home_more_loading(s.home_more_loading);
     ui.set_loading(false);
     ui.set_quick(card_items(&s.quick, s));
     ui.set_shelves(shelves_model(&s.shelves, s));
@@ -527,6 +532,14 @@ fn spawn_home(ui: &MobileWindow, st: &Rc<RefCell<State>>) {
     st.borrow().runtime.spawn(async move {
         let res = catalog.home().await.map_err(|e| format!("{e:#}"));
         let _ = tx.send(Event::Home(res));
+    });
+}
+fn spawn_home_more(ui: &MobileWindow, st: &Rc<RefCell<State>>) {
+    let (catalog, tx, token) = { let mut s = st.borrow_mut(); let Some(t) = s.home_continuation.clone() else { return; }; if s.home_more_loading { return; } s.home_more_loading = true; (s.catalog.clone(), s.tx.clone(), t) };
+    ui.set_home_more_loading(true);
+    st.borrow().runtime.spawn(async move {
+        let res = catalog.home_continuation(&token).await.map_err(|e| format!("{e:#}"));
+        let _ = tx.send(Event::HomeMore(res));
     });
 }
 fn spawn_search(ui: &MobileWindow, st: &Rc<RefCell<State>>, query: String) {
@@ -1020,7 +1033,7 @@ fn start_mobile() {
         liked: Vec::new(), recent: Vec::new(), disliked: Vec::new(), most_played: Vec::new(), library_filter: String::new(), suggestions: Vec::new(), suggestion_pending: None, search_query: String::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
         detail: Vec::new(), detail_title: String::new(),
         detail_subtitle: String::new(), detail_kind: String::new(), detail_id: String::new(), detail_cover: None, detail_description: String::new(), detail_rename: String::new(),
-        detail_following: false, detail_saved: false, detail_loaded: false, home_ready: false,
+        detail_following: false, detail_saved: false, detail_loaded: false, home_ready: false, home_continuation: None, home_more_loading: false,
         data_dir: dir.clone(), genres: Vec::new(), explore_shelves: Vec::new(), explore_loaded: false,
         local_playlists: Vec::new(), downloads: Vec::new(), library_tab: "overview".into(), playlist_name: String::new(),
         wave_tracks: Vec::new(), wave_artists: Vec::new(), wave_albums: Vec::new(), wave_stats: String::new(),
@@ -1221,6 +1234,8 @@ fn start_mobile() {
                             Ok(feed) => {
                                 s.shelves = feed.sections.into_iter().filter(|x| !x.cards.is_empty()).collect();
                                 s.quick = feed.quick_picks;
+                                s.home_continuation = feed.continuation.clone().filter(|c| !c.trim().is_empty());
+                                s.home_more_loading = false;
                                 // local personalisation shelves are assembled by shared core / host
                                 let mut local: Vec<HomeSection> = Vec::new();
                                 let recent = s.store.recent_tracks(18).unwrap_or_default();
@@ -1231,6 +1246,18 @@ fn start_mobile() {
                                 if !albums.is_empty() { local.push(HomeSection { title: "Albums in your library".into(), cards: albums }); }
                                 if !local.is_empty() { local.append(&mut s.shelves); s.shelves = local; }
                                 ui.set_status("".into());
+                                request_models(&mut s);
+                            }
+                            Err(e) => { ui.set_status(e.into()); }
+                        }
+                    }
+                    Event::HomeMore(res) => {
+                        s.home_more_loading = false;
+                        ui.set_loading(false);
+                        match res {
+                            Ok(feed) => {
+                                for sec in feed.sections.into_iter().filter(|x| !x.cards.is_empty()) { s.shelves.push(sec); }
+                                s.home_continuation = feed.continuation.clone().filter(|c| !c.trim().is_empty());
                                 request_models(&mut s);
                             }
                             Err(e) => { ui.set_status(e.into()); }
@@ -1759,7 +1786,9 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_open_now(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); if s.page != "now" { s.return_page = s.page.clone(); } s.page = "now".into(); s.now_panel = String::new(); ui.set_queue_open(false); refresh_ui(&ui, &s); });
     let weak = ui.as_weak(); let st = state.clone();
-    ui.on_refresh_home(move || { let Some(ui) = weak.upgrade() else { return; }; spawn_home(&ui, &st); });
+    ui.on_refresh_home(move || { let Some(ui) = weak.upgrade() else { return; }; { let mut s = st.borrow_mut(); s.home_continuation = None; s.home_more_loading = false; } spawn_home(&ui, &st); });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_load_more_home(move || { let Some(ui) = weak.upgrade() else { return; }; spawn_home_more(&ui, &st); });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_queue_remove(move |index| {
         let Some(ui) = weak.upgrade() else { return; };
