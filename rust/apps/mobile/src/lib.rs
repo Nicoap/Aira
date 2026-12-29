@@ -140,6 +140,11 @@ struct State {
     wallpaper_image: Option<Image>,
     wallpaper_loaded_path: String,
     theme_preset_name: String,
+    context_open: bool,
+    context_track: Option<Track>,
+    context_tracks: Vec<Track>,
+    context_track_index: usize,
+    context_list: String,
     media_rx: mpsc::Receiver<String>,
     media_last_sec: i64,
     return_page: String,
@@ -464,6 +469,23 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
         subtitle: format!("{} · {}", p.base_preset, p.primary_color).into(), cover: Default::default(), round: false,
     }).collect();
     ui.set_custom_themes(ModelRc::new(VecModel::from(custom_themes)));
+    ui.set_context_open(s.context_open && s.context_track.is_some());
+    if let Some(track) = &s.context_track {
+        let rating = s.store.rating_of(&track.id);
+        ui.set_context_title(track.title.clone().into());
+        ui.set_context_subtitle(track.artists.clone().into());
+        ui.set_context_liked(rating == LikeStatus::Like);
+        ui.set_context_disliked(rating == LikeStatus::Dislike);
+        ui.set_context_downloaded(s.store.is_downloaded(&track.id));
+        ui.set_context_in_queue(s.queue.iter().any(|t| t.id == track.id));
+    } else {
+        ui.set_context_title("".into());
+        ui.set_context_subtitle("".into());
+        ui.set_context_liked(false);
+        ui.set_context_disliked(false);
+        ui.set_context_downloaded(false);
+        ui.set_context_in_queue(false);
+    }
     ui.set_queue(card_items(&s.queue_cards, s));
     ui.set_queue_index(s.queue_index.map(|i| i as i32).unwrap_or(-1));
     push_media_notification(s);
@@ -900,6 +922,19 @@ fn load_local_playlist_detail(s: &mut State, pid: i64) -> bool {
     true
 }
 
+fn cards_for_list(s: &State, list: &str) -> Vec<Card> {
+    if list == "quick" { s.quick.clone() }
+    else if let Some(rest) = list.strip_prefix("shelf:") { rest.parse::<usize>().ok().and_then(|i| s.shelves.get(i)).map(|sh| sh.cards.clone()).unwrap_or_default() }
+    else if let Some(rest) = list.strip_prefix("explore:") { rest.parse::<usize>().ok().and_then(|i| s.explore_shelves.get(i)).map(|sh| sh.cards.clone()).unwrap_or_default() }
+    else if list == "search" { s.search.clone() } else if list == "liked" { s.liked.clone() }
+    else if list == "followed" { s.followed.clone() } else if list == "albums" { s.saved_albums.clone() }
+    else if list == "playlists" { s.saved_playlists.clone() }
+    else if list == "recent" { s.recent.clone() } else if list == "detail" { s.detail.clone() }
+    else if list == "downloads" { s.downloads.clone() } else if list == "wave-mix" { s.wave_tracks.clone() }
+    else if list == "disliked" { s.disliked.clone() } else if list == "top" { s.most_played.clone() }
+    else if list == "queue" { s.queue_cards.clone() } else { Vec::new() }
+}
+
 fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: i32) {
     let idx = index.max(0) as usize;
     if list == "genre" {
@@ -1060,6 +1095,7 @@ fn start_mobile() {
         account_logged_in: settings_account_logged_in, account_name: settings_account_name, account_thumb: settings_account_thumb,
         login_busy: false, login_code: String::new(), login_url: String::new(), login_status: String::new(), login_seq: 0,
         wallpaper_image: None, wallpaper_loaded_path: String::new(), theme_preset_name: String::new(),
+        context_open: false, context_track: None, context_tracks: Vec::new(), context_track_index: 0, context_list: String::new(),
         media_rx, media_last_sec: -1, return_page: "home".into(), page: "home".into(),
         queue_cards: Vec::new(), queue: Vec::new(), queue_index: None, current: None, playing: false, play_loading: false,
         shuffle: init_shuffle, repeat: init_repeat, liked_current: false, position: 0.0, position_secs: 0.0,
@@ -2836,6 +2872,167 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
             let res = catalog.radio_tracks(&vid).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::Radio(seq, res));
         });
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_card_more(move |list, index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let list = list.to_string();
+        let idx = index.max(0) as usize;
+        let mut s = st.borrow_mut();
+        let cards = cards_for_list(&s, &list);
+        let Some(card) = cards.get(idx).cloned() else { return; };
+        let Some(track) = card.track.clone() else { return; };
+        let tracks: Vec<Track> = cards.iter().filter_map(|c| c.track.clone()).collect();
+        let track_index = cards[..idx].iter().filter(|c| c.track.is_some()).count().min(tracks.len().saturating_sub(1));
+        s.context_open = true;
+        s.context_track = Some(track);
+        s.context_tracks = tracks;
+        s.context_track_index = track_index;
+        s.context_list = list;
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_context_close(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.context_open = false;
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_context_action(move |action| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let action = action.to_string();
+        let (track, tracks, track_idx, list) = {
+            let s = st.borrow();
+            let Some(track) = s.context_track.clone() else { return; };
+            (track, s.context_tracks.clone(), s.context_track_index, s.context_list.clone())
+        };
+        match action.as_str() {
+            "play-now" => {
+                {
+                    let mut s = st.borrow_mut();
+                    s.context_open = false;
+                    s.now_panel.clear();
+                }
+                let list_tracks = if tracks.is_empty() { vec![track.clone()] } else { tracks };
+                let idx = track_idx.min(list_tracks.len().saturating_sub(1));
+                let qc = list_tracks.iter().cloned().map(aira_core::catalog::card_from_track).collect();
+                play_track_at(&ui, &st, &list_tracks, idx, qc);
+            }
+            "play-next" | "add-queue" => {
+                let mut s = st.borrow_mut();
+                let card = aira_core::catalog::card_from_track(track.clone());
+                if s.queue.is_empty() {
+                    s.queue.push(track.clone());
+                    s.queue_cards.push(card);
+                    if action == "play-next" {
+                        drop(s);
+                        let qc = vec![aira_core::catalog::card_from_track(track.clone())];
+                        play_track_at(&ui, &st, &[track.clone()], 0, qc);
+                    } else {
+                        persist_playback(&mut s);
+                        s.context_open = false;
+                        ui.set_status(format!("Added to queue: {}", track.title).into());
+                        refresh_ui(&ui, &s);
+                    }
+                } else {
+                    let insert_at = if action == "play-next" {
+                        s.queue_index.map(|i| (i + 1).min(s.queue.len())).unwrap_or(s.queue.len())
+                    } else { s.queue.len() };
+                    s.queue.insert(insert_at, track.clone());
+                    if insert_at <= s.queue_cards.len() { s.queue_cards.insert(insert_at, card.clone()); } else { s.queue_cards.push(card.clone()); }
+                    persist_playback(&mut s);
+                    s.context_open = false;
+                    ui.set_status((if action == "play-next" { format!("Up next: {}", track.title) } else { format!("Added to queue: {}", track.title) }).into());
+                    refresh_ui(&ui, &s);
+                }
+            }
+            "like" | "dislike" => {
+                let mut s = st.borrow_mut();
+                let want = if action == "like" { LikeStatus::Like } else { LikeStatus::Dislike };
+                let next = if s.store.rating_of(&track.id) == want { LikeStatus::None } else { want };
+                let _ = s.store.set_rating(&track, next);
+                if s.current.as_ref().map(|t| t.id == track.id).unwrap_or(false) {
+                    s.liked_current = next == LikeStatus::Like;
+                    s.disliked_current = next == LikeStatus::Dislike;
+                    ui.set_liked_current(s.liked_current);
+                    ui.set_disliked_current(s.disliked_current);
+                }
+                fetch_library(&mut s);
+                ui.set_status((if next == LikeStatus::Like { format!("Liked: {}", track.title) } else if next == LikeStatus::Dislike { format!("Disliked: {}", track.title) } else { format!("Cleared rating: {}", track.title) }).into());
+                refresh_ui(&ui, &s);
+            }
+            "download" => {
+                let mut s = st.borrow_mut();
+                if s.store.is_downloaded(&track.id) {
+                    if let Ok(Some(rec)) = s.store.download_record(&track.id) { let _ = std::fs::remove_file(&rec.file_path); }
+                    let _ = s.store.remove_download(&track.id);
+                    if s.current.as_ref().map(|t| t.id == track.id).unwrap_or(false) { s.downloaded_current = false; }
+                    fetch_library(&mut s);
+                    s.context_open = false;
+                    ui.set_status("Removed offline download".into());
+                    refresh_ui(&ui, &s);
+                } else {
+                    let catalog = s.catalog.clone(); let tx = s.tx.clone(); let client = s.client.clone();
+                    let dir = s.data_dir.join("downloads");
+                    let quality = s.settings.playback.audio_quality.as_str().to_string();
+                    let track_for_job = track.clone();
+                    let track_id = track.id.clone();
+                    let title = track.title.clone();
+                    s.context_open = false;
+                    ui.set_status(format!("Downloading {title} for offline playback...").into());
+                    s.runtime.spawn(async move {
+                        let res = async {
+                            let media = catalog.resolve_media(&track_id, &quality, "720p", false).await?;
+                            let bytes = client.get(&media.audio_url).header("User-Agent", "Mozilla/5.0").send().await?.error_for_status()?.bytes().await?;
+                            std::fs::create_dir_all(&dir)?;
+                            let safe: String = track_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+                            let path = dir.join(format!("{safe}.m4a"));
+                            std::fs::write(&path, &bytes)?;
+                            Ok::<_, anyhow::Error>(DownloadRecord { track: track_for_job, file_path: path.to_string_lossy().to_string(), quality, downloaded_at: now_epoch() as i64 })
+                        }.await.map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Event::Downloaded(res));
+                    });
+                    refresh_ui(&ui, &s);
+                }
+            }
+            "add-playlist" => {
+                let mut s = st.borrow_mut();
+                let pid = if let Some(pl) = s.local_playlists.first() { Some((pl.id, pl.name.clone())) } else {
+                    match s.store.create_playlist("Aira mix") { Ok(id) => Some((id, "Aira mix".to_string())), Err(_) => None }
+                };
+                if let Some((id, name)) = pid {
+                    let added = s.store.add_track_to_playlist(id, &track).unwrap_or(false);
+                    fetch_library(&mut s);
+                    s.context_open = false;
+                    ui.set_status((if added { format!("Added to {name}") } else { format!("Already in {name}") }).into());
+                    refresh_ui(&ui, &s);
+                }
+            }
+            "remove-queue" => {
+                let mut s = st.borrow_mut();
+                if list == "queue" || !s.queue.is_empty() {
+                    if let Some(pos) = s.queue.iter().position(|t| t.id == track.id) {
+                        if s.queue_index == Some(pos) {
+                            ui.set_status("Cannot remove the currently playing track".into());
+                        } else {
+                            s.queue.remove(pos);
+                            if pos < s.queue_cards.len() { s.queue_cards.remove(pos); }
+                            if let Some(cur) = s.queue_index { if pos < cur { s.queue_index = Some(cur - 1); } }
+                            persist_playback(&mut s);
+                            s.context_open = false;
+                            s.context_track = None;
+                            ui.set_status("Removed from queue".into());
+                        }
+                    }
+                    refresh_ui(&ui, &s);
+                }
+            }
+            _ => {}
+        }
     });
 
 }
