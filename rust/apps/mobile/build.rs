@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=android/EjsBridge.java");
+    println!("cargo:rerun-if-changed=android/MediaBridge.java");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-lib=log");
         // NDK r28 static C++ pieces (Skia) reference libc++ symbols; link the shared runtime
@@ -56,7 +57,7 @@ fn build_ejs_dex() {
         .arg(&android_jar)
         .arg("-d")
         .arg(&classes)
-        .arg("android/EjsBridge.java")
+        .arg("android/EjsBridge.java").arg("android/MediaBridge.java")
         .status()
         .expect("run javac for EjsBridge");
     assert!(status.success(), "EjsBridge.java compilation failed");

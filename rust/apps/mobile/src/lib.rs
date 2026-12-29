@@ -70,6 +70,8 @@ struct State {
     detail_subtitle: String,
     detail_loaded: bool,
     home_ready: bool,
+    media_rx: mpsc::Receiver<String>,
+    media_last_sec: i64,
     return_page: String,
     page: String,
     queue_cards: Vec<Card>,
@@ -89,6 +91,7 @@ struct State {
 }
 
 fn rgb(c: Rgba) -> slint::Color { slint::Color::from_argb_u8(c.a, c.r, c.g, c.b) }
+fn argb_i32(c: Rgba) -> i32 { (((c.a as u32) << 24) | ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32) as i32 }
 fn core_theme(settings: &AppSettings) -> CoreTheme {
     let a = &settings.appearance;
     CoreTheme::derive_with_overrides(&ThemeInput {
@@ -115,6 +118,7 @@ fn apply_theme(ui: &MobileWindow, settings: &AppSettings) {
     t.set_outline_variant(rgb(c.outline_variant)); t.set_error(rgb(c.error)); t.set_on_error(rgb(c.on_error));
     t.set_error_container(rgb(c.error_container)); t.set_on_error_container(rgb(c.on_error_container));
     t.set_inverse_surface(rgb(c.inverse_surface)); t.set_inverse_on_surface(rgb(c.inverse_on_surface)); t.set_inverse_primary(rgb(c.inverse_primary));
+    crate::ejs_bridge::media_theme(argb_i32(c.primary), argb_i32(c.background));
     let _ = theme.dark;
 }
 
@@ -172,6 +176,15 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_liked_current(s.liked_current);
     ui.set_queue(card_items(&s.queue_cards, s));
     ui.set_queue_index(s.queue_index.map(|i| i as i32).unwrap_or(-1));
+    let dur = if s.duration_secs > 0.0 { s.duration_secs } else { s.current.as_ref().and_then(|t| t.duration_secs).map(|d| d as f64).unwrap_or(0.0) };
+    if let Some(track) = &s.current {
+        crate::ejs_bridge::media_update(
+            true, &track.title, &track.artists, track.thumbnail.as_deref().unwrap_or(""),
+            s.playing, (s.position_secs * 1000.0) as i64, (dur * 1000.0) as i64,
+        );
+    } else {
+        crate::ejs_bridge::media_update(false, "", "", "", false, 0, 0);
+    }
 }
 
 fn spawn_cover(s: &mut State, url: &str) {
@@ -343,6 +356,8 @@ fn start_mobile() {
     catalog.set_direct_stream(true);
     catalog.set_force_direct_stream(true);
     let (tx, rx) = mpsc::channel::<Event>();
+    let (media_tx, media_rx) = mpsc::channel::<String>();
+    crate::ejs_bridge::set_media_handler(media_tx);
     let audio = audio::Audio::new(platform::vm_ptr());
     let state = Rc::new(RefCell::new(State {
         store, catalog, runtime, client: Client::builder().build().expect("http"), tx: tx.clone(), settings,
@@ -351,7 +366,7 @@ fn start_mobile() {
         search_albums: Vec::new(), search_artists: Vec::new(), search_playlists: Vec::new(),
         liked: Vec::new(), recent: Vec::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
         detail: Vec::new(), detail_title: String::new(),
-        detail_subtitle: String::new(), detail_loaded: false, home_ready: false, return_page: "home".into(), page: "home".into(),
+        detail_subtitle: String::new(), detail_loaded: false, home_ready: false, media_rx, media_last_sec: -1, return_page: "home".into(), page: "home".into(),
         queue_cards: Vec::new(), queue: Vec::new(), queue_index: None, current: None, playing: false, play_loading: false,
         shuffle: false, repeat: "off".into(), liked_current: false, position: 0.0, position_secs: 0.0,
         duration_secs: 0.0, track_started: None, play_seq: 0,
@@ -382,6 +397,34 @@ fn start_mobile() {
             let Some(ui) = weak.upgrade() else { return; };
             let mut changed = false;
             let mut s = st.borrow_mut();
+            let mut media_next: i32 = 0;
+            loop {
+                let cmd = match s.media_rx.try_recv() { Ok(c) => c, Err(_) => break };
+                match cmd.as_str() {
+                    "toggle" => {
+                        if s.current.is_some() && !s.play_loading {
+                            if s.playing { s.audio.pause(); s.playing = false; } else { s.audio.resume(); s.playing = true; }
+                            ui.set_playing(s.playing);
+                            changed = true;
+                        }
+                    }
+                    "next" => media_next = 1,
+                    "prev" => media_next = -1,
+                    other => {
+                        if let Some(ms) = other.strip_prefix("seek:").and_then(|v| v.parse::<i64>().ok()) {
+                            let target = (ms.max(0) as f64) / 1000.0;
+                            s.audio.seek(target);
+                            s.position_secs = target;
+                            if let Some(track) = &s.current {
+                                let dur = if s.duration_secs > 0.0 { s.duration_secs } else { track.duration_secs.unwrap_or(0) as f64 };
+                                if dur > 0.0 { s.position = (target / dur).clamp(0.0, 1.0) as f32; ui.set_position(s.position); }
+                            }
+                            ui.set_position_text(format_secs(target).into());
+                            changed = true;
+                        }
+                    }
+                }
+            }
             while let Ok(event) = rx.try_recv() {
                 changed = true;
                 match event {
@@ -450,11 +493,28 @@ fn start_mobile() {
                     }
                 }
             }
+            if media_next != 0 {
+                let (tracks, idx, qc) = {
+                    let len = s.queue.len().max(1);
+                    let idx = s.queue_index.map(|i| if media_next > 0 { (i + 1) % len } else if i == 0 { len - 1 } else { i - 1 }).unwrap_or(0);
+                    (s.queue.clone(), idx, s.queue_cards.clone())
+                };
+                drop(s);
+                play_track_at(&ui, &st, &tracks, idx, qc);
+                s = st.borrow_mut();
+            }
             if s.playing { if let Some(start) = s.track_started {
                 let pos = s.audio.position();
                 s.position_secs = pos; let dur = s.audio.duration().unwrap_or(s.duration_secs);
                 if dur > 0.0 { s.duration_secs = dur; s.position = (pos / dur).clamp(0.0, 1.0) as f32; ui.set_position(s.position); }
                 ui.set_position_text(format_secs(pos).into()); ui.set_duration_text(format_secs(dur).into());
+                let sec_now = pos as i64;
+                if sec_now != s.media_last_sec {
+                    s.media_last_sec = sec_now;
+                    if let Some(track) = &s.current {
+                        crate::ejs_bridge::media_update(true, &track.title, &track.artists, track.thumbnail.as_deref().unwrap_or(""), true, (pos * 1000.0) as i64, (dur * 1000.0) as i64);
+                    }
+                }
                 if !s.audio.is_playing() { let _ = start; /* ended / paused externally */ }
             } }
             if changed {

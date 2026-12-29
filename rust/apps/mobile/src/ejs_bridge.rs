@@ -14,7 +14,9 @@ mod imp {
 
     static VM: OnceLock<usize> = OnceLock::new();
     static CLASS: OnceLock<usize> = OnceLock::new();
+    static MEDIA_CLASS: OnceLock<usize> = OnceLock::new();
     static ACTIVITY: OnceLock<usize> = OnceLock::new();
+    static MEDIA_TX: OnceLock<Mutex<Option<Sender<String>>>> = OnceLock::new();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     static PENDING: OnceLock<Mutex<HashMap<u64, Sender<Result<String>>>>> = OnceLock::new();
     static NEXT_AUDIO_ID: AtomicU64 = AtomicU64::new(1);
@@ -26,6 +28,16 @@ mod imp {
 
     fn pending() -> &'static Mutex<HashMap<u64, Sender<Result<String>>>> {
         PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn set_media_handler(tx: Sender<String>) {
+        *MEDIA_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
+    }
+
+    fn send_media(cmd: String) {
+        if let Some(Some(tx)) = MEDIA_TX.get().map(|m| m.lock().unwrap().clone()) {
+            let _ = tx.send(cmd);
+        }
     }
 
     pub fn init(vm_ptr: usize, activity_ptr: usize) {
@@ -90,6 +102,42 @@ mod imp {
                 let global = env.new_global_ref(&class)?;
                 let raw = global.into_raw() as usize;
                 let _ = CLASS.set(raw);
+
+                // Media session + themed notification bridge shares the same dex loader.
+                let mname = env.new_string("com.nicoap.aira.MediaBridge")?;
+                let mobj = env
+                    .call_method(&loader, jni_str!("loadClass"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"), &[JValue::Object(&mname)])?
+                    .l()?;
+                let mclass = unsafe { JClass::from_raw(env, mobj.as_raw()) };
+                unsafe {
+                    let methods = [
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeMediaToggle"),
+                            jni_str!("()V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeMediaToggle as *const () as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeMediaNext"),
+                            jni_str!("()V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeMediaNext as *const () as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeMediaPrev"),
+                            jni_str!("()V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeMediaPrev as *const () as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeMediaSeek"),
+                            jni_str!("(J)V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeMediaSeek as *const () as *mut std::ffi::c_void,
+                        ),
+                    ];
+                    env.register_native_methods(&mclass, &methods)?;
+                }
+                env.call_static_method(&mclass, jni_str!("init"), jni_sig!("(Landroid/app/Activity;)V"), &[JValue::Object(&activity)])?;
+                let mglobal = env.new_global_ref(&mclass)?;
+                let _ = MEDIA_CLASS.set(mglobal.into_raw() as usize);
+                platform::log("ejs init: MediaBridge ready");
                 Ok(())
             })();
             if let Err(e) = &inner {
@@ -276,6 +324,94 @@ mod imp {
         outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
 
+    pub fn media_theme(accent: i32, background: i32) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            env.call_static_method(&class, jni_str!("setTheme"), jni_sig!("(II)V"), &[JValue::Int(accent), JValue::Int(background)])?;
+            Ok(())
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn media_update(has_track: bool, title: &str, artist: &str, cover_url: &str, playing: bool, position_ms: i64, duration_ms: i64) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            let jtitle = env.new_string(title)?;
+            let jartist = env.new_string(artist)?;
+            let jcover = env.new_string(cover_url)?;
+            env.call_static_method(
+                &class,
+                jni_str!("update"),
+                jni_sig!("(ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ)V"),
+                &[
+                    JValue::Bool(has_track),
+                    JValue::Object(&jtitle),
+                    JValue::Object(&jartist),
+                    JValue::Object(&jcover),
+                    JValue::Bool(playing),
+                    JValue::Long(position_ms),
+                    JValue::Long(duration_ms),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeMediaToggle<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            send_media("toggle".to_string());
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeMediaNext<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            send_media("next".to_string());
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeMediaPrev<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            send_media("prev".to_string());
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeMediaSeek<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+        pos: jni::sys::jlong,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            send_media(format!("seek:{pos}"));
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_nicoap_aira_EjsBridge_nativeAudioPrepared<'local>(
         mut unowned_env: jni::EnvUnowned<'local>,
@@ -308,7 +444,7 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{audio_duration, audio_pause, audio_play, audio_position, audio_release, audio_resume, audio_seek, init, solve};
+pub use imp::{audio_duration, audio_pause, audio_play, audio_position, audio_release, audio_resume, audio_seek, init, media_theme, media_update, set_media_handler, solve};
 
 #[cfg(not(target_os = "android"))]
 pub fn init(_vm: usize, _activity: usize) {}
@@ -316,4 +452,10 @@ pub fn init(_vm: usize, _activity: usize) {}
 pub fn solve(_html: &str) -> anyhow::Result<String> {
     anyhow::bail!("EJS WebView bridge is only available on Android")
 }
+#[cfg(not(target_os = "android"))]
+pub fn set_media_handler(_tx: std::sync::mpsc::Sender<String>) {}
+#[cfg(not(target_os = "android"))]
+pub fn media_theme(_accent: i32, _background: i32) {}
+#[cfg(not(target_os = "android"))]
+pub fn media_update(_has_track: bool, _title: &str, _artist: &str, _cover_url: &str, _playing: bool, _position_ms: i64, _duration_ms: i64) {}
 
