@@ -181,6 +181,9 @@ export component MobileWindow inherits Window {
     in-out property <string> eq-preamp-text: "0.0 dB";
     in-out property <string> settings-accent: "Default";
     in-out property <string> settings-speed: "1.0x";
+    in-out property <string> settings-pitch: "0 st";
+    in-out property <float> now-volume: 1.0;
+    in-out property <string> volume-text: "100%";
     in-out property <bool> settings-normalize: false;
     in-out property <bool> settings-endless: false;
     in-out property <string> wallpaper-name: "None";
@@ -279,6 +282,8 @@ export component MobileWindow inherits Window {
     callback clear-wallpaper();
     callback cycle-accent();
     callback cycle-speed();
+    callback cycle-pitch();
+    callback set-volume(float);
     callback toggle-normalize();
     callback toggle-endless();
     callback clear-play-history();
@@ -752,6 +757,12 @@ export component MobileWindow inherits Window {
                     TouchArea { clicked => { root.cycle-speed(); } }
                 }
                 Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 8px; text: @tr("Pitch shift"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
+                    Text { x: 16px; y: 30px; text: @tr("Change pitch without changing tempo"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Text { x: parent.width - 88px; y: 0; width: 72px; height: 58px; text: root.settings-pitch; color: Theme.primary; font-size: 14px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                    TouchArea { clicked => { root.cycle-pitch(); } }
+                }
+                Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
                     Text { x: 16px; y: 8px; text: @tr("Normalize volume"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
                     Text { x: 16px; y: 30px; text: @tr("Boost quieter tracks"); color: Theme.on-surface-variant; font-size: 10px; }
                     Rectangle { x: parent.width - 48px; y: 18px; width: 36px; height: 22px; border-radius: 11px; background: root.settings-normalize ? Theme.primary : Theme.surface-bright; Rectangle { x: root.settings-normalize ? 16px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: root.settings-normalize ? Theme.on-primary : Theme.on-surface-variant; } TouchArea { clicked => { root.toggle-normalize(); } } }
@@ -918,6 +929,16 @@ export component MobileWindow inherits Window {
                 if root.now-panel == "info" : VerticalLayout { spacing: 10px; alignment: start;
                     Text { text: @tr("Stream quality") + ": " + root.now-quality; color: Theme.on-surface-variant; font-size: 13px; }
                     Text { text: root.downloaded-current ? @tr("Available offline") : @tr("Not downloaded yet"); color: Theme.on-surface-variant; font-size: 13px; }
+                    HorizontalLayout { height: 28px; spacing: 8px; alignment: center;
+                        Icon { width: 20px; height: 20px; name: "volume"; icon-size: 18px; tint: Theme.on-surface-variant; }
+                        Rectangle { horizontal-stretch: 1; height: 22px; background: transparent;
+                            Rectangle { x: 0; y: 8px; width: parent.width; height: 5px; border-radius: 2px; background: Theme.surface-bright; }
+                            Rectangle { x: 0; y: 8px; width: parent.width * root.now-volume; height: 5px; border-radius: 2px; background: Theme.primary; }
+                            Rectangle { x: min(parent.width - 14px, max(0px, parent.width * root.now-volume - 7px)); y: 2px; width: 14px; height: 18px; border-radius: 7px; background: Theme.primary; }
+                            TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-volume(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                        }
+                        Text { width: 42px; height: 24px; text: root.volume-text; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                    }
                     PillButton { label: root.downloaded-current ? @tr("Downloaded") : @tr("Download for offline"); glyph: "download"; accent: root.downloaded-current; clicked => { root.download-current(); } }
                     PillButton { label: @tr("Add to local playlist"); glyph: "playlist-add"; clicked => { root.add-to-playlist(); } }
                     PillButton { label: @tr("Start radio"); glyph: "radio"; clicked => { root.start-radio(); } }

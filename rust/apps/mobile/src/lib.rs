@@ -198,6 +198,8 @@ fn apply_theme(ui: &MobileWindow, settings: &AppSettings) {
     crate::ejs_bridge::audio_normalize(settings.playback.normalize_volume);
     crate::ejs_bridge::audio_equalizer(settings.equalizer.enabled, &settings.equalizer.band_amps);
     crate::ejs_bridge::audio_preamp(settings.equalizer.preamp);
+    crate::ejs_bridge::audio_pitch(settings.playback.pitch_semitones as f32);
+    crate::ejs_bridge::audio_volume(settings.playback.player_volume as f32);
     let _ = theme.dark;
 }
 
@@ -411,6 +413,9 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     push_lyrics(ui, s);
     ui.set_settings_accent(accent_label(&s.settings.appearance.primary_color).into());
     ui.set_settings_speed(speed_label(s.settings.playback.playback_speed).into());
+    ui.set_settings_pitch(format!("{:+} st", s.settings.playback.pitch_semitones).replace("+0 st", "0 st").into());
+    ui.set_now_volume(s.settings.playback.player_volume);
+    ui.set_volume_text(format!("{}%", (s.settings.playback.player_volume * 100.0).round() as i32).into());
     ui.set_settings_normalize(s.settings.playback.normalize_volume);
     ui.set_wallpaper_brightness((((s.settings.appearance.background_brightness - 0.25) / 1.5).clamp(0.0, 1.0)).into());
     ui.set_wallpaper_blur(((s.settings.appearance.background_blur / 40.0).clamp(0.0, 1.0)).into());
@@ -1969,6 +1974,31 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         s.settings.equalizer.set_preamp_db(db);
         let _ = s.settings.save(&s.store);
         crate::ejs_bridge::audio_preamp(s.settings.equalizer.preamp);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_cycle_pitch(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        const STEPS: [i32; 9] = [-6, -3, -2, -1, 0, 1, 2, 3, 6];
+        let cur = s.settings.playback.pitch_semitones;
+        let idx = STEPS.iter().position(|v| *v == cur).unwrap_or(4);
+        let next = STEPS[(idx + 1) % STEPS.len()];
+        s.settings.playback.pitch_semitones = next;
+        let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_pitch(next as f32);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_set_volume(move |value| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let v = ((f32::from(value).clamp(0.0, 1.0)) * 100.0).round() / 100.0;
+        s.settings.playback.player_volume = v;
+        let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_volume(v);
         refresh_ui(&ui, &s);
     });
 

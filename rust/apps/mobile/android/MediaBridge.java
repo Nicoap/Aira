@@ -92,6 +92,9 @@ public final class MediaBridge {
     private static final HashMap<String, Bitmap> sIcons = new HashMap<>();
     private static String sLauncherPreset = "graphite";
     private static float sSpeed = 1.0f;
+    private static float sPitch = 1.0f;
+    private static float sUserVolume = 1.0f;
+    private static float sPreampGain = 1.0f;
     private static boolean sNormalize = false;
     private static boolean sEqEnabled = false;
     private static float[] sEqBands = new float[]{0,0,0,0,0,0,0,0,0,0};
@@ -201,6 +204,17 @@ public final class MediaBridge {
         post(new Runnable() { @Override public void run() { applyPlaybackParams(); }});
     }
 
+    public static void setPitch(final float semitones) {
+        double ratio = Math.pow(2.0, Math.max(-12.0, Math.min(12.0, semitones)) / 12.0);
+        sPitch = (float) Math.max(0.25, Math.min(4.0, ratio));
+        post(new Runnable() { @Override public void run() { applyPlaybackParams(); }});
+    }
+
+    public static void setPlayerVolume(final float volume) {
+        sUserVolume = Math.max(0.0f, Math.min(1.0f, volume));
+        post(new Runnable() { @Override public void run() { applyVolume(); }});
+    }
+
     public static void setNormalize(final boolean enabled) {
         sNormalize = enabled;
         post(new Runnable() { @Override public void run() { applyAudioEffects(); }});
@@ -208,14 +222,14 @@ public final class MediaBridge {
 
     public static void setPreamp(final float db) {
         sPreampDb = Math.max(-20f, Math.min(20f, db));
+        sPreampGain = (float) Math.pow(10.0, sPreampDb / 20.0);
         post(new Runnable() { @Override public void run() { applyVolume(); }});
     }
 
     private static void applyVolume() {
         try {
             if (sPlayer == null) return;
-            double gain = Math.pow(10.0, sPreampDb / 20.0);
-            float v = (float) Math.max(0.0, Math.min(1.0, gain)) * sDuck;
+            float v = Math.max(0.0f, Math.min(1.0f, sPreampGain * sUserVolume)) * sDuck;
             sPlayer.setVolume(v, v);
         } catch (Throwable ignored) {}
     }
@@ -238,6 +252,7 @@ public final class MediaBridge {
         try {
             android.media.PlaybackParams pp = sPlayer.getPlaybackParams();
             pp.setSpeed(sSpeed);
+            pp.setPitch(sPitch);
             sPlayer.setPlaybackParams(pp);
         } catch (Throwable ignored) {}
         applyVolume();
