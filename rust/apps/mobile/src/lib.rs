@@ -665,7 +665,17 @@ fn spawn_detail(ui: &MobileWindow, st: &Rc<RefCell<State>>, kind: CardKind, id: 
     st.borrow().runtime.spawn(async move {
         let res = match kind {
             CardKind::Album => catalog.album_details(&id).await,
-            CardKind::Playlist => catalog.playlist_details(&id).await,
+            CardKind::Playlist => {
+                match catalog.playlist_details(&id).await {
+                    Ok(mut page) => {
+                        if let Ok((_title, all_tracks)) = catalog.playlist_all_tracks(&id).await {
+                            if all_tracks.len() > page.tracks.len() { page.tracks = all_tracks; }
+                        }
+                        Ok(page)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             CardKind::Artist => catalog.artist_details(&id).await,
             CardKind::Track => catalog.album_details(&id).await,
         }.map_err(|e| format!("{e:#}"));
