@@ -124,6 +124,7 @@ struct State {
     now_panel: String,
     lyrics_text: String,
     lyrics_loading: bool,
+    lyrics_fullscreen: bool,
     lyrics_lines: Vec<LyricLine>,
     lyrics_timed: bool,
     lyrics_active: i32,
@@ -417,6 +418,8 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_now_panel(s.now_panel.clone().into());
     ui.set_lyrics_text(s.lyrics_text.clone().into());
     ui.set_lyrics_loading(s.lyrics_loading);
+    ui.set_lyrics_fullscreen(s.lyrics_fullscreen);
+    ui.set_lyrics_active_index(s.lyrics_active);
     ui.set_settings_lyrics_provider(lyrics_provider_label(&s.settings.lyrics.provider).into());
     let (lyrics_count, lyrics_bytes) = s.store.lyrics_cache_stats().unwrap_or((0, 0));
     ui.set_storage_stats(format!("Lyrics cache: {lyrics_count} tracks, {:.1} MB · Downloads: {}", lyrics_bytes as f64 / (1024.0 * 1024.0), s.downloads.len()).into());
@@ -1026,7 +1029,7 @@ fn go_back(ui: &MobileWindow, st: &Rc<RefCell<State>>) {
         if target.is_empty() || target == page { target = "home".into(); }
         if target == "now" || target == "onboarding" { target = "home".into(); }
         s.page = target;
-        if page == "now" { s.now_panel.clear(); }
+        if page == "now" { s.now_panel.clear(); s.lyrics_fullscreen = false; }
         if s.page == "library" { fetch_library(&mut s); }
         refresh_ui(ui, &s);
     } else if page == "search" {
@@ -1090,7 +1093,7 @@ fn start_mobile() {
         data_dir: dir.clone(), genres: Vec::new(), explore_shelves: Vec::new(), explore_loaded: false,
         local_playlists: Vec::new(), downloads: Vec::new(), library_tab: "overview".into(), playlist_name: String::new(),
         wave_tracks: Vec::new(), wave_artists: Vec::new(), wave_albums: Vec::new(), wave_stats: String::new(),
-        disliked_current: false, downloaded_current: false, now_panel: String::new(), lyrics_text: String::new(), lyrics_loading: false, lyrics_lines: Vec::new(), lyrics_timed: false, lyrics_active: -1,
+        disliked_current: false, downloaded_current: false, now_panel: String::new(), lyrics_text: String::new(), lyrics_loading: false, lyrics_fullscreen: false, lyrics_lines: Vec::new(), lyrics_timed: false, lyrics_active: -1,
         onboarding: init_onboarding, onboarding_page: 0,
         account_logged_in: settings_account_logged_in, account_name: settings_account_name, account_thumb: settings_account_thumb,
         login_busy: false, login_code: String::new(), login_url: String::new(), login_status: String::new(), login_seq: 0,
@@ -1702,6 +1705,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let tab = tab.to_string();
         let mut s = st.borrow_mut();
         if tab == "library" { fetch_library(&mut s); }
+        s.lyrics_fullscreen = false;
         if tab == "wave" { refresh_wave(&mut s); }
         s.page = tab.clone(); s.detail_loaded = false;
         if tab == "search" { s.search.clear(); s.search_tracks.clear(); s.search_videos.clear(); s.search_albums.clear(); s.search_artists.clear(); s.search_playlists.clear(); ui.set_search_text("".into()); }
@@ -1870,6 +1874,14 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         spawn_explore(&ui, &st);
     });
 
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_toggle_lyrics_fullscreen(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.lyrics_fullscreen = !s.lyrics_fullscreen;
+        if s.lyrics_fullscreen && s.now_panel != "lyrics" { s.now_panel = "lyrics".into(); }
+        refresh_ui(&ui, &s);
+    });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_now_panel_chosen(move |panel| {
         let Some(ui) = weak.upgrade() else { return; };

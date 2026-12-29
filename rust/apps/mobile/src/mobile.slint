@@ -171,6 +171,8 @@ export component MobileWindow inherits Window {
     in-out property <string> now-panel: "";
     in-out property <string> lyrics-text: "";
     in-out property <bool> lyrics-loading: false;
+    in-out property <bool> lyrics-fullscreen: false;
+    in-out property <int> lyrics-active-index: -1;
     in-out property <[LyricRow]> lyrics-lines;
     in-out property <string> settings-lyrics-provider: "LRCLIB";
     in-out property <string> storage-stats: "";
@@ -259,6 +261,7 @@ export component MobileWindow inherits Window {
     callback search-tab-changed(string);
     callback theme-chosen(string);
     callback now-panel-chosen(string);
+    callback toggle-lyrics-fullscreen();
     callback download-current();
     callback add-to-playlist();
     callback start-radio();
@@ -973,6 +976,7 @@ export component MobileWindow inherits Window {
             VerticalLayout { padding: 14px; spacing: 8px;
                 HorizontalLayout { height: 28px; spacing: 8px;
                     Text { horizontal-stretch: 1; height: 28px; text: root.now-panel == "lyrics" ? @tr("Lyrics") : root.now-panel == "queue" ? @tr("Up next") : @tr("Track actions"); color: Theme.on-surface; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                    if root.now-panel == "lyrics" : PillButton { label: @tr("Fullscreen"); glyph: "maximize"; clicked => { root.toggle-lyrics-fullscreen(); } }
                     if root.now-panel == "queue" : Rectangle { width: 112px; height: 28px; border-radius: 14px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Remove duplicates"); color: Theme.primary; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.queue-dedupe(); } } }
                 }
                 if root.now-panel == "lyrics" : VerticalLayout { vertical-stretch: 1;
@@ -1041,6 +1045,53 @@ export component MobileWindow inherits Window {
             PillButton { label: @tr("Info"); glyph: "info"; selected: root.now-panel == "info"; clicked => { root.now-panel-chosen("info"); } }
             PillButton { label: @tr("Lyrics"); glyph: "note"; selected: root.now-panel == "lyrics"; clicked => { root.now-panel-chosen("lyrics"); } }
             PillButton { label: @tr("Queue") + " · " + (root.queue-index + 1) + "/" + root.queue.length; glyph: "queue"; selected: root.now-panel == "queue"; clicked => { root.now-panel-chosen("queue"); } }
+        }
+    }
+
+    // ---------------- FULLSCREEN LYRICS ----------------
+    if root.lyrics-fullscreen && root.page == "now" : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; z: 15; background: Theme.background;
+        Rectangle { x: 24px; y: root.safe-top + 24px; width: parent.width - 48px; height: 96px; border-radius: 20px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+            Rectangle { x: 12px; y: 12px; width: 72px; height: 72px; border-radius: 14px; clip: true; background: Theme.surface-container-highest;
+                if root.now-cover.width > 0 : Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
+                if root.now-cover.width <= 0 : Icon { x: 22px; y: 22px; name: "note"; icon-size: 28px; tint: Theme.primary.with-alpha(0.6); }
+            }
+            VerticalLayout { x: 96px; y: 0; width: parent.width - 158px; height: 100%; alignment: center; spacing: 2px;
+                Text { text: root.now-title; color: Theme.on-background; font-size: 16px; font-weight: 700; overflow: elide; wrap: no-wrap; }
+                Text { text: root.now-artist; color: Theme.on-surface-variant; font-size: 12px; overflow: elide; wrap: no-wrap; }
+            }
+            RoundButton { x: parent.width - 52px; y: 28px; glyph: "chevron-down"; size: 40px; glyph-size: 20px; clicked => { root.toggle-lyrics-fullscreen(); } }
+        }
+        if root.lyrics-loading : Text { x: 24px; y: root.safe-top + 180px; width: parent.width - 48px; text: @tr("Loading lyrics..."); color: Theme.on-surface-variant; font-size: 15px; horizontal-alignment: center; }
+        if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text == "" : Text { x: 24px; y: root.safe-top + 180px; width: parent.width - 48px; text: @tr("No lyrics available for this track"); color: Theme.on-surface-variant; font-size: 15px; horizontal-alignment: center; }
+        if !root.lyrics-loading && root.lyrics-lines.length == 0 && root.lyrics-text != "" : ScrollView { x: 20px; y: root.safe-top + 140px; width: parent.width - 40px; height: parent.height - root.safe-top - root.safe-bottom - 250px; content-width: self.width; content-height: full-plain.preferred-height; full-plain := Text { width: 100%; text: root.lyrics-text; color: Theme.on-surface; font-size: 21px; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; } }
+        if !root.lyrics-loading && root.lyrics-lines.length > 0 : ScrollView {
+            x: 16px; y: root.safe-top + 140px; width: parent.width - 32px; height: parent.height - root.safe-top - root.safe-bottom - 250px;
+            content-width: self.width; content-height: full-lyrics-col.preferred-height;
+            content-y: max(0px, root.lyrics-active-index * 58px - 150px); animate content-y { duration: 320ms; easing: ease-out; }
+            full-lyrics-col := VerticalLayout { width: 100%; spacing: 10px;
+                Rectangle { height: 8px; background: transparent; }
+                for row[i] in root.lyrics-lines : Rectangle { width: 100%; height: row.active ? 62px : (row.timed ? 54px : 42px); border-radius: 16px; background: row.active ? Theme.primary.with-alpha(0.14) : transparent;
+                    Text { x: 14px; y: 0; width: parent.width - 28px; height: 100%; text: row.text; color: row.active ? Theme.primary : Theme.on-surface; opacity: row.active ? 1.0 : (row.timed ? 0.72 : 0.88); font-size: row.active ? 21px : 17px; font-weight: row.active ? 700 : 600; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    if row.timed : TouchArea { clicked => { root.lyric-seek(row.time-ms); } }
+                }
+            }
+        }
+        Rectangle { x: 24px; y: parent.height - root.safe-bottom - 190px; width: parent.width - 48px; height: 24px; background: transparent;
+            Rectangle { y: 10px; height: 4px; width: 100%; border-radius: 2px; background: Theme.surface-container-highest; }
+            Rectangle { y: 10px; height: 4px; width: max(4px, parent.width * clamp(root.position, 0, 1)); border-radius: 2px; background: Theme.primary; }
+            TouchArea { width: 100%; height: 100%; clicked => { root.seek(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } }
+        }
+        Text { x: 24px; y: parent.height - root.safe-bottom - 166px; text: root.position-text; color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; }
+        Text { x: parent.width - 80px; y: parent.height - root.safe-bottom - 166px; width: 56px; text: root.duration-text; color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+        HorizontalLayout { x: 40px; y: parent.height - root.safe-bottom - 142px; width: parent.width - 80px; height: 74px; alignment: center; spacing: 22px;
+            RoundButton { glyph: "prev"; size: 46px; clicked => { root.prev-track(); } }
+            Rectangle { width: 66px; height: 66px; border-radius: 33px; background: Theme.primary; clip: true;
+                if root.play-loading : Icon { x: 20px; y: 20px; name: "spinner"; icon-size: 26px; tint: Theme.on-primary; }
+                if !root.play-loading : Icon { x: 19px; y: 19px; name: root.playing ? "pause" : "play"; icon-size: 28px; tint: Theme.on-primary; }
+                TouchArea { clicked => { root.toggle-play(); } }
+            }
+            RoundButton { glyph: "next"; size: 46px; clicked => { root.next-track(); } }
         }
     }
 
