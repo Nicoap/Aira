@@ -394,6 +394,8 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_lyrics_text(s.lyrics_text.clone().into());
     ui.set_lyrics_loading(s.lyrics_loading);
     ui.set_settings_lyrics_provider(lyrics_provider_label(&s.settings.lyrics.provider).into());
+    let (lyrics_count, lyrics_bytes) = s.store.lyrics_cache_stats().unwrap_or((0, 0));
+    ui.set_storage_stats(format!("Lyrics cache: {lyrics_count} tracks, {:.1} MB · Downloads: {}", lyrics_bytes as f64 / (1024.0 * 1024.0), s.downloads.len()).into());
     push_lyrics(ui, s);
     ui.set_settings_accent(accent_label(&s.settings.appearance.primary_color).into());
     ui.set_settings_speed(speed_label(s.settings.playback.playback_speed).into());
@@ -2598,6 +2600,31 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let path = s.settings.appearance.background_image.trim().to_string();
         if !path.is_empty() { s.wallpaper_loaded_path.clear(); spawn_wallpaper(&mut s, &path); }
         refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_clear_lyrics_cache(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let _ = s.store.clear_lyrics_cache();
+        s.lyrics_text.clear(); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1;
+        ui.set_status("Lyrics cache cleared".into());
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_radio(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let (catalog, tx, seq, vid) = {
+            let s = st.borrow();
+            let seed = s.detail.iter().find_map(|c| c.track.as_ref().map(|t| t.id.clone())).unwrap_or_else(|| s.detail_id.clone());
+            if seed.trim().is_empty() { return; }
+            (s.catalog.clone(), s.tx.clone(), s.play_seq, seed)
+        };
+        ui.set_status("Building radio...".into());
+        st.borrow().runtime.spawn(async move {
+            let res = catalog.radio_tracks(&vid).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Event::Radio(seq, res));
+        });
     });
 
 }

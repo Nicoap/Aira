@@ -166,6 +166,7 @@ export component MobileWindow inherits Window {
     in-out property <bool> lyrics-loading: false;
     in-out property <[LyricRow]> lyrics-lines;
     in-out property <string> settings-lyrics-provider: "LRCLIB";
+    in-out property <string> storage-stats: "";
     in-out property <[MobileCard]> queue;
     in-out property <int> queue-index: -1;
     in-out property <bool> queue-open: false;
@@ -243,6 +244,7 @@ export component MobileWindow inherits Window {
     callback detail-shuffle();
     callback detail-follow();
     callback detail-save();
+    callback detail-radio();
     callback detail-rename-submit(string);
     callback detail-delete();
     callback detail-remove-track(int);
@@ -274,6 +276,7 @@ export component MobileWindow inherits Window {
     callback toggle-normalize();
     callback toggle-endless();
     callback clear-play-history();
+    callback clear-lyrics-cache();
     callback clear-downloads();
     callback onboarding-next();
     callback onboarding-back();
@@ -770,6 +773,11 @@ export component MobileWindow inherits Window {
                     TouchArea { clicked => { root.cycle-lyrics-provider(); } }
                 }
                 Heading { text: @tr("Data"); top-gap: 6px; }
+                Text { text: root.storage-stats; color: Theme.on-surface-variant; font-size: 11px; padding-left: 4px; }
+                Rectangle { height: 52px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 0; width: parent.width - 140px; height: 52px; text: @tr("Clear lyrics cache"); color: Theme.on-surface; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { x: parent.width - 112px; y: 10px; width: 96px; height: 32px; border-radius: 16px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Clear"); color: Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-lyrics-cache(); } } }
+                }
                 Rectangle { height: 52px; border-radius: 16px; background: Theme.surface-container-high;
                     Text { x: 16px; y: 0; width: parent.width - 140px; height: 52px; text: @tr("Clear play history"); color: Theme.on-surface; font-size: 13px; font-weight: 600; vertical-alignment: center; }
                     Rectangle { x: parent.width - 112px; y: 10px; width: 96px; height: 32px; border-radius: 16px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Clear"); color: Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-play-history(); } } }
@@ -800,6 +808,7 @@ export component MobileWindow inherits Window {
                 PillButton { label: @tr("Shuffle"); glyph: "shuffle"; clicked => { root.detail-shuffle(); } }
                 if root.detail-kind == "artist" : PillButton { label: root.detail-following ? @tr("Following") : @tr("Follow"); glyph: root.detail-following ? "check" : "plus"; selected: root.detail-following; clicked => { root.detail-follow(); } }
                 if root.detail-kind == "playlist" : PillButton { label: root.detail-saved ? @tr("Saved") : @tr("Save"); glyph: root.detail-saved ? "check" : "plus"; selected: root.detail-saved; clicked => { root.detail-save(); } }
+                if root.detail-items.length > 0 : PillButton { label: @tr("Start radio"); glyph: "radio"; clicked => { root.detail-radio(); } }
             }
         }
         ScrollView {
