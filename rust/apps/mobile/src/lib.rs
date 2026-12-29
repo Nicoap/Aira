@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, PlaybackQueueState, SearchResults, SearchSuggestion};
-use aira_core::settings::{AudioQuality, CustomThemePreset, LyricsProvider, RepeatMode, ThemeMode, WallpaperMediaKind};
+use aira_core::settings::{AudioQuality, BackgroundFit, CustomThemePreset, LyricsProvider, RepeatMode, ThemeMode, WallpaperMediaKind};
 use aira_core::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
 use aira_core::theme::{Rgba, Theme as CoreTheme, ThemeInput};
 use aira_core::{AppSettings, Card, CardKind, Catalog, HomeFeed, HomeSection, LikeStatus, Store, Track};
@@ -254,11 +254,15 @@ fn spawn_wallpaper(s: &mut State, path: &str) {
     if !std::path::Path::new(&path).exists() { s.wallpaper_image = None; return; }
     s.wallpaper_loaded_path = path.clone();
     let tx = s.tx.clone(); let runtime = &s.runtime; let path_for_task = path.clone();
+    let blur = s.settings.appearance.background_blur.clamp(0.0, 40.0);
+    let mirror_x = s.settings.appearance.background_mirror_x;
     runtime.spawn(async move {
         let res = tokio::task::spawn_blocking(move || {
             let bytes = std::fs::read(&path_for_task)?;
             let img = image::load_from_memory(&bytes)?;
-            let rgba = img.thumbnail(1600, 1600).to_rgba8();
+            let mut rgba = img.thumbnail(1400, 1400).to_rgba8();
+            if mirror_x { rgba = image::imageops::flip_horizontal(&rgba); }
+            if blur > 0.5 { rgba = image::imageops::blur(&rgba, (blur * 0.9).clamp(0.5, 30.0)); }
             let (w, h) = rgba.dimensions();
             Ok::<_, anyhow::Error>((rgba.into_raw(), w, h))
         }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("wallpaper task failed")));
@@ -394,6 +398,11 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_settings_accent(accent_label(&s.settings.appearance.primary_color).into());
     ui.set_settings_speed(speed_label(s.settings.playback.playback_speed).into());
     ui.set_settings_normalize(s.settings.playback.normalize_volume);
+    ui.set_wallpaper_brightness((((s.settings.appearance.background_brightness - 0.25) / 1.5).clamp(0.0, 1.0)).into());
+    ui.set_wallpaper_blur(((s.settings.appearance.background_blur / 40.0).clamp(0.0, 1.0)).into());
+    ui.set_wallpaper_scale((((s.settings.appearance.background_scale - 0.5) / 2.5).clamp(0.0, 1.0)).into());
+    ui.set_wallpaper_fit_label(match s.settings.appearance.background_fit { BackgroundFit::Contain => "Contain", BackgroundFit::Tile => "Tile", BackgroundFit::Cover => "Cover" }.into());
+    ui.set_wallpaper_mirror_x(s.settings.appearance.background_mirror_x);
     let bg_path = s.settings.appearance.background_image.trim();
     if bg_path.is_empty() || s.wallpaper_image.is_none() {
         ui.set_wallpaper(Default::default());
@@ -2534,6 +2543,60 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         ids.swap(idx, idx + 1);
         let _ = s.store.reorder_playlist(pid, &ids);
         load_local_playlist_detail(&mut s, pid);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_set_wallpaper_brightness(move |v| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.appearance.background_brightness = (0.25 + (v as f32).clamp(0.0, 1.0) * 1.5).clamp(0.25, 1.75);
+        s.settings.appearance.commit_background_edits_in_place();
+        let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_set_wallpaper_blur(move |v| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.appearance.background_blur = ((v as f32).clamp(0.0, 1.0) * 40.0).clamp(0.0, 40.0);
+        s.settings.appearance.commit_background_edits_in_place();
+        let _ = s.settings.save(&s.store);
+        let path = s.settings.appearance.background_image.trim().to_string();
+        if !path.is_empty() { s.wallpaper_loaded_path.clear(); spawn_wallpaper(&mut s, &path); }
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_set_wallpaper_scale(move |v| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.appearance.background_scale = (0.5 + (v as f32).clamp(0.0, 1.0) * 2.5).clamp(0.5, 3.0);
+        s.settings.appearance.commit_background_edits_in_place();
+        let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_cycle_wallpaper_fit(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.appearance.background_fit = match s.settings.appearance.background_fit {
+            BackgroundFit::Cover => BackgroundFit::Contain,
+            BackgroundFit::Contain => BackgroundFit::Tile,
+            BackgroundFit::Tile => BackgroundFit::Cover,
+        };
+        s.settings.appearance.commit_background_edits_in_place();
+        let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_toggle_wallpaper_mirror(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.appearance.background_mirror_x = !s.settings.appearance.background_mirror_x;
+        s.settings.appearance.commit_background_edits_in_place();
+        let _ = s.settings.save(&s.store);
+        let path = s.settings.appearance.background_image.trim().to_string();
+        if !path.is_empty() { s.wallpaper_loaded_path.clear(); spawn_wallpaper(&mut s, &path); }
         refresh_ui(&ui, &s);
     });
 

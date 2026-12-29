@@ -195,6 +195,11 @@ export component MobileWindow inherits Window {
     in-out property <string> theme-bg-hex: "";
     in-out property <string> theme-text-hex: "";
     in-out property <float> wallpaper-strength: 0.85;
+    in-out property <float> wallpaper-brightness: 0.5;
+    in-out property <float> wallpaper-blur: 0.0;
+    in-out property <float> wallpaper-scale: 0.2;
+    in-out property <string> wallpaper-fit-label: "Cover";
+    in-out property <bool> wallpaper-mirror-x: false;
 
     callback nav(string);
     callback nav-back();
@@ -257,6 +262,11 @@ export component MobileWindow inherits Window {
     callback apply-custom-theme(int);
     callback delete-custom-theme(int);
     callback set-wallpaper-opacity(float);
+    callback set-wallpaper-brightness(float);
+    callback set-wallpaper-blur(float);
+    callback set-wallpaper-scale(float);
+    callback cycle-wallpaper-fit();
+    callback toggle-wallpaper-mirror();
     callback pick-wallpaper();
     callback clear-wallpaper();
     callback cycle-accent();
@@ -298,11 +308,15 @@ export component MobileWindow inherits Window {
 
     // ---------------- GLOBAL BACKGROUND / WALLPAPER ----------------
     Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: Theme.background; }
-    if root.wallpaper-opacity > 0.01 && root.wallpaper.width > 0 : Image {
-        x: 0; y: 0; width: 100%; height: 100%; source: root.wallpaper; image-fit: cover; opacity: root.wallpaper-opacity;
-    }
     if root.wallpaper-opacity > 0.01 && root.wallpaper.width > 0 : Rectangle {
-        x: 0; y: 0; width: 100%; height: 100%; background: Theme.background.with-alpha(0.38);
+        x: 0; y: 0; width: 100%; height: 100%; clip: true; background: transparent;
+        Image {
+            x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: root.width * (0.5 + root.wallpaper-scale * 2.5); height: root.height * (0.5 + root.wallpaper-scale * 2.5);
+            source: root.wallpaper; image-fit: root.wallpaper-fit-label == "Contain" ? contain : (root.wallpaper-fit-label == "Fill" ? fill : cover); opacity: root.wallpaper-opacity;
+        }
+        if root.wallpaper-brightness < 0.5 : Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #000000.with-alpha((0.5 - root.wallpaper-brightness) * 2 * 0.55); }
+        if root.wallpaper-brightness > 0.5 : Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: #FFFFFF.with-alpha((root.wallpaper-brightness - 0.5) * 2 * 0.3); }
+        Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: Theme.background.with-alpha(0.38); }
     }
 
     // ---------------- HOME ----------------
@@ -566,17 +580,40 @@ export component MobileWindow inherits Window {
                     }
                 }
                 Heading { text: @tr("Wallpaper"); top-gap: 4px; }
-                Rectangle { height: 108px; border-radius: 16px; background: Theme.surface-container-high;
+                Rectangle { height: 282px; border-radius: 16px; background: Theme.surface-container-high;
                     Text { x: 14px; y: 10px; width: parent.width - 28px; text: root.wallpaper-name; color: Theme.on-surface; font-size: 13px; font-weight: 600; overflow: elide; }
-                    Rectangle { x: 14px; y: 38px; width: 112px; height: 34px; border-radius: 17px; background: Theme.primary; Text { width: 100%; height: 100%; text: @tr("Choose image"); color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.pick-wallpaper(); } } }
-                    Rectangle { x: 134px; y: 38px; width: 76px; height: 34px; border-radius: 17px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Remove"); color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-wallpaper(); } } }
+                    Rectangle { x: 14px; y: 36px; width: 112px; height: 34px; border-radius: 17px; background: Theme.primary; Text { width: 100%; height: 100%; text: @tr("Choose image"); color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.pick-wallpaper(); } } }
+                    Rectangle { x: 134px; y: 36px; width: 76px; height: 34px; border-radius: 17px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Remove"); color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-wallpaper(); } } }
                     Text { x: 14px; y: 80px; text: @tr("Opacity"); color: Theme.on-surface-variant; font-size: 10px; }
-                    Rectangle { x: 66px; y: 90px; width: parent.width - 140px; height: 6px; border-radius: 3px; background: Theme.surface-bright;
+                    Rectangle { x: 86px; y: 90px; width: parent.width - 166px; height: 6px; border-radius: 3px; background: Theme.surface-bright;
                         Rectangle { width: max(4px, parent.width * clamp(root.wallpaper-strength, 0, 1)); height: 6px; border-radius: 3px; background: Theme.primary; }
                         Rectangle { x: max(0px, min(parent.width - 14px, parent.width * clamp(root.wallpaper-strength, 0, 1) - 7px)); y: -4px; width: 14px; height: 14px; border-radius: 7px; background: Theme.primary; }
-                        wp-ta := TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-wallpaper-opacity(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                        TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-wallpaper-opacity(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
                     }
-                    Text { x: parent.width - 62px; y: 74px; width: 48px; text: Math.round(root.wallpaper-strength * 100) + "%"; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                    Text { x: parent.width - 66px; y: 76px; width: 52px; text: Math.round(root.wallpaper-strength * 100) + "%"; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                    Text { x: 14px; y: 114px; text: @tr("Brightness"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Rectangle { x: 86px; y: 124px; width: parent.width - 166px; height: 6px; border-radius: 3px; background: Theme.surface-bright;
+                        Rectangle { width: max(4px, parent.width * clamp(root.wallpaper-brightness, 0, 1)); height: 6px; border-radius: 3px; background: Theme.primary; }
+                        Rectangle { x: max(0px, min(parent.width - 14px, parent.width * clamp(root.wallpaper-brightness, 0, 1) - 7px)); y: -4px; width: 14px; height: 14px; border-radius: 7px; background: Theme.primary; }
+                        TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-wallpaper-brightness(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                    }
+                    Text { x: parent.width - 66px; y: 110px; width: 52px; text: Math.round(root.wallpaper-brightness * 100) + "%"; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                    Text { x: 14px; y: 148px; text: @tr("Blur"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Rectangle { x: 86px; y: 158px; width: parent.width - 166px; height: 6px; border-radius: 3px; background: Theme.surface-bright;
+                        Rectangle { width: max(4px, parent.width * clamp(root.wallpaper-blur, 0, 1)); height: 6px; border-radius: 3px; background: Theme.primary; }
+                        Rectangle { x: max(0px, min(parent.width - 14px, parent.width * clamp(root.wallpaper-blur, 0, 1) - 7px)); y: -4px; width: 14px; height: 14px; border-radius: 7px; background: Theme.primary; }
+                        TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-wallpaper-blur(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                    }
+                    Text { x: parent.width - 66px; y: 144px; width: 52px; text: Math.round(root.wallpaper-blur * 40) + "px"; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                    Text { x: 14px; y: 182px; text: @tr("Scale"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Rectangle { x: 86px; y: 192px; width: parent.width - 166px; height: 6px; border-radius: 3px; background: Theme.surface-bright;
+                        Rectangle { width: max(4px, parent.width * clamp(root.wallpaper-scale, 0, 1)); height: 6px; border-radius: 3px; background: Theme.primary; }
+                        Rectangle { x: max(0px, min(parent.width - 14px, parent.width * clamp(root.wallpaper-scale, 0, 1) - 7px)); y: -4px; width: 14px; height: 14px; border-radius: 7px; background: Theme.primary; }
+                        TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-wallpaper-scale(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                    }
+                    Text { x: parent.width - 66px; y: 178px; width: 52px; text: Math.round((0.5 + root.wallpaper-scale * 2.5) * 100) + "%"; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                    Rectangle { x: 14px; y: 222px; width: parent.width / 2 - 22px; height: 36px; border-radius: 18px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Fit") + ": " + root.wallpaper-fit-label; color: Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.cycle-wallpaper-fit(); } } }
+                    Rectangle { x: parent.width / 2 + 8px; y: 222px; width: parent.width / 2 - 22px; height: 36px; border-radius: 18px; background: root.wallpaper-mirror-x ? Theme.primary : Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Mirror"); color: root.wallpaper-mirror-x ? Theme.on-primary : Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.toggle-wallpaper-mirror(); } } }
                 }
                 Heading { text: @tr("Saved themes"); top-gap: 4px; }
                 Rectangle { height: 46px; border-radius: 23px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
