@@ -53,6 +53,7 @@ public final class MediaBridge {
     private static native void nativeWallpaperPicked(String path);
     private static native void nativeLoginCookie(String cookie);
     private static native void nativeLoginCancelled();
+    private static native void nativeBackPressed();
 
     private static Context sAppContext;
     private static Activity sActivity;
@@ -163,6 +164,16 @@ public final class MediaBridge {
 
     public static void notifyLoginCancelled() {
         try { nativeLoginCancelled(); } catch (Throwable ignored) {}
+    }
+
+    public static void notifyBackPressed() {
+        try { nativeBackPressed(); } catch (Throwable ignored) {}
+    }
+
+    public static void finishActivity() {
+        post(new Runnable() { @Override public void run() {
+            try { if (sActivity != null) sActivity.finish(); } catch (Throwable ignored) {}
+        }});
     }
 
     public static void openUrl(final String url) {

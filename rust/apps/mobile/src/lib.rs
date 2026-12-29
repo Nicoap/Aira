@@ -101,6 +101,8 @@ struct State {
     now_panel: String,
     lyrics_text: String,
     lyrics_loading: bool,
+    onboarding: bool,
+    onboarding_page: i32,
     account_logged_in: bool,
     account_name: String,
     account_thumb: String,
@@ -182,6 +184,15 @@ fn accent_label(hex: &str) -> &'static str {
     CUSTOM_ACCENTS.iter().find(|(_, v)| v.trim_start_matches('#') == h).map(|(n, _)| *n).unwrap_or("Default")
 }
 fn speed_label(speed: f32) -> String { format!("{:.2}", speed).trim_end_matches('0').trim_end_matches('.').to_string() + "x" }
+fn apply_language(locale: &str) {
+    let catalog = if locale.trim_start().to_ascii_lowercase().starts_with("ru") { "ru" } else { "en" };
+    if let Err(e) = slint::select_bundled_translation(catalog) {
+        platform::log(&format!("translation {catalog}: {e}"));
+    }
+}
+fn current_language_code(settings: &AppSettings) -> &'static str {
+    if settings.content.language.trim_start().to_ascii_lowercase().starts_with("ru") { "ru" } else { "en" }
+}
 fn apply_builtin_to_settings(s: &mut State, id: &str) -> bool {
     let Some(input) = aira_core::theme::builtin_preset_input(id) else { return false; };
     let a = &mut s.settings.appearance;
@@ -275,6 +286,11 @@ fn push_media_notification(s: &State) {
 
 fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_page(s.page.clone().into());
+    ui.set_onboarding(s.onboarding);
+    ui.set_onboarding_page(s.onboarding_page);
+    let lang = current_language_code(&s.settings);
+    ui.set_app_language(lang.into());
+    ui.set_language_label((if lang == "ru" { "Русский" } else { "English" }).into());
     ui.set_home_ready(s.home_ready);
     ui.set_loading(false);
     ui.set_quick(card_items(&s.quick, s));
@@ -653,6 +669,37 @@ fn next_queue_index(s: &State, forward: bool) -> Option<usize> {
     }
 }
 
+fn go_back(ui: &MobileWindow, st: &Rc<RefCell<State>>) {
+    let mut s = st.borrow_mut();
+    if s.onboarding { return; }
+    let page = s.page.clone();
+    if page == "detail" || page == "now" || page == "explore" || page == "account" || page == "theme" {
+        let mut target = s.return_page.clone();
+        if target.is_empty() || target == page { target = "home".into(); }
+        if target == "now" || target == "onboarding" { target = "home".into(); }
+        s.page = target;
+        if page == "now" { s.now_panel.clear(); }
+        if s.page == "library" { fetch_library(&mut s); }
+        refresh_ui(ui, &s);
+    } else if page == "search" {
+        let text = ui.get_search_text().to_string();
+        if !text.trim().is_empty() {
+            ui.set_search_text("".into());
+            s.search.clear(); s.search_tracks.clear(); s.search_videos.clear();
+            s.search_albums.clear(); s.search_artists.clear(); s.search_playlists.clear();
+            refresh_ui(ui, &s);
+        } else {
+            s.page = "home".into();
+            refresh_ui(ui, &s);
+        }
+    } else if page != "home" {
+        s.page = "home".into();
+        refresh_ui(ui, &s);
+    } else {
+        crate::ejs_bridge::finish_activity();
+    }
+}
+
 fn start_mobile() {
     #[cfg(target_os = "android")]
     aira_core::yt_tv::register_platform_solver(|html| crate::ejs_bridge::solve(html));
@@ -676,6 +723,7 @@ fn start_mobile() {
     let (media_tx, media_rx) = mpsc::channel::<String>();
     crate::ejs_bridge::set_media_handler(media_tx);
     let audio = audio::Audio::new(platform::vm_ptr());
+    let init_onboarding = !settings.onboarding_complete();
     let settings_account_logged_in = settings.account.logged_in;
     let settings_account_name = settings.account.account_name.clone();
     let settings_account_thumb = settings.account.account_thumb_url.clone();
@@ -695,6 +743,7 @@ fn start_mobile() {
         local_playlists: Vec::new(), downloads: Vec::new(), library_tab: "overview".into(), playlist_name: String::new(),
         wave_tracks: Vec::new(), wave_artists: Vec::new(), wave_albums: Vec::new(), wave_stats: String::new(),
         disliked_current: false, downloaded_current: false, now_panel: String::new(), lyrics_text: String::new(), lyrics_loading: false,
+        onboarding: init_onboarding, onboarding_page: 0,
         account_logged_in: settings_account_logged_in, account_name: settings_account_name, account_thumb: settings_account_thumb,
         login_busy: false, login_code: String::new(), login_url: String::new(), login_status: String::new(), login_seq: 0,
         wallpaper_image: None, wallpaper_loaded_path: String::new(), theme_preset_name: String::new(),
@@ -707,6 +756,7 @@ fn start_mobile() {
     platform::log("creating mobile window");
     let ui = match MobileWindow::new() { Ok(u) => u, Err(e) => { platform::log(&format!("MobileWindow::new failed: {e:?}")); return; } };
     platform::log("mobile window created");
+    apply_language(&state.borrow().settings.content.language);
     apply_theme(&ui, &state.borrow().settings);
     {
         let mut s = state.borrow_mut();
@@ -734,6 +784,7 @@ fn start_mobile() {
             let mut s = st.borrow_mut();
             let mut media_next: i32 = 0;
             let mut media_completed = false;
+            let mut media_back = false;
             loop {
                 let cmd = match s.media_rx.try_recv() { Ok(c) => c, Err(_) => break };
                 match cmd.as_str() {
@@ -773,6 +824,7 @@ fn start_mobile() {
                     "next" => media_next = 1,
                     "prev" => media_next = -1,
                     "completed" => media_completed = true,
+                    "back" => media_back = true,
                     "shuffle" => {
                         s.shuffle = !s.shuffle;
                         s.settings.playback.shuffle = s.shuffle;
@@ -1095,6 +1147,11 @@ fn start_mobile() {
                     s = st.borrow_mut();
                 }
             }
+            if media_back {
+                drop(s);
+                go_back(&ui, &st);
+                s = st.borrow_mut();
+            }
             if s.playing {
                 if let Some(deadline) = s.settings.playback.sleep_timer_deadline_epoch {
                     if now_epoch() >= deadline {
@@ -1147,12 +1204,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_nav_back(move || {
         let Some(ui) = weak.upgrade() else { return; };
-        let mut s = st.borrow_mut();
-        if s.page == "detail" || s.page == "now" || s.page == "explore" || s.page == "account" { s.page = s.return_page.clone(); }
-        if s.page.is_empty() { s.page = "home".into(); }
-        if s.page == "now" { s.page = "home".into(); }
-        if s.page == "library" { fetch_library(&mut s); }
-        refresh_ui(&ui, &s);
+        go_back(&ui, &st);
     });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_search_edited(move |text| {
@@ -1830,6 +1882,65 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let _ = s.settings.save(&s.store);
         let path = s.settings.appearance.background_image.trim().to_string();
         if !path.is_empty() && s.wallpaper_image.is_none() { spawn_wallpaper(&mut s, &path); }
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_onboarding_language_chosen(move |lang| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let code = if lang.trim().to_ascii_lowercase().starts_with("ru") { "ru-RU" } else { "en-US" };
+        let mut s = st.borrow_mut();
+        s.settings.content.language = code.into();
+        let _ = s.settings.save(&s.store);
+        apply_language(code);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_onboarding_next(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.onboarding_page < 3 {
+            s.onboarding_page += 1;
+            refresh_ui(&ui, &s);
+        } else {
+            s.onboarding = false;
+            s.onboarding_page = 0;
+            s.settings.complete_onboarding();
+            let _ = s.settings.save(&s.store);
+            refresh_ui(&ui, &s);
+        }
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_onboarding_back(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.onboarding_page > 0 {
+            s.onboarding_page -= 1;
+            refresh_ui(&ui, &s);
+        }
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_onboarding_skip(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.onboarding = false;
+        s.onboarding_page = 0;
+        s.settings.complete_onboarding();
+        let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_cycle_language(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let next = if current_language_code(&s.settings) == "ru" { "en-US" } else { "ru-RU" };
+        s.settings.content.language = next.into();
+        let _ = s.settings.save(&s.store);
+        apply_language(next);
         refresh_ui(&ui, &s);
     });
 }

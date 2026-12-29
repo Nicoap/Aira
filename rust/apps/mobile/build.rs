@@ -14,7 +14,18 @@ fn main() {
         println!("cargo:rustc-link-arg=-lc++_shared");
         build_ejs_dex();
     }
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let ui_po = manifest_dir.join("../../crates/ui/ui/translations/ru/LC_MESSAGES/aira-ui.po");
+    println!("cargo:rerun-if-changed={}", ui_po.display());
+    let tr_root = out_dir.join("mobile_translations");
+    let ru_po_dir = tr_root.join("ru").join("LC_MESSAGES");
+    let _ = std::fs::create_dir_all(&ru_po_dir);
+    if ui_po.exists() {
+        let _ = std::fs::copy(&ui_po, ru_po_dir.join("aira-mobile.po"));
+    }
     let config = slint_build::CompilerConfiguration::new()
+        .with_bundled_translations(tr_root)
         .with_default_translation_context(slint_build::DefaultTranslationContext::None)
         .with_debug_info(true);
     slint_build::compile_with_config("src/mobile.slint", config).expect("compile mobile Slint UI");
