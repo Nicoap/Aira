@@ -1,0 +1,286 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+
+msgid "10-band graphic equalizer · -20…+20 dB"
+msgstr "10-полосный графический эквалайзер · от -20 до +20 дБ"
+
+msgid "About"
+msgstr "О приложении"
+
+msgid "Accent"
+msgstr "Акцент"
+
+msgid "Account"
+msgstr "Аккаунт"
+
+msgid "Add all"
+msgstr "Добавить все"
+
+msgid "Add to local playlist"
+msgstr "Добавить в локальный плейлист"
+
+msgid "Adjust playback rate"
+msgstr "Изменить скорость воспроизведения"
+
+msgid "Appearance"
+msgstr "Оформление"
+
+msgid "Available offline"
+msgstr "Доступно офлайн"
+
+msgid "Background"
+msgstr "Фон"
+
+msgid "Blur"
+msgstr "Размытие"
+
+msgid "Boost quieter tracks"
+msgstr "Усиливать тихие треки"
+
+msgid "Browser sign-in opens inside Aira and closes automatically. Manual cookie sign-in mirrors the desktop app."
+msgstr "Вход через браузер открывается внутри Aira и закрывается автоматически. Ручной вход по cookie повторяет десктопное приложение."
+
+msgid "Change pitch without changing tempo"
+msgstr "Изменить высоту тона без изменения темпа"
+
+msgid "Choose a theme preset or open the theme editor. The active palette is applied across the app, player, media notification and system media controls."
+msgstr "Выберите готовую тему или откройте редактор тем. Активная палитра применяется ко всему приложению, плееру, уведомлению и системному медиаплееру."
+
+msgid "Choose image"
+msgstr "Выбрать изображение"
+
+msgid "Clear history"
+msgstr "Очистить историю"
+
+msgid "Clear lyrics cache"
+msgstr "Очистить кэш текстов"
+
+msgid "Clear play history"
+msgstr "Очистить историю прослушивания"
+
+msgid "Colors, swatches, wallpaper and saved themes"
+msgstr "Цвета, палитры, обои и сохранённые темы"
+
+msgid "Create a playlist, then add the current track from Now Playing."
+msgstr "Создайте плейлист и добавьте текущий трек из раздела «Сейчас играет»."
+
+msgid "Data"
+msgstr "Данные"
+
+msgid "Direct audio resolution requested from YouTube"
+msgstr "Прямое получение аудиопотока с YouTube"
+
+msgid "Download all"
+msgstr "Скачать все"
+
+msgid "Download for offline"
+msgstr "Скачать для офлайна"
+
+msgid "Downloads"
+msgstr "Загрузки"
+
+msgid "Downloads appear here when you save a track from Now Playing."
+msgstr "Загрузки появятся здесь, когда вы сохраните трек из раздела «Сейчас играет»."
+
+msgid "Endless queue"
+msgstr "Бесконечная очередь"
+
+msgid "Explore is unavailable right now"
+msgstr "Раздел «Обзор» сейчас недоступен"
+
+msgid "Fit"
+msgstr "Вписать"
+
+msgid "Follow artists from album or artist pages"
+msgstr "Подписывайтесь на артистов со страниц альбомов и исполнителей"
+
+msgid "Gallery"
+msgstr "Галерея"
+
+msgid "Google / YouTube Music account"
+msgstr "Аккаунт Google / YouTube Music"
+
+msgid "Google account"
+msgstr "Аккаунт Google"
+
+msgid "Hex colors"
+msgstr "HEX-цвета"
+
+msgid "Info"
+msgstr "Информация"
+
+msgid "Interface and lyrics language"
+msgstr "Язык интерфейса и текстов песен"
+
+msgid "Keep playing similar tracks with YouTube radio"
+msgstr "Продолжать похожими треками через YouTube Radio"
+
+msgid "Listen to a few tracks and your personal wave will appear here"
+msgstr "Послушайте несколько треков, и здесь появится ваша персональная волна"
+
+msgid "Loading lyrics..."
+msgstr "Загрузка текста песни..."
+
+msgid "Loading more..."
+msgstr "Загрузка..."
+
+msgid "Local playlists"
+msgstr "Локальные плейлисты"
+
+msgid "Lyrics source"
+msgstr "Источник текстов"
+
+msgid "Made for you"
+msgstr "Сделано для вас"
+
+msgid "No disliked tracks yet"
+msgstr "Пока нет треков с дизлайком"
+
+msgid "No liked songs yet"
+msgstr "Пока нет понравившихся треков"
+
+msgid "No lyrics available for this track"
+msgstr "Текст для этого трека недоступен"
+
+msgid "No recently played tracks"
+msgstr "Пока нет прослушанных треков"
+
+msgid "Normalize volume"
+msgstr "Выравнивать громкость"
+
+msgid "Not downloaded yet"
+msgstr "Ещё не скачано"
+
+msgid "Not signed in"
+msgstr "Вход не выполнен"
+
+msgid "Nothing here yet. Pull refresh or check your connection."
+msgstr "Здесь пока пусто. Обновите экран или проверьте подключение."
+
+msgid "Or enter a cookie manually"
+msgstr "Или введите cookie вручную"
+
+msgid "Overview"
+msgstr "Обзор"
+
+msgid "Paste the YouTube Music cookie header from a browser session where you are signed in."
+msgstr "Вставьте заголовок cookie YouTube Music из браузера, где вы вошли в аккаунт."
+
+msgid "Pitch shift"
+msgstr "Сдвиг тона"
+
+msgid "Play now"
+msgstr "Играть сейчас"
+
+msgid "Playback speed"
+msgstr "Скорость воспроизведения"
+
+msgid "Recent searches"
+msgstr "Недавние запросы"
+
+msgid "Remove"
+msgstr "Удалить"
+
+msgid "Remove all downloads"
+msgstr "Удалить все загрузки"
+
+msgid "Reset to preset default"
+msgstr "Сбросить к настройкам темы"
+
+msgid "Rust + Slint mobile port with background playback and system media controls"
+msgstr "Мобильная версия Aira на Rust + Slint с фоновым воспроизведением и системным медиаплеером"
+
+msgid "Saved"
+msgstr "Сохранено"
+
+msgid "Saved playlists"
+msgstr "Сохранённые плейлисты"
+
+msgid "Saved themes"
+msgstr "Сохранённые темы"
+
+msgid "Saved themes will appear here. Tweak colors above, name your theme and save it."
+msgstr "Сохранённые темы появятся здесь. Настройте цвета выше, назовите тему и сохраните её."
+
+msgid "Scale"
+msgstr "Масштаб"
+
+msgid "Search songs, albums, artists and playlists"
+msgstr "Поиск песен, альбомов, исполнителей и плейлистов"
+
+msgid "Searching..."
+msgstr "Поиск..."
+
+msgid "Secondary"
+msgstr "Дополнительный"
+
+msgid "Secondary text"
+msgstr "Дополнительный текст"
+
+msgid "Sign in to sync likes, playlists and history"
+msgstr "Войдите, чтобы синхронизировать лайки, плейлисты и историю"
+
+msgid "Sign in to sync your music"
+msgstr "Войдите, чтобы синхронизировать музыку"
+
+msgid "Signing in..."
+msgstr "Вход..."
+
+msgid "Stop playback automatically"
+msgstr "Останавливать воспроизведение автоматически"
+
+msgid "Stream quality"
+msgstr "Качество потока"
+
+msgid "Surface"
+msgstr "Поверхность"
+
+msgid "Synced lyrics provider for Now Playing"
+msgstr "Источник синхронизированных текстов для раздела «Сейчас играет»"
+
+msgid "Tap to cycle custom accent"
+msgstr "Нажмите, чтобы сменить акцент"
+
+msgid "Text"
+msgstr "Текст"
+
+msgid "Text color"
+msgstr "Цвет текста"
+
+msgid "Theme editor"
+msgstr "Редактор темы"
+
+msgid "Tip: add the current song to your newest local playlist from Library."
+msgstr "Совет: текущую песню можно добавить в новый локальный плейлист из раздела «Библиотека»."
+
+msgid "Top albums"
+msgstr "Лучшие альбомы"
+
+msgid "Top artists"
+msgstr "Лучшие исполнители"
+
+msgid "Track"
+msgstr "Трек"
+
+msgid "Track actions"
+msgstr "Действия с треком"
+
+msgid "Tuning your music..."
+msgstr "Настраиваем вашу музыку..."
+
+msgid "Up next"
+msgstr "Далее"
+
+msgid "Your colors update the whole app instantly"
+msgstr "Цвета сразу применяются ко всему приложению"
+
+msgid "Your listening history will appear here"
+msgstr "Здесь появится история прослушивания"
+
+msgid "Your most played tracks will appear here"
+msgstr "Здесь появятся самые прослушиваемые треки"
+
+msgid "Your music everywhere"
+msgstr "Ваша музыка везде"

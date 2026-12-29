@@ -21,8 +21,15 @@ fn main() {
     let tr_root = out_dir.join("mobile_translations");
     let ru_po_dir = tr_root.join("ru").join("LC_MESSAGES");
     let _ = std::fs::create_dir_all(&ru_po_dir);
-    if ui_po.exists() {
-        let _ = std::fs::copy(&ui_po, ru_po_dir.join("aira-mobile.po"));
+    let mobile_po = manifest_dir.join("translations/ru.po");
+    println!("cargo:rerun-if-changed={}", mobile_po.display());
+    let combined = format!(
+        "{}\n{}",
+        std::fs::read_to_string(&ui_po).unwrap_or_default(),
+        std::fs::read_to_string(&mobile_po).unwrap_or_default()
+    );
+    if !combined.trim().is_empty() {
+        let _ = std::fs::write(ru_po_dir.join("aira-mobile.po"), combined);
     }
     let config = slint_build::CompilerConfiguration::new()
         .with_bundled_translations(tr_root)
