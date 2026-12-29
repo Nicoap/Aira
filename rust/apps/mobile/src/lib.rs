@@ -98,6 +98,8 @@ struct State {
     detail_kind: String,
     detail_id: String,
     detail_cover: Option<String>,
+    detail_description: String,
+    detail_rename: String,
     detail_following: bool,
     detail_saved: bool,
     detail_loaded: bool,
@@ -352,6 +354,9 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_detail_title(s.detail_title.clone().into());
     ui.set_detail_subtitle(s.detail_subtitle.clone().into());
     ui.set_detail_items(card_items(&s.detail, s));
+    ui.set_detail_description(s.detail_description.clone().into());
+    ui.set_detail_cover(s.detail_cover.as_ref().and_then(|u| s.images.get(u)).cloned().unwrap_or_default());
+    ui.set_detail_rename(s.detail_rename.clone().into());
     ui.set_detail_kind(s.detail_kind.clone().into());
     ui.set_detail_following(s.detail_following);
     ui.set_detail_saved(s.detail_saved);
@@ -455,6 +460,7 @@ fn request_models(s: &mut State) {
     let local_urls: Vec<String> = s.local_playlists.iter().filter_map(|p| p.thumbnail.clone()).collect();
     for url in local_urls { spawn_cover(s, &url); }
     if let Some(track) = s.current.clone() { if let Some(url) = track.thumbnail { spawn_cover(s, &url); } }
+    if let Some(url) = s.detail_cover.clone() { spawn_cover(s, &url); }
     if !s.account_thumb.trim().is_empty() { spawn_cover(s, &s.account_thumb.clone()); }
 }
 
@@ -815,6 +821,26 @@ fn play_track_at_from(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Trac
     refresh_ui(ui, &s);
 }
 
+fn load_local_playlist_detail(s: &mut State, pid: i64) -> bool {
+    let Some(pl) = s.local_playlists.iter().find(|p| p.id == pid).cloned() else { return false; };
+    let tracks = s.store.local_playlist_tracks(pid).unwrap_or_default();
+    s.detail_kind = "local".into();
+    s.detail_id = pid.to_string();
+    s.detail_title = pl.name.clone();
+    s.detail_rename = pl.name;
+    s.detail_subtitle = format!("{} tracks", tracks.len());
+    s.detail_description = "Local playlist. Use arrows to reorder and Remove to edit the track list.".into();
+    s.detail_cover = pl.thumbnail.clone();
+    s.detail_following = false;
+    s.detail_saved = false;
+    s.detail = tracks.into_iter().map(aira_core::catalog::card_from_track).collect();
+    s.detail_loaded = true;
+    s.page = "detail".into();
+    if let Some(url) = s.detail_cover.clone() { spawn_cover(s, &url); }
+    request_models(s);
+    true
+}
+
 fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: i32) {
     let idx = index.max(0) as usize;
     if list == "genre" {
@@ -823,16 +849,11 @@ fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: 
         return;
     }
     if list == "local" {
-        let (id, tracks, cards) = {
-            let s = st.borrow();
-            let Some(pl) = s.local_playlists.get(idx) else { return; };
-            let tracks = s.store.local_playlist_tracks(pl.id).unwrap_or_default();
-            let cards: Vec<Card> = tracks.iter().cloned().map(aira_core::catalog::card_from_track).collect();
-            (pl.id, tracks, cards)
-        };
-        if tracks.is_empty() { ui.set_status("Playlist is empty".into()); return; }
-        let _ = id;
-        play_track_at(ui, st, &tracks, 0, cards);
+        let pid = { let s = st.borrow(); s.local_playlists.get(idx).map(|p| p.id) };
+        let Some(pid) = pid else { return; };
+        let mut s = st.borrow_mut();
+        if s.page != "detail" { s.return_page = s.page.clone(); }
+        if load_local_playlist_detail(&mut s, pid) { refresh_ui(ui, &s); }
         return;
     }
     if list == "wave-artist" || list == "wave-album" {
@@ -970,7 +991,7 @@ fn start_mobile() {
         search_albums: Vec::new(), search_artists: Vec::new(), search_playlists: Vec::new(),
         liked: Vec::new(), recent: Vec::new(), disliked: Vec::new(), most_played: Vec::new(), library_filter: String::new(), suggestions: Vec::new(), suggestion_pending: None, search_query: String::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
         detail: Vec::new(), detail_title: String::new(),
-        detail_subtitle: String::new(), detail_kind: String::new(), detail_id: String::new(), detail_cover: None,
+        detail_subtitle: String::new(), detail_kind: String::new(), detail_id: String::new(), detail_cover: None, detail_description: String::new(), detail_rename: String::new(),
         detail_following: false, detail_saved: false, detail_loaded: false, home_ready: false,
         data_dir: dir.clone(), genres: Vec::new(), explore_shelves: Vec::new(), explore_loaded: false,
         local_playlists: Vec::new(), downloads: Vec::new(), library_tab: "overview".into(), playlist_name: String::new(),
@@ -1205,6 +1226,8 @@ fn start_mobile() {
                                 s.detail_title = page.title; s.detail_subtitle = page.subtitle;
                                 s.detail_kind = page.kind.as_str().to_string(); s.detail_id = page.id.clone();
                                 s.detail_cover = page.cover.clone();
+                                s.detail_description = page.description.clone();
+                                s.detail_rename.clear();
                                 s.detail_following = page.kind == CardKind::Artist && s.store.is_followed_artist(&page.id);
                                 s.detail_saved = page.kind == CardKind::Playlist && s.store.is_saved_playlist(&page.id);
                                 s.detail = page.tracks.into_iter().map(aira_core::catalog::card_from_track).collect();
@@ -2442,6 +2465,75 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let mut s = st.borrow_mut();
         s.settings.playback.endless_queue = !s.settings.playback.endless_queue;
         let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_rename_submit(move |name| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.detail_kind != "local" { return; }
+        let Ok(pid) = s.detail_id.parse::<i64>() else { return; };
+        let name = name.trim().to_string();
+        if name.is_empty() { return; }
+        if s.store.rename_playlist(pid, &name).is_ok() {
+            s.detail_title = name.clone(); s.detail_rename = name.clone();
+            fetch_library(&mut s);
+            ui.set_status(format!("Renamed playlist to {name}").into());
+            refresh_ui(&ui, &s);
+        }
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_delete(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.detail_kind != "local" { return; }
+        let Ok(pid) = s.detail_id.parse::<i64>() else { return; };
+        let _ = s.store.delete_playlist(pid);
+        fetch_library(&mut s);
+        s.page = "library".into(); s.library_tab = "playlists".into();
+        ui.set_status("Deleted playlist".into());
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_remove_track(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.detail_kind != "local" { return; }
+        let Ok(pid) = s.detail_id.parse::<i64>() else { return; };
+        let idx = index.max(0) as usize;
+        let Some(card) = s.detail.get(idx).cloned() else { return; };
+        let _ = s.store.remove_track_from_playlist(pid, &card.id);
+        fetch_library(&mut s);
+        load_local_playlist_detail(&mut s, pid);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_move_up(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.detail_kind != "local" { return; }
+        let Ok(pid) = s.detail_id.parse::<i64>() else { return; };
+        let idx = index.max(0) as usize;
+        if idx == 0 || idx >= s.detail.len() { return; }
+        let mut ids: Vec<String> = s.detail.iter().map(|c| c.id.clone()).collect();
+        ids.swap(idx, idx - 1);
+        let _ = s.store.reorder_playlist(pid, &ids);
+        load_local_playlist_detail(&mut s, pid);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_move_down(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.detail_kind != "local" { return; }
+        let Ok(pid) = s.detail_id.parse::<i64>() else { return; };
+        let idx = index.max(0) as usize;
+        if idx + 1 >= s.detail.len() { return; }
+        let mut ids: Vec<String> = s.detail.iter().map(|c| c.id.clone()).collect();
+        ids.swap(idx, idx + 1);
+        let _ = s.store.reorder_playlist(pid, &ids);
+        load_local_playlist_detail(&mut s, pid);
         refresh_ui(&ui, &s);
     });
 

@@ -95,6 +95,9 @@ export component MobileWindow inherits Window {
     in-out property <string> status: "";
     in-out property <string> detail-title: "";
     in-out property <string> detail-subtitle: "";
+    in-out property <string> detail-description: "";
+    in-out property <image> detail-cover;
+    in-out property <string> detail-rename: "";
     in-out property <[MobileCard]> detail-items;
     in-out property <string> detail-kind: "";
     in-out property <bool> detail-following: false;
@@ -235,6 +238,11 @@ export component MobileWindow inherits Window {
     callback detail-shuffle();
     callback detail-follow();
     callback detail-save();
+    callback detail-rename-submit(string);
+    callback detail-delete();
+    callback detail-remove-track(int);
+    callback detail-move-up(int);
+    callback detail-move-down(int);
     callback wave-refresh();
     callback open-account();
     callback login-browser();
@@ -759,7 +767,28 @@ export component MobileWindow inherits Window {
         }
         ScrollView {
             x: 10px; y: 120px; width: parent.width - 20px; height: parent.height - 120px; content-width: self.width; content-height: detail-col.preferred-height + 16px;
-            detail-col := VerticalLayout { padding: 4px; padding-bottom: 16px; spacing: 2px; for item[i] in root.detail-items : RowCard { item: item; activated => { root.card-activated("detail", i); } } }
+            detail-col := VerticalLayout { padding: 4px; padding-bottom: 16px; spacing: 2px;
+                if root.detail-cover.width > 0 || root.detail-description != "" : HorizontalLayout { padding: 8px; padding-bottom: 10px; spacing: 12px; alignment: start;
+                    if root.detail-cover.width > 0 : Rectangle { width: 104px; height: 104px; border-radius: 16px; clip: true; background: Theme.surface-container-high; Image { width: 100%; height: 100%; source: root.detail-cover; image-fit: cover; } }
+                    Text { horizontal-stretch: 1; text: root.detail-description; color: Theme.on-surface-variant; font-size: 12px; wrap: word-wrap; vertical-alignment: top; }
+                }
+                if root.detail-kind == "local" : Rectangle { height: 44px; border-radius: 22px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+                    TextInput { x: 14px; width: parent.width - 176px; height: 42px; text <=> root.detail-rename; color: Theme.on-surface; font-size: 13px; vertical-alignment: center; accepted => { root.detail-rename-submit(root.detail-rename); } }
+                    Rectangle { x: parent.width - 158px; y: 5px; width: 78px; height: 34px; border-radius: 17px; background: Theme.primary; Text { width: 100%; height: 100%; text: @tr("Rename"); color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.detail-rename-submit(root.detail-rename); } } }
+                    Rectangle { x: parent.width - 74px; y: 5px; width: 64px; height: 34px; border-radius: 17px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Delete"); color: Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.detail-delete(); } } }
+                }
+                if root.detail-kind == "local" : VerticalLayout { spacing: 2px;
+                for item[i] in root.detail-items : Rectangle { height: 62px; border-radius: 12px; background: Theme.surface-container-high;
+                    Rectangle { x: 6px; y: 7px; width: 48px; height: 48px; border-radius: 8px; clip: true; background: Theme.surface-container-highest; if item.cover.width > 0 : Image { width: 100%; height: 100%; source: item.cover; image-fit: cover; } if item.cover.width <= 0 : Icon { x: 13px; y: 13px; name: "note"; icon-size: 22px; tint: Theme.primary; } }
+                    Text { x: 64px; y: 11px; width: parent.width - 190px; text: item.title; color: Theme.on-surface; font-size: 13px; font-weight: 600; overflow: elide; }
+                    Text { x: 64px; y: 32px; width: parent.width - 190px; text: item.subtitle; color: Theme.on-surface-variant; font-size: 10px; overflow: elide; }
+                    TouchArea { x: 0; y: 0; width: parent.width - 132px; height: 62px; clicked => { root.card-activated("detail", i); } }
+                    Rectangle { x: parent.width - 128px; y: 18px; width: 28px; height: 28px; border-radius: 14px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: "↑"; color: Theme.on-surface; font-size: 14px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.detail-move-up(i); } } }
+                    Rectangle { x: parent.width - 96px; y: 18px; width: 28px; height: 28px; border-radius: 14px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: "↓"; color: Theme.on-surface; font-size: 14px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.detail-move-down(i); } } }
+                    Rectangle { x: parent.width - 60px; y: 18px; width: 54px; height: 28px; border-radius: 14px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Remove"); color: Theme.primary; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.detail-remove-track(i); } } }
+                } }
+                if root.detail-kind != "local" : VerticalLayout { spacing: 2px; for item[i] in root.detail-items : RowCard { item: item; activated => { root.card-activated("detail", i); } } }
+            }
         }
     }
 
