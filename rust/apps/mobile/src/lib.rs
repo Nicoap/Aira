@@ -450,6 +450,14 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_theme_accent_hex(s.settings.appearance.primary_color.to_ascii_lowercase().into());
     ui.set_theme_bg_hex(s.settings.appearance.background_color.to_ascii_lowercase().into());
     ui.set_theme_text_hex(s.settings.appearance.text_color.to_ascii_lowercase().into());
+    ui.set_theme_surface_hex(s.settings.appearance.surface_color.to_ascii_lowercase().into());
+    let sec = s.settings.appearance.secondary_text_color.to_ascii_lowercase();
+    ui.set_theme_secondary_hex(if sec == "auto" || sec.is_empty() { String::new() } else { sec }.into());
+    ui.set_theme_accent_edit(s.settings.appearance.primary_color.to_ascii_lowercase().into());
+    ui.set_theme_bg_edit(s.settings.appearance.background_color.to_ascii_lowercase().into());
+    ui.set_theme_surface_edit(s.settings.appearance.surface_color.to_ascii_lowercase().into());
+    ui.set_theme_text_edit(s.settings.appearance.text_color.to_ascii_lowercase().into());
+    ui.set_theme_secondary_edit(s.settings.appearance.secondary_text_color.to_ascii_lowercase().into());
     ui.set_wallpaper_strength(s.settings.appearance.background_opacity.clamp(0.0, 1.0));
     let custom_themes: Vec<MobileCard> = s.settings.appearance.theme_presets.iter().map(|p| MobileCard {
         id: p.id.clone().into(), kind: "theme".into(), title: p.name.clone().into(),
@@ -2335,7 +2343,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let color = color.trim().to_ascii_lowercase();
         let (surface, mode, text) = surface_for_bg(&color);
         let a = &mut s.settings.appearance;
-        a.background_color = color;
+        a.background_color = color.clone();
         a.surface_color = surface.to_string();
         a.theme_mode = mode;
         a.text_color = text.to_string();
@@ -2357,6 +2365,62 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         a.theme_overrides.clear();
         a.theme_active_preset = "custom".into();
         let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_surface_chosen(move |color| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let color = color.trim().to_ascii_lowercase();
+        let a = &mut s.settings.appearance;
+        a.surface_color = color;
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_secondary_chosen(move |color| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let color = color.trim().to_ascii_lowercase();
+        let a = &mut s.settings.appearance;
+        a.secondary_text_color = color;
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_hex_submit(move |kind, raw| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let Some(parsed) = aira_core::theme::parse_hex(raw.as_str()) else {
+            ui.set_status("Invalid hex color (use #RRGGBB)".into());
+            refresh_ui(&ui, &s);
+            return;
+        };
+        let color = format!("#{:02x}{:02x}{:02x}", parsed.r, parsed.g, parsed.b);
+        let luminance = 0.2126 * (parsed.r as f32 / 255.0) + 0.7152 * (parsed.g as f32 / 255.0) + 0.0722 * (parsed.b as f32 / 255.0);
+        let a = &mut s.settings.appearance;
+        match kind.as_str() {
+            "accent" => a.primary_color = color.clone(),
+            "bg" => { a.background_color = color.clone(); a.theme_mode = if luminance > 0.55 { ThemeMode::Light } else { ThemeMode::Dark }; }
+            "surface" => a.surface_color = color.clone(),
+            "text" => a.text_color = color.clone(),
+            "secondary" => a.secondary_text_color = color.clone(),
+            _ => return,
+        }
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        ui.set_status(format!("Theme color updated: {color}").into());
         apply_theme(&ui, &s.settings);
         refresh_ui(&ui, &s);
     });

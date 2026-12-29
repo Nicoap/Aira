@@ -204,6 +204,13 @@ export component MobileWindow inherits Window {
     in-out property <string> theme-accent-hex: "";
     in-out property <string> theme-bg-hex: "";
     in-out property <string> theme-text-hex: "";
+    in-out property <string> theme-surface-hex: "";
+    in-out property <string> theme-secondary-hex: "";
+    in-out property <string> theme-accent-edit: "";
+    in-out property <string> theme-bg-edit: "";
+    in-out property <string> theme-surface-edit: "";
+    in-out property <string> theme-text-edit: "";
+    in-out property <string> theme-secondary-edit: "";
     in-out property <float> wallpaper-strength: 0.85;
     in-out property <float> wallpaper-brightness: 0.5;
     in-out property <float> wallpaper-blur: 0.0;
@@ -272,7 +279,10 @@ export component MobileWindow inherits Window {
     callback open-theme-editor();
     callback theme-accent-chosen(string);
     callback theme-bg-chosen(string);
+    callback theme-surface-chosen(string);
     callback theme-text-chosen(string);
+    callback theme-secondary-chosen(string);
+    callback theme-hex-submit(string, string);
     callback theme-reset();
     callback save-custom-theme(string);
     callback apply-custom-theme(int);
@@ -601,6 +611,30 @@ export component MobileWindow inherits Window {
                     for sw in [{ c: #f2f2f2, hex: "#f2f2f2" }, { c: #ffffff, hex: "#ffffff" }, { c: #e8eef9, hex: "#e8eef9" }, { c: #eceff4, hex: "#eceff4" }, { c: #1f1f1f, hex: "#1f1f1f" }, { c: #3b2f2f, hex: "#3b2f2f" }, { c: #000000, hex: "#000000" }, { c: #f5d0a9, hex: "#f5d0a9" }] : Rectangle {
                         width: 34px; height: 34px; border-radius: 17px; background: sw.c; border-width: root.theme-text-hex == sw.hex ? 3px : 1px; border-color: root.theme-text-hex == sw.hex ? Theme.primary : Theme.outline-variant;
                         TouchArea { clicked => { root.theme-text-chosen(sw.hex); } }
+                    }
+                }
+                Heading { text: @tr("Surface color"); }
+                HorizontalLayout { spacing: 6px; alignment: start;
+                    for sw in [{ c: #06050f, hex: "#06050f" }, { c: #121a2e, hex: "#121a2e" }, { c: #3b4252, hex: "#3b4252" }, { c: #1f1f24, hex: "#1f1f24" }, { c: #292524, hex: "#292524" }, { c: #ebe2cc, hex: "#ebe2cc" }, { c: #f0f0eb, hex: "#f0f0eb" }, { c: #dde5ef, hex: "#dde5ef" }] : Rectangle {
+                        width: 34px; height: 34px; border-radius: 10px; background: sw.c; border-width: root.theme-surface-hex == sw.hex ? 3px : 1px; border-color: root.theme-surface-hex == sw.hex ? Theme.primary : Theme.outline-variant;
+                        TouchArea { clicked => { root.theme-surface-chosen(sw.hex); } }
+                    }
+                }
+                Heading { text: @tr("Secondary text"); }
+                HorizontalLayout { spacing: 6px; alignment: start;
+                    for sw in [{ c: #b8b8c2, hex: "#b8b8c2" }, { c: #d0d0d8, hex: "#d0d0d8" }, { c: #aeb9cc, hex: "#aeb9cc" }, { c: #b8c0cc, hex: "#b8c0cc" }, { c: #77777f, hex: "#77777f" }, { c: #6b5b53, hex: "#6b5b53" }, { c: #555555, hex: "#555555" }, { c: #6f6250, hex: "#6f6250" }] : Rectangle {
+                        width: 34px; height: 34px; border-radius: 17px; background: sw.c; border-width: root.theme-secondary-hex == sw.hex ? 3px : 1px; border-color: root.theme-secondary-hex == sw.hex ? Theme.primary : Theme.outline-variant;
+                        TouchArea { clicked => { root.theme-secondary-chosen(sw.hex); } }
+                    }
+                }
+                Heading { text: @tr("Hex colors"); }
+                Rectangle { height: 272px; border-radius: 16px; background: Theme.surface-container-high;
+                    VerticalLayout { padding: 12px; spacing: 6px;
+                        HorizontalLayout { height: 44px; spacing: 8px; Text { width: 92px; text: @tr("Accent"); color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; height: 40px; border-radius: 12px; background: Theme.surface-bright; border-width: 1px; border-color: Theme.outline-variant; TextInput { x: 10px; width: parent.width - 20px; height: 38px; text <=> root.theme-accent-edit; color: Theme.on-surface; font-size: 12px; vertical-alignment: center; accepted => { root.theme-hex-submit("accent", self.text); } } } }
+                        HorizontalLayout { height: 44px; spacing: 8px; Text { width: 92px; text: @tr("Background"); color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; height: 40px; border-radius: 12px; background: Theme.surface-bright; border-width: 1px; border-color: Theme.outline-variant; TextInput { x: 10px; width: parent.width - 20px; height: 38px; text <=> root.theme-bg-edit; color: Theme.on-surface; font-size: 12px; vertical-alignment: center; accepted => { root.theme-hex-submit("bg", self.text); } } } }
+                        HorizontalLayout { height: 44px; spacing: 8px; Text { width: 92px; text: @tr("Surface"); color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; height: 40px; border-radius: 12px; background: Theme.surface-bright; border-width: 1px; border-color: Theme.outline-variant; TextInput { x: 10px; width: parent.width - 20px; height: 38px; text <=> root.theme-surface-edit; color: Theme.on-surface; font-size: 12px; vertical-alignment: center; accepted => { root.theme-hex-submit("surface", self.text); } } } }
+                        HorizontalLayout { height: 44px; spacing: 8px; Text { width: 92px; text: @tr("Text"); color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; height: 40px; border-radius: 12px; background: Theme.surface-bright; border-width: 1px; border-color: Theme.outline-variant; TextInput { x: 10px; width: parent.width - 20px; height: 38px; text <=> root.theme-text-edit; color: Theme.on-surface; font-size: 12px; vertical-alignment: center; accepted => { root.theme-hex-submit("text", self.text); } } } }
+                        HorizontalLayout { height: 44px; spacing: 8px; Text { width: 92px; text: @tr("Secondary"); color: Theme.on-surface-variant; font-size: 11px; font-weight: 600; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; height: 40px; border-radius: 12px; background: Theme.surface-bright; border-width: 1px; border-color: Theme.outline-variant; TextInput { x: 10px; width: parent.width - 20px; height: 38px; text <=> root.theme-secondary-edit; color: Theme.on-surface; font-size: 12px; vertical-alignment: center; accepted => { root.theme-hex-submit("secondary", self.text); } } } }
                     }
                 }
                 Heading { text: @tr("Wallpaper"); top-gap: 4px; }
