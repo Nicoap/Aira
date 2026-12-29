@@ -381,6 +381,19 @@ mod imp {
         });
     }
 
+    pub fn share_text(text: &str, title: &str) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            let jtext = env.new_string(text)?;
+            let jtitle = env.new_string(title)?;
+            env.call_static_method(&class, jni_str!("shareText"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"), &[JValue::Object(&jtext), JValue::Object(&jtitle)])?;
+            Ok(())
+        });
+    }
+
     pub fn open_url(url: &str) {
         let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
         let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
@@ -756,7 +769,7 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{audio_duration, audio_equalizer, audio_normalize, audio_pause, audio_pitch, audio_play, audio_position, audio_preamp, audio_release, audio_resume, audio_seek, audio_speed, audio_volume, finish_activity, init, launcher_theme, media_theme, media_update, open_url, pick_wallpaper, set_media_handler, solve, start_browser_login};
+pub use imp::{audio_duration, audio_equalizer, audio_normalize, audio_pause, audio_pitch, audio_play, audio_position, audio_preamp, audio_release, audio_resume, audio_seek, audio_speed, audio_volume, finish_activity, init, launcher_theme, media_theme, media_update, open_url, pick_wallpaper, set_media_handler, share_text, solve, start_browser_login};
 
 #[cfg(not(target_os = "android"))]
 pub fn init(_vm: usize, _activity: usize) {}
@@ -776,6 +789,8 @@ pub fn media_update(_has_track: bool, _title: &str, _artist: &str, _cover_url: &
 
 #[cfg(not(target_os = "android"))]
 pub fn open_url(_url: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn share_text(_text: &str, _title: &str) {}
 #[cfg(not(target_os = "android"))]
 pub fn pick_wallpaper() {}
 #[cfg(not(target_os = "android"))]

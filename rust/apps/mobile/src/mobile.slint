@@ -1151,7 +1151,7 @@ export component MobileWindow inherits Window {
         x: 0; y: 0; width: 100%; height: 100%; z: 20; background: #00000099;
         TouchArea { clicked => { root.context-close(); } }
         Rectangle {
-            x: 12px; y: parent.height - root.safe-bottom - 430px; width: parent.width - 24px; height: 414px;
+            x: 12px; y: parent.height - root.safe-bottom - 482px; width: parent.width - 24px; height: 466px;
             border-radius: 24px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
             VerticalLayout { padding-left: 16px; padding-right: 16px; padding-top: 16px; padding-bottom: 16px; spacing: 10px;
                 Text { text: root.context-title; color: Theme.on-background; font-size: 17px; font-weight: 700; overflow: elide; wrap: no-wrap; }
@@ -1174,7 +1174,10 @@ export component MobileWindow inherits Window {
                     if root.context-in-queue : PillButton { label: @tr("Remove from queue"); glyph: "trash"; clicked => { root.context-action("remove-queue"); } }
                 }
                 Rectangle { vertical-stretch: 1; background: transparent; }
-                PillButton { label: @tr("Close"); glyph: "close"; clicked => { root.context-close(); } }
+                HorizontalLayout { height: 40px; spacing: 8px;
+                    PillButton { horizontal-stretch: 1; label: @tr("Share"); glyph: "share"; clicked => { root.context-action("share"); } }
+                    PillButton { horizontal-stretch: 1; label: @tr("Close"); glyph: "close"; clicked => { root.context-close(); } }
+                }
             }
         }
     }

@@ -181,6 +181,20 @@ public final class MediaBridge {
         }});
     }
 
+    public static void shareText(final String text, final String title) {
+        sMain.post(new Runnable() { @Override public void run() {
+            try {
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/plain");
+                send.putExtra(Intent.EXTRA_TEXT, text);
+                send.putExtra(Intent.EXTRA_SUBJECT, title);
+                Intent chooser = Intent.createChooser(send, title);
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                sAppContext.startActivity(chooser);
+            } catch (Throwable ignored) {}
+        }});
+    }
+
     public static void openUrl(final String url) {
         post(new Runnable() { @Override public void run() {
             try {

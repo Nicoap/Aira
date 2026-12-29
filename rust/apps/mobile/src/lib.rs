@@ -2923,6 +2923,14 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
             (track, s.context_tracks.clone(), s.context_track_index, s.context_list.clone())
         };
         match action.as_str() {
+            "share" => {
+                let url = format!("https://music.youtube.com/watch?v={}", track.id);
+                crate::ejs_bridge::share_text(&url, &track.title);
+                let mut s = st.borrow_mut();
+                s.context_open = false;
+                ui.set_status(format!("Shared: {}", track.title).into());
+                refresh_ui(&ui, &s);
+            }
             "play-now" => {
                 {
                     let mut s = st.borrow_mut();
