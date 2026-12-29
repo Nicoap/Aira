@@ -254,6 +254,8 @@ export component MobileWindow inherits Window {
     callback detail-follow();
     callback detail-save();
     callback detail-radio();
+    callback detail-add-all();
+    callback detail-download-all();
     callback detail-rename-submit(string);
     callback detail-delete();
     callback detail-remove-track(int);
@@ -848,7 +850,9 @@ export component MobileWindow inherits Window {
                 PillButton { label: @tr("Play all"); glyph: "play"; accent: true; clicked => { root.detail-play-all(); } }
                 PillButton { label: @tr("Shuffle"); glyph: "shuffle"; clicked => { root.detail-shuffle(); } }
                 if root.detail-kind == "artist" : PillButton { label: root.detail-following ? @tr("Following") : @tr("Follow"); glyph: root.detail-following ? "check" : "plus"; selected: root.detail-following; clicked => { root.detail-follow(); } }
-                if root.detail-kind == "playlist" : PillButton { label: root.detail-saved ? @tr("Saved") : @tr("Save"); glyph: root.detail-saved ? "check" : "plus"; selected: root.detail-saved; clicked => { root.detail-save(); } }
+                if root.detail-kind == "playlist" || root.detail-kind == "album" : PillButton { label: root.detail-saved ? @tr("Saved") : @tr("Save"); glyph: root.detail-saved ? "check" : "plus"; selected: root.detail-saved; clicked => { root.detail-save(); } }
+                if root.detail-items.length > 0 : PillButton { label: @tr("Add all"); glyph: "playlist-add"; clicked => { root.detail-add-all(); } }
+                if root.detail-items.length > 0 : PillButton { label: @tr("Download all"); glyph: "download"; clicked => { root.detail-download-all(); } }
                 if root.detail-items.length > 0 : PillButton { label: @tr("Start radio"); glyph: "radio"; clicked => { root.detail-radio(); } }
             }
         }

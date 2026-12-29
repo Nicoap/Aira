@@ -929,7 +929,7 @@ fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: 
         }
     } else {
         let id = card.id.clone(); let kind = card.kind;
-        { let mut s = st.borrow_mut(); if s.page != "detail" { s.return_page = s.page.clone(); } s.page = "detail".into(); s.detail_loaded = false; s.detail.clear(); s.detail_title = card.title.clone(); s.detail_subtitle = card.subtitle.clone(); s.detail_kind = kind.as_str().to_string(); s.detail_id = id.clone(); s.detail_cover = card.thumbnail.clone(); s.detail_following = s.store.is_followed_artist(&id); s.detail_saved = s.store.is_saved_playlist(&id); }
+        { let mut s = st.borrow_mut(); if s.page != "detail" { s.return_page = s.page.clone(); } s.page = "detail".into(); s.detail_loaded = false; s.detail.clear(); s.detail_title = card.title.clone(); s.detail_subtitle = card.subtitle.clone(); s.detail_kind = kind.as_str().to_string(); s.detail_id = id.clone(); s.detail_cover = card.thumbnail.clone(); s.detail_following = kind == CardKind::Artist && s.store.is_followed_artist(&id); s.detail_saved = match kind { CardKind::Playlist => s.store.is_saved_playlist(&id), CardKind::Album => s.store.is_saved_album(&id), _ => false }; }
         refresh_ui(ui, &st.borrow());
         spawn_detail(ui, st, kind, id);
     }
@@ -1257,7 +1257,7 @@ fn start_mobile() {
                                 s.detail_description = page.description.clone();
                                 s.detail_rename.clear();
                                 s.detail_following = page.kind == CardKind::Artist && s.store.is_followed_artist(&page.id);
-                                s.detail_saved = page.kind == CardKind::Playlist && s.store.is_saved_playlist(&page.id);
+                                s.detail_saved = match page.kind { CardKind::Playlist => s.store.is_saved_playlist(&page.id), CardKind::Album => s.store.is_saved_album(&page.id), _ => false };
                                 s.detail = page.tracks.into_iter().map(aira_core::catalog::card_from_track).collect();
                                 s.detail_loaded = true; s.page = "detail".into();
                                 ui.set_detail_items(card_items(&s.detail, &s));
@@ -2053,17 +2053,60 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_detail_save(move || {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
-        if s.detail_kind != "playlist" { return; }
+        let kind = match s.detail_kind.as_str() { "playlist" => CardKind::Playlist, "album" => CardKind::Album, _ => return };
         let next = !s.detail_saved;
         let card = Card {
-            key: format!("playlist:{}", s.detail_id), kind: CardKind::Playlist, id: s.detail_id.clone(),
+            key: format!("{}:{}", kind.as_str(), s.detail_id), kind, id: s.detail_id.clone(),
             title: s.detail_title.clone(), subtitle: s.detail_subtitle.clone(),
-            thumbnail: s.detail_cover.clone(), round: false, track: None, playlist_id: Some(s.detail_id.clone()),
+            thumbnail: s.detail_cover.clone(), round: false, track: None, playlist_id: if kind == CardKind::Playlist { Some(s.detail_id.clone()) } else { None },
         };
-        let _ = s.store.set_saved_playlist(&card, next);
+        if kind == CardKind::Album { let _ = s.store.set_saved_album(&card, None, next); } else { let _ = s.store.set_saved_playlist(&card, next); }
         s.detail_saved = next;
         fetch_library(&mut s);
         refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_add_all(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let tracks: Vec<Track> = s.detail.iter().filter_map(|c| c.track.clone()).collect();
+        if tracks.is_empty() { return; }
+        let (pid, name) = if let Some(pl) = s.local_playlists.first() { (pl.id, pl.name.clone()) } else {
+            match s.store.create_playlist("Aira mix") { Ok(id) => (id, "Aira mix".to_string()), Err(_) => return }
+        };
+        let mut added = 0usize;
+        for t in &tracks { if s.store.add_track_to_playlist(pid, t).unwrap_or(false) { added += 1; } }
+        fetch_library(&mut s);
+        ui.set_status(format!("Added {added} tracks to {name}").into());
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_detail_download_all(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let tracks: Vec<Track> = s.detail.iter().filter_map(|c| c.track.clone()).filter(|t| !s.store.is_downloaded(&t.id)).collect();
+        if tracks.is_empty() { ui.set_status("All tracks are already available offline".into()); return; }
+        let catalog = s.catalog.clone(); let tx = s.tx.clone(); let client = s.client.clone();
+        let dir = s.data_dir.join("downloads");
+        let quality = s.settings.playback.audio_quality.as_str().to_string();
+        ui.set_status(format!("Downloading {} tracks for offline playback...", tracks.len()).into());
+        s.runtime.spawn(async move {
+            let _ = std::fs::create_dir_all(&dir);
+            for track in tracks {
+                let track_id = track.id.clone();
+                let res = async {
+                    let media = catalog.resolve_media(&track_id, &quality, "720p", false).await?;
+                    let bytes = client.get(&media.audio_url).header("User-Agent", "Mozilla/5.0").send().await?.error_for_status()?.bytes().await?;
+                    let safe: String = track_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+                    let path = dir.join(format!("{safe}.m4a"));
+                    std::fs::write(&path, &bytes)?;
+                    Ok::<_, anyhow::Error>(DownloadRecord { track: track.clone(), file_path: path.to_string_lossy().to_string(), quality: quality.clone(), downloaded_at: now_epoch() as i64 })
+                }.await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Event::Downloaded(res));
+            }
+        });
     });
 
     let weak = ui.as_weak(); let st = state.clone();
