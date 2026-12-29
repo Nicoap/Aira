@@ -23,8 +23,10 @@ public final class EjsBridge {
     private static native void nativeOnError(long id, String message);
     private static native void nativeAudioPrepared(long id);
     private static native void nativeAudioError(long id, String message);
+    private static native void nativeAudioCompleted();
 
     private static Activity sActivity;
+    private static android.content.Context sContext;
     private static MediaPlayer sPlayer;
     private static final Handler sMain = new Handler(Looper.getMainLooper());
 
@@ -32,7 +34,12 @@ public final class EjsBridge {
 
     public static void init(Activity activity) {
         sActivity = activity;
+        if (activity != null) sContext = activity.getApplicationContext();
     }
+
+    public static void notifyAudioPrepared(long id) { nativeAudioPrepared(id); }
+    public static void notifyAudioError(long id, String message) { nativeAudioError(id, message); }
+    public static void notifyAudioCompleted() { nativeAudioCompleted(); }
 
     private static final class Bridge {
         private final long mId;
@@ -102,80 +109,14 @@ public final class EjsBridge {
     }
 
     public static void playAudio(final long id, final String url) {
-        sMain.post(new Runnable() {
-            @Override public void run() {
-                try {
-                    releasePlayerInternal();
-                    final MediaPlayer player = new MediaPlayer();
-                    player.setAudioAttributes(new AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build());
-                    player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                        @Override public void onPrepared(MediaPlayer mp) {
-                            try {
-                                mp.start();
-                                nativeAudioPrepared(id);
-                            } catch (Throwable t) {
-                                nativeAudioError(id, String.valueOf(t));
-                            }
-                        }
-                    });
-                    player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                        @Override public boolean onError(MediaPlayer mp, int what, int extra) {
-                            nativeAudioError(id, "MediaPlayer error " + what + "/" + extra);
-                            return true;
-                        }
-                    });
-                    player.setDataSource(url);
-                    sPlayer = player;
-                    player.prepareAsync();
-                } catch (Throwable t) {
-                    nativeAudioError(id, String.valueOf(t));
-                }
-            }
-        });
+        MediaBridge.playAudio(id, url);
     }
 
-    private static void releasePlayerInternal() {
-        if (sPlayer != null) {
-            try { sPlayer.reset(); } catch (Throwable ignored) {}
-            try { sPlayer.release(); } catch (Throwable ignored) {}
-            sPlayer = null;
-        }
-    }
-
-    public static void pauseAudio() {
-        sMain.post(new Runnable() { @Override public void run() {
-            try { if (sPlayer != null && sPlayer.isPlaying()) sPlayer.pause(); } catch (Throwable ignored) {}
-        }});
-    }
-
-    public static void resumeAudio() {
-        sMain.post(new Runnable() { @Override public void run() {
-            try { if (sPlayer != null) sPlayer.start(); } catch (Throwable ignored) {}
-        }});
-    }
-
-    public static void seekAudio(final long ms) {
-        sMain.post(new Runnable() { @Override public void run() {
-            try { if (sPlayer != null) sPlayer.seekTo((int) Math.max(0, ms)); } catch (Throwable ignored) {}
-        }});
-    }
-
-    public static void releaseAudio() {
-        sMain.post(new Runnable() { @Override public void run() { releasePlayerInternal(); }});
-    }
-
-    public static int audioPosition() {
-        try { return sPlayer != null ? sPlayer.getCurrentPosition() : 0; } catch (Throwable ignored) { return 0; }
-    }
-
-    public static int audioDuration() {
-        try { return sPlayer != null ? sPlayer.getDuration() : 0; } catch (Throwable ignored) { return 0; }
-    }
-
-    public static boolean audioIsPlaying() {
-        try { return sPlayer != null && sPlayer.isPlaying(); } catch (Throwable ignored) { return false; }
-    }
+    public static void pauseAudio() { MediaBridge.pauseAudio(); }
+    public static void resumeAudio() { MediaBridge.resumeAudio(); }
+    public static void seekAudio(final long ms) { MediaBridge.seekAudio(ms); }
+    public static void releaseAudio() { MediaBridge.releaseAudio(); }
+    public static int audioPosition() { return MediaBridge.audioPosition(); }
+    public static int audioDuration() { return MediaBridge.audioDuration(); }
+    public static boolean audioIsPlaying() { return MediaBridge.audioIsPlaying(); }
 }
