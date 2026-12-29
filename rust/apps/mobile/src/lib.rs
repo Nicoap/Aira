@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, PlaybackQueueState, SearchResults};
-use aira_core::settings::{AudioQuality, CustomThemePreset, RepeatMode, ThemeMode, WallpaperMediaKind};
+use aira_core::settings::{AudioQuality, CustomThemePreset, LyricsProvider, RepeatMode, ThemeMode, WallpaperMediaKind};
+use aira_core::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
 use aira_core::theme::{Rgba, Theme as CoreTheme, ThemeInput};
 use aira_core::{AppSettings, Card, CardKind, Catalog, HomeFeed, HomeSection, LikeStatus, Store, Track};
 use reqwest::Client;
@@ -43,6 +44,7 @@ enum Event {
     Explore(Result<(ExploreFeed, Vec<GenreItem>), String>),
     Genre(Result<GenrePage, String>),
     Lyrics(String, Result<LyricsData, String>),
+    TimedLyrics(String, String, Result<LyricsDocument, String>),
     Downloaded(Result<DownloadRecord, String>),
     Radio(u64, Result<Vec<Track>, String>),
     LoginCode(u64, String, String),
@@ -109,6 +111,9 @@ struct State {
     now_panel: String,
     lyrics_text: String,
     lyrics_loading: bool,
+    lyrics_lines: Vec<LyricLine>,
+    lyrics_timed: bool,
+    lyrics_active: i32,
     onboarding: bool,
     onboarding_page: i32,
     account_logged_in: bool,
@@ -360,6 +365,8 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_now_panel(s.now_panel.clone().into());
     ui.set_lyrics_text(s.lyrics_text.clone().into());
     ui.set_lyrics_loading(s.lyrics_loading);
+    ui.set_settings_lyrics_provider(lyrics_provider_label(&s.settings.lyrics.provider).into());
+    push_lyrics(ui, s);
     ui.set_settings_accent(accent_label(&s.settings.appearance.primary_color).into());
     ui.set_settings_speed(speed_label(s.settings.playback.playback_speed).into());
     ui.set_settings_normalize(s.settings.playback.normalize_volume);
@@ -507,12 +514,65 @@ fn spawn_genre(ui: &MobileWindow, st: &Rc<RefCell<State>>, id: String, title: St
     s.detail_loaded = false;
     refresh_ui(ui, &s);
 }
-fn spawn_lyrics(st: &Rc<RefCell<State>>, id: String) {
-    let (catalog, tx) = { let s = st.borrow(); (s.catalog.clone(), s.tx.clone()) };
-    st.borrow().runtime.spawn(async move {
-        let res = catalog.lyrics(&id).await.map_err(|e| format!("{e:#}"));
-        let _ = tx.send(Event::Lyrics(id, res));
+fn lyrics_provider_id(p: &LyricsProvider) -> LyricsProviderId {
+    match p { LyricsProvider::BetterLyrics => LyricsProviderId::BetterLyrics, LyricsProvider::YouTube => LyricsProviderId::Youtube, _ => LyricsProviderId::Lrclib }
+}
+fn lyrics_provider_label(p: &LyricsProvider) -> &'static str {
+    match p { LyricsProvider::BetterLyrics => "BetterLyrics", LyricsProvider::YouTube => "YouTube", _ => "LRCLIB" }
+}
+fn spawn_lyrics_for(s: &State, track: Track) {
+    let catalog = s.catalog.clone();
+    let tx = s.tx.clone();
+    let provider = lyrics_provider_id(&s.settings.lyrics.provider);
+    let id = track.id.clone();
+    s.runtime.spawn(async move {
+        if provider == LyricsProviderId::Youtube {
+            let res = catalog.lyrics(&id).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Event::Lyrics(id, res));
+            return;
+        }
+        let fetched = async {
+            let svc = LyricsService::new()?;
+            match svc.fetch_document(&track, provider).await {
+                Ok(doc) if !doc.is_empty() => Ok(doc),
+                _ => svc.fetch_best(&track).await,
+            }
+        }.await;
+        match fetched {
+            Ok(doc) if !doc.is_empty() => { let _ = tx.send(Event::TimedLyrics(id, provider.as_str().to_string(), Ok(doc))); }
+            Ok(_) => { let _ = tx.send(Event::TimedLyrics(id, provider.as_str().to_string(), Err("No lyrics".into()))); }
+            Err(e) => { let _ = tx.send(Event::TimedLyrics(id, provider.as_str().to_string(), Err(format!("{e:#}")))); }
+        }
     });
+}
+fn spawn_lyrics(st: &Rc<RefCell<State>>, track: Track) {
+    let s = st.borrow();
+    spawn_lyrics_for(&s, track);
+}
+fn active_lyric_index(lines: &[LyricLine], ms: u64) -> i32 {
+    let mut idx = -1;
+    for (i, l) in lines.iter().enumerate() { if l.start_ms <= ms { idx = i as i32; } else { break; } }
+    idx
+}
+fn push_lyrics(ui: &MobileWindow, s: &State) {
+    let rows: Vec<LyricRow> = if s.lyrics_lines.is_empty() {
+        s.lyrics_text.lines().filter(|l| !l.trim().is_empty()).map(|l| LyricRow { text: l.into(), time_ms: -1, active: false, timed: false }).collect()
+    } else {
+        s.lyrics_lines.iter().enumerate().map(|(i, l)| LyricRow {
+            text: l.words.clone().into(),
+            time_ms: if s.lyrics_timed { l.start_ms.min(i32::MAX as u64) as i32 } else { -1 },
+            active: s.lyrics_timed && i as i32 == s.lyrics_active,
+            timed: s.lyrics_timed,
+        }).collect()
+    };
+    ui.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
+}
+fn update_lyrics_tick(ui: &MobileWindow, s: &mut State) {
+    if s.lyrics_timed && !s.lyrics_lines.is_empty() {
+        let ms = (s.position_secs.max(0.0) * 1000.0) as u64;
+        let idx = active_lyric_index(&s.lyrics_lines, ms);
+        if idx != s.lyrics_active { s.lyrics_active = idx; push_lyrics(ui, s); }
+    }
 }
 fn refresh_wave(s: &mut State) {
     let seed = now_epoch() ^ (s.store.recent_tracks(1).map(|v| v.len() as u64).unwrap_or(0) << 16) ^ (s.play_seq << 1);
@@ -690,14 +750,8 @@ fn play_track_at_from(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Trac
     let used_cache = cached_url.is_some();
     s.stream_cache.retain(|_, v| v.fetched_at.elapsed() < STREAM_CACHE_TTL);
     let need_lyrics = s.now_panel == "lyrics";
-    if need_lyrics { s.lyrics_loading = true; s.lyrics_text.clear(); }
-    if need_lyrics {
-        let catalog_l = s.catalog.clone(); let tx_l = s.tx.clone(); let tid = track.id.clone();
-        s.runtime.spawn(async move {
-            let res = catalog_l.lyrics(&tid).await.map_err(|e| format!("{e:#}"));
-            let _ = tx_l.send(Event::Lyrics(tid, res));
-        });
-    }
+    if need_lyrics { s.lyrics_loading = true; s.lyrics_text.clear(); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1; }
+    if need_lyrics { spawn_lyrics_for(&s, track.clone()); }
     let catalog = s.catalog.clone(); let tx = s.tx.clone(); let runtime = &s.runtime; let audio = s.audio.clone();
     match (downloaded, cached_url) {
         (Some(rec), _) => {
@@ -899,7 +953,7 @@ fn start_mobile() {
         data_dir: dir.clone(), genres: Vec::new(), explore_shelves: Vec::new(), explore_loaded: false,
         local_playlists: Vec::new(), downloads: Vec::new(), library_tab: "overview".into(), playlist_name: String::new(),
         wave_tracks: Vec::new(), wave_artists: Vec::new(), wave_albums: Vec::new(), wave_stats: String::new(),
-        disliked_current: false, downloaded_current: false, now_panel: String::new(), lyrics_text: String::new(), lyrics_loading: false,
+        disliked_current: false, downloaded_current: false, now_panel: String::new(), lyrics_text: String::new(), lyrics_loading: false, lyrics_lines: Vec::new(), lyrics_timed: false, lyrics_active: -1,
         onboarding: init_onboarding, onboarding_page: 0,
         account_logged_in: settings_account_logged_in, account_name: settings_account_name, account_thumb: settings_account_thumb,
         login_busy: false, login_code: String::new(), login_url: String::new(), login_status: String::new(), login_seq: 0,
@@ -977,6 +1031,7 @@ fn start_mobile() {
                             ui.set_position_text(format_secs(target).into());
                         }
                         ui.set_playing(s.playing);
+                        update_lyrics_tick(&ui, &mut s);
                         persist_playback(&mut s);
                         changed = true;
                     }
@@ -1174,8 +1229,27 @@ fn start_mobile() {
                                     let body = data.body.trim().to_string();
                                     let footer = data.footer.trim().to_string();
                                     s.lyrics_text = if footer.is_empty() { body } else if body.is_empty() { footer } else { format!("{body}\n\n{footer}") };
+                                    s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1;
                                 }
-                                Err(e) => { platform::log(&format!("lyrics error: {e}")); s.lyrics_text.clear(); }
+                                Err(e) => { platform::log(&format!("lyrics error: {e}")); s.lyrics_text.clear(); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1; }
+                            }
+                        }
+                    }
+                    Event::TimedLyrics(id, prov, res) => {
+                        let is_current = s.current.as_ref().map(|t| t.id == id).unwrap_or(false);
+                        if is_current {
+                            s.lyrics_loading = false;
+                            match res {
+                                Ok(doc) => {
+                                    let timed = doc.lines.iter().any(|l| l.end_ms > l.start_ms || l.start_ms > 0);
+                                    s.lyrics_text = doc.lines.iter().map(|l| l.words.trim()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("\n");
+                                    s.lyrics_lines = doc.lines.clone();
+                                    s.lyrics_timed = timed;
+                                    s.lyrics_active = if timed { active_lyric_index(&s.lyrics_lines, (s.position_secs.max(0.0) * 1000.0) as u64) } else { -1 };
+                                    let pid = if prov == "better_lyrics" { LyricsProviderId::BetterLyrics } else { LyricsProviderId::Lrclib };
+                                    let _ = aira_core::lyrics::save_cached(&s.store, &id, pid, "", &doc);
+                                }
+                                Err(e) => { platform::log(&format!("timed lyrics error: {e}")); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1; }
                             }
                         }
                     }
@@ -1377,6 +1451,7 @@ fn start_mobile() {
                 s.position_secs = pos; let dur = s.audio.duration().unwrap_or(s.duration_secs);
                 if dur > 0.0 { s.duration_secs = dur; s.position = (pos / dur).clamp(0.0, 1.0) as f32; ui.set_position(s.position); }
                 ui.set_position_text(format_secs(pos).into()); ui.set_duration_text(format_secs(dur).into());
+                update_lyrics_tick(&ui, &mut s);
                 let sec_now = pos as i64;
                 if sec_now != s.media_last_sec {
                     s.media_last_sec = sec_now;
@@ -1562,15 +1637,15 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_now_panel_chosen(move |panel| {
         let Some(ui) = weak.upgrade() else { return; };
         let panel = panel.to_string();
-        let (want_lyrics, current_id) = {
+        let (want_lyrics, current_track) = {
             let mut s = st.borrow_mut();
             if s.now_panel == panel { s.now_panel.clear(); } else { s.now_panel = panel.clone(); }
             let want = s.now_panel == "lyrics" && s.current.is_some();
-            if want { s.lyrics_loading = true; s.lyrics_text.clear(); }
-            (want, s.current.as_ref().map(|t| t.id.clone()))
+            if want { s.lyrics_loading = true; s.lyrics_text.clear(); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1; }
+            (want, s.current.clone())
         };
         refresh_ui(&ui, &st.borrow());
-        if want_lyrics { if let Some(id) = current_id { spawn_lyrics(&st, id); } }
+        if want_lyrics { if let Some(track) = current_track { spawn_lyrics(&st, track); } }
     });
 
     let weak = ui.as_weak(); let st = state.clone();
@@ -2158,5 +2233,39 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         apply_language(next);
         refresh_ui(&ui, &s);
     });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_cycle_lyrics_provider(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let (reload, track) = {
+            let mut s = st.borrow_mut();
+            s.settings.lyrics.provider = match s.settings.lyrics.provider {
+                LyricsProvider::Lrclib => LyricsProvider::BetterLyrics,
+                LyricsProvider::BetterLyrics => LyricsProvider::YouTube,
+                LyricsProvider::YouTube => LyricsProvider::Lrclib,
+            };
+            let _ = s.settings.save(&s.store);
+            let want = s.now_panel == "lyrics" && s.current.is_some();
+            if want { s.lyrics_loading = true; s.lyrics_text.clear(); s.lyrics_lines.clear(); s.lyrics_timed = false; s.lyrics_active = -1; }
+            (want, s.current.clone())
+        };
+        refresh_ui(&ui, &st.borrow());
+        if reload { if let Some(t) = track { spawn_lyrics(&st, t); } }
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_lyric_seek(move |ms| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.current.is_none() || ms < 0 { return; }
+        let target = (ms as f64) / 1000.0;
+        if s.track_loaded { s.audio.seek(target); } else { s.pending_start_secs = target; }
+        s.position_secs = target;
+        let dur = if s.duration_secs > 0.0 { s.duration_secs } else { s.current.as_ref().and_then(|t| t.duration_secs).map(|d| d as f64).unwrap_or(0.0) };
+        if dur > 0.0 { s.position = (target / dur).clamp(0.0, 1.0) as f32; ui.set_position(s.position); }
+        ui.set_position_text(format_secs(target).into());
+        s.media_last_sec = -1;
+        update_lyrics_tick(&ui, &mut s);
+        persist_playback(&mut s);
+    });
+
 }
 
