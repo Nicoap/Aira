@@ -31,6 +31,7 @@
             android:enabled="true"
             android:icon="@mipmap/ic_launcher_graphite"
             android:label="Aira">
+            <meta-data android:name="android.app.lib_name" android:value="aira_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -43,6 +44,7 @@
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_midnight"
             android:label="Aira">
+            <meta-data android:name="android.app.lib_name" android:value="aira_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -55,6 +57,7 @@
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_nord"
             android:label="Aira">
+            <meta-data android:name="android.app.lib_name" android:value="aira_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -67,6 +70,7 @@
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_sepia"
             android:label="Aira">
+            <meta-data android:name="android.app.lib_name" android:value="aira_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -79,6 +83,7 @@
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_paper"
             android:label="Aira">
+            <meta-data android:name="android.app.lib_name" android:value="aira_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

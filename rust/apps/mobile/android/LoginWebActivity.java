@@ -30,8 +30,8 @@ public class LoginWebActivity extends Activity {
         super.onCreate(savedInstanceState);
         CookieManager manager = CookieManager.getInstance();
         manager.setAcceptCookie(true);
-        if (android.os.Build.VERSION.SDK_INT >= 21) manager.setAcceptThirdPartyCookies(null, true);
         web = new WebView(this);
+        if (android.os.Build.VERSION.SDK_INT >= 21) manager.setAcceptThirdPartyCookies(web, true);
         setContentView(web);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
