@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, PlaybackQueueState, SearchResults};
+use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, PlaybackQueueState, SearchResults, SearchSuggestion};
 use aira_core::settings::{AudioQuality, CustomThemePreset, LyricsProvider, RepeatMode, ThemeMode, WallpaperMediaKind};
 use aira_core::{LyricLine, LyricsDocument, LyricsProviderId, LyricsService};
 use aira_core::theme::{Rgba, Theme as CoreTheme, ThemeInput};
@@ -51,6 +51,8 @@ enum Event {
     LoginDone(u64, Result<(String, Option<String>), String>),
     CookieLogin(String, Result<(String, Option<String>), String>),
     Wallpaper(String, Vec<u8>, u32, u32),
+    Suggestions(String, Result<SearchSuggestion, String>),
+    QueueExtend(u64, Result<Vec<Track>, String>),
 }
 
 struct CachedStream {
@@ -81,6 +83,12 @@ struct State {
     search_playlists: Vec<Card>,
     liked: Vec<Card>,
     recent: Vec<Card>,
+    disliked: Vec<Card>,
+    most_played: Vec<Card>,
+    library_filter: String,
+    suggestions: Vec<String>,
+    suggestion_pending: Option<(String, Instant)>,
+    search_query: String,
     followed: Vec<Card>,
     saved_albums: Vec<Card>,
     saved_playlists: Vec<Card>,
@@ -263,7 +271,8 @@ fn genre_items(genres: &[GenreItem]) -> ModelRc<MobileCard> {
     }).collect::<Vec<_>>()))
 }
 fn local_playlist_items(s: &State) -> ModelRc<MobileCard> {
-    ModelRc::new(VecModel::from(s.local_playlists.iter().map(|p| MobileCard {
+    let q = s.library_filter.trim().to_lowercase();
+    ModelRc::new(VecModel::from(s.local_playlists.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q)).map(|p| MobileCard {
         id: p.id.to_string().into(), kind: "local".into(), title: p.name.clone().into(),
         subtitle: format!("{} tracks", p.track_count).into(),
         cover: p.thumbnail.as_ref().and_then(|u| s.images.get(u)).cloned().unwrap_or_default(), round: false,
@@ -285,6 +294,11 @@ fn card_item(card: &Card, state: &State) -> MobileCard {
 }
 fn card_items(cards: &[Card], state: &State) -> ModelRc<MobileCard> {
     ModelRc::new(VecModel::from(cards.iter().map(|c| card_item(c, state)).collect::<Vec<_>>()))
+}
+fn filtered_card_items(cards: &[Card], state: &State) -> ModelRc<MobileCard> {
+    let q = state.library_filter.trim().to_lowercase();
+    if q.is_empty() { return card_items(cards, state); }
+    ModelRc::new(VecModel::from(cards.iter().filter(|c| c.title.to_lowercase().contains(&q) || c.subtitle.to_lowercase().contains(&q)).map(|c| card_item(c, state)).collect::<Vec<_>>()))
 }
 
 fn push_media_notification(s: &State) {
@@ -316,7 +330,11 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_genres(genre_items(&s.genres));
     ui.set_explore_shelves(shelves_model(&s.explore_shelves, s));
     ui.set_local_playlists(local_playlist_items(s));
-    ui.set_downloads(card_items(&s.downloads, s));
+    ui.set_downloads(filtered_card_items(&s.downloads, s));
+    ui.set_library_query(s.library_filter.clone().into());
+    ui.set_disliked(filtered_card_items(&s.disliked, s));
+    ui.set_most_played(filtered_card_items(&s.most_played, s));
+    ui.set_suggestion_terms(ModelRc::new(VecModel::from(s.suggestions.iter().cloned().map(Into::into).collect::<Vec<_>>())));
     ui.set_library_tab(s.library_tab.clone().into());
     ui.set_playlist_name(s.playlist_name.clone().into());
     ui.set_wave_tracks(card_items(&s.wave_tracks, s));
@@ -324,11 +342,11 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_wave_albums(card_items(&s.wave_albums, s));
     ui.set_wave_stats(s.wave_stats.clone().into());
     ui.set_search_results(card_items(&s.search, s));
-    ui.set_liked(card_items(&s.liked, s));
-    ui.set_recent(card_items(&s.recent, s));
-    ui.set_followed_artists(card_items(&s.followed, s));
-    ui.set_saved_albums(card_items(&s.saved_albums, s));
-    ui.set_saved_playlists(card_items(&s.saved_playlists, s));
+    ui.set_liked(filtered_card_items(&s.liked, s));
+    ui.set_recent(filtered_card_items(&s.recent, s));
+    ui.set_followed_artists(filtered_card_items(&s.followed, s));
+    ui.set_saved_albums(filtered_card_items(&s.saved_albums, s));
+    ui.set_saved_playlists(filtered_card_items(&s.saved_playlists, s));
     ui.set_search_tab(s.search_tab.clone().into());
     ui.set_active_theme(s.settings.appearance.theme_active_preset.clone().into());
     ui.set_detail_title(s.detail_title.clone().into());
@@ -359,7 +377,8 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_downloaded_current(s.downloaded_current);
     ui.set_now_quality(s.settings.playback.audio_quality.as_str().into());
     ui.set_settings_quality(quality_label(s.settings.playback.audio_quality).into());
-    ui.set_settings_sleep(sleep_label(s.settings.playback.sleep_timer_minutes).into());
+    ui.set_settings_sleep((if s.settings.playback.sleep_timer_end_of_track { "End of track".to_string() } else { sleep_label(s.settings.playback.sleep_timer_minutes) }).into());
+    ui.set_settings_endless(s.settings.playback.endless_queue);
     ui.set_settings_eq((if s.settings.equalizer.preset_name.trim().is_empty() { "Manual".to_string() } else { s.settings.equalizer.preset_name.clone() }).into());
     ui.set_settings_eq_enabled(s.settings.equalizer.enabled);
     ui.set_now_panel(s.now_panel.clone().into());
@@ -431,7 +450,7 @@ fn request_models(s: &mut State) {
     request_cards(s, &shelf_cards);
     let explore_cards: Vec<Card> = s.explore_shelves.iter().flat_map(|sh| sh.cards.iter().cloned()).collect();
     request_cards(s, &explore_cards);
-    let extra: Vec<Card> = s.wave_tracks.iter().chain(s.wave_artists.iter()).chain(s.wave_albums.iter()).chain(s.downloads.iter()).cloned().collect();
+    let extra: Vec<Card> = s.wave_tracks.iter().chain(s.wave_artists.iter()).chain(s.wave_albums.iter()).chain(s.downloads.iter()).chain(s.disliked.iter()).chain(s.most_played.iter()).cloned().collect();
     request_cards(s, &extra);
     let local_urls: Vec<String> = s.local_playlists.iter().filter_map(|p| p.thumbnail.clone()).collect();
     for url in local_urls { spawn_cover(s, &url); }
@@ -452,6 +471,8 @@ fn fetch_library(s: &mut State) {
     s.saved_playlists = s.store.saved_playlists(60).unwrap_or_default().into_iter().filter(|c| c.kind == CardKind::Playlist).collect();
     s.local_playlists = s.store.local_playlists().unwrap_or_default();
     s.downloads = s.store.downloaded_tracks(100).unwrap_or_default().into_iter().map(|r| aira_core::catalog::card_from_track(r.track)).collect();
+    s.disliked = s.store.disliked_tracks(100).unwrap_or_default().into_iter().map(aira_core::catalog::card_from_track).collect();
+    s.most_played = s.store.top_tracks(100, None).unwrap_or_default().into_iter().map(|(t, _)| aira_core::catalog::card_from_track(t)).collect();
     if let Some(track) = &s.current { s.downloaded_current = s.store.is_downloaded(&track.id); }
 }
 
@@ -838,6 +859,7 @@ fn activate_card(ui: &MobileWindow, st: &Rc<RefCell<State>>, list: &str, index: 
             else if list == "playlists" { s.saved_playlists.clone() }
             else if list == "recent" { s.recent.clone() } else if list == "detail" { s.detail.clone() }
             else if list == "downloads" { s.downloads.clone() } else if list == "wave-mix" { s.wave_tracks.clone() }
+            else if list == "disliked" { s.disliked.clone() } else if list == "top" { s.most_played.clone() }
             else if list == "queue" { s.queue_cards.clone() } else { Vec::new() };
         (cards.get(idx).cloned(), cards, list == "queue")
     };
@@ -946,7 +968,7 @@ fn start_mobile() {
         audio, images: Default::default(), requested: Default::default(), quick: Vec::new(), shelves: Vec::new(),
         search: Vec::new(), search_tab: "all".into(), search_tracks: Vec::new(), search_videos: Vec::new(),
         search_albums: Vec::new(), search_artists: Vec::new(), search_playlists: Vec::new(),
-        liked: Vec::new(), recent: Vec::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
+        liked: Vec::new(), recent: Vec::new(), disliked: Vec::new(), most_played: Vec::new(), library_filter: String::new(), suggestions: Vec::new(), suggestion_pending: None, search_query: String::new(), followed: Vec::new(), saved_albums: Vec::new(), saved_playlists: Vec::new(),
         detail: Vec::new(), detail_title: String::new(),
         detail_subtitle: String::new(), detail_kind: String::new(), detail_id: String::new(), detail_cover: None,
         detail_following: false, detail_saved: false, detail_loaded: false, home_ready: false,
@@ -1333,6 +1355,44 @@ fn start_mobile() {
                             s.wallpaper_image = Some(Image::from_rgba8(buf));
                         }
                     }
+                    Event::Suggestions(q, res) => {
+                        if q == s.search_query {
+                            match res {
+                                Ok(sug) => {
+                                    s.suggestions = sug.terms.into_iter().take(8).collect();
+                                    ui.set_suggestion_terms(ModelRc::new(VecModel::from(s.suggestions.iter().cloned().map(Into::into).collect::<Vec<_>>())));
+                                }
+                                Err(_) => { s.suggestions.clear(); ui.set_suggestion_terms(ModelRc::new(VecModel::default())); }
+                            }
+                        }
+                    }
+                    Event::QueueExtend(seq, res) => {
+                        if seq != s.play_seq { continue; }
+                        match res {
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let mut added = 0usize;
+                                for tr in tracks {
+                                    if s.queue.iter().any(|t| t.id == tr.id) { continue; }
+                                    s.queue_cards.push(aira_core::catalog::card_from_track(tr.clone()));
+                                    s.queue.push(tr);
+                                    added += 1;
+                                }
+                                if added > 0 {
+                                    let idx = s.queue_index.map(|i| i + 1).unwrap_or(0).min(s.queue.len().saturating_sub(1));
+                                    let (tracks, qc) = (s.queue.clone(), s.queue_cards.clone());
+                                    ui.set_status(format!("Added {added} radio tracks").into());
+                                    drop(s);
+                                    play_track_at(&ui, &st, &tracks, idx, qc);
+                                    s = st.borrow_mut();
+                                } else {
+                                    ui.set_status("No new radio tracks found".into());
+                                    s.playing = false; ui.set_playing(false); changed = true;
+                                }
+                            }
+                            Ok(_) => { ui.set_status("No radio tracks found".into()); s.playing = false; ui.set_playing(false); changed = true; }
+                            Err(e) => { ui.set_status(format!("Radio: {e}").into()); s.playing = false; ui.set_playing(false); changed = true; }
+                        }
+                    }
                     Event::Cover(url, raw, w, h) => {
                         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
                         for (px, chunk) in buf.make_mut_slice().iter_mut().zip(raw.chunks_exact(4)) {
@@ -1385,8 +1445,32 @@ fn start_mobile() {
                     }
                 }
             }
+            if let Some((q, at)) = s.suggestion_pending.clone() {
+                if at.elapsed() >= Duration::from_millis(250) {
+                    s.suggestion_pending = None;
+                    if !q.trim().is_empty() {
+                        let catalog = s.catalog.clone(); let tx = s.tx.clone();
+                        s.runtime.spawn(async move {
+                            let res = catalog.suggestions(&q).await.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(Event::Suggestions(q, res));
+                        });
+                    }
+                }
+            }
             if media_completed {
-                if s.repeat == "one" && s.current.is_some() {
+                if s.settings.playback.sleep_timer_end_of_track {
+                    s.playing = false;
+                    s.position = 1.0;
+                    s.settings.playback.sleep_timer_minutes = 0;
+                    s.settings.playback.sleep_timer_deadline_epoch = None;
+                    s.settings.playback.sleep_timer_end_of_track = false;
+                    let _ = s.settings.save(&s.store);
+                    ui.set_playing(false);
+                    ui.set_position(1.0);
+                    ui.set_status("Sleep timer stopped playback".into());
+                    persist_playback(&mut s);
+                    changed = true;
+                } else if s.repeat == "one" && s.current.is_some() {
                     s.audio.seek(0.0);
                     s.audio.resume();
                     s.playing = true;
@@ -1404,6 +1488,15 @@ fn start_mobile() {
                     drop(s);
                     play_track_at(&ui, &st, &tracks, idx, qc);
                     s = st.borrow_mut();
+                } else if s.settings.playback.endless_queue && s.current.is_some() {
+                    if let Some(track) = s.current.clone() {
+                        let catalog = s.catalog.clone(); let tx = s.tx.clone(); let seq = s.play_seq; let vid = track.id.clone();
+                        ui.set_status("Extending queue with radio...".into());
+                        s.runtime.spawn(async move {
+                            let res = catalog.radio_tracks(&vid).await.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(Event::QueueExtend(seq, res));
+                        });
+                    }
                 } else {
                     s.playing = false;
                     s.position = 1.0;
@@ -1493,14 +1586,24 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return; };
         let text = text.to_string();
         let mut s = st.borrow_mut();
-        if text.trim().is_empty() { s.search.clear(); ui.set_search_results(card_items(&s.search, &s)); }
+        s.search_query = text.trim().to_string();
+        if s.search_query.is_empty() {
+            s.search.clear(); ui.set_search_results(card_items(&s.search, &s));
+            s.suggestions.clear(); s.suggestion_pending = None;
+            ui.set_suggestion_terms(ModelRc::new(VecModel::default()));
+        } else if s.search_query.chars().count() >= 2 {
+            s.suggestion_pending = Some((s.search_query.clone(), Instant::now()));
+        } else {
+            s.suggestions.clear(); s.suggestion_pending = None;
+            ui.set_suggestion_terms(ModelRc::new(VecModel::default()));
+        }
     });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_search_submitted(move |q| {
         let Some(ui) = weak.upgrade() else { return; };
         let q = q.to_string();
         ui.set_search_text(q.clone().into());
-        { let mut s = st.borrow_mut(); s.page = "search".into(); s.search.clear(); ui.set_search_results(card_items(&s.search, &s)); }
+        { let mut s = st.borrow_mut(); s.page = "search".into(); s.search.clear(); s.search_query = q.trim().to_string(); s.suggestions.clear(); s.suggestion_pending = None; ui.set_suggestion_terms(ModelRc::new(VecModel::default())); ui.set_search_results(card_items(&s.search, &s)); }
         spawn_search(&ui, &st, q);
     });
     let weak = ui.as_weak(); let st = state.clone();
@@ -1772,13 +1875,14 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
         let cur = s.settings.playback.sleep_timer_minutes;
-        let next = match cur { 0 => 15, 15 => 30, 30 => 60, 60 => 120, _ => 0 };
+        let was_end = s.settings.playback.sleep_timer_end_of_track;
+        let (next, end_of_track) = if was_end { (0, false) } else { match cur { 0 => (15, false), 15 => (30, false), 30 => (60, false), 60 => (120, false), 120 => (0, true), _ => (0, false) } };
         s.settings.playback.sleep_timer_minutes = next;
-        s.settings.playback.sleep_timer_end_of_track = false;
-        if next == 0 {
+        s.settings.playback.sleep_timer_end_of_track = end_of_track;
+        if next == 0 && !end_of_track {
             s.settings.playback.sleep_timer_deadline_epoch = None;
         } else {
-            s.settings.playback.sleep_timer_deadline_epoch = Some(now_epoch() + (next as u64) * 60);
+            s.settings.playback.sleep_timer_deadline_epoch = if end_of_track { None } else { Some(now_epoch() + (next as u64) * 60) };
         }
         let _ = s.settings.save(&s.store);
         refresh_ui(&ui, &s);
@@ -2265,6 +2369,80 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         s.media_last_sec = -1;
         update_lyrics_tick(&ui, &mut s);
         persist_playback(&mut s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_search_suggestion_chosen(move |term| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let q = term.to_string();
+        ui.set_search_text(q.clone().into());
+        { let mut s = st.borrow_mut(); s.suggestions.clear(); s.suggestion_pending = None; s.search_query = q.trim().to_string(); ui.set_suggestion_terms(ModelRc::new(VecModel::default())); }
+        spawn_search(&ui, &st, q);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_library_filter_changed(move |q| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.library_filter = q.to_string();
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_queue_move_up(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let idx = index.max(0) as usize;
+        if idx == 0 { return; }
+        let mut s = st.borrow_mut();
+        if idx >= s.queue.len() { return; }
+        s.queue.swap(idx, idx - 1);
+        if idx < s.queue_cards.len() && idx - 1 < s.queue_cards.len() { s.queue_cards.swap(idx, idx - 1); }
+        if s.queue_index == Some(idx) { s.queue_index = Some(idx - 1); }
+        else if s.queue_index == Some(idx - 1) { s.queue_index = Some(idx); }
+        persist_playback(&mut s);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_queue_move_down(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let idx = index.max(0) as usize;
+        let mut s = st.borrow_mut();
+        if idx + 1 >= s.queue.len() { return; }
+        s.queue.swap(idx, idx + 1);
+        if idx + 1 < s.queue_cards.len() { s.queue_cards.swap(idx, idx + 1); }
+        if s.queue_index == Some(idx) { s.queue_index = Some(idx + 1); }
+        else if s.queue_index == Some(idx + 1) { s.queue_index = Some(idx); }
+        persist_playback(&mut s);
+        refresh_ui(&ui, &s);
+    });
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_queue_dedupe(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let current_id = s.current.as_ref().map(|t| t.id.clone());
+        let mut seen = HashSet::new();
+        let mut new_queue = Vec::new();
+        let mut new_cards = Vec::new();
+        for (i, tr) in s.queue.iter().enumerate() {
+            if seen.insert(tr.id.clone()) {
+                new_queue.push(tr.clone());
+                if let Some(c) = s.queue_cards.get(i) { new_cards.push(c.clone()); }
+            }
+        }
+        let removed = s.queue.len().saturating_sub(new_queue.len());
+        s.queue = new_queue;
+        s.queue_cards = new_cards;
+        s.queue_index = current_id.as_ref().and_then(|id| s.queue.iter().position(|t| &t.id == id)).or(if s.queue.is_empty() { None } else { Some(0) });
+        ui.set_status(format!("Removed {removed} duplicates").into());
+        persist_playback(&mut s);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_toggle_endless(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.playback.endless_queue = !s.settings.playback.endless_queue;
+        let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
     });
 
 }
