@@ -1,11 +1,11 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, SearchResults};
+use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, PlaybackQueueState, SearchResults};
 use aira_core::settings::{AudioQuality, CustomThemePreset, RepeatMode, ThemeMode, WallpaperMediaKind};
 use aira_core::theme::{Rgba, Theme as CoreTheme, ThemeInput};
 use aira_core::{AppSettings, Card, CardKind, Catalog, HomeFeed, HomeSection, LikeStatus, Store, Track};
@@ -38,7 +38,8 @@ enum Event {
     Search(Result<SearchResults, String>),
     Detail(Result<DetailPage, String>),
     Cover(String, Vec<u8>, u32, u32),
-    Audio(u64, Result<(), String>),
+    Audio(u64, bool, Result<(), String>),
+    Preloaded(String, Result<String, String>),
     Explore(Result<(ExploreFeed, Vec<GenreItem>), String>),
     Genre(Result<GenrePage, String>),
     Lyrics(String, Result<LyricsData, String>),
@@ -49,6 +50,13 @@ enum Event {
     CookieLogin(String, Result<(String, Option<String>), String>),
     Wallpaper(String, Vec<u8>, u32, u32),
 }
+
+struct CachedStream {
+    url: String,
+    fetched_at: Instant,
+}
+
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 
 struct State {
     store: Store,
@@ -132,6 +140,11 @@ struct State {
     duration_secs: f64,
     track_started: Option<std::time::Instant>,
     play_seq: u64,
+    stream_cache: HashMap<String, CachedStream>,
+    resolving: HashSet<String>,
+    track_loaded: bool,
+    pending_start_secs: f64,
+    last_persist_at: Option<std::time::Instant>,
 }
 
 fn rgb(c: Rgba) -> slint::Color { slint::Color::from_argb_u8(c.a, c.r, c.g, c.b) }
@@ -532,22 +545,140 @@ fn spawn_detail(ui: &MobileWindow, st: &Rc<RefCell<State>>, kind: CardKind, id: 
     });
 }
 
+fn stream_key(id: &str, quality: &str) -> String { format!("{id}|{quality}") }
+
+fn cached_stream_url(s: &State, id: &str, quality: &str) -> Option<String> {
+    let key = stream_key(id, quality);
+    let entry = s.stream_cache.get(&key)?;
+    if entry.fetched_at.elapsed() < STREAM_CACHE_TTL { Some(entry.url.clone()) } else { None }
+}
+
+fn persist_playback(s: &mut State) {
+    if !s.settings.playback.save_recent_song_and_queue || s.queue.is_empty() { return; }
+    let state = PlaybackQueueState {
+        context_title: String::new(),
+        queue: s.queue.clone(),
+        index: s.queue_index,
+        position_secs: s.position_secs.max(0.0),
+        shuffle: s.shuffle,
+        repeat_mode: s.repeat.clone(),
+        playlist_id: None,
+        continuation: None,
+        allow_disliked: true,
+    };
+    if let Ok(json) = serde_json::to_string(&state) {
+        if s.store.set_setting("saved_playback_queue_json", &json).is_ok() {
+            s.last_persist_at = Some(Instant::now());
+        }
+    }
+}
+
+fn restore_playback(s: &mut State) {
+    if !s.settings.playback.save_recent_song_and_queue { return; }
+    let Some(raw) = s.store.get_setting("saved_playback_queue_json") else { return; };
+    let Ok(mut parsed) = serde_json::from_str::<PlaybackQueueState>(&raw) else { return; };
+    if parsed.queue.is_empty() { return; }
+    for track in parsed.queue.iter_mut() { s.store.hydrate_track_album(track); }
+    if !parsed.allow_disliked {
+        let old_idx = parsed.index.unwrap_or(0);
+        let mut kept: Vec<Track> = Vec::with_capacity(parsed.queue.len());
+        let mut new_idx = 0usize;
+        for (i, track) in parsed.queue.into_iter().enumerate() {
+            if s.store.is_disliked(&track.id) { continue; }
+            if i == old_idx { new_idx = kept.len(); }
+            kept.push(track);
+        }
+        if kept.is_empty() { return; }
+        parsed.queue = kept;
+        parsed.index = Some(new_idx.min(parsed.queue.len() - 1));
+    }
+    let idx = parsed.index.unwrap_or(0).min(parsed.queue.len() - 1);
+    let track = parsed.queue[idx].clone();
+    let _ = s.store.remember_track_albums(&parsed.queue);
+    s.queue_cards = parsed.queue.iter().cloned().map(aira_core::catalog::card_from_track).collect();
+    s.queue = parsed.queue;
+    s.queue_index = Some(idx);
+    let duration = track.duration_secs.unwrap_or(0) as f64;
+    let start = if parsed.position_secs.is_finite() && parsed.position_secs > 0.0 {
+        if duration > 0.0 { parsed.position_secs.min((duration - 0.5).max(0.0)) } else { parsed.position_secs }
+    } else { 0.0 };
+    s.pending_start_secs = start;
+    s.position_secs = start;
+    s.duration_secs = duration;
+    s.position = if duration > 0.0 { (start / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    s.current = Some(track.clone());
+    s.playing = false;
+    s.play_loading = false;
+    s.track_loaded = false;
+    s.media_last_sec = -1;
+    let rating = s.store.rating_of(&track.id);
+    s.liked_current = rating == LikeStatus::Like;
+    s.disliked_current = rating == LikeStatus::Dislike;
+    s.downloaded_current = s.store.download_record(&track.id).ok().flatten()
+        .filter(|r| std::path::Path::new(&r.file_path).exists()).is_some();
+    if s.settings.playback.save_state_of_playback {
+        s.shuffle = parsed.shuffle;
+        s.repeat = match parsed.repeat_mode.as_str() { "all" => "all".into(), "one" => "one".into(), _ => "off".into() };
+        s.settings.playback.shuffle = s.shuffle;
+        s.settings.playback.repeat_mode = match s.repeat.as_str() { "all" => RepeatMode::All, "one" => RepeatMode::One, _ => RepeatMode::Off };
+    }
+    if let Some(url) = track.thumbnail { spawn_cover(s, &url); }
+    platform::log(&format!("playback restored: {} tracks, index {}, pos {:.1}s", s.queue.len(), idx, start));
+}
+
+fn schedule_preload(s: &mut State) {
+    if s.queue.is_empty() { return; }
+    let quality = s.settings.playback.audio_quality.as_str().to_string();
+    let cur = s.queue_index.unwrap_or(0);
+    let next_idx = if cur + 1 < s.queue.len() { Some(cur + 1) } else if s.repeat == "all" && s.queue.len() > 1 { Some(0) } else { None };
+    let Some(ni) = next_idx else { return; };
+    let track = s.queue[ni].clone();
+    let key = stream_key(&track.id, &quality);
+    if s.resolving.contains(&key) || cached_stream_url(s, &track.id, &quality).is_some() { return; }
+    if s.store.download_record(&track.id).ok().flatten().filter(|r| std::path::Path::new(&r.file_path).exists()).is_some() { return; }
+    s.resolving.insert(key.clone());
+    let catalog = s.catalog.clone(); let tx = s.tx.clone();
+    s.runtime.spawn(async move {
+        platform::log(&format!("preload start {}", track.id));
+        let res = catalog.resolve_media(&track.id, &quality, "720p", false).await
+            .map(|m| m.audio_url).map_err(|e| format!("{e:#}"));
+        platform::log(&format!("preload done ok={}", res.is_ok()));
+        let _ = tx.send(Event::Preloaded(key, res));
+    });
+}
+
 fn play_track_at(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Track], index: usize, queue_cards: Vec<Card>) {
+    play_track_at_from(ui, st, tracks, index, queue_cards, 0.0);
+}
+
+fn play_track_at_from(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Track], index: usize, queue_cards: Vec<Card>, start_secs: f64) {
     if tracks.is_empty() { return; }
     let idx = index.min(tracks.len() - 1);
     let mut s = st.borrow_mut();
     let track = tracks[idx].clone();
+    let track_id = track.id.clone();
     let thumbnail = track.thumbnail.clone();
     let _ = queue_cards;
     s.queue_cards = tracks.iter().cloned().map(aira_core::catalog::card_from_track).collect();
     s.queue = tracks.to_vec();
+    let _ = s.store.remember_track_albums(&s.queue);
     s.queue_index = Some(idx);
     s.current = Some(track.clone());
     s.playing = false;
     s.play_loading = true;
+    s.track_loaded = false;
+    s.track_started = None;
     s.play_seq = s.play_seq.wrapping_add(1);
     let seq = s.play_seq;
-    s.position = 0.0; s.position_secs = 0.0; s.duration_secs = track.duration_secs.unwrap_or(0) as f64;
+    let dur = track.duration_secs.unwrap_or(0) as f64;
+    let start = if start_secs.is_finite() && start_secs > 0.0 {
+        if dur > 0.0 { start_secs.min((dur - 0.5).max(0.0)) } else { start_secs }
+    } else { 0.0 };
+    s.pending_start_secs = start;
+    s.position = if dur > 0.0 { (start / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    s.position_secs = start;
+    s.duration_secs = dur;
+    s.media_last_sec = -1;
     let rating = s.store.rating_of(&track.id);
     s.liked_current = rating == LikeStatus::Like;
     s.disliked_current = rating == LikeStatus::Dislike;
@@ -555,6 +686,9 @@ fn play_track_at(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Track], i
     s.downloaded_current = downloaded.is_some();
     if let Some(url) = thumbnail { spawn_cover(&mut s, &url); }
     let quality = s.settings.playback.audio_quality.as_str().to_string();
+    let cached_url = if downloaded.is_some() { None } else { cached_stream_url(&s, &track.id, &quality) };
+    let used_cache = cached_url.is_some();
+    s.stream_cache.retain(|_, v| v.fetched_at.elapsed() < STREAM_CACHE_TTL);
     let need_lyrics = s.now_panel == "lyrics";
     if need_lyrics { s.lyrics_loading = true; s.lyrics_text.clear(); }
     if need_lyrics {
@@ -565,21 +699,44 @@ fn play_track_at(ui: &MobileWindow, st: &Rc<RefCell<State>>, tracks: &[Track], i
         });
     }
     let catalog = s.catalog.clone(); let tx = s.tx.clone(); let runtime = &s.runtime; let audio = s.audio.clone();
-    runtime.spawn(async move {
-        let res = if let Some(rec) = downloaded {
-            platform::log(&format!("audio offline play {}", track.id));
-            audio.play(&rec.file_path).map_err(|e| format!("{e:#}"))
-        } else {
-            platform::log(&format!("resolve start {}", track.id));
-            let resolved = catalog.resolve_media(&track.id, &quality, "720p", false).await;
-            platform::log(&format!("resolve done ok={}", resolved.is_ok()));
-            match resolved {
-                Ok(media) => { platform::log("audio play start"); let r = audio.play(&media.audio_url).map_err(|e| format!("{e:#}")); platform::log(&format!("audio play done ok={}", r.is_ok())); r },
-                Err(e) => Err(format!("{e:#}")),
-            }
-        };
-        let _ = tx.send(Event::Audio(seq, res));
-    });
+    match (downloaded, cached_url) {
+        (Some(rec), _) => {
+            runtime.spawn(async move {
+                platform::log(&format!("audio offline play {}", track_id));
+                let r = audio.play(&rec.file_path).map_err(|e| format!("{e:#}"));
+                if r.is_ok() && start > 0.001 { audio.seek(start); }
+                let _ = tx.send(Event::Audio(seq, false, r));
+            });
+        }
+        (None, Some(url)) => {
+            runtime.spawn(async move {
+                platform::log(&format!("audio play cached {}", track_id));
+                let r = audio.play(&url).map_err(|e| format!("{e:#}"));
+                if r.is_ok() && start > 0.001 { audio.seek(start); }
+                platform::log(&format!("audio cached done ok={}", r.is_ok()));
+                let _ = tx.send(Event::Audio(seq, used_cache, r));
+            });
+        }
+        (None, None) => {
+            runtime.spawn(async move {
+                platform::log(&format!("resolve start {}", track_id));
+                let resolved = catalog.resolve_media(&track_id, &quality, "720p", false).await;
+                platform::log(&format!("resolve done ok={}", resolved.is_ok()));
+                let res = match resolved {
+                    Ok(media) => {
+                        platform::log("audio play start");
+                        let r = audio.play(&media.audio_url).map_err(|e| format!("{e:#}"));
+                        if r.is_ok() && start > 0.001 { audio.seek(start); }
+                        platform::log(&format!("audio play done ok={}", r.is_ok()));
+                        r
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                };
+                let _ = tx.send(Event::Audio(seq, false, res));
+            });
+        }
+    }
+    persist_playback(&mut s);
     refresh_ui(ui, &s);
 }
 
@@ -751,6 +908,7 @@ fn start_mobile() {
         queue_cards: Vec::new(), queue: Vec::new(), queue_index: None, current: None, playing: false, play_loading: false,
         shuffle: init_shuffle, repeat: init_repeat, liked_current: false, position: 0.0, position_secs: 0.0,
         duration_secs: 0.0, track_started: None, play_seq: 0,
+        stream_cache: HashMap::new(), resolving: HashSet::new(), track_loaded: false, pending_start_secs: 0.0, last_persist_at: None,
     }));
 
     platform::log("creating mobile window");
@@ -762,6 +920,7 @@ fn start_mobile() {
         let mut s = state.borrow_mut();
         fetch_library(&mut s);
         refresh_wave(&mut s);
+        restore_playback(&mut s);
         if !init_wallpaper.is_empty() { spawn_wallpaper(&mut s, &init_wallpaper); }
     }
     refresh_ui(&ui, &state.borrow());
@@ -790,9 +949,19 @@ fn start_mobile() {
                 match cmd.as_str() {
                     "toggle" => {
                         if s.current.is_some() && !s.play_loading {
-                            if s.playing { s.audio.pause(); s.playing = false; } else { s.audio.resume(); s.playing = true; }
-                            ui.set_playing(s.playing);
-                            changed = true;
+                            if !s.track_loaded {
+                                let tracks = s.queue.clone(); let idx = s.queue_index.unwrap_or(0); let qc = s.queue_cards.clone();
+                                let pos = s.pending_start_secs.max(s.position_secs);
+                                drop(s);
+                                play_track_at_from(&ui, &st, &tracks, idx, qc, pos);
+                                s = st.borrow_mut();
+                                changed = true;
+                            } else {
+                                if s.playing { s.audio.pause(); s.playing = false; } else { s.audio.resume(); s.playing = true; }
+                                persist_playback(&mut s);
+                                ui.set_playing(s.playing);
+                                changed = true;
+                            }
                         }
                     }
                     other if other.starts_with("state:") => {
@@ -808,6 +977,7 @@ fn start_mobile() {
                             ui.set_position_text(format_secs(target).into());
                         }
                         ui.set_playing(s.playing);
+                        persist_playback(&mut s);
                         changed = true;
                     }
                     other if other.starts_with("seeked:") => {
@@ -818,6 +988,8 @@ fn start_mobile() {
                             let dur = if s.duration_secs > 0.0 { s.duration_secs } else { s.current.as_ref().and_then(|t| t.duration_secs).map(|d| d as f64).unwrap_or(0.0) };
                             if dur > 0.0 { s.position = (target / dur).clamp(0.0, 1.0) as f32; ui.set_position(s.position); }
                             ui.set_position_text(format_secs(target).into());
+                            if !s.track_loaded { s.pending_start_secs = target; }
+                            persist_playback(&mut s);
                             changed = true;
                         }
                     }
@@ -830,6 +1002,7 @@ fn start_mobile() {
                         s.settings.playback.shuffle = s.shuffle;
                         let _ = s.settings.save(&s.store);
                         ui.set_shuffle(s.shuffle);
+                        persist_playback(&mut s);
                         changed = true;
                     }
                     "repeat" => {
@@ -837,6 +1010,7 @@ fn start_mobile() {
                         s.settings.playback.repeat_mode = match s.repeat.as_str() { "all" => RepeatMode::All, "one" => RepeatMode::One, _ => RepeatMode::Off };
                         let _ = s.settings.save(&s.store);
                         ui.set_repeat_mode(s.repeat.clone().into());
+                        persist_playback(&mut s);
                         changed = true;
                     }
                     "like" => {
@@ -897,13 +1071,14 @@ fn start_mobile() {
                     other => {
                         if let Some(ms) = other.strip_prefix("seek:").and_then(|v| v.parse::<i64>().ok()) {
                             let target = (ms.max(0) as f64) / 1000.0;
-                            s.audio.seek(target);
+                            if s.track_loaded { s.audio.seek(target); } else { s.pending_start_secs = target; }
                             s.position_secs = target;
                             if let Some(track) = &s.current {
                                 let dur = if s.duration_secs > 0.0 { s.duration_secs } else { track.duration_secs.unwrap_or(0) as f64 };
                                 if dur > 0.0 { s.position = (target / dur).clamp(0.0, 1.0) as f32; ui.set_position(s.position); }
                             }
                             ui.set_position_text(format_secs(target).into());
+                            persist_playback(&mut s);
                             changed = true;
                         }
                     }
@@ -1091,19 +1266,47 @@ fn start_mobile() {
                         }
                         s.images.insert(url, Image::from_rgba8(buf));
                     }
-                    Event::Audio(seq, res) => {
+                    Event::Preloaded(key, res) => {
+                        s.resolving.remove(&key);
+                        match res {
+                            Ok(url) => { s.stream_cache.insert(key, CachedStream { url, fetched_at: Instant::now() }); }
+                            Err(e) => { platform::log(&format!("preload failed: {e}")); }
+                        }
+                    }
+                    Event::Audio(seq, used_cache, res) => {
                         if seq != s.play_seq { continue; }
                         s.play_loading = false;
                         match res {
                             Ok(()) => {
+                                s.track_loaded = true;
                                 s.playing = true;
-                                s.track_started = Some(std::time::Instant::now());
-                                s.position_secs = 0.0;
+                                s.track_started = Some(Instant::now());
+                                let start = s.pending_start_secs.max(0.0);
+                                if start > 0.001 { s.audio.seek(start); }
+                                s.pending_start_secs = 0.0;
                                 s.media_last_sec = -1;
                                 if let Some(track) = s.current.clone() { let _ = s.store.add_recent(&track); }
                                 ui.set_status("".into());
+                                persist_playback(&mut s);
+                                schedule_preload(&mut s);
                             }
-                            Err(e) => { platform::log(&format!("playback error: {e}")); ui.set_status(format!("Playback: {e}").into()); }
+                            Err(e) => {
+                                platform::log(&format!("playback error: {e}"));
+                                ui.set_status(format!("Playback: {e}").into());
+                                if used_cache {
+                                    let quality = s.settings.playback.audio_quality.as_str().to_string();
+                                    if let Some(id) = s.current.as_ref().map(|t| t.id.clone()) {
+                                        let key = stream_key(&id, &quality);
+                                        s.stream_cache.remove(&key);
+                                    }
+                                    let retry = s.pending_start_secs;
+                                    let tracks = s.queue.clone(); let idx = s.queue_index.unwrap_or(0); let qc = s.queue_cards.clone();
+                                    s.play_loading = false;
+                                    drop(s);
+                                    play_track_at_from(&ui, &st, &tracks, idx, qc, retry);
+                                    s = st.borrow_mut();
+                                }
+                            }
                         }
                     }
                 }
@@ -1120,6 +1323,7 @@ fn start_mobile() {
                     ui.set_playing(true);
                     ui.set_position(0.0);
                     ui.set_position_text("0:00".into());
+                    persist_playback(&mut s);
                     changed = true;
                 } else if let Some(idx) = next_queue_index(&s, true) {
                     let (tracks, qc) = (s.queue.clone(), s.queue_cards.clone());
@@ -1131,6 +1335,7 @@ fn start_mobile() {
                     s.position = 1.0;
                     ui.set_playing(false);
                     ui.set_position(1.0);
+                    persist_playback(&mut s);
                     changed = true;
                 }
             }
@@ -1177,7 +1382,9 @@ fn start_mobile() {
                     s.media_last_sec = sec_now;
                     push_media_notification(&s);
                 }
-
+                if s.last_persist_at.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true) {
+                    persist_playback(&mut s);
+                }
             } }
             if changed {
                 refresh_ui(&ui, &s);
@@ -1266,9 +1473,16 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_toggle_play(move || {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
-        if s.play_loading { return; }
-        if s.current.is_none() { return; }
+        if s.play_loading || s.current.is_none() { return; }
+        if !s.track_loaded {
+            let tracks = s.queue.clone(); let idx = s.queue_index.unwrap_or(0); let qc = s.queue_cards.clone();
+            let pos = s.pending_start_secs.max(s.position_secs);
+            drop(s);
+            play_track_at_from(&ui, &st, &tracks, idx, qc, pos);
+            return;
+        }
         if s.playing { s.audio.pause(); s.playing = false; } else { s.audio.resume(); s.playing = true; }
+        persist_playback(&mut s);
         ui.set_playing(s.playing);
     });
     let weak = ui.as_weak(); let st = state.clone();
@@ -1308,11 +1522,11 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         refresh_ui(&ui, &s);
     });
     let weak = ui.as_weak(); let st = state.clone();
-    ui.on_toggle_shuffle(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); s.shuffle = !s.shuffle; s.settings.playback.shuffle = s.shuffle; let _ = s.settings.save(&s.store); ui.set_shuffle(s.shuffle); });
+    ui.on_toggle_shuffle(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); s.shuffle = !s.shuffle; s.settings.playback.shuffle = s.shuffle; let _ = s.settings.save(&s.store); ui.set_shuffle(s.shuffle); persist_playback(&mut s); });
     let weak = ui.as_weak(); let st = state.clone();
-    ui.on_cycle_repeat(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); s.repeat = match s.repeat.as_str() { "off" => "all".into(), "all" => "one".into(), _ => "off".into() }; s.settings.playback.repeat_mode = match s.repeat.as_str() { "all" => RepeatMode::All, "one" => RepeatMode::One, _ => RepeatMode::Off }; let _ = s.settings.save(&s.store); ui.set_repeat_mode(s.repeat.clone().into()); });
+    ui.on_cycle_repeat(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); s.repeat = match s.repeat.as_str() { "off" => "all".into(), "all" => "one".into(), _ => "off".into() }; s.settings.playback.repeat_mode = match s.repeat.as_str() { "all" => RepeatMode::All, "one" => RepeatMode::One, _ => RepeatMode::Off }; let _ = s.settings.save(&s.store); ui.set_repeat_mode(s.repeat.clone().into()); persist_playback(&mut s); });
     let weak = ui.as_weak(); let st = state.clone();
-    ui.on_seek(move |f| { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); let dur = if s.duration_secs > 0.0 { s.duration_secs } else { s.current.as_ref().and_then(|t| t.duration_secs).map(|d| d as f64).unwrap_or(0.0) }; let target = (f as f64).clamp(0.0, 1.0) * dur; s.audio.seek(target); s.position = f.clamp(0.0, 1.0); s.position_secs = target; ui.set_position(s.position); ui.set_position_text(format_secs(target).into()); });
+    ui.on_seek(move |f| { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); let dur = if s.duration_secs > 0.0 { s.duration_secs } else { s.current.as_ref().and_then(|t| t.duration_secs).map(|d| d as f64).unwrap_or(0.0) }; let target = (f as f64).clamp(0.0, 1.0) * dur; if s.track_loaded { s.audio.seek(target); } else { s.pending_start_secs = target; } s.position = f.clamp(0.0, 1.0); s.position_secs = target; ui.set_position(s.position); ui.set_position_text(format_secs(target).into()); persist_playback(&mut s); });
     let weak = ui.as_weak(); let st = state.clone();
     ui.on_open_now(move || { let Some(ui) = weak.upgrade() else { return; }; let mut s = st.borrow_mut(); if s.page != "now" { s.return_page = s.page.clone(); } s.page = "now".into(); s.now_panel = String::new(); ui.set_queue_open(false); refresh_ui(&ui, &s); });
     let weak = ui.as_weak(); let st = state.clone();
@@ -1328,6 +1542,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         if let Some(cur) = s.queue_index.as_mut() {
             if idx < *cur { *cur -= 1; }
         }
+        persist_playback(&mut s);
         refresh_ui(&ui, &s);
     });
 

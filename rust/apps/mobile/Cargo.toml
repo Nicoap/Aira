@@ -15,6 +15,7 @@ slint.workspace = true
 aira-core = { path = "../../crates/core" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde_json.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.5"
