@@ -95,6 +95,8 @@ public final class MediaBridge {
     private static boolean sNormalize = false;
     private static boolean sEqEnabled = false;
     private static float[] sEqBands = new float[]{0,0,0,0,0,0,0,0,0,0};
+    private static float sPreampDb = 0f;
+    private static float sDuck = 1.0f;
     private static android.media.audiofx.LoudnessEnhancer sLoudness;
     private static android.media.audiofx.Equalizer sEq;
 
@@ -204,6 +206,20 @@ public final class MediaBridge {
         post(new Runnable() { @Override public void run() { applyAudioEffects(); }});
     }
 
+    public static void setPreamp(final float db) {
+        sPreampDb = Math.max(-20f, Math.min(20f, db));
+        post(new Runnable() { @Override public void run() { applyVolume(); }});
+    }
+
+    private static void applyVolume() {
+        try {
+            if (sPlayer == null) return;
+            double gain = Math.pow(10.0, sPreampDb / 20.0);
+            float v = (float) Math.max(0.0, Math.min(1.0, gain)) * sDuck;
+            sPlayer.setVolume(v, v);
+        } catch (Throwable ignored) {}
+    }
+
     public static void setEqualizer(final boolean enabled, final String bandsCsv) {
         sEqEnabled = enabled;
         try {
@@ -224,6 +240,7 @@ public final class MediaBridge {
             pp.setSpeed(sSpeed);
             sPlayer.setPlaybackParams(pp);
         } catch (Throwable ignored) {}
+        applyVolume();
     }
 
     private static void releaseAudioEffects() {
@@ -828,7 +845,8 @@ public final class MediaBridge {
             if (sPlayer == null) return;
             try {
                 if (change == AudioManager.AUDIOFOCUS_GAIN) {
-                    sPlayer.setVolume(1.0f, 1.0f);
+                    sDuck = 1.0f;
+                    applyVolume();
                     if (sPausedForFocus) {
                         sPausedForFocus = false;
                         PlaybackService.requestAudioFocus();
@@ -838,7 +856,8 @@ public final class MediaBridge {
                         nativeMediaState(true, safePosition());
                     }
                 } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                    sPlayer.setVolume(0.2f, 0.2f);
+                    sDuck = 0.2f;
+                    applyVolume();
                 } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
                     if (sPlaying) {
                         sPausedForFocus = true;

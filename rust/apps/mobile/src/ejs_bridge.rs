@@ -442,6 +442,17 @@ mod imp {
             Ok(())
         });
     }
+    pub fn audio_preamp(db: f32) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            env.call_static_method(&class, jni_str!("setPreamp"), jni_sig!("(F)V"), &[JValue::Float(db)])?;
+            Ok(())
+        });
+    }
+
     pub fn audio_equalizer(enabled: bool, bands: &[f32]) {
         let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
         let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
@@ -723,7 +734,7 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{audio_duration, audio_equalizer, audio_normalize, audio_pause, audio_play, audio_position, audio_release, audio_resume, audio_seek, audio_speed, finish_activity, init, launcher_theme, media_theme, media_update, open_url, pick_wallpaper, set_media_handler, solve, start_browser_login};
+pub use imp::{audio_duration, audio_equalizer, audio_normalize, audio_pause, audio_play, audio_position, audio_preamp, audio_release, audio_resume, audio_seek, audio_speed, finish_activity, init, launcher_theme, media_theme, media_update, open_url, pick_wallpaper, set_media_handler, solve, start_browser_login};
 
 #[cfg(not(target_os = "android"))]
 pub fn init(_vm: usize, _activity: usize) {}
@@ -751,6 +762,8 @@ pub fn audio_speed(_speed: f32) {}
 pub fn audio_normalize(_enabled: bool) {}
 #[cfg(not(target_os = "android"))]
 pub fn audio_equalizer(_enabled: bool, _bands: &[f32]) {}
+#[cfg(not(target_os = "android"))]
+pub fn audio_preamp(_db: f32) {}
 #[cfg(not(target_os = "android"))]
 pub fn start_browser_login() {}
 #[cfg(not(target_os = "android"))]

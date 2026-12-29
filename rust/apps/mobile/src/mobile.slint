@@ -10,6 +10,7 @@ export { Theme } from "../../../crates/ui/ui/shared/theme.slint";
 export struct MobileCard { id: string, kind: string, title: string, subtitle: string, cover: image, round: bool, }
 export struct MobileShelf { title: string, items: [MobileCard], }
 export struct LyricRow { text: string, time-ms: int, active: bool, timed: bool, }
+export struct EqBand { label: string, gain-db: float, value-text: string, }
 
 component CoverCard inherits Rectangle {
     in property <MobileCard> item;
@@ -175,6 +176,9 @@ export component MobileWindow inherits Window {
     in-out property <string> settings-sleep: "Off";
     in-out property <string> settings-eq: "Flat";
     in-out property <bool> settings-eq-enabled: false;
+    in-out property <[EqBand]> eq-bands;
+    in-out property <float> eq-preamp: 0.5;
+    in-out property <string> eq-preamp-text: "0.0 dB";
     in-out property <string> settings-accent: "Default";
     in-out property <string> settings-speed: "1.0x";
     in-out property <bool> settings-normalize: false;
@@ -238,6 +242,8 @@ export component MobileWindow inherits Window {
     callback cycle-sleep();
     callback cycle-eq();
     callback toggle-eq();
+    callback eq-band-set(int, float);
+    callback eq-preamp-set(float);
     callback cycle-lyrics-provider();
     callback lyric-seek(int);
     callback detail-play-all();
@@ -757,14 +763,38 @@ export component MobileWindow inherits Window {
                     Rectangle { x: parent.width - 48px; y: 18px; width: 36px; height: 22px; border-radius: 11px; background: root.settings-endless ? Theme.primary : Theme.surface-bright; Rectangle { x: root.settings-endless ? 16px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: root.settings-endless ? Theme.on-primary : Theme.on-surface-variant; } TouchArea { clicked => { root.toggle-endless(); } } }
                     TouchArea { x: 0; width: parent.width - 56px; height: 58px; clicked => { root.toggle-endless(); } }
                 }
-                Rectangle { height: 64px; border-radius: 16px; background: Theme.surface-container-high;
+                Rectangle { height: 324px; border-radius: 16px; background: Theme.surface-container-high;
                     Text { x: 16px; y: 8px; text: @tr("Equalizer"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
-                    Text { x: 16px; y: 30px; text: @tr("10-band audio preset"); color: Theme.on-surface-variant; font-size: 10px; }
-                    Text { x: parent.width - 132px; y: 0; width: 78px; height: 64px; text: root.settings-eq; color: Theme.primary; font-size: 12px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
-                    Rectangle { x: parent.width - 48px; y: 19px; width: 36px; height: 22px; border-radius: 11px; background: root.settings-eq-enabled ? Theme.primary : Theme.surface-bright; Rectangle { x: root.settings-eq-enabled ? 16px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: root.settings-eq-enabled ? Theme.on-primary : Theme.on-surface-variant; }
+                    Text { x: 16px; y: 30px; text: @tr("10-band graphic equalizer · -20…+20 dB"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Text { x: parent.width - 132px; y: 0; width: 78px; height: 58px; text: root.settings-eq; color: Theme.primary; font-size: 12px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                    TouchArea { x: 0; width: parent.width - 132px; height: 58px; clicked => { root.cycle-eq(); } }
+                    Rectangle { x: parent.width - 48px; y: 16px; width: 36px; height: 22px; border-radius: 11px; background: root.settings-eq-enabled ? Theme.primary : Theme.surface-bright; Rectangle { x: root.settings-eq-enabled ? 16px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: root.settings-eq-enabled ? Theme.on-primary : Theme.on-surface-variant; }
                         TouchArea { clicked => { root.toggle-eq(); } }
                     }
-                    TouchArea { x: 0; width: parent.width - 56px; height: 64px; clicked => { root.cycle-eq(); } }
+                    Text { x: 16px; y: 62px; text: @tr("Preamp"); color: Theme.on-surface-variant; font-size: 10px; font-weight: 600; }
+                    Text { x: parent.width - 76px; y: 62px; width: 60px; text: root.eq-preamp-text; color: Theme.primary; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
+                    Rectangle { x: 16px; y: 84px; width: parent.width - 32px; height: 20px; background: transparent;
+                        Rectangle { x: 0; y: 8px; width: parent.width; height: 4px; border-radius: 2px; background: Theme.surface-bright; }
+                        Rectangle { x: 0; y: 8px; width: parent.width * root.eq-preamp; height: 4px; border-radius: 2px; background: root.settings-eq-enabled ? Theme.primary : Theme.on-surface-variant; }
+                        Rectangle { x: min(parent.width - 12px, max(0px, parent.width * root.eq-preamp - 6px)); y: 2px; width: 12px; height: 16px; border-radius: 6px; background: root.settings-eq-enabled ? Theme.primary : Theme.on-surface; }
+                        TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.eq-preamp-set(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                    }
+                    HorizontalLayout { x: 8px; y: 114px; width: parent.width - 16px; height: 176px; spacing: 0px; alignment: space-between;
+                        for band[i] in root.eq-bands : Rectangle { width: (parent.width - 4px) / 10; height: 176px; background: transparent;
+                            VerticalLayout { width: 100%; height: 100%; spacing: 2px; alignment: start;
+                                Text { width: 100%; height: 16px; text: band.value-text; color: root.settings-eq-enabled ? Theme.primary : Theme.on-surface-variant; font-size: 8px; font-weight: 700; horizontal-alignment: center; }
+                                Rectangle { width: 100%; height: 118px; background: transparent;
+                                    Rectangle { x: (parent.width - 4px) / 2; y: 4px; width: 4px; height: parent.height - 8px; border-radius: 2px; background: Theme.surface-bright; }
+                                    Rectangle { x: (parent.width - 4px) / 2; y: 59px; width: 4px; height: 1px; background: Theme.outline-variant; }
+                                    Rectangle { x: (parent.width - 8px) / 2; y: 59px - max(0px, band.gain-db / 20.0 * 55px); width: 8px; height: max(0px, band.gain-db / 20.0 * 55px); border-radius: 3px; background: root.settings-eq-enabled ? Theme.primary : Theme.on-surface-variant; }
+                                    Rectangle { x: (parent.width - 8px) / 2; y: 59px; width: 8px; height: max(0px, -band.gain-db / 20.0 * 55px); border-radius: 3px; background: root.settings-eq-enabled ? Theme.primary : Theme.on-surface-variant; }
+                                    Rectangle { x: (parent.width - 16px) / 2; y: 59px - band.gain-db / 20.0 * 55px - 6px; width: 16px; height: 12px; border-radius: 6px; background: root.settings-eq-enabled ? Theme.primary : Theme.on-surface; border-width: 2px; border-color: Theme.surface-container-high; }
+                                    TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.eq-band-set(i, 20.0 - clamp((self.mouse-y - 4px) / max(1px, self.height - 8px), 0.0, 1.0) * 40.0); } } }
+                                }
+                                Text { width: 100%; height: 16px; text: band.label; color: Theme.on-surface-variant; font-size: 9px; font-weight: 600; horizontal-alignment: center; }
+                            }
+                        }
+                    }
                 }
                 Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
                     Text { x: 16px; y: 8px; text: @tr("Lyrics source"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }

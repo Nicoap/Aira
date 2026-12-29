@@ -197,6 +197,7 @@ fn apply_theme(ui: &MobileWindow, settings: &AppSettings) {
     crate::ejs_bridge::audio_speed(settings.playback.playback_speed);
     crate::ejs_bridge::audio_normalize(settings.playback.normalize_volume);
     crate::ejs_bridge::audio_equalizer(settings.equalizer.enabled, &settings.equalizer.band_amps);
+    crate::ejs_bridge::audio_preamp(settings.equalizer.preamp);
     let _ = theme.dark;
 }
 
@@ -390,6 +391,17 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_settings_endless(s.settings.playback.endless_queue);
     ui.set_settings_eq((if s.settings.equalizer.preset_name.trim().is_empty() { "Manual".to_string() } else { s.settings.equalizer.preset_name.clone() }).into());
     ui.set_settings_eq_enabled(s.settings.equalizer.enabled);
+    {
+        const LABELS: [&str; 10] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+        let rows: Vec<EqBand> = LABELS.iter().zip(s.settings.equalizer.band_amps.iter()).map(|(label, gain)| EqBand {
+            label: (*label).into(),
+            gain_db: *gain,
+            value_text: format!("{:+}", gain.round() as i32).into(),
+        }).collect();
+        ui.set_eq_bands(ModelRc::new(VecModel::from(rows)));
+        ui.set_eq_preamp(((s.settings.equalizer.preamp + 20.0) / 40.0).clamp(0.0, 1.0));
+        ui.set_eq_preamp_text(format!("{:+.1} dB", s.settings.equalizer.preamp).into());
+    }
     ui.set_now_panel(s.now_panel.clone().into());
     ui.set_lyrics_text(s.lyrics_text.clone().into());
     ui.set_lyrics_loading(s.lyrics_loading);
@@ -1935,6 +1947,29 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
             crate::ejs_bridge::audio_equalizer(s.settings.equalizer.enabled, &s.settings.equalizer.band_amps);
             refresh_ui(&ui, &s);
         }
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_eq_band_set(move |index, value| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if index < 0 || index >= 10 { return; }
+        let db = ((f32::from(value).clamp(-20.0, 20.0)) * 2.0).round() / 2.0;
+        s.settings.equalizer.set_band_db(index as usize, db);
+        let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_equalizer(s.settings.equalizer.enabled, &s.settings.equalizer.band_amps);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_eq_preamp_set(move |value| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let db = ((f32::from(value) * 40.0 - 20.0) * 2.0).round() / 2.0;
+        s.settings.equalizer.set_preamp_db(db);
+        let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_preamp(s.settings.equalizer.preamp);
+        refresh_ui(&ui, &s);
     });
 
     let weak = ui.as_weak(); let st = state.clone();
