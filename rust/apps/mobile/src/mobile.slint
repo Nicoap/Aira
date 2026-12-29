@@ -122,11 +122,11 @@ export component MobileWindow inherits Window {
     property <float> launch-opacity: 1.0;
     property <int> launch-tick: 0;
     property <int> launch-elapsed: 0;
-    property <int> page-index: root.page == "home" ? 0 : root.page == "search" ? 1 : root.page == "library" ? 2 : root.page == "wave" ? 3 : root.page == "settings" ? 4 : root.page == "explore" ? 5 : root.page == "detail" ? 6 : 7;
+    property <int> page-index: root.page == "home" ? 0 : root.page == "search" ? 1 : root.page == "library" ? 2 : root.page == "wave" ? 3 : root.page == "settings" ? 4 : root.page == "explore" ? 5 : root.page == "detail" ? 6 : root.page == "account" ? 8 : root.page == "theme" ? 9 : 7;
     property <int> prev-page-index: 0;
     property <length> page-slide-x: 0px;
     property <bool> page-slide-reset: false;
-    changed page-index => { let old = root.prev-page-index; let now = root.page-index; root.prev-page-index = now; root.page-slide-x = now >= old ? 34px : -34px; root.page-slide-reset = true; }
+    changed page-index => { let old = root.prev-page-index; let now = root.page-index; root.prev-page-index = now; root.page-slide-x = now >= old ? 14px : -14px; root.page-slide-reset = true; }
     Timer { interval: 1ms; running: root.page-slide-reset; triggered => { root.page-slide-reset = false; root.page-slide-x = 0px; } }
     property <float> launch-glow: 0.45 + 0.35 * (Math.mod(root.launch-tick, 140) / 140.0);
     animate launch-opacity { duration: 340ms; easing: ease-out; }
@@ -160,6 +160,26 @@ export component MobileWindow inherits Window {
     in-out property <string> settings-sleep: "Off";
     in-out property <string> settings-eq: "Flat";
     in-out property <bool> settings-eq-enabled: false;
+    in-out property <string> settings-accent: "Default";
+    in-out property <string> settings-speed: "1.0x";
+    in-out property <bool> settings-normalize: false;
+    in-out property <string> wallpaper-name: "None";
+    in-out property <image> wallpaper;
+    in-out property <float> wallpaper-opacity: 0.0;
+    in-out property <bool> account-logged-in: false;
+    in-out property <string> account-name: "";
+    in-out property <image> account-avatar;
+    in-out property <bool> login-busy: false;
+    in-out property <string> login-code: "";
+    in-out property <string> login-url: "";
+    in-out property <string> login-status: "";
+    in-out property <string> login-cookie-text: "";
+    in-out property <string> theme-preset-name: "";
+    in-out property <[MobileCard]> custom-themes;
+    in-out property <string> theme-accent-hex: "";
+    in-out property <string> theme-bg-hex: "";
+    in-out property <string> theme-text-hex: "";
+    in-out property <float> wallpaper-strength: 0.85;
 
     callback nav(string);
     callback nav-back();
@@ -197,6 +217,26 @@ export component MobileWindow inherits Window {
     callback detail-follow();
     callback detail-save();
     callback wave-refresh();
+    callback open-account();
+    callback login-browser();
+    callback login-manual-cookie(string);
+    callback logout();
+    callback open-theme-editor();
+    callback theme-accent-chosen(string);
+    callback theme-bg-chosen(string);
+    callback theme-text-chosen(string);
+    callback theme-reset();
+    callback save-custom-theme(string);
+    callback apply-custom-theme(int);
+    callback delete-custom-theme(int);
+    callback set-wallpaper-opacity(float);
+    callback pick-wallpaper();
+    callback clear-wallpaper();
+    callback cycle-accent();
+    callback cycle-speed();
+    callback toggle-normalize();
+    callback clear-play-history();
+    callback clear-downloads();
 
     property <length> art-size: min(root.width - 84px, 280px);
     property <length> safe-top: root.safe-area-insets.top;
@@ -223,9 +263,18 @@ export component MobileWindow inherits Window {
     if root.loading : Rectangle { width: 100%; height: 3px; background: Theme.primary; }
     if root.status != "" : Rectangle { x: 16px; y: 54px; width: parent.width - 32px; height: 34px; border-radius: 17px; background: Theme.surface-container-highest; Text { x: 10px; width: parent.width - 20px; height: 100%; text: root.status; color: Theme.on-surface; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; } }
 
+    // ---------------- GLOBAL BACKGROUND / WALLPAPER ----------------
+    Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: Theme.background; }
+    if root.wallpaper-opacity > 0.01 && root.wallpaper.width > 0 : Image {
+        x: 0; y: 0; width: 100%; height: 100%; source: root.wallpaper; image-fit: cover; opacity: root.wallpaper-opacity;
+    }
+    if root.wallpaper-opacity > 0.01 && root.wallpaper.width > 0 : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: Theme.background.with-alpha(0.38);
+    }
+
     // ---------------- HOME ----------------
     if root.page == "home" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
         width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         Text { x: 20px; y: 8px; height: 42px; text: "Aira"; color: Theme.on-background; font-size: 28px; font-weight: 700; vertical-alignment: center; }
         RoundButton { x: parent.width - 150px; y: 8px; glyph: "sparkle"; size: 40px; glyph-size: 20px; clicked => { root.open-explore(); } }
@@ -283,7 +332,7 @@ export component MobileWindow inherits Window {
 
     // ---------------- SEARCH ----------------
     if root.page == "search" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
         width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         Text { x: 20px; y: 4px; height: 40px; text: @tr("Search"); color: Theme.on-background; font-size: 28px; font-weight: 700; vertical-alignment: center; }
         Rectangle {
@@ -329,7 +378,7 @@ export component MobileWindow inherits Window {
 
     // ---------------- LIBRARY ----------------
     if root.page == "library" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
         width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         Text { x: 20px; y: 4px; height: 40px; text: @tr("Your library"); color: Theme.on-background; font-size: 28px; font-weight: 700; vertical-alignment: center; }
         ScrollView {
@@ -388,7 +437,7 @@ export component MobileWindow inherits Window {
 
     // ---------------- EXPLORE ----------------
     if root.page == "explore" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
         width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         RoundButton { x: 16px; y: 4px; glyph: "arrow-back"; size: 40px; clicked => { root.nav-back(); } }
         Text { x: 68px; y: 4px; width: parent.width - 84px; height: 42px; text: @tr("Explore"); color: Theme.on-background; font-size: 24px; font-weight: 700; vertical-alignment: center; }
@@ -404,7 +453,7 @@ export component MobileWindow inherits Window {
 
     // ---------------- WAVE ----------------
     if root.page == "wave" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
         width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         Text { x: 20px; y: 4px; height: 40px; text: @tr("My Wave"); color: Theme.on-background; font-size: 28px; font-weight: 700; vertical-alignment: center; }
         RoundButton { x: parent.width - 58px; y: 4px; glyph: "refresh"; size: 40px; glyph-size: 19px; clicked => { root.wave-refresh(); } }
@@ -421,17 +470,142 @@ export component MobileWindow inherits Window {
         }
     }
 
+    // ---------------- THEME EDITOR ----------------
+    if root.page == "theme" : Rectangle {
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
+        width: 100%; height: parent.height - root.bottom-inset; background: transparent;
+        RoundButton { x: 16px; y: 4px; glyph: "arrow-back"; size: 40px; clicked => { root.nav-back(); } }
+        Text { x: 68px; y: 4px; width: parent.width - 84px; height: 42px; text: @tr("Theme editor"); color: Theme.on-background; font-size: 24px; font-weight: 700; vertical-alignment: center; }
+        ScrollView {
+            x: 0; y: 54px; width: 100%; height: parent.height - 54px; content-width: self.width; content-height: theme-col.preferred-height + 28px;
+            theme-col := VerticalLayout { width: 100%; padding: 16px; padding-bottom: 28px; spacing: 12px;
+                Rectangle { height: 148px; border-radius: 20px; background: Theme.background; border-width: 1px; border-color: Theme.outline-variant;
+                    Rectangle { x: 12px; y: 12px; width: 124px; height: 124px; border-radius: 14px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+                        Rectangle { x: 12px; y: 12px; width: 44px; height: 44px; border-radius: 10px; background: Theme.primary; }
+                        Text { x: 66px; y: 16px; width: 52px; text: "Aira"; color: Theme.on-background; font-size: 13px; font-weight: 700; overflow: elide; }
+                        Rectangle { x: 12px; y: 70px; width: 100px; height: 30px; border-radius: 15px; background: Theme.primary; Text { width: 100%; height: 100%; text: "Play"; color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } }
+                    }
+                    Text { x: 152px; y: 18px; width: parent.width - 168px; text: @tr("Live preview"); color: Theme.on-surface-variant; font-size: 11px; }
+                    Text { x: 152px; y: 40px; width: parent.width - 168px; text: @tr("Your colors update the whole app instantly"); color: Theme.on-background; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+                    Rectangle { x: 152px; y: 92px; width: 76px; height: 24px; border-radius: 12px; background: Theme.primary; }
+                    Rectangle { x: 236px; y: 92px; width: 44px; height: 24px; border-radius: 12px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant; }
+                }
+                Heading { text: @tr("Accent color"); }
+                HorizontalLayout { spacing: 6px; alignment: start;
+                    for sw in [{ c: #fdc5e2, hex: "#fdc5e2" }, { c: #4c8dff, hex: "#4c8dff" }, { c: #88c0d0, hex: "#88c0d0" }, { c: #b5651d, hex: "#b5651d" }, { c: #2d6a4f, hex: "#2d6a4f" }, { c: #b388ff, hex: "#b388ff" }, { c: #ff6b6b, hex: "#ff6b6b" }, { c: #f5a623, hex: "#f5a623" }] : Rectangle {
+                        width: 34px; height: 34px; border-radius: 17px; background: sw.c; border-width: root.theme-accent-hex == sw.hex ? 3px : 1px; border-color: root.theme-accent-hex == sw.hex ? Theme.on-background : Theme.outline-variant;
+                        TouchArea { clicked => { root.theme-accent-chosen(sw.hex); } }
+                    }
+                }
+                Heading { text: @tr("Background"); }
+                HorizontalLayout { spacing: 6px; alignment: start;
+                    for sw in [{ c: #0f0e27, hex: "#0f0e27" }, { c: #0a1020, hex: "#0a1020" }, { c: #2e3440, hex: "#2e3440" }, { c: #141418, hex: "#141418" }, { c: #1c1917, hex: "#1c1917" }, { c: #f4ecd8, hex: "#f4ecd8" }, { c: #fafaf7, hex: "#fafaf7" }, { c: #eef2f7, hex: "#eef2f7" }] : Rectangle {
+                        width: 34px; height: 34px; border-radius: 10px; background: sw.c; border-width: root.theme-bg-hex == sw.hex ? 3px : 1px; border-color: root.theme-bg-hex == sw.hex ? Theme.primary : Theme.outline-variant;
+                        TouchArea { clicked => { root.theme-bg-chosen(sw.hex); } }
+                    }
+                }
+                Heading { text: @tr("Text color"); }
+                HorizontalLayout { spacing: 6px; alignment: start;
+                    for sw in [{ c: #f2f2f2, hex: "#f2f2f2" }, { c: #ffffff, hex: "#ffffff" }, { c: #e8eef9, hex: "#e8eef9" }, { c: #eceff4, hex: "#eceff4" }, { c: #1f1f1f, hex: "#1f1f1f" }, { c: #3b2f2f, hex: "#3b2f2f" }, { c: #000000, hex: "#000000" }, { c: #f5d0a9, hex: "#f5d0a9" }] : Rectangle {
+                        width: 34px; height: 34px; border-radius: 17px; background: sw.c; border-width: root.theme-text-hex == sw.hex ? 3px : 1px; border-color: root.theme-text-hex == sw.hex ? Theme.primary : Theme.outline-variant;
+                        TouchArea { clicked => { root.theme-text-chosen(sw.hex); } }
+                    }
+                }
+                Heading { text: @tr("Wallpaper"); top-gap: 4px; }
+                Rectangle { height: 108px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 14px; y: 10px; width: parent.width - 28px; text: root.wallpaper-name; color: Theme.on-surface; font-size: 13px; font-weight: 600; overflow: elide; }
+                    Rectangle { x: 14px; y: 38px; width: 112px; height: 34px; border-radius: 17px; background: Theme.primary; Text { width: 100%; height: 100%; text: @tr("Choose image"); color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.pick-wallpaper(); } } }
+                    Rectangle { x: 134px; y: 38px; width: 76px; height: 34px; border-radius: 17px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Remove"); color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-wallpaper(); } } }
+                    Text { x: 14px; y: 80px; text: @tr("Opacity"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Rectangle { x: 66px; y: 90px; width: parent.width - 140px; height: 6px; border-radius: 3px; background: Theme.surface-bright;
+                        Rectangle { width: max(4px, parent.width * clamp(root.wallpaper-strength, 0, 1)); height: 6px; border-radius: 3px; background: Theme.primary; }
+                        Rectangle { x: max(0px, min(parent.width - 14px, parent.width * clamp(root.wallpaper-strength, 0, 1) - 7px)); y: -4px; width: 14px; height: 14px; border-radius: 7px; background: Theme.primary; }
+                        wp-ta := TouchArea { pointer-event(ev) => { if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.move) { root.set-wallpaper-opacity(clamp(self.mouse-x / max(1px, self.width), 0, 1)); } } }
+                    }
+                    Text { x: parent.width - 62px; y: 74px; width: 48px; text: Math.round(root.wallpaper-strength * 100) + "%"; color: Theme.on-surface; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                }
+                Heading { text: @tr("Saved themes"); top-gap: 4px; }
+                Rectangle { height: 46px; border-radius: 23px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+                    TextInput { x: 14px; width: parent.width - 124px; height: 44px; text <=> root.theme-preset-name; color: Theme.on-surface; font-size: 13px; vertical-alignment: center; }
+                    Rectangle { x: parent.width - 110px; y: 6px; width: 104px; height: 34px; border-radius: 17px; background: Theme.primary; Text { width: 100%; height: 100%; text: @tr("Save theme"); color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.save-custom-theme(root.theme-preset-name); } } }
+                }
+                if root.custom-themes.length == 0 : Text { text: @tr("Saved themes will appear here. Tweak colors above, name your theme and save it."); color: Theme.on-surface-variant; font-size: 11px; wrap: word-wrap; }
+                for item[i] in root.custom-themes : Rectangle { height: 56px; border-radius: 14px; background: Theme.surface-container-high;
+                    Text { x: 14px; y: 8px; width: parent.width - 70px; text: item.title; color: Theme.on-surface; font-size: 13px; font-weight: 700; overflow: elide; }
+                    Text { x: 14px; y: 29px; width: parent.width - 70px; text: item.subtitle; color: Theme.on-surface-variant; font-size: 10px; overflow: elide; }
+                    TouchArea { x: 0; y: 0; width: parent.width - 48px; height: 56px; clicked => { root.apply-custom-theme(i); } }
+                    RoundButton { x: parent.width - 44px; y: 10px; glyph: "trash"; size: 36px; glyph-size: 17px; clicked => { root.delete-custom-theme(i); } }
+                }
+                PillButton { label: @tr("Reset to preset default"); glyph: "refresh"; clicked => { root.theme-reset(); } }
+            }
+        }
+    }
+
+    // ---------------- ACCOUNT ----------------
+    if root.page == "account" : Rectangle {
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
+        width: 100%; height: parent.height - root.bottom-inset; background: transparent;
+        RoundButton { x: 16px; y: 4px; glyph: "arrow-back"; size: 40px; clicked => { root.nav-back(); } }
+        Text { x: 68px; y: 4px; width: parent.width - 84px; height: 42px; text: @tr("Account"); color: Theme.on-background; font-size: 24px; font-weight: 700; vertical-alignment: center; }
+        ScrollView {
+            x: 0; y: 54px; width: 100%; height: parent.height - 54px; content-width: self.width; content-height: acc-col.preferred-height + 24px;
+            acc-col := VerticalLayout { width: 100%; padding: 16px; padding-bottom: 24px; spacing: 12px;
+                Rectangle { height: 92px; border-radius: 20px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+                    Rectangle { x: 16px; y: 18px; width: 56px; height: 56px; border-radius: 28px; clip: true; background: Theme.surface-container-highest;
+                        if root.account-avatar.width > 0 : Image { width: 100%; height: 100%; source: root.account-avatar; image-fit: cover; }
+                        if root.account-avatar.width <= 0 : Icon { x: 16px; y: 16px; name: "person"; icon-size: 24px; tint: Theme.primary; }
+                    }
+                    Text { x: 86px; y: 20px; width: parent.width - 102px; text: root.account-logged-in ? root.account-name : @tr("Not signed in"); color: Theme.on-surface; font-size: 17px; font-weight: 700; overflow: elide; }
+                    Text { x: 86px; y: 47px; width: parent.width - 102px; text: root.account-logged-in ? @tr("Google / YouTube Music account") : @tr("Sign in to sync likes, playlists and history"); color: Theme.on-surface-variant; font-size: 11px; wrap: word-wrap; }
+                }
+                if !root.account-logged-in && !root.login-busy : PillButton { width: 100%; label: @tr("Sign in with browser"); glyph: "arrow-outward"; accent: true; clicked => { root.login-browser(); } }
+                if root.login-busy : HorizontalLayout { alignment: center; spacing: 10px; Icon { name: "spinner"; icon-size: 20px; tint: Theme.primary; } Text { text: root.login-status != "" ? root.login-status : @tr("Signing in..."); color: Theme.on-surface-variant; font-size: 13px; vertical-alignment: center; } }
+                if !root.account-logged-in : Rectangle { height: 148px; border-radius: 20px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+                    VerticalLayout { padding: 14px; spacing: 8px; alignment: start;
+                        Text { text: @tr("Or enter a cookie manually"); color: Theme.on-surface; font-size: 14px; font-weight: 700; }
+                        Text { text: @tr("Paste the YouTube Music cookie header from a browser session where you are signed in."); color: Theme.on-surface-variant; font-size: 11px; wrap: word-wrap; }
+                        Rectangle { height: 40px; border-radius: 12px; background: Theme.surface-bright; border-width: 1px; border-color: Theme.outline-variant;
+                            TextInput { x: 10px; width: parent.width - 20px; height: 38px; text <=> root.login-cookie-text; color: Theme.on-surface; font-size: 11px; vertical-alignment: center; }
+                        }
+                        PillButton { label: @tr("Sign in manually"); glyph: "check"; clicked => { root.login-manual-cookie(root.login-cookie-text); } }
+                    }
+                }
+                if root.login-status != "" && !root.login-busy : Text { text: root.login-status; color: Theme.on-surface-variant; font-size: 12px; wrap: word-wrap; }
+                if root.account-logged-in : PillButton { width: 100%; label: @tr("Sign out"); glyph: "unlink"; clicked => { root.logout(); } }
+                Text { text: @tr("Browser sign-in opens inside Aira and closes automatically. Manual cookie sign-in mirrors the desktop app."); color: Theme.on-surface-variant; font-size: 11px; wrap: word-wrap; }
+            }
+        }
+    }
+
     // ---------------- SETTINGS ----------------
     if root.page == "settings" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
-        width: 100%; height: parent.height - root.bottom-inset; background: Theme.background;
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
+        width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         Text { x: 20px; y: 4px; height: 42px; text: @tr("Settings"); color: Theme.on-background; font-size: 28px; font-weight: 700; vertical-alignment: center; }
         ScrollView {
             x: 0; y: 52px; width: 100%; height: parent.height - 52px; content-width: self.width; content-height: settings-col.preferred-height + 24px;
             settings-col := VerticalLayout {
                 padding: 16px; padding-bottom: 24px; spacing: 12px;
+                Heading { text: @tr("Account"); }
+                Rectangle { height: 66px; border-radius: 16px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant;
+                    Rectangle { x: 10px; y: 9px; width: 48px; height: 48px; border-radius: 24px; clip: true; background: Theme.surface-container-highest;
+                        if root.account-avatar.width > 0 : Image { width: 100%; height: 100%; source: root.account-avatar; image-fit: cover; }
+                        if root.account-avatar.width <= 0 : Icon { x: 13px; y: 13px; name: "person"; icon-size: 22px; tint: Theme.primary; }
+                    }
+                    Text { x: 68px; y: 10px; width: parent.width - 112px; text: root.account-logged-in ? root.account-name : @tr("Google account"); color: Theme.on-surface; font-size: 14px; font-weight: 700; overflow: elide; }
+                    Text { x: 68px; y: 32px; width: parent.width - 112px; text: root.account-logged-in ? @tr("Signed in") : @tr("Sign in to sync your music"); color: Theme.on-surface-variant; font-size: 11px; overflow: elide; }
+                    Icon { x: parent.width - 34px; y: 23px; name: "chevron-right"; icon-size: 20px; tint: Theme.primary; }
+                    TouchArea { clicked => { root.open-account(); } }
+                }
                 Heading { text: @tr("Appearance"); }
-                Text { text: @tr("Choose a theme preset. The active palette is applied across the app, player, media notification and system media controls."); color: Theme.on-surface-variant; font-size: 12px; wrap: word-wrap; }
+                Text { text: @tr("Choose a theme preset or open the theme editor. The active palette is applied across the app, player, media notification and system media controls."); color: Theme.on-surface-variant; font-size: 12px; wrap: word-wrap; }
+                Rectangle { height: 58px; border-radius: 16px; background: Theme.primary.with-alpha(0.14); border-width: 1px; border-color: Theme.primary;
+                    Icon { x: 14px; y: 17px; name: "tune"; icon-size: 24px; tint: Theme.primary; }
+                    Text { x: 48px; y: 8px; text: @tr("Theme editor"); color: Theme.on-surface; font-size: 15px; font-weight: 700; }
+                    Text { x: 48px; y: 30px; text: @tr("Colors, swatches, wallpaper and saved themes"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Icon { x: parent.width - 34px; y: 19px; name: "chevron-right"; icon-size: 20px; tint: Theme.primary; }
+                    TouchArea { clicked => { root.open-theme-editor(); } }
+                }
                 for preset in [{ id: "builtin:graphite", name: "Graphite", hint: "Dark rose accent", bg: "#0F0E27", accent: "#FDC5E2" }, { id: "builtin:midnight", name: "Midnight", hint: "Deep blue night", bg: "#0A1020", accent: "#4C8DFF" }, { id: "builtin:nord", name: "Nord", hint: "Arctic blue-gray", bg: "#2E3440", accent: "#88C0D0" }, { id: "builtin:sepia", name: "Sepia", hint: "Warm cream and amber", bg: "#F4ECD8", accent: "#B5651D" }, { id: "builtin:paper", name: "Paper", hint: "Clean light minimal", bg: "#FAFAF7", accent: "#2D6A4F" }] : Rectangle {
                     height: 68px; border-radius: 16px; background: Theme.surface-container-high; border-width: root.active-theme == preset.id ? 2px : 1px; border-color: root.active-theme == preset.id ? Theme.primary : Theme.outline-variant;
                     Rectangle { x: 12px; y: 13px; width: 42px; height: 42px; border-radius: 12px; background: preset.id == "builtin:sepia" ? #F4ECD8 : preset.id == "builtin:paper" ? #FAFAF7 : preset.id == "builtin:nord" ? #2E3440 : preset.id == "builtin:midnight" ? #0A1020 : #0F0E27; border-width: 1px; border-color: Theme.outline-variant; Rectangle { x: 13px; y: 13px; width: 16px; height: 16px; border-radius: 8px; background: preset.id == "builtin:sepia" ? #B5651D : preset.id == "builtin:paper" ? #2D6A4F : preset.id == "builtin:nord" ? #88C0D0 : preset.id == "builtin:midnight" ? #4C8DFF : #FDC5E2; } }
@@ -439,6 +613,18 @@ export component MobileWindow inherits Window {
                     Text { x: 66px; y: 34px; width: parent.width - 110px; text: preset.hint; color: Theme.on-surface-variant; font-size: 11px; }
                     if root.active-theme == preset.id : Icon { x: parent.width - 38px; y: 23px; name: "check"; icon-size: 20px; tint: Theme.primary; }
                     TouchArea { clicked => { root.theme-chosen(preset.id); } }
+                }
+                Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 8px; text: @tr("Accent color"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
+                    Text { x: 16px; y: 30px; text: @tr("Tap to cycle custom accent"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Text { x: parent.width - 110px; y: 0; width: 94px; height: 58px; text: root.settings-accent; color: Theme.primary; font-size: 13px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                    TouchArea { clicked => { root.cycle-accent(); } }
+                }
+                Rectangle { height: 66px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 8px; text: @tr("Wallpaper"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
+                    Text { x: 16px; y: 30px; width: parent.width - 190px; text: root.wallpaper-name; color: Theme.on-surface-variant; font-size: 10px; overflow: elide; }
+                    Rectangle { x: parent.width - 154px; y: 15px; width: 84px; height: 36px; border-radius: 18px; background: Theme.primary; Text { width: 100%; height: 100%; text: @tr("Gallery"); color: Theme.on-primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.pick-wallpaper(); } } }
+                    Rectangle { x: parent.width - 64px; y: 15px; width: 54px; height: 36px; border-radius: 18px; background: root.wallpaper-opacity > 0.01 ? Theme.surface-bright : Theme.surface-container-high; Text { width: 100%; height: 100%; text: @tr("Clear"); color: Theme.on-surface; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-wallpaper(); } } }
                 }
                 Heading { text: @tr("Playback"); top-gap: 6px; }
                 Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
@@ -453,6 +639,18 @@ export component MobileWindow inherits Window {
                     Text { x: parent.width - 112px; y: 0; width: 96px; height: 58px; text: root.settings-sleep; color: Theme.primary; font-size: 13px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
                     TouchArea { clicked => { root.cycle-sleep(); } }
                 }
+                Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 8px; text: @tr("Playback speed"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
+                    Text { x: 16px; y: 30px; text: @tr("Adjust playback rate"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Text { x: parent.width - 88px; y: 0; width: 72px; height: 58px; text: root.settings-speed; color: Theme.primary; font-size: 14px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                    TouchArea { clicked => { root.cycle-speed(); } }
+                }
+                Rectangle { height: 58px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 8px; text: @tr("Normalize volume"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
+                    Text { x: 16px; y: 30px; text: @tr("Boost quieter tracks"); color: Theme.on-surface-variant; font-size: 10px; }
+                    Rectangle { x: parent.width - 48px; y: 18px; width: 36px; height: 22px; border-radius: 11px; background: root.settings-normalize ? Theme.primary : Theme.surface-bright; Rectangle { x: root.settings-normalize ? 16px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: root.settings-normalize ? Theme.on-primary : Theme.on-surface-variant; } TouchArea { clicked => { root.toggle-normalize(); } } }
+                    TouchArea { x: 0; width: parent.width - 56px; height: 58px; clicked => { root.toggle-normalize(); } }
+                }
                 Rectangle { height: 64px; border-radius: 16px; background: Theme.surface-container-high;
                     Text { x: 16px; y: 8px; text: @tr("Equalizer"); color: Theme.on-surface; font-size: 14px; font-weight: 600; }
                     Text { x: 16px; y: 30px; text: @tr("10-band audio preset"); color: Theme.on-surface-variant; font-size: 10px; }
@@ -461,6 +659,15 @@ export component MobileWindow inherits Window {
                         TouchArea { clicked => { root.toggle-eq(); } }
                     }
                     TouchArea { x: 0; width: parent.width - 56px; height: 64px; clicked => { root.cycle-eq(); } }
+                }
+                Heading { text: @tr("Data"); top-gap: 6px; }
+                Rectangle { height: 52px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 0; width: parent.width - 140px; height: 52px; text: @tr("Clear play history"); color: Theme.on-surface; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { x: parent.width - 112px; y: 10px; width: 96px; height: 32px; border-radius: 16px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Clear"); color: Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-play-history(); } } }
+                }
+                Rectangle { height: 52px; border-radius: 16px; background: Theme.surface-container-high;
+                    Text { x: 16px; y: 0; width: parent.width - 140px; height: 52px; text: @tr("Remove all downloads"); color: Theme.on-surface; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { x: parent.width - 112px; y: 10px; width: 96px; height: 32px; border-radius: 16px; background: Theme.surface-bright; Text { width: 100%; height: 100%; text: @tr("Remove"); color: Theme.primary; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } TouchArea { clicked => { root.clear-downloads(); } } }
                 }
                 Heading { text: @tr("About"); top-gap: 6px; }
                 Rectangle { height: 78px; border-radius: 16px; background: Theme.surface-container-high;
@@ -472,7 +679,7 @@ export component MobileWindow inherits Window {
 
     // ---------------- DETAIL ----------------
     if root.page == "detail" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
         width: 100%; height: parent.height - root.bottom-inset; background: transparent;
         RoundButton { x: 16px; y: 4px; glyph: "arrow-back"; size: 40px; clicked => { root.nav-back(); } }
         Text { x: 68px; y: 4px; width: parent.width - 84px; height: 42px; text: root.detail-title; color: Theme.on-background; font-size: 20px; font-weight: 700; vertical-alignment: center; overflow: elide; }
@@ -494,8 +701,8 @@ export component MobileWindow inherits Window {
 
     // ---------------- NOW PLAYING ----------------
     if root.page == "now" : Rectangle {
-        x: root.page-slide-x; animate x { duration: 420ms; easing: spring(0.68); }
-        width: 100%; height: parent.height - root.safe-top; background: Theme.background; y: root.safe-top + root.now-drag-y; animate y { duration: 160ms; easing: ease-out; }
+        x: root.page-slide-x; animate x { duration: 170ms; easing: ease-out; }
+        width: 100%; height: parent.height - root.safe-top; background: transparent; y: root.safe-top + root.now-drag-y; animate y { duration: 160ms; easing: ease-out; }
         now-swipe := TouchArea { x: 0; y: 0; width: 100%; height: 100%;
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) { root.swipe-start-x = self.mouse-x; root.swipe-start-y = self.mouse-y; root.now-gesture-active = true; }
@@ -613,7 +820,7 @@ export component MobileWindow inherits Window {
         border-radius: 29px; background: Theme.surface-container-high; border-width: 1px; border-color: Theme.outline-variant; clip: true;
         property <length> tab-w: (root.width - 48px) / 5;
         property <int> active-idx: root.page == "home" ? 0 : root.page == "search" ? 1 : root.page == "library" ? 2 : root.page == "wave" ? 3 : 4;
-        Rectangle { x: 6px + active-idx * (tab-w + 2px); y: 5px; width: tab-w; height: 48px; border-radius: 24px; background: Theme.primary; animate x { duration: 480ms; easing: spring(0.52); } }
+        Rectangle { x: 6px + active-idx * (tab-w + 2px); y: 5px; width: tab-w; height: 48px; border-radius: 24px; background: Theme.primary; animate x { duration: 220ms; easing: ease-out; } }
         HorizontalLayout { x: 6px; y: 5px; width: root.width - 40px; height: 48px; spacing: 2px;
             for tab[t] in [{ id: "home", label: @tr("Home"), icon: "home" }, { id: "search", label: @tr("Search"), icon: "search" }, { id: "library", label: @tr("Library"), icon: "library" }, { id: "wave", label: @tr("Wave"), icon: "wave" }, { id: "settings", label: @tr("Settings"), icon: "settings" }] : Rectangle {
                 width: tab-w; height: 48px; border-radius: 24px; background: transparent;

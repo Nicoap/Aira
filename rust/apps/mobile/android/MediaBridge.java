@@ -50,6 +50,9 @@ public final class MediaBridge {
     private static native void nativeMediaDislike();
     private static native void nativeMediaState(boolean playing, long positionMs);
     private static native void nativeMediaPosition(long positionMs);
+    private static native void nativeWallpaperPicked(String path);
+    private static native void nativeLoginCookie(String cookie);
+    private static native void nativeLoginCancelled();
 
     private static Context sAppContext;
     private static Activity sActivity;
@@ -87,6 +90,12 @@ public final class MediaBridge {
     private static int sSurface = 0xFF1B1A23;
     private static final HashMap<String, Bitmap> sIcons = new HashMap<>();
     private static String sLauncherPreset = "graphite";
+    private static float sSpeed = 1.0f;
+    private static boolean sNormalize = false;
+    private static boolean sEqEnabled = false;
+    private static float[] sEqBands = new float[]{0,0,0,0,0,0,0,0,0,0};
+    private static android.media.audiofx.LoudnessEnhancer sLoudness;
+    private static android.media.audiofx.Equalizer sEq;
 
     private MediaBridge() {}
 
@@ -137,6 +146,113 @@ public final class MediaBridge {
                 } catch (Throwable ignored) {}
             }
         });
+    }
+
+    public static void startBrowserLogin() {
+        post(new Runnable() { @Override public void run() {
+            try {
+                android.content.Intent intent = new android.content.Intent(sActivity, LoginWebActivity.class);
+                sActivity.startActivity(intent);
+            } catch (Throwable ignored) {}
+        }});
+    }
+
+    public static void notifyLoginCookie(final String cookie) {
+        try { nativeLoginCookie(cookie); } catch (Throwable ignored) {}
+    }
+
+    public static void notifyLoginCancelled() {
+        try { nativeLoginCancelled(); } catch (Throwable ignored) {}
+    }
+
+    public static void openUrl(final String url) {
+        post(new Runnable() { @Override public void run() {
+            try {
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                (sActivity != null ? sActivity : sAppContext).startActivity(intent);
+            } catch (Throwable ignored) {}
+        }});
+    }
+
+    public static void pickWallpaper() {
+        post(new Runnable() { @Override public void run() { AiraActivity.launchPicker(sActivity); }});
+    }
+
+    public static void notifyWallpaperPicked(final String path) {
+        try { nativeWallpaperPicked(path); } catch (Throwable ignored) {}
+    }
+
+    public static void setSpeed(final float speed) {
+        sSpeed = Math.max(0.25f, Math.min(3.0f, speed));
+        post(new Runnable() { @Override public void run() { applyPlaybackParams(); }});
+    }
+
+    public static void setNormalize(final boolean enabled) {
+        sNormalize = enabled;
+        post(new Runnable() { @Override public void run() { applyAudioEffects(); }});
+    }
+
+    public static void setEqualizer(final boolean enabled, final String bandsCsv) {
+        sEqEnabled = enabled;
+        try {
+            String[] parts = bandsCsv == null ? new String[0] : bandsCsv.split(",");
+            float[] bands = new float[10];
+            for (int i = 0; i < 10; i++) {
+                bands[i] = i < parts.length ? Float.parseFloat(parts[i]) : 0f;
+            }
+            sEqBands = bands;
+        } catch (Throwable ignored) {}
+        post(new Runnable() { @Override public void run() { applyAudioEffects(); }});
+    }
+
+    private static void applyPlaybackParams() {
+        if (sPlayer == null) return;
+        try {
+            android.media.PlaybackParams pp = sPlayer.getPlaybackParams();
+            pp.setSpeed(sSpeed);
+            sPlayer.setPlaybackParams(pp);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void releaseAudioEffects() {
+        try { if (sLoudness != null) { sLoudness.release(); sLoudness = null; } } catch (Throwable ignored) {}
+        try { if (sEq != null) { sEq.release(); sEq = null; } } catch (Throwable ignored) {}
+    }
+
+    private static void applyAudioEffects() {
+        if (sPlayer == null) return;
+        try {
+            if (sLoudness != null) { sLoudness.release(); sLoudness = null; }
+            if (sNormalize) {
+                sLoudness = new android.media.audiofx.LoudnessEnhancer(sPlayer.getAudioSessionId());
+                sLoudness.setTargetGain(500);
+                sLoudness.setEnabled(true);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (sEq != null) { sEq.release(); sEq = null; }
+            if (sEqEnabled && sEqBands != null) {
+                android.media.audiofx.Equalizer eq = new android.media.audiofx.Equalizer(0, sPlayer.getAudioSessionId());
+                short[] range = eq.getBandLevelRange();
+                short num = eq.getNumberOfBands();
+                float[] coreFreqs = {31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f};
+                for (short b = 0; b < num; b++) {
+                    float centerKhz = eq.getCenterFreq(b) / 1000f;
+                    int nearest = 0; float best = Float.MAX_VALUE;
+                    for (int i = 0; i < coreFreqs.length; i++) {
+                        float diff = Math.abs(coreFreqs[i] - centerKhz);
+                        if (diff < best) { best = diff; nearest = i; }
+                    }
+                    float db = Math.max(-12f, Math.min(12f, sEqBands[nearest]));
+                    int level = Math.round(range[0] + (range[1] - range[0]) * ((db + 12f) / 24f));
+                    level = Math.max(range[0], Math.min(range[1], level));
+                    eq.setBandLevel(b, (short) level);
+                }
+                eq.setEnabled(true);
+                sEq = eq;
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static void setLauncherTheme(final String preset) {
@@ -521,6 +637,7 @@ public final class MediaBridge {
     }
 
     private static void releasePlayerInternal(boolean abandonFocus) {
+        releaseAudioEffects();
         if (sPlayer != null) {
             try { sPlayer.reset(); } catch (Throwable ignored) {}
             try { sPlayer.release(); } catch (Throwable ignored) {}
@@ -565,6 +682,8 @@ public final class MediaBridge {
                                 sPositionMs = 0;
                                 int d = mp.getDuration();
                                 if (d > 0) sDurationMs = d;
+                                applyPlaybackParams();
+                                applyAudioEffects();
                                 EjsBridge.notifyAudioPrepared(id);
                                 refreshNotification();
                             } catch (Throwable t) {

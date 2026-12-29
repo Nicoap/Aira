@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aira_core::models::{DetailPage, DownloadRecord, ExploreFeed, FollowedArtist, GenreItem, GenrePage, LyricsData, LocalPlaylistSummary, SearchResults};
-use aira_core::settings::{AudioQuality, RepeatMode, ThemeMode};
+use aira_core::settings::{AudioQuality, CustomThemePreset, RepeatMode, ThemeMode, WallpaperMediaKind};
 use aira_core::theme::{Rgba, Theme as CoreTheme, ThemeInput};
 use aira_core::{AppSettings, Card, CardKind, Catalog, HomeFeed, HomeSection, LikeStatus, Store, Track};
 use reqwest::Client;
@@ -44,6 +44,10 @@ enum Event {
     Lyrics(String, Result<LyricsData, String>),
     Downloaded(Result<DownloadRecord, String>),
     Radio(u64, Result<Vec<Track>, String>),
+    LoginCode(u64, String, String),
+    LoginDone(u64, Result<(String, Option<String>), String>),
+    CookieLogin(String, Result<(String, Option<String>), String>),
+    Wallpaper(String, Vec<u8>, u32, u32),
 }
 
 struct State {
@@ -97,6 +101,17 @@ struct State {
     now_panel: String,
     lyrics_text: String,
     lyrics_loading: bool,
+    account_logged_in: bool,
+    account_name: String,
+    account_thumb: String,
+    login_busy: bool,
+    login_code: String,
+    login_url: String,
+    login_status: String,
+    login_seq: u64,
+    wallpaper_image: Option<Image>,
+    wallpaper_loaded_path: String,
+    theme_preset_name: String,
     media_rx: mpsc::Receiver<String>,
     media_last_sec: i64,
     return_page: String,
@@ -149,12 +164,68 @@ fn apply_theme(ui: &MobileWindow, settings: &AppSettings) {
     let preset_id = settings.appearance.theme_active_preset.strip_prefix("builtin:").unwrap_or("graphite");
     let preset_id = if matches!(preset_id, "graphite" | "midnight" | "nord" | "sepia" | "paper") { preset_id } else { "graphite" };
     crate::ejs_bridge::launcher_theme(preset_id);
+    crate::ejs_bridge::audio_speed(settings.playback.playback_speed);
+    crate::ejs_bridge::audio_normalize(settings.playback.normalize_volume);
+    crate::ejs_bridge::audio_equalizer(settings.equalizer.enabled, &settings.equalizer.band_amps);
     let _ = theme.dark;
 }
 
 fn format_secs(s: f64) -> String { let s = s.max(0.0) as u32; format!("{}:{:02}", s / 60, s % 60) }
 fn quality_label(q: AudioQuality) -> &'static str { match q { AudioQuality::Low => "Low", AudioQuality::Medium => "Medium", AudioQuality::High => "High" } }
 fn sleep_label(minutes: u32) -> String { if minutes == 0 { "Off".into() } else { format!("{minutes} min") } }
+const CUSTOM_ACCENTS: [(&str, &str); 8] = [
+    ("Rose", "#FDC5E2"), ("Blue", "#4C8DFF"), ("Cyan", "#88C0D0"), ("Amber", "#B5651D"),
+    ("Green", "#2D6A4F"), ("Violet", "#B388FF"), ("Red", "#FF6B6B"), ("Orange", "#F5A623"),
+];
+fn accent_label(hex: &str) -> &'static str {
+    let h = hex.trim().trim_start_matches('#').to_ascii_uppercase();
+    CUSTOM_ACCENTS.iter().find(|(_, v)| v.trim_start_matches('#') == h).map(|(n, _)| *n).unwrap_or("Default")
+}
+fn speed_label(speed: f32) -> String { format!("{:.2}", speed).trim_end_matches('0').trim_end_matches('.').to_string() + "x" }
+fn apply_builtin_to_settings(s: &mut State, id: &str) -> bool {
+    let Some(input) = aira_core::theme::builtin_preset_input(id) else { return false; };
+    let a = &mut s.settings.appearance;
+    a.theme_mode = input.mode;
+    a.primary_color = input.primary;
+    a.background_color = input.background;
+    a.surface_color = input.surface;
+    a.text_color = input.text;
+    a.secondary_text_color = input.secondary_text;
+    a.theme_overrides.clear();
+    a.theme_active_preset = format!("builtin:{id}");
+    true
+}
+fn surface_for_bg(bg: &str) -> (&'static str, ThemeMode, &'static str) {
+    match bg.trim().to_ascii_lowercase().as_str() {
+        "#0f0e27" => ("#06050f", ThemeMode::Dark, "#f2f2f2"),
+        "#0a1020" => ("#121a2e", ThemeMode::Dark, "#e8eef9"),
+        "#2e3440" => ("#3b4252", ThemeMode::Dark, "#eceff4"),
+        "#141418" => ("#1f1f24", ThemeMode::Dark, "#f2f2f2"),
+        "#1c1917" => ("#292524", ThemeMode::Dark, "#f5f0ea"),
+        "#f4ecd8" => ("#ebe0c7", ThemeMode::Light, "#3b2f2f"),
+        "#fafaf7" => ("#f1f1ec", ThemeMode::Light, "#1f1f1f"),
+        "#eef2f7" => ("#dde5ef", ThemeMode::Light, "#1f1f1f"),
+        _ => ("#121216", ThemeMode::Dark, "#f2f2f2"),
+    }
+}
+fn spawn_wallpaper(s: &mut State, path: &str) {
+    let path = path.trim().to_string();
+    if path.is_empty() { s.wallpaper_image = None; s.wallpaper_loaded_path.clear(); return; }
+    if s.wallpaper_loaded_path == path && s.wallpaper_image.is_some() { return; }
+    if !std::path::Path::new(&path).exists() { s.wallpaper_image = None; return; }
+    s.wallpaper_loaded_path = path.clone();
+    let tx = s.tx.clone(); let runtime = &s.runtime; let path_for_task = path.clone();
+    runtime.spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path_for_task)?;
+            let img = image::load_from_memory(&bytes)?;
+            let rgba = img.thumbnail(1600, 1600).to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Ok::<_, anyhow::Error>((rgba.into_raw(), w, h))
+        }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("wallpaper task failed")));
+        if let Ok((raw, w, h)) = res { let _ = tx.send(Event::Wallpaper(path, raw, w, h)); }
+    });
+}
 fn now_epoch() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 fn genre_items(genres: &[GenreItem]) -> ModelRc<MobileCard> {
     ModelRc::new(VecModel::from(genres.iter().map(|g| MobileCard {
@@ -260,6 +331,38 @@ fn refresh_ui(ui: &MobileWindow, s: &State) {
     ui.set_now_panel(s.now_panel.clone().into());
     ui.set_lyrics_text(s.lyrics_text.clone().into());
     ui.set_lyrics_loading(s.lyrics_loading);
+    ui.set_settings_accent(accent_label(&s.settings.appearance.primary_color).into());
+    ui.set_settings_speed(speed_label(s.settings.playback.playback_speed).into());
+    ui.set_settings_normalize(s.settings.playback.normalize_volume);
+    let bg_path = s.settings.appearance.background_image.trim();
+    if bg_path.is_empty() || s.wallpaper_image.is_none() {
+        ui.set_wallpaper(Default::default());
+        ui.set_wallpaper_opacity(0.0);
+        ui.set_wallpaper_name("None".into());
+    } else {
+        ui.set_wallpaper(s.wallpaper_image.clone().unwrap_or_default());
+        ui.set_wallpaper_opacity((s.settings.appearance.background_opacity.clamp(0.0, 1.0) * 0.65).clamp(0.0, 0.75) as f32);
+        let name = std::path::Path::new(bg_path).file_stem().and_then(|v| v.to_str()).unwrap_or("Wallpaper").to_string();
+        ui.set_wallpaper_name(name.into());
+    }
+    ui.set_account_logged_in(s.account_logged_in);
+    ui.set_account_name(s.account_name.clone().into());
+    let avatar = if s.account_thumb.trim().is_empty() { Default::default() } else { s.images.get(&s.account_thumb).cloned().unwrap_or_default() };
+    ui.set_account_avatar(avatar);
+    ui.set_login_busy(s.login_busy);
+    ui.set_login_code(s.login_code.clone().into());
+    ui.set_login_url(s.login_url.clone().into());
+    ui.set_login_status(s.login_status.clone().into());
+    ui.set_theme_preset_name(s.theme_preset_name.clone().into());
+    ui.set_theme_accent_hex(s.settings.appearance.primary_color.to_ascii_lowercase().into());
+    ui.set_theme_bg_hex(s.settings.appearance.background_color.to_ascii_lowercase().into());
+    ui.set_theme_text_hex(s.settings.appearance.text_color.to_ascii_lowercase().into());
+    ui.set_wallpaper_strength(s.settings.appearance.background_opacity.clamp(0.0, 1.0));
+    let custom_themes: Vec<MobileCard> = s.settings.appearance.theme_presets.iter().map(|p| MobileCard {
+        id: p.id.clone().into(), kind: "theme".into(), title: p.name.clone().into(),
+        subtitle: format!("{} · {}", p.base_preset, p.primary_color).into(), cover: Default::default(), round: false,
+    }).collect();
+    ui.set_custom_themes(ModelRc::new(VecModel::from(custom_themes)));
     ui.set_queue(card_items(&s.queue_cards, s));
     ui.set_queue_index(s.queue_index.map(|i| i as i32).unwrap_or(-1));
     push_media_notification(s);
@@ -297,6 +400,7 @@ fn request_models(s: &mut State) {
     let local_urls: Vec<String> = s.local_playlists.iter().filter_map(|p| p.thumbnail.clone()).collect();
     for url in local_urls { spawn_cover(s, &url); }
     if let Some(track) = s.current.clone() { if let Some(url) = track.thumbnail { spawn_cover(s, &url); } }
+    if !s.account_thumb.trim().is_empty() { spawn_cover(s, &s.account_thumb.clone()); }
 }
 
 fn fetch_library(s: &mut State) {
@@ -566,10 +670,16 @@ fn start_mobile() {
     platform::log("catalog created");
     catalog.set_direct_stream(true);
     catalog.set_force_direct_stream(true);
+    let saved_cookie = settings.account.cookie.trim().to_string();
+    if settings.account.logged_in && !saved_cookie.is_empty() { catalog.prime_auth_cookie(&saved_cookie); }
     let (tx, rx) = mpsc::channel::<Event>();
     let (media_tx, media_rx) = mpsc::channel::<String>();
     crate::ejs_bridge::set_media_handler(media_tx);
     let audio = audio::Audio::new(platform::vm_ptr());
+    let settings_account_logged_in = settings.account.logged_in;
+    let settings_account_name = settings.account.account_name.clone();
+    let settings_account_thumb = settings.account.account_thumb_url.clone();
+    let init_wallpaper = settings.appearance.background_image.trim().to_string();
     let init_shuffle = settings.playback.shuffle;
     let init_repeat = match settings.playback.repeat_mode { RepeatMode::One => "one", RepeatMode::All => "all", RepeatMode::Off => "off" }.to_string();
     let state = Rc::new(RefCell::new(State {
@@ -585,6 +695,9 @@ fn start_mobile() {
         local_playlists: Vec::new(), downloads: Vec::new(), library_tab: "overview".into(), playlist_name: String::new(),
         wave_tracks: Vec::new(), wave_artists: Vec::new(), wave_albums: Vec::new(), wave_stats: String::new(),
         disliked_current: false, downloaded_current: false, now_panel: String::new(), lyrics_text: String::new(), lyrics_loading: false,
+        account_logged_in: settings_account_logged_in, account_name: settings_account_name, account_thumb: settings_account_thumb,
+        login_busy: false, login_code: String::new(), login_url: String::new(), login_status: String::new(), login_seq: 0,
+        wallpaper_image: None, wallpaper_loaded_path: String::new(), theme_preset_name: String::new(),
         media_rx, media_last_sec: -1, return_page: "home".into(), page: "home".into(),
         queue_cards: Vec::new(), queue: Vec::new(), queue_index: None, current: None, playing: false, play_loading: false,
         shuffle: init_shuffle, repeat: init_repeat, liked_current: false, position: 0.0, position_secs: 0.0,
@@ -599,6 +712,7 @@ fn start_mobile() {
         let mut s = state.borrow_mut();
         fetch_library(&mut s);
         refresh_wave(&mut s);
+        if !init_wallpaper.is_empty() { spawn_wallpaper(&mut s, &init_wallpaper); }
     }
     refresh_ui(&ui, &state.borrow());
     spawn_home(&ui, &state);
@@ -691,6 +805,40 @@ fn start_mobile() {
                             s.disliked_current = next == LikeStatus::Dislike;
                             if next == LikeStatus::Dislike { s.liked_current = false; ui.set_liked_current(false); }
                             ui.set_disliked_current(s.disliked_current);
+                            changed = true;
+                        }
+                    }
+                    "login_cancel" => {
+                        s.login_busy = false;
+                        s.login_status = "Sign-in cancelled".into();
+                        changed = true;
+                    }
+                    other if other.starts_with("cookie:") => {
+                        let cookie = other["cookie:".len()..].trim().to_string();
+                        s.login_busy = true;
+                        s.login_code.clear();
+                        s.login_url.clear();
+                        s.login_status = "Completing sign-in...".into();
+                        let catalog = s.catalog.clone(); let tx = s.tx.clone();
+                        s.runtime.spawn(async move {
+                            let res = async {
+                                catalog.set_auth_cookie(&cookie).await.map_err(|e| format!("{e:#}"))?;
+                                let profile = catalog.account_profile_cookie(&cookie).await
+                                    .unwrap_or_else(|_| ("Google account".to_string(), None));
+                                Ok::<_, String>(profile)
+                            }.await;
+                            let _ = tx.send(Event::CookieLogin(cookie, res));
+                        });
+                        changed = true;
+                    }
+                    other if other.starts_with("wallpaper:") => {
+                        let path = other["wallpaper:".len()..].to_string();
+                        if !path.trim().is_empty() {
+                            let name = std::path::Path::new(&path).file_stem().and_then(|v| v.to_str()).unwrap_or("Wallpaper").to_string();
+                            let _ = s.settings.appearance.add_wallpaper(path.clone(), name, WallpaperMediaKind::Photo);
+                            let _ = s.settings.save(&s.store);
+                            spawn_wallpaper(&mut s, &path);
+                            ui.set_status("Wallpaper updated".into());
                             changed = true;
                         }
                     }
@@ -830,6 +978,60 @@ fn start_mobile() {
                             Err(e) => { ui.set_status(format!("Radio: {e}").into()); }
                         }
                     }
+                    Event::LoginCode(seq, code, url) => {
+                        if seq != s.login_seq { continue; }
+                        s.login_code = code;
+                        s.login_url = url.clone();
+                        s.login_status = "Complete sign-in in the browser, then return to Aira.".into();
+                        crate::ejs_bridge::open_url(&url);
+                    }
+                    Event::LoginDone(seq, res) => {
+                        if seq != s.login_seq { continue; }
+                        s.login_busy = false;
+                        s.login_code.clear();
+                        s.login_url.clear();
+                        match res {
+                            Ok((name, thumb)) => {
+                                s.account_logged_in = true;
+                                s.account_name = if name.trim().is_empty() { "Google account".into() } else { name };
+                                s.account_thumb = thumb.clone().unwrap_or_default();
+                                s.settings.account.logged_in = true;
+                                s.settings.account.account_name = s.account_name.clone();
+                                s.settings.account.account_thumb_url = s.account_thumb.clone();
+                                let _ = s.settings.save(&s.store);
+                                s.login_status = format!("Signed in as {}", s.account_name);
+                                if let Some(url) = thumb { spawn_cover(&mut s, &url); }
+                            }
+                            Err(e) => { s.login_status = format!("Sign-in failed: {e}"); }
+                        }
+                    }
+                    Event::CookieLogin(cookie, res) => {
+                        s.login_busy = false;
+                        match res {
+                            Ok((name, thumb)) => {
+                                s.account_logged_in = true;
+                                s.account_name = if name.trim().is_empty() { "Google account".into() } else { name };
+                                s.account_thumb = thumb.clone().unwrap_or_default();
+                                s.settings.account.logged_in = true;
+                                s.settings.account.cookie = cookie;
+                                s.settings.account.account_name = s.account_name.clone();
+                                s.settings.account.account_thumb_url = s.account_thumb.clone();
+                                let _ = s.settings.save(&s.store);
+                                s.login_status = format!("Signed in as {}", s.account_name);
+                                if let Some(url) = thumb { spawn_cover(&mut s, &url); }
+                            }
+                            Err(e) => { s.login_status = format!("Sign-in failed: {e}"); }
+                        }
+                    }
+                    Event::Wallpaper(path, raw, w, h) => {
+                        if s.settings.appearance.background_image.trim() == path.trim() {
+                            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                            for (px, chunk) in buf.make_mut_slice().iter_mut().zip(raw.chunks_exact(4)) {
+                                *px = Rgba8Pixel { r: chunk[0], g: chunk[1], b: chunk[2], a: chunk[3] };
+                            }
+                            s.wallpaper_image = Some(Image::from_rgba8(buf));
+                        }
+                    }
                     Event::Cover(url, raw, w, h) => {
                         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
                         for (px, chunk) in buf.make_mut_slice().iter_mut().zip(raw.chunks_exact(4)) {
@@ -946,7 +1148,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
     ui.on_nav_back(move || {
         let Some(ui) = weak.upgrade() else { return; };
         let mut s = st.borrow_mut();
-        if s.page == "detail" || s.page == "now" || s.page == "explore" { s.page = s.return_page.clone(); }
+        if s.page == "detail" || s.page == "now" || s.page == "explore" || s.page == "account" { s.page = s.return_page.clone(); }
         if s.page.is_empty() { s.page = "home".into(); }
         if s.page == "now" { s.page = "home".into(); }
         if s.page == "library" { fetch_library(&mut s); }
@@ -1250,6 +1452,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let next = names[(cur + 1) % names.len()];
         if s.settings.equalizer.apply_preset(next) {
             let _ = s.settings.save(&s.store);
+            crate::ejs_bridge::audio_equalizer(s.settings.equalizer.enabled, &s.settings.equalizer.band_amps);
             refresh_ui(&ui, &s);
         }
     });
@@ -1260,6 +1463,7 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let mut s = st.borrow_mut();
         s.settings.equalizer.enabled = !s.settings.equalizer.enabled;
         let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_equalizer(s.settings.equalizer.enabled, &s.settings.equalizer.band_amps);
         refresh_ui(&ui, &s);
     });
 
@@ -1323,6 +1527,309 @@ fn install_callbacks(ui: &MobileWindow, state: &Rc<RefCell<State>>) {
         let mut s = st.borrow_mut();
         refresh_wave(&mut s);
         request_models(&mut s);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_open_account(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.page != "account" { s.return_page = s.page.clone(); }
+        s.page = "account".into();
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_login_browser(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.login_busy = true;
+        s.login_status = "Sign in with your Google account in the browser window.".into();
+        crate::ejs_bridge::start_browser_login();
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_login_manual_cookie(move |cookie_text| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let cookie = cookie_text.trim().to_string();
+        if cookie.is_empty() { ui.set_status("Paste a YouTube Music cookie header first".into()); return; }
+        let mut s = st.borrow_mut();
+        s.login_busy = true;
+        s.login_status = "Signing in with cookie...".into();
+        let catalog = s.catalog.clone(); let tx = s.tx.clone();
+        s.runtime.spawn(async move {
+            let res = async {
+                catalog.set_auth_cookie(&cookie).await.map_err(|e| format!("{e:#}"))?;
+                let profile = catalog.account_profile_cookie(&cookie).await
+                    .unwrap_or_else(|_| ("Google account".to_string(), None));
+                Ok::<_, String>(profile)
+            }.await;
+            let _ = tx.send(Event::CookieLogin(cookie, res));
+        });
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_logout(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.login_seq = s.login_seq.wrapping_add(1);
+        s.account_logged_in = false;
+        s.account_name.clear();
+        s.account_thumb.clear();
+        s.settings.account.logged_in = false;
+        s.settings.account.cookie.clear();
+        s.settings.account.account_name.clear();
+        s.settings.account.account_thumb_url.clear();
+        s.login_busy = false;
+        s.login_code.clear();
+        s.login_url.clear();
+        s.login_status = "Signed out".into();
+        let _ = s.settings.save(&s.store);
+        let catalog = s.catalog.clone();
+        s.runtime.spawn(async move { let _ = catalog.auth_logout().await; });
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_pick_wallpaper(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        crate::ejs_bridge::pick_wallpaper();
+        ui.set_status("Choose an image from your gallery".into());
+        let _ = st;
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_clear_wallpaper(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let _ = s.settings.appearance.select_wallpaper("");
+        let _ = s.settings.save(&s.store);
+        s.wallpaper_image = None;
+        s.wallpaper_loaded_path.clear();
+        ui.set_status("Wallpaper removed".into());
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_cycle_accent(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let cur = accent_label(&s.settings.appearance.primary_color);
+        let idx = CUSTOM_ACCENTS.iter().position(|(n, _)| *n == cur).unwrap_or(0);
+        let next = CUSTOM_ACCENTS[(idx + 1) % CUSTOM_ACCENTS.len()];
+        let a = &mut s.settings.appearance;
+        a.primary_color = next.1.to_string();
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_cycle_speed(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let presets = [0.75f32, 1.0, 1.25, 1.5, 2.0];
+        let cur = s.settings.playback.playback_speed;
+        let pos = presets.iter().position(|v| (*v - cur).abs() < 0.01).unwrap_or(1);
+        let next = presets[(pos + 1) % presets.len()];
+        s.settings.playback.playback_speed = next;
+        let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_speed(next);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_toggle_normalize(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.playback.normalize_volume = !s.settings.playback.normalize_volume;
+        let _ = s.settings.save(&s.store);
+        crate::ejs_bridge::audio_normalize(s.settings.playback.normalize_volume);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_clear_play_history(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let _ = s.store.clear_play_history();
+        let _ = s.store.clear_recent();
+        fetch_library(&mut s);
+        refresh_wave(&mut s);
+        ui.set_status("Play history cleared".into());
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_clear_downloads(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        for rec in s.store.downloaded_tracks(1000).unwrap_or_default() {
+            let _ = std::fs::remove_file(&rec.file_path);
+            let _ = s.store.remove_download(&rec.track.id);
+        }
+        s.downloaded_current = false;
+        fetch_library(&mut s);
+        ui.set_status("Downloads removed".into());
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_open_theme_editor(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        if s.page != "theme" { s.return_page = s.page.clone(); }
+        s.page = "theme".into();
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_accent_chosen(move |color| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let color = color.trim().to_ascii_lowercase();
+        let a = &mut s.settings.appearance;
+        a.primary_color = color;
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_bg_chosen(move |color| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let color = color.trim().to_ascii_lowercase();
+        let (surface, mode, text) = surface_for_bg(&color);
+        let a = &mut s.settings.appearance;
+        a.background_color = color;
+        a.surface_color = surface.to_string();
+        a.theme_mode = mode;
+        a.text_color = text.to_string();
+        a.secondary_text_color = "auto".into();
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_text_chosen(move |color| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let a = &mut s.settings.appearance;
+        a.text_color = color.trim().to_ascii_lowercase();
+        a.secondary_text_color = "auto".into();
+        a.theme_overrides.clear();
+        a.theme_active_preset = "custom".into();
+        let _ = s.settings.save(&s.store);
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_theme_reset(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let active = s.settings.appearance.theme_active_preset.clone();
+        let mut base = active.strip_prefix("builtin:").map(|v| v.to_string());
+        if base.is_none() {
+            base = s.settings.appearance.find_custom_preset(&active).map(|p| p.base_preset.clone());
+        }
+        let mut base = base.unwrap_or_else(|| "graphite".into());
+        if aira_core::theme::builtin_preset_input(&base).is_none() { base = "graphite".into(); }
+        if apply_builtin_to_settings(&mut s, &base) {
+            let _ = s.settings.save(&s.store);
+            apply_theme(&ui, &s.settings);
+            refresh_ui(&ui, &s);
+        }
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_save_custom_theme(move |name| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let a = s.settings.appearance.clone();
+        let mut preset = CustomThemePreset::default();
+        preset.id = format!("custom-{}-{}", now_epoch(), a.theme_presets.len());
+        preset.name = if name.trim().is_empty() { "My theme".to_string() } else { name.trim().to_string() };
+        preset.base_preset = a.theme_active_preset.strip_prefix("builtin:").map(|v| v.to_string())
+            .or_else(|| a.find_custom_preset(&a.theme_active_preset).map(|p| p.base_preset.clone()))
+            .unwrap_or_else(|| "custom".into());
+        preset.theme_mode = a.theme_mode;
+        preset.background_color = a.background_color.clone();
+        preset.surface_color = a.surface_color.clone();
+        preset.text_color = a.text_color.clone();
+        preset.primary_color = a.primary_color.clone();
+        preset.secondary_text_color = a.secondary_text_color.clone();
+        preset.overrides = a.theme_overrides.clone();
+        preset.wallpaper = a.background_image.trim().to_string();
+        preset.wallpaper_id = a.active_wallpaper_id.clone();
+        preset.sanitize();
+        let id = preset.id.clone();
+        s.settings.appearance.theme_presets.push(preset);
+        s.settings.appearance.theme_active_preset = id;
+        s.theme_preset_name.clear();
+        let _ = s.settings.save(&s.store);
+        ui.set_status("Theme saved".into());
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_apply_custom_theme(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let idx = index.max(0) as usize;
+        let Some(preset) = s.settings.appearance.theme_presets.get(idx).cloned() else { return; };
+        {
+            let a = &mut s.settings.appearance;
+            a.theme_mode = preset.theme_mode;
+            a.background_color = preset.background_color.clone();
+            a.surface_color = preset.surface_color.clone();
+            a.text_color = preset.text_color.clone();
+            a.primary_color = preset.primary_color.clone();
+            a.secondary_text_color = preset.secondary_text_color.clone();
+            a.theme_overrides = preset.overrides.clone();
+            a.theme_active_preset = preset.id.clone();
+            if !preset.wallpaper_id.is_empty() { let _ = a.select_wallpaper(&preset.wallpaper_id); }
+            else if !preset.wallpaper.trim().is_empty() { a.background_image = preset.wallpaper.clone(); a.active_wallpaper_id.clear(); }
+        }
+        let _ = s.settings.save(&s.store);
+        let path = s.settings.appearance.background_image.trim().to_string();
+        if path.is_empty() { s.wallpaper_image = None; s.wallpaper_loaded_path.clear(); }
+        else if s.wallpaper_loaded_path != path { spawn_wallpaper(&mut s, &path); }
+        apply_theme(&ui, &s.settings);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_delete_custom_theme(move |index| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        let idx = index.max(0) as usize;
+        if idx >= s.settings.appearance.theme_presets.len() { return; }
+        let removed = s.settings.appearance.theme_presets.remove(idx);
+        if s.settings.appearance.theme_active_preset == removed.id { s.settings.appearance.theme_active_preset = "custom".into(); }
+        let _ = s.settings.save(&s.store);
+        refresh_ui(&ui, &s);
+    });
+
+    let weak = ui.as_weak(); let st = state.clone();
+    ui.on_set_wallpaper_opacity(move |strength| {
+        let Some(ui) = weak.upgrade() else { return; };
+        let mut s = st.borrow_mut();
+        s.settings.appearance.background_opacity = (strength as f32).clamp(0.0, 1.0);
+        s.settings.appearance.commit_background_edits_in_place();
+        let _ = s.settings.save(&s.store);
+        let path = s.settings.appearance.background_image.trim().to_string();
+        if !path.is_empty() && s.wallpaper_image.is_none() { spawn_wallpaper(&mut s, &path); }
         refresh_ui(&ui, &s);
     });
 }

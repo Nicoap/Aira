@@ -156,6 +156,21 @@ mod imp {
                             jni_str!("(J)V"),
                             Java_com_nicoap_aira_MediaBridge_nativeMediaPosition as *const () as *mut std::ffi::c_void,
                         ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeWallpaperPicked"),
+                            jni_str!("(Ljava/lang/String;)V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeWallpaperPicked as *const () as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeLoginCookie"),
+                            jni_str!("(Ljava/lang/String;)V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeLoginCookie as *const () as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeLoginCancelled"),
+                            jni_str!("()V"),
+                            Java_com_nicoap_aira_MediaBridge_nativeLoginCancelled as *const () as *mut std::ffi::c_void,
+                        ),
                     ];
                     env.register_native_methods(&mclass, &methods)?;
                 }
@@ -361,6 +376,70 @@ mod imp {
         });
     }
 
+    pub fn open_url(url: &str) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            let jp = env.new_string(url)?;
+            env.call_static_method(&class, jni_str!("openUrl"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&jp)])?;
+            Ok(())
+        });
+    }
+    pub fn start_browser_login() {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            env.call_static_method(&class, jni_str!("startBrowserLogin"), jni_sig!("()V"), &[])?;
+            Ok(())
+        });
+    }
+    pub fn pick_wallpaper() {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            env.call_static_method(&class, jni_str!("pickWallpaper"), jni_sig!("()V"), &[])?;
+            Ok(())
+        });
+    }
+    pub fn audio_speed(speed: f32) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            env.call_static_method(&class, jni_str!("setSpeed"), jni_sig!("(F)V"), &[JValue::Float(speed)])?;
+            Ok(())
+        });
+    }
+    pub fn audio_normalize(enabled: bool) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            env.call_static_method(&class, jni_str!("setNormalize"), jni_sig!("(Z)V"), &[JValue::Bool(enabled)])?;
+            Ok(())
+        });
+    }
+    pub fn audio_equalizer(enabled: bool, bands: &[f32]) {
+        let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
+        let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let csv = bands.iter().map(|b| format!("{b}")).collect::<Vec<_>>().join(",");
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = unsafe { JClass::from_raw(env, class_ptr as jni::sys::jclass) };
+            let jcsv = env.new_string(csv)?;
+            env.call_static_method(&class, jni_str!("setEqualizer"), jni_sig!("(ZLjava/lang/String;)V"), &[JValue::Bool(enabled), JValue::Object(&jcsv)])?;
+            Ok(())
+        });
+    }
+
     pub fn media_theme(accent: i32, background: i32, text: i32, surface: i32) {
         let Some(vm_ptr) = VM.get().copied().filter(|v| *v != 0) else { return; };
         let Some(class_ptr) = MEDIA_CLASS.get().copied() else { return; };
@@ -507,6 +586,46 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeLoginCookie<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+        cookie: JString<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            let text: String = cookie.to_string();
+            send_media(format!("cookie:{}", text));
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeLoginCancelled<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            send_media("login_cancel".to_string());
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nicoap_aira_MediaBridge_nativeWallpaperPicked<'local>(
+        mut unowned_env: jni::EnvUnowned<'local>,
+        _class: JClass<'local>,
+        path: JString<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|_env| -> jni::errors::Result<()> {
+            let text: String = path.to_string();
+            send_media(format!("wallpaper:{}", text));
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_nicoap_aira_EjsBridge_nativeAudioCompleted<'local>(
         mut unowned_env: jni::EnvUnowned<'local>,
         _class: JClass<'local>,
@@ -577,7 +696,7 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{audio_duration, audio_pause, audio_play, audio_position, audio_release, audio_resume, audio_seek, init, launcher_theme, media_theme, media_update, set_media_handler, solve};
+pub use imp::{audio_duration, audio_equalizer, audio_normalize, audio_pause, audio_play, audio_position, audio_release, audio_resume, audio_seek, audio_speed, init, launcher_theme, media_theme, media_update, open_url, pick_wallpaper, set_media_handler, solve, start_browser_login};
 
 #[cfg(not(target_os = "android"))]
 pub fn init(_vm: usize, _activity: usize) {}
@@ -595,3 +714,15 @@ pub fn launcher_theme(_preset: &str) {}
 #[allow(clippy::too_many_arguments)]
 pub fn media_update(_has_track: bool, _title: &str, _artist: &str, _cover_url: &str, _playing: bool, _liked: bool, _disliked: bool, _shuffle: bool, _repeat: &str, _wallpaper_path: &str, _position_ms: i64, _duration_ms: i64) {}
 
+#[cfg(not(target_os = "android"))]
+pub fn open_url(_url: &str) {}
+#[cfg(not(target_os = "android"))]
+pub fn pick_wallpaper() {}
+#[cfg(not(target_os = "android"))]
+pub fn audio_speed(_speed: f32) {}
+#[cfg(not(target_os = "android"))]
+pub fn audio_normalize(_enabled: bool) {}
+#[cfg(not(target_os = "android"))]
+pub fn audio_equalizer(_enabled: bool, _bands: &[f32]) {}
+#[cfg(not(target_os = "android"))]
+pub fn start_browser_login() {}

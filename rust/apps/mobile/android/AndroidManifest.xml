@@ -18,7 +18,7 @@
         android:usesCleartextTraffic="true">
 
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="com.nicoap.aira.AiraActivity"
             android:exported="true"
             android:configChanges="orientation|keyboardHidden|screenSize">
             <meta-data android:name="android.app.lib_name" android:value="aira_mobile" />
@@ -26,7 +26,7 @@
 
         <activity-alias
             android:name=".LauncherGraphite"
-            android:targetActivity="android.app.NativeActivity"
+            android:targetActivity="com.nicoap.aira.AiraActivity"
             android:exported="true"
             android:enabled="true"
             android:icon="@mipmap/ic_launcher_graphite"
@@ -38,7 +38,7 @@
         </activity-alias>
         <activity-alias
             android:name=".LauncherMidnight"
-            android:targetActivity="android.app.NativeActivity"
+            android:targetActivity="com.nicoap.aira.AiraActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_midnight"
@@ -50,7 +50,7 @@
         </activity-alias>
         <activity-alias
             android:name=".LauncherNord"
-            android:targetActivity="android.app.NativeActivity"
+            android:targetActivity="com.nicoap.aira.AiraActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_nord"
@@ -62,7 +62,7 @@
         </activity-alias>
         <activity-alias
             android:name=".LauncherSepia"
-            android:targetActivity="android.app.NativeActivity"
+            android:targetActivity="com.nicoap.aira.AiraActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_sepia"
@@ -74,7 +74,7 @@
         </activity-alias>
         <activity-alias
             android:name=".LauncherPaper"
-            android:targetActivity="android.app.NativeActivity"
+            android:targetActivity="com.nicoap.aira.AiraActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_paper"
@@ -84,6 +84,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+
+        <activity
+            android:name="com.nicoap.aira.LoginWebActivity"
+            android:exported="false"
+            android:configChanges="orientation|keyboardHidden|screenSize" />
 
         <service
             android:name="com.nicoap.aira.PlaybackService"
